@@ -553,19 +553,30 @@ pub(crate) fn handle(
 /// same as on `/api/fn/<action>` while `ctx.request.rawBody` still carries
 /// the exact raw bytes for signature checks.
 ///
-/// Actions with no `args`, `args: {}`, or only `rawBody` keep the raw-body
-/// envelope `{ "rawBody": body }` so non-JSON webhook payloads (e.g. Twilio
+/// Actions with no `args`, `args: {}`, only `rawBody`, or a required
+/// `rawBody` with only optional other fields keep the raw-body envelope
+/// `{ "rawBody": body }` so non-JSON webhook payloads (e.g. Twilio
 /// form-encoded requests) and raw-body handlers continue to work unchanged.
+///
+/// A required `rawBody` with another required field needs the JSON fields
+/// too: the body is parsed, and `rawBody` is the raw request string.
 fn webhook_args(
     args_schema: Option<&serde_json::Value>,
     body: &str,
 ) -> Result<serde_json::Value, (u16, String)> {
     let schema_obj = args_schema.and_then(|v| v.as_object());
+    let required =
+        |v: &serde_json::Value| !v.get("optional").and_then(|b| b.as_bool()).unwrap_or(false);
     let has_required_raw_body = schema_obj
         .and_then(|o| o.get("rawBody"))
-        .is_some_and(|v| !v.get("optional").and_then(|b| b.as_bool()).unwrap_or(false));
-    let expects_typed_args =
-        !has_required_raw_body && schema_obj.is_some_and(|obj| obj.keys().any(|k| k != "rawBody"));
+        .is_some_and(required);
+    let has_required_typed_field =
+        schema_obj.is_some_and(|obj| obj.iter().any(|(k, v)| k != "rawBody" && required(v)));
+    let expects_typed_args = if has_required_raw_body {
+        has_required_typed_field
+    } else {
+        schema_obj.is_some_and(|obj| obj.keys().any(|k| k != "rawBody"))
+    };
     if !expects_typed_args {
         return Ok(serde_json::json!({ "rawBody": body }));
     }
@@ -574,7 +585,11 @@ fn webhook_args(
     }
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(serde_json::Value::Object(mut map)) => {
-            if schema_obj.is_some_and(|o| o.contains_key("rawBody")) && !map.contains_key("rawBody")
+            // A required `rawBody` is always the raw request string, never a
+            // `rawBody` field of the JSON body.
+            if has_required_raw_body
+                || (schema_obj.is_some_and(|o| o.contains_key("rawBody"))
+                    && !map.contains_key("rawBody"))
             {
                 map.insert("rawBody".into(), serde_json::Value::String(body.into()));
             }

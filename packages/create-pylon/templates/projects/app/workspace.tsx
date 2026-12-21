@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { FolderKanban, SquareCheck } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
+import { openTaskHref } from "@/lib/use-open-task";
 import {
   DEFAULT_PROJECT_TAB,
   minutesByTask,
@@ -29,6 +30,13 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
@@ -36,11 +44,15 @@ export interface WorkspaceData {
   projects: ProjectRow[];
   tasks: TaskRow[];
   entries: TimeEntryRow[];
+  /** Everyone with an account, and the emails invited to make one. */
+  users: UserRow[];
+  invites: InviteRow[];
+  /** The signed-in member's id. */
+  userId: string | null;
   /** Minutes per task, computed once per render rather than per card. */
   taskMinutes: Map<string, number>;
   clientName: (id: string | null | undefined) => string | null;
   memberName: (id: string | null | undefined) => string | null;
-  members: UserRow[];
   /** Project count per list tab; see PROJECT_TABS. */
   projectCounts: Record<string, number>;
   /**
@@ -58,15 +70,15 @@ export interface WorkspaceData {
  * changes through callbacks, which is what lets the components in `components/`
  * render from fixtures in a test with nothing mocked.
  *
- * The queries are live: drag a task and it moves on every teammate\'s board, so
- * a standup doesn\'t start with reconciling two views of the work.
+ * The queries are live: drag a task and it moves on every teammate's board, so
+ * a standup doesn't start with reconciling two views of the work.
  */
 export function Workspace({
   pathname,
   children,
 }: {
   pathname: string;
-  children: (data: WorkspaceData) => React.ReactNode;
+  children: (data: WorkspaceData) => ReactNode;
 }) {
   const router = useRouter();
   // The signed-in identity comes from the CLIENT session, not from an SSR
@@ -79,9 +91,10 @@ export function Workspace({
   const { data: tasks } = db.useQuery<TaskRow>("Task");
   const { data: entries } = db.useQuery<TimeEntryRow>("TimeEntry");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
-  // SSR prop — see the note on useAuth above.
+  // SSR prop. See the note on useAuth above.
   const me = (users ?? []).find((user) => user.id === userId);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -92,6 +105,9 @@ export function Workspace({
   const taskList = tasks ?? [];
   const entryList = entries ?? [];
 
+  // A brand-new workspace gets realistic projects once, so the app never opens
+  // empty. `seedWorkspace` no-ops when anything exists, and the ref stops a
+  // re-render from firing a second call mid-flight.
   useEffect(() => {
     if (loading || seeded.current) return;
     if (projectList.length > 0) {
@@ -104,14 +120,13 @@ export function Workspace({
     });
   }, [loading, projectList.length]);
 
+  // ⌘K / Ctrl+K anywhere, and "/" when the person is not typing.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       const typing =
         !!target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
@@ -124,7 +139,7 @@ export function Workspace({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // One pass over the ledger for the whole render — per-card lookups would be
+  // One pass over the ledger for the whole render. Per-card lookups would be
   // O(tasks x entries).
   const taskMinutes = useMemo(() => minutesByTask(entryList), [entryList]);
   const clientById = useMemo(
@@ -149,7 +164,8 @@ export function Workspace({
         id: `task:${task.id}`,
         type: "task",
         title: task.title,
-        href: `/projects/${task.projectId}`,
+        subtitle: projectList.find((p) => p.id === task.projectId)?.name,
+        href: `/projects/${task.projectId}?task=${task.id}`,
       })),
     ],
     [projectList, taskList, clientById],
@@ -159,6 +175,7 @@ export function Workspace({
   const navCounts = {
     "/": projectCounts[DEFAULT_PROJECT_TAB],
     "/clients": clientList.length,
+    "/team": (users ?? []).length,
   };
 
   const data: WorkspaceData = {
@@ -166,13 +183,15 @@ export function Workspace({
     projects: projectList,
     tasks: taskList,
     entries: entryList,
+    users: users ?? [],
+    invites: invites ?? [],
+    userId: userId ?? null,
     taskMinutes,
     clientName: (id) => clientById.get(id ?? "")?.name ?? null,
     memberName: (id) => {
       const user = userById.get(id ?? "");
       return user?.displayName || user?.email || null;
     },
-    members: users ?? [],
     projectCounts,
     navCounts,
     loading,
@@ -204,11 +223,16 @@ export function Workspace({
             label: "Go to Clients",
             run: () => router.push("/clients"),
           },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
+          },
         ]}
         placeholder="Search projects and tasks…"
         icons={{ project: <FolderKanban />, task: <SquareCheck /> }}
         onClose={() => setPaletteOpen(false)}
-        onSelect={(item) => router.push(item.href)}
+        onSelect={(item) => (item.type === "task" ? openTaskHref(router, item.href) : router.push(item.href))}
       />
     </AppShell>
   );

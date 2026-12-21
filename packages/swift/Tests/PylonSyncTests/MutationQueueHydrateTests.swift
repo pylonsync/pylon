@@ -558,7 +558,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let queue = MutationQueue()
         await queue.attachPersistence(disk)
         await queue.hydrate()
-        await queue.stampPendingOwner("u1")
+        await queue.stampPendingOwner("u1", tenant: nil)
         let reread = try await disk.loadAll().map(\.id)
         XCTAssertEqual(reread, ["first", "second"])
     }

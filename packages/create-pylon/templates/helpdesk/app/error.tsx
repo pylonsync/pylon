@@ -1,6 +1,8 @@
-import React from "react";
+import { useState } from "react";
 import { type ErrorBoundaryProps } from "@pylonsync/react";
+import { TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/empty-state";
 
 // `app/error.tsx` → the error boundary for this segment. It catches a throw
 // in any page/layout below it and renders at HTTP 500. It's HYDRATED, so
@@ -9,35 +11,25 @@ import { Button } from "@/components/ui/button";
 // `{ message, digest }` only — the stack stays in the dev overlay
 // (PYLON_DEV_MODE) and the server logs, never in the page.
 export default function Error({ error, reset }: ErrorBoundaryProps) {
-  const [tries, setTries] = React.useState(0);
+  const [tries, setTries] = useState(0);
+  const retried = tries > 0 ? ` Tried again ${tries} ${tries === 1 ? "time" : "times"}.` : "";
   return (
-    <div className="space-y-6">
-      <section>
-        <h1 className="text-2xl font-semibold tracking-tight">
-          Something went wrong
-        </h1>
-        <p className="mt-2 text-muted-foreground">{error.message}</p>
-        {error.digest ? (
-          <p className="mt-1 text-xs text-muted-foreground/70">
-            Reference: <code>{error.digest}</code>
-          </p>
-        ) : null}
-      </section>
-      <div className="flex items-center gap-3">
-        <Button
-          onClick={() => {
-            setTries((n) => n + 1);
-            reset();
-          }}
-        >
-          Try again
-        </Button>
-        {tries > 0 ? (
-          <span className="text-sm text-muted-foreground">
-            Retried {tries} {tries === 1 ? "time" : "times"}
-          </span>
-        ) : null}
-      </div>
-    </div>
+    <main className="flex min-h-dvh items-center justify-center p-6">
+      <EmptyState
+        icon={<TriangleAlert />}
+        title="Something went wrong"
+        description={`${error.message}${error.digest ? ` Reference: ${error.digest}.` : ""}${retried}`}
+        action={
+          <Button
+            onClick={() => {
+              setTries((n) => n + 1);
+              reset();
+            }}
+          >
+            Try again
+          </Button>
+        }
+      />
+    </main>
   );
 }

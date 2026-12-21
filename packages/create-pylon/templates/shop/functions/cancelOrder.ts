@@ -1,5 +1,8 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockOrder, lockProducts, restoreStock } from "../lib/order-lock";
 import { emailMatchesOwner } from "../lib/owner";
+import { canCancel } from "../lib/shop";
+import { addToSalesTotal, salesChange } from "../lib/sales-total";
 
 // cancelOrder — owner-only. Marks the order cancelled AND returns its units to
 // stock: the Product.stock bump syncs to every open grid, so "N left" ticks
@@ -12,22 +15,17 @@ export default mutation<{ orderId: string }, { ok: boolean }>({
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can manage orders.");
     }
-    const order = (await ctx.db.get("Order", args.orderId)) as
-      | { productSlug: string; qty: number; status: string }
-      | null;
-    if (!order) throw ctx.error("NOT_FOUND", "Order not found.");
+    // The cart lock stops the webhook's releaseGroup from returning the same
+    // units while this runs. The status is read again under the lock.
+    const order = await lockOrder(ctx, args.orderId);
+    if (!canCancel(order.status)) return { ok: true };
 
+    await lockProducts(ctx, [order.productSlug]);
+    const change = salesChange(order, order.status, "cancelled");
+    // Order denies client writes. The owner check above is the gate.
     await ctx.db.unsafe.update("Order", args.orderId, { status: "cancelled" });
-
-    // Restore the units (only if it wasn't already cancelled).
-    if (order.status !== "cancelled") {
-      const product = (await ctx.db.unsafe.lookup("Product", "slug", order.productSlug)) as
-        | { id: string; stock: number }
-        | null;
-      if (product) {
-        await ctx.db.unsafe.update("Product", product.id, { stock: product.stock + order.qty });
-      }
-    }
+    await restoreStock(ctx, order.productSlug, order.qty);
+    await addToSalesTotal(ctx, change.units, change.cents);
     return { ok: true };
   },
 });

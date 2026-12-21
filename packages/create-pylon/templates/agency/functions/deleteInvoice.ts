@@ -11,7 +11,8 @@ export default mutation<{ id: string }, { ok: boolean }>({
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can manage invoices.");
     }
-    const invoice = await ctx.db.get("Invoice", args.id);
+    // The owner check above is the gate. The policy denies client reads.
+    const invoice = await ctx.db.unsafe.get("Invoice", args.id);
     if (!invoice) return { ok: true };
     await ctx.db.unsafe.delete("Invoice", args.id);
     return { ok: true };

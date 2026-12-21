@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use pylon_auth::SessionStore;
 
+use crate::log_targets::STARTUP;
+
 /// Bundle of the four auth-state stores. Built in one place so backend
 /// selection (Postgres vs. SQLite) is consistent across them — there's
 /// no scenario where sessions live in PG but accounts live in a sibling
@@ -205,7 +207,7 @@ pub(super) fn build_sqlite_auth_stores(
             .map_err(|e| map_err("session", e))?,
     ))
     .with_lifetime(session_lifetime);
-    tracing::info!("[pylon] Auth state (SQLite): {path}");
+    tracing::info!(target: STARTUP, "[pylon] Auth state (SQLite): {path}");
     let guard = code_guard(Arc::new(
         crate::code_failure_backend::SqliteCodeFailureLedger::open(path)
             .map_err(|e| map_err("code-failure", e))?,
@@ -326,6 +328,7 @@ pub(super) fn build_pg_auth_stores(
     ))
     .with_lifetime(session_lifetime);
     tracing::info!(
+        target: STARTUP,
         "[pylon] Auth state (Postgres): sharing the entity-store pool ({} conns)",
         pool.max_size()
     );
@@ -435,7 +438,7 @@ pub(super) fn build_session_store(app_db_path: Option<&str>) -> SessionStore {
     };
     match crate::session_backend::SqliteSessionBackend::open(&path) {
         Ok(backend) => {
-            tracing::info!("[pylon] Session persistence enabled: {path}");
+            tracing::info!(target: STARTUP, "[pylon] Session persistence enabled: {path}");
             SessionStore::with_backend(Box::new(backend))
         }
         Err(e) => {

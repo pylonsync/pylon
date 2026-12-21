@@ -438,6 +438,9 @@ export async function persistChange(
 export class IndexedDBMutationPersistence implements MutationQueuePersistence {
   /** This backend's writer id, recorded by `claim`. Unique across tabs. */
   private readonly writer = writerId();
+  /** `saveChanges` opens its transaction before it returns, and IndexedDB
+   *  runs readwrite transactions on a store in creation order. */
+  readonly ordered = true;
 
   constructor(private readonly parent: IndexedDBPersistence) {}
 
@@ -462,14 +465,31 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
 
   /** Run `write` in a transaction that first checks this backend is
    *  still the queue's writer. When it is not (another tab claimed the
-   *  queue, or a replica clear removed the claim), nothing is written and
-   *  the promise rejects with `QueueWriterChangedError`. */
+   *  queue, or a replica clear removed the claim), the transaction aborts,
+   *  which undoes the writes, and the promise rejects with
+   *  `QueueWriterChangedError`. */
   private writeIfWriter(write: (store: IDBObjectStore) => void): Promise<void> {
     const db = this.handle();
     if (!db) return Promise.resolve();
     const tx = db.transaction([MUTATIONS_STORE, CURSOR_STORE], "readwrite");
     let replaced = false;
+    // The writes are sent in this task, with the writer check before them:
+    // a page that closes before the check answers has sent its writes.
+    // Requests run in order, so the check answers before any write runs. A
+    // tab that is not the writer aborts, which undoes the writes.
     const check = tx.objectStore(CURSOR_STORE).get(QUEUE_WRITER_KEY);
+    // A value the store cannot hold throws here. The writes sent before it
+    // are undone by an abort once the check answers, and the error is
+    // reported then, unless the check shows another writer: that comes
+    // first, so the queue detaches instead of retrying.
+    let writeError: unknown = undefined;
+    let writeFailed = false;
+    try {
+      write(tx.objectStore(MUTATIONS_STORE));
+    } catch (err) {
+      writeFailed = true;
+      writeError = err;
+    }
     check.onsuccess = () => {
       const record = check.result as { writer?: string } | undefined;
       if (record?.writer !== this.writer) {
@@ -477,13 +497,25 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
         tx.abort();
         return;
       }
-      write(tx.objectStore(MUTATIONS_STORE));
+      if (writeFailed) {
+        tx.abort();
+        return;
+      }
+      // Commit without waiting for the end of the task.
+      if (typeof tx.commit === "function") tx.commit();
     };
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("mutation queue save failed"));
-      tx.onabort = () =>
-        reject(replaced ? new QueueWriterChangedError() : (tx.error ?? new Error("mutation queue save aborted")));
+      // After a failed writer check or write, the abort fails the sent
+      // writes too: `onabort` reports it.
+      tx.onerror = () => {
+        if (!replaced && !writeFailed) reject(tx.error ?? new Error("mutation queue save failed"));
+      };
+      tx.onabort = () => {
+        if (replaced) reject(new QueueWriterChangedError());
+        else if (writeFailed) reject(writeError);
+        else reject(tx.error ?? new Error("mutation queue save aborted"));
+      };
     });
   }
 

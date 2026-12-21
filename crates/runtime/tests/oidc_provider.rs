@@ -63,6 +63,7 @@ fn test_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "displayName".into(),
@@ -78,6 +79,7 @@ fn test_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],

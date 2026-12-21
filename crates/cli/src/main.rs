@@ -32,8 +32,9 @@ fn init_tracing() {
     // fires on every CRDT broadcast and drowns the access-log signal
     // in pylon-cloud's Fly stream). Operators can still re-enable
     // for debugging via RUST_LOG="loro_internal=info,pylon=debug,info".
+    let command = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,loro_internal=warn"));
+        .unwrap_or_else(|_| EnvFilter::new(default_log_filter(command.as_deref())));
     let format = std::env::var("PYLON_LOG_FORMAT").unwrap_or_default();
     let builder = fmt()
         .with_env_filter(filter)
@@ -43,6 +44,23 @@ fn init_tracing() {
         let _ = builder.json().try_init();
     } else {
         let _ = builder.compact().try_init();
+    }
+}
+
+/// The log filter when `RUST_LOG` is unset.
+///
+/// `pylon dev` hides the lines a developer does not act on: startup detail,
+/// the line for each arriving request (the line for its response has the
+/// method, path, status and time), and the SSR cache verdict of a page that
+/// did not opt into caching. See `pylon_runtime::log_targets`. Warnings and
+/// errors from those targets still show.
+fn default_log_filter(command: Option<&str>) -> String {
+    use pylon_runtime::log_targets::{REQUEST_START, SSR_UNCACHED, STARTUP};
+    let base = "info,loro_internal=warn";
+    if command == Some("dev") {
+        format!("{base},{STARTUP}=warn,{REQUEST_START}=warn,{SSR_UNCACHED}=warn")
+    } else {
+        base.to_string()
     }
 }
 
@@ -124,6 +142,7 @@ fn run() -> ExitCode {
         Some("logout") => commands::login::run_logout(&args, json_mode),
         Some("logs") => commands::cloud_logs::run(&args, json_mode),
         Some("members") => commands::cloud_members::run(&args, json_mode),
+        Some("orgs") => commands::cloud_orgs::run(&args, json_mode),
         Some("migrate") => commands::migrate::run(&args, json_mode),
         Some("projects") => commands::cloud_projects::run(&args, json_mode),
         Some("restart") => commands::cloud_restart::run(&args, json_mode),
@@ -197,7 +216,7 @@ fn run() -> ExitCode {
 // Known commands for did-you-mean suggestions
 // ---------------------------------------------------------------------------
 
-const TOP_LEVEL_COMMANDS: [&str; 47] = [
+const TOP_LEVEL_COMMANDS: [&str; 48] = [
     "audit",
     "backup",
     "billing",
@@ -228,6 +247,7 @@ const TOP_LEVEL_COMMANDS: [&str; 47] = [
     "logs",
     "members",
     "migrate",
+    "orgs",
     "plugins",
     "projects",
     "restart",
@@ -437,6 +457,24 @@ fn print_command_help(cmd: &str) -> bool {
             println!("  -h, --help         Show this help");
             true
         }
+        "orgs" => {
+            println!("pylon orgs — list and create Stack0 Cloud organizations");
+            println!();
+            println!("Usage:");
+            println!("  pylon orgs list");
+            println!("  pylon orgs create <name> [--slug <slug>]");
+            println!();
+            println!("Projects belong to an organization. `create` makes you its owner.");
+            println!("Without --slug, the slug comes from the name.");
+            println!();
+            println!("Options:");
+            println!(
+                "  --slug <slug>      Org slug: lowercase letters, digits and dashes, 2-50 chars"
+            );
+            println!("  --json             Emit machine-readable output");
+            println!("  -h, --help         Show this help");
+            true
+        }
         "secrets" => {
             println!("pylon secrets — manage project secrets");
             println!();
@@ -508,6 +546,7 @@ fn print_usage() {
     println!("  logout                    Remove stored Stack0 Cloud credentials");
     println!("  whoami                    Show the signed-in account, cloud, and active project");
     println!("  link                      Connect this project to a GitHub repo for auto-deploy");
+    println!("  orgs     [list|create]    List your organizations / create one");
     println!("  projects [list|create|use|current] List / create / set / show cloud projects");
     println!("  secrets  [list|set|rm|import] Manage project secrets");
     println!("  logs tail                 Tail the project's request log");
@@ -612,6 +651,81 @@ fn suggest_command<'a>(input: &str, commands: &[&'a str]) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- Default log filter --
+
+    /// The lines a subscriber with `filter` prints for one event on each
+    /// target the dev filter names, plus the request log and a warning.
+    fn printed_with(filter: &str) -> String {
+        use pylon_runtime::log_targets::{REQUEST_START, SSR_UNCACHED, STARTUP};
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: STARTUP, "startup-info");
+            tracing::warn!(target: STARTUP, "startup-warning");
+            tracing::info!(target: REQUEST_START, "request-arrived");
+            tracing::info!(target: SSR_UNCACHED, "ssr-uncached");
+            tracing::info!(target: "pylon_runtime::metrics", "request-done");
+            tracing::info!(target: "pylon_runtime::frontend", "ssr-opted-in");
+        });
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn dev_hides_startup_detail_and_keeps_requests_and_warnings() {
+        let out = printed_with(&default_log_filter(Some("dev")));
+        assert!(!out.contains("startup-info"));
+        assert!(!out.contains("request-arrived"));
+        assert!(!out.contains("ssr-uncached"));
+        assert!(out.contains("startup-warning"));
+        assert!(out.contains("request-done"));
+        assert!(out.contains("ssr-opted-in"));
+    }
+
+    #[test]
+    fn a_filter_on_the_runtime_crate_applies_to_the_dev_targets() {
+        let shown = printed_with("warn,pylon_runtime=info");
+        for line in ["startup-info", "request-arrived", "ssr-uncached"] {
+            assert!(shown.contains(line), "pylon_runtime=info hid {line}");
+        }
+        let hidden = printed_with("info,pylon_runtime=warn");
+        for line in ["startup-info", "request-arrived", "ssr-uncached"] {
+            assert!(!hidden.contains(line), "pylon_runtime=warn showed {line}");
+        }
+    }
+
+    #[test]
+    fn other_commands_keep_every_info_line() {
+        for command in [Some("start"), None] {
+            let out = printed_with(&default_log_filter(command));
+            for line in [
+                "startup-info",
+                "request-arrived",
+                "request-done",
+                "ssr-uncached",
+            ] {
+                assert!(out.contains(line), "{command:?} hid {line}");
+            }
+        }
+    }
 
     // -- Levenshtein --
 

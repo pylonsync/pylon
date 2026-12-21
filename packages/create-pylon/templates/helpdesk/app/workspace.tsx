@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Inbox, User } from "lucide-react";
@@ -40,13 +40,22 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
   customers: CustomerRow[];
   tickets: TicketRow[];
   messages: MessageRow[];
+  /** Everyone with an account, and the emails invited to make one. */
   agents: UserRow[];
+  invites: InviteRow[];
   customerName: (id: string | null | undefined) => string | null;
   agentName: (id: string | null | undefined) => string | null;
   /** The signed-in agent's user id. */
@@ -75,7 +84,7 @@ export function Workspace({
   children,
 }: {
   pathname: string;
-  children: (data: WorkspaceData) => React.ReactNode;
+  children: (data: WorkspaceData) => ReactNode;
 }) {
   const router = useRouter();
   // The signed-in identity comes from the CLIENT session, not from an SSR
@@ -87,6 +96,7 @@ export function Workspace({
   const { data: customers } = db.useQuery<CustomerRow>("Customer");
   const { data: messages } = db.useQuery<MessageRow>("Message");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
   // SSR prop — see the note on useAuth above.
@@ -166,6 +176,7 @@ export function Workspace({
   const navCounts = {
     "/": inboxCount(ticketList, DEFAULT_INBOX_TAB),
     "/customers": customerList.length,
+    "/team": agentList.length,
   };
 
   const data: WorkspaceData = {
@@ -173,6 +184,7 @@ export function Workspace({
     tickets: ticketList,
     messages: messages ?? [],
     agents: agentList,
+    invites: invites ?? [],
     customerName: (id) => lookups.customerById.get(id ?? "")?.name ?? null,
     agentName: (id) => {
       const user = lookups.userById.get(id ?? "");
@@ -213,6 +225,11 @@ export function Workspace({
             id: "go-customers",
             label: "Go to Customers",
             run: () => router.push("/customers"),
+          },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
           },
         ]}
         placeholder="Search tickets and customers…"

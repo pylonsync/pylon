@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockAssignments } from "../lib/assignment";
 import { isValidPriority, isValidStatus } from "../lib/tickets";
 
 /**
@@ -26,7 +27,7 @@ export default mutation<
     ticketId: v.id("Ticket"),
     status: v.optional(v.string()),
     priority: v.optional(v.string()),
-    assigneeId: v.optional(v.id("User")),
+    assigneeId: v.optional(v.union(v.id("User"), v.null())),
   },
   async handler(ctx, args) {
     const ticket = await ctx.db.get("Ticket", args.ticketId);
@@ -49,6 +50,10 @@ export default mutation<
     }
 
     if (args.assigneeId !== undefined) {
+      await lockAssignments(ctx);
+      if (args.assigneeId && !(await ctx.db.get("User", args.assigneeId))) {
+        throw ctx.error("NOT_FOUND", "That teammate no longer has an account.");
+      }
       patch.assigneeId = args.assigneeId || null;
     }
 

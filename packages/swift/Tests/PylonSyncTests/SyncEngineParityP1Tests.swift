@@ -71,6 +71,13 @@ final class SyncEngineParityP1Tests: XCTestCase {
         func paths(startingWith prefix: String) -> [String] {
             requests.map(\.path).filter { $0.hasPrefix(prefix) }
         }
+        /// Pushes the session check refused (`409 SESSION_CHANGED`).
+        var refusedPushes = 0
+        func refusedPushCount() -> Int { refusedPushes }
+        /// Whether `expect` names the session `/api/auth/me` answers with.
+        func sessionMatches(_ expect: SessionExpect) -> Bool {
+            expect.user_id == me["user_id"] as? String && expect.tenant_id == me["tenant_id"] as? String
+        }
         func meCount() -> Int { requests.filter { $0.path == "/api/auth/me" }.count }
         func pushCount() -> Int { requests.filter { $0.path == "/api/sync/push" }.count }
 
@@ -108,6 +115,12 @@ final class SyncEngineParityP1Tests: XCTestCase {
                 }
                 let body = req.httpBody ?? Data()
                 let push = try JSONDecoder().decode(PushRequest.self, from: body)
+                // The session check crates/router runs: a push whose
+                // `expect` names another user or tenant applies nothing.
+                if let expect = push.expect, !sessionMatches(expect) {
+                    refusedPushes += 1
+                    return (409, Data(#"{"error":{"code":"SESSION_CHANGED","message":"The session changed."}}"#.utf8))
+                }
                 var results: [[String: Any]] = []
                 if let replay = replaySeq {
                     replaySeq = nil
@@ -1046,7 +1059,8 @@ final class SyncEngineParityP1Tests: XCTestCase {
         await engine.pull()
         let v9 = await engine.currentCursor().last_seq
         XCTAssertEqual(v9, 5)
-        // Queue an offline write under org-a: it must not survive the flip.
+        // Queue an offline write under org-a: it is held in org-b and sent
+        // after a switch back to org-a.
         await server.primePush([503])
         _ = try await engine.insert("Note", ["title": "draft"])
         let v10 = await engine.mutations.pending().count
@@ -1056,12 +1070,25 @@ final class SyncEngineParityP1Tests: XCTestCase {
         await engine.refreshResolvedSession()
         let sinces = await server.pullSinces
         XCTAssertEqual(sinces.last, 0, "X → Y wipes and re-pulls from zero")
-        let v11 = await engine.mutations.pending().count
-        XCTAssertEqual(v11, 0, "the outgoing tenant's queued writes are dropped")
         let v12 = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(v12, "org-b")
-        // Let the retry timer from the primed 503 fire harmlessly.
+        // Let the retry timer from the primed 503 fire: the org-a write is
+        // held, not sent to org-b, and not shown there.
         try await Task.sleep(nanoseconds: 1_200_000_000)
+        let held = await engine.mutations.pending().count
+        XCTAssertEqual(held, 1, "the outgoing tenant's queued write is held")
+        let sentInB = await server.rows["Note"]?.values.contains { $0["title"] == .string("draft") } ?? false
+        XCTAssertFalse(sentInB)
+        let shownInB = await engine.store.list("Note").contains { $0["title"] == .string("draft") }
+        XCTAssertFalse(shownInB, "org-b does not show the org-a write")
+
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await engine.refreshResolvedSession()
+        await engine.push()
+        let left = await engine.mutations.pending().count
+        XCTAssertEqual(left, 0, "the write goes after a switch back to org-a")
+        let sentInA = await server.rows["Note"]?.values.contains { $0["title"] == .string("draft") } ?? false
+        XCTAssertTrue(sentInA)
     }
 
     func testTenantFlipWithResetDisabledKeepsRowsAndReconciles() async throws {

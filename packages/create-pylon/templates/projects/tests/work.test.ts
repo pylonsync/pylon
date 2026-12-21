@@ -16,6 +16,7 @@ import {
   minutesForTask,
   money,
   parseDuration,
+  parseRate,
   portfolio,
   progress,
   projectTabCounts,
@@ -232,6 +233,27 @@ describe("parseDuration", () => {
     expect(parseDuration("abc")).toBeNull();
     expect(parseDuration("1h75")).toBeNull();
     expect(parseDuration("h")).toBeNull();
+  });
+
+  test("a stray character makes a time invalid, not a different number", () => {
+    expect(parseDuration("1 5")).toBeNull();
+    expect(parseDuration("1,5")).toBeNull();
+    expect(parseDuration("4 5m")).toBeNull();
+  });
+});
+
+describe("parseRate", () => {
+  test("reads dollars into cents", () => {
+    expect(parseRate("165")).toBe(16_500);
+    expect(parseRate("$165.50")).toBe(16_550);
+    expect(parseRate("1,200")).toBe(120_000);
+  });
+
+  test("a stray character makes a rate invalid", () => {
+    expect(parseRate("1,5")).toBeNull();
+    expect(parseRate("16a5")).toBeNull();
+    expect(parseRate("-10")).toBeNull();
+    expect(parseRate("$")).toBeNull();
   });
 });
 

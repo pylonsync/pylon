@@ -50,6 +50,17 @@
 //!           with no page fetch, so serverData has nothing to return.
 //!           Offline routes are PYL008's.
 //!
+//!   PYL011  A policy on an entity with tenant-shaped fields that grants
+//!           an action on `auth.userId != null` alone while the app
+//!           allows guests (no `auth.signup`). A guest session has a
+//!           `userId`, so anyone who opens the app passes it. Insert is
+//!           not flagged when every tenant-shaped field is an owner field
+//!           (`field.owner()`): the server stamps the caller's id, so a
+//!           guest can only create rows that are their own.
+//!
+//!   PYL012  A policy expression that does not parse. The policy engine
+//!           denies every non-admin caller for it at runtime.
+//!
 //! Runs standalone (`pylon lint`) and also at `pylon dev` startup
 //! (via a small invocation in `commands/dev.rs`) so issues land in
 //! front of the developer the moment they save app.ts.
@@ -93,6 +104,7 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "createdBy",
     "orgId",
     "tenantId",
+    "tenant_id",
     "workspaceId",
     "email",
     "phone",
@@ -108,6 +120,7 @@ const SENSITIVE_FIELDS: &[&str] = &[
 /// unit-test against fixture manifests.
 pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let owner_stamp = pylon_plugin::builtin::owner_stamp::OwnerStampPlugin::from_manifest(manifest);
     let entity_by_name: std::collections::HashMap<&str, &ManifestEntity> = manifest
         .entities
         .iter()
@@ -201,10 +214,18 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
                 has_sensitive,
                 &mut findings,
             );
+            if has_sensitive && manifest.auth.signup.is_none() {
+                let only_owner_fields = sensitive_fields.iter().all(|name| {
+                    owner_stamp
+                        .fields_for(&entity.name)
+                        .is_some_and(|owners| owners.iter().any(|o| o == name))
+                });
+                check_guest_access(policy, entity, only_owner_fields, &mut findings);
+            }
         }
     }
 
-    // PYL011 — policy expression fails to parse. Run across every policy in
+    // PYL012 — policy expression fails to parse. Run across every policy in
     //          the manifest (including action-only policies where `entity` is
     //          None) because the policy engine fails closed on parse errors.
     for policy in &manifest.policies {
@@ -230,7 +251,7 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
             };
             if let Err(err) = pylon_policy::validate_expression(expr) {
                 findings.push(Finding {
-                    rule: "PYL011",
+                    rule: "PYL012",
                     severity: Severity::Warning,
                     entity: policy.entity.clone(),
                     policy: Some(policy_name.to_string()),
@@ -363,6 +384,74 @@ fn check_policy(
             fix: "If writes should also be allowed, add `allowInsert`/`allowUpdate`/`allowDelete`. If reads should be the only path, ignore.",
         });
     }
+}
+
+/// PYL011 — an action granted on `auth.userId != null` alone. Guests pass
+/// it, because a guest session has a `userId`. When every tenant-shaped
+/// field of the entity is an owner field, `owner_fields_only` is true and
+/// insert is not flagged: the server stamps the caller's id into those
+/// fields, so the new row belongs to the guest and names no other tenant.
+fn check_guest_access(
+    policy: &ManifestPolicy,
+    entity: &ManifestEntity,
+    owner_fields_only: bool,
+    findings: &mut Vec<Finding>,
+) {
+    let actions = [
+        ("read", effective(&policy.allow_read, None, &policy.allow)),
+        (
+            "insert",
+            effective(
+                &policy.allow_insert,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+        (
+            "update",
+            effective(
+                &policy.allow_update,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+        (
+            "delete",
+            effective(
+                &policy.allow_delete,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+    ];
+    let granted: Vec<&str> = actions
+        .iter()
+        .filter(|(name, _)| !(owner_fields_only && *name == "insert"))
+        .filter(|(_, expr)| expr.as_deref().is_some_and(grants_any_session))
+        .map(|(name, _)| *name)
+        .collect();
+    if granted.is_empty() {
+        return;
+    }
+    findings.push(Finding {
+        rule: "PYL011",
+        severity: Severity::Warning,
+        entity: Some(entity.name.clone()),
+        policy: Some(policy.name.clone()),
+        message: format!(
+            "Policy \"{}\" allows {} on entity \"{}\" for `auth.userId != null`. A guest session has a userId, so anyone who opens the app passes this check.",
+            policy.name,
+            granted.join(", "),
+            entity.name
+        ),
+        fix: "For signed-in users, use `auth.userId != null && !auth.isGuest`. For a team-only app, limit sign-up with `auth({ signup: { allow: [...] } })`, which also turns guests off.",
+    });
+}
+
+/// `auth.userId != null` with no other condition, as the policy parser
+/// reads it.
+fn grants_any_session(expr: &str) -> bool {
+    pylon_policy::admits_any_session(expr)
 }
 
 /// Mirror `PolicyEngine::expr_for` — pick the most-specific allow
@@ -859,6 +948,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -922,6 +1012,121 @@ mod tests {
             }
         }
         p
+    }
+
+    #[test]
+    fn pyl011_skips_insert_when_the_only_tenant_field_is_the_owner() {
+        let mut owner = field("userId");
+        owner.default = Some(serde_json::json!({ "$auth": "userId" }));
+        let owner_only = |policy: &[(&str, &str)]| {
+            manifest(
+                vec![entity_with("Note", vec![owner.clone(), field("title")])],
+                vec![policy_with("note_access", "Note", policy)],
+            )
+        };
+        let pyl011 = |m: &AppManifest| {
+            lint_manifest(m)
+                .into_iter()
+                .filter(|f| f.rule == "PYL011")
+                .collect::<Vec<_>>()
+        };
+
+        // Insert on any session, every other action owner-scoped: no finding.
+        assert!(pyl011(&owner_only(&[
+            ("read", "auth.userId == data.userId"),
+            ("insert", "auth.userId != null"),
+            ("update", "auth.userId == data.userId"),
+            ("delete", "auth.userId == data.userId"),
+        ]))
+        .is_empty());
+
+        // Read on any session is still flagged, without insert.
+        let read_open = pyl011(&owner_only(&[
+            ("read", "auth.userId != null"),
+            ("insert", "auth.userId != null"),
+        ]));
+        assert_eq!(read_open.len(), 1, "{read_open:?}");
+        assert!(
+            read_open[0].message.contains("allows read on"),
+            "{}",
+            read_open[0].message
+        );
+
+        // A snake-case tenant field is a tenant field too (TenantScopePlugin
+        // reads both names), so insert stays flagged.
+        let with_snake_tenant = manifest(
+            vec![entity_with("Note", vec![owner.clone(), field("tenant_id")])],
+            vec![policy_with(
+                "note_access",
+                "Note",
+                &[("insert", "auth.userId != null")],
+            )],
+        );
+        let snake = pyl011(&with_snake_tenant);
+        assert!(
+            snake.iter().any(|f| f.message.contains("insert")),
+            "{snake:?}"
+        );
+
+        // A tenant field that is not an owner field keeps insert flagged: a
+        // guest could name another org.
+        let with_org = manifest(
+            vec![entity_with("Note", vec![owner.clone(), field("orgId")])],
+            vec![policy_with(
+                "note_access",
+                "Note",
+                &[("insert", "auth.userId != null")],
+            )],
+        );
+        assert_eq!(pyl011(&with_org).len(), 1);
+
+        // The same field without `.owner()` keeps insert flagged: the client
+        // chooses the userId.
+        let not_owner = manifest(
+            vec![entity_with("Note", vec![field("userId")])],
+            vec![policy_with(
+                "note_access",
+                "Note",
+                &[("insert", "auth.userId != null")],
+            )],
+        );
+        assert_eq!(pyl011(&not_owner).len(), 1);
+    }
+
+    #[test]
+    fn pyl011_flags_any_session_access_while_guests_are_allowed() {
+        let entities = vec![entity_with("Contact", vec![field("email"), field("name")])];
+        let policies = vec![policy_with(
+            "team",
+            "Contact",
+            &[
+                ("read", "auth.userId != null"),
+                ("insert", "(auth.userId != null)"),
+            ],
+        )];
+        let findings = lint_manifest(&manifest(entities.clone(), policies.clone()));
+        let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
+        assert_eq!(pyl011.len(), 1, "{findings:?}");
+        assert!(
+            pyl011[0].message.contains("read, insert"),
+            "{}",
+            pyl011[0].message
+        );
+
+        // `!auth.isGuest` excludes guests.
+        let guarded = vec![policy_with(
+            "team",
+            "Contact",
+            &[("read", "auth.userId != null && !auth.isGuest")],
+        )];
+        assert!(lint_manifest(&manifest(entities.clone(), guarded))
+            .iter()
+            .all(|f| f.rule != "PYL011"));
+
+        // A limited sign-up has no guests.
+        let mut limited = manifest(entities, policies);
+        limited.auth.signup = Some(Default::default());
+        assert!(lint_manifest(&limited).iter().all(|f| f.rule != "PYL011"));
     }
 
     #[test]
@@ -1358,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn pyl011_flags_unparseable_policy_expressions_and_accepts_exists_ne() {
+    fn pyl012_flags_unparseable_policy_expressions_and_accepts_exists_ne() {
         let m = manifest(
             vec![
                 entity_with("User", vec![field("role")]),
@@ -1387,12 +1592,17 @@ mod tests {
             ],
         );
         let findings = lint_manifest(&m);
-        let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
-        assert_eq!(pyl011.len(), 2, "expected 2 PYL011 findings: {findings:?}");
-        assert!(pyl011.iter().any(
+        let pyl012: Vec<_> = findings.iter().filter(|f| f.rule == "PYL012").collect();
+        assert_eq!(pyl012.len(), 2, "expected 2 PYL012 findings: {findings:?}");
+        // The guest-access rule keeps PYL011 to itself.
+        assert!(
+            findings.iter().all(|f| f.rule != "PYL011"),
+            "a syntax error was reported as PYL011: {findings:?}"
+        );
+        assert!(pyl012.iter().any(
             |f| f.policy.as_deref() == Some("bad_syntax") && f.message.contains("allowUpdate")
         ));
-        assert!(pyl011.iter().any(|f| {
+        assert!(pyl012.iter().any(|f| {
             f.policy.as_deref() == Some("bad_action_policy")
                 && f.entity.is_none()
                 && f.message.contains("runJob")

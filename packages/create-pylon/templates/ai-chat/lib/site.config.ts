@@ -71,6 +71,8 @@ export const siteConfig: ChatConfig = {
     ],
   },
 
+  // app/icon.svg (the browser tab icon) uses the brand color too. Change it there
+  // when you change `brand`.
   colors: { brand: "#1d5c4d", brandSoft: "#e3eeea", paper: "#f4f1ea" },
 
   seo: {

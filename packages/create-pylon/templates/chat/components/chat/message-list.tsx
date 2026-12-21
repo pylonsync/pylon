@@ -1,16 +1,11 @@
 "use client";
 
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Trash2 } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import {
-  dayLabel,
-  groupMessages,
-  timeLabel,
-  type ChatMember,
-  type ChatMessage,
-} from "@/lib/chat";
-import { Avatar } from "./avatar";
+import { groupMessages, type ChatMember, type ChatMessage } from "@/lib/chat";
+import { ChannelIntro, DayDivider, MessageRow } from "./message-row";
 
 interface MessageListProps {
   channelName: string;
@@ -19,7 +14,8 @@ interface MessageListProps {
   messages: ChatMessage[];
   members: Map<string, ChatMember>;
   selfId: string;
-  onDelete: (id: string) => void;
+  /** Stable: the rows are memoized on it. */
+  onRequestDelete: (id: string) => void;
 }
 
 /** Distance from the bottom, in px, that still counts as "at the bottom". */
@@ -38,7 +34,7 @@ export function MessageList({
   messages,
   members,
   selfId,
-  onDelete,
+  onRequestDelete,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -138,7 +134,7 @@ export function MessageList({
             const name = author?.name ?? "Someone";
             const isSelf = group.authorId === selfId;
             return (
-              <React.Fragment key={group.key}>
+              <Fragment key={group.key}>
                 {showDay && first.createdAt ? <DayDivider iso={first.createdAt} /> : null}
                 <section className="group/msggroup mt-3 first:mt-0" aria-label={`${name}`}>
                   {group.messages.map((m, i) => (
@@ -149,134 +145,29 @@ export function MessageList({
                       name={name}
                       isSelf={isSelf}
                       animate={animateNew && !knownIds.has(m.id)}
-                      onDelete={onDelete}
+                      onRequestDelete={onRequestDelete}
                     />
                   ))}
                 </section>
-              </React.Fragment>
+              </Fragment>
             );
           })}
         </div>
       </div>
 
-      <button
-        type="button"
+      <Button
         onClick={jumpToLatest}
         aria-hidden={unseen === 0}
         tabIndex={unseen === 0 ? -1 : 0}
         className={cn(
-          "absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-foreground px-3.5 py-1.5 text-[13px] font-medium text-background shadow-float transition-all duration-300 ease-out-soft",
+          "absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-foreground px-3.5 text-background shadow-float transition-all duration-300 ease-out-soft hover:bg-foreground/90",
           unseen > 0 ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0",
         )}
       >
-        <ArrowDown className="size-3.5" strokeWidth={2} aria-hidden />
+        <ArrowDown />
         {unseen === 1 ? "1 new message" : `${unseen} new messages`}
-      </button>
+      </Button>
     </div>
   );
 }
 
-function ChannelIntro({ name, topic, empty }: { name: string; topic: string; empty: boolean }) {
-  return (
-    <div className="mb-8 px-2 sm:px-3">
-      <div className="mb-3 inline-flex size-11 items-center justify-center rounded-xl bg-muted text-xl font-medium text-muted-foreground">
-        #
-      </div>
-      <h2 className="text-[22px] font-semibold tracking-tight text-foreground">
-        This is the start of #{name}
-      </h2>
-      <p className="mt-1 text-[15px] text-muted-foreground">
-        {empty ? `${topic}. Send the first message.` : topic}
-      </p>
-    </div>
-  );
-}
-
-function DayDivider({ iso }: { iso: string }) {
-  return (
-    <div className="relative mt-6 mb-2 flex items-center justify-center" role="separator">
-      <span aria-hidden className="absolute inset-x-2 top-1/2 h-px bg-border sm:inset-x-3" />
-      <span className="relative rounded-full bg-background px-3 py-0.5 text-[12px] font-medium text-muted-foreground ring-1 ring-border">
-        {dayLabel(iso)}
-      </span>
-    </div>
-  );
-}
-
-interface MessageRowProps {
-  message: ChatMessage;
-  head: boolean;
-  name: string;
-  isSelf: boolean;
-  animate: boolean;
-  onDelete: (id: string) => void;
-}
-
-function MessageRow({ message, head, name, isSelf, animate, onDelete }: MessageRowProps) {
-  const pending = !message.createdAt;
-  return (
-    <div
-      className={cn(
-        "group/msg relative flex gap-3 rounded-lg px-2 py-0.5 transition-colors duration-150 hover:bg-hover sm:px-3",
-        head ? "pt-1.5" : "",
-        animate && "animate-message-in",
-      )}
-    >
-      <div className="w-9 shrink-0">
-        {head ? (
-          <Avatar name={name} className="mt-0.5" />
-        ) : message.createdAt ? (
-          <time
-            dateTime={message.createdAt}
-            className="block pt-[3px] text-right font-mono text-[10.5px] leading-[22px] text-muted-foreground opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100"
-          >
-            {timeLabel(message.createdAt).replace(/\s?[AP]M$/i, "")}
-          </time>
-        ) : null}
-      </div>
-      <div className="min-w-0 flex-1">
-        {head ? (
-          <div className="flex items-baseline gap-2">
-            <span className="truncate text-[15px] font-semibold text-foreground">{name}</span>
-            {isSelf ? (
-              <span className="shrink-0 text-[12px] text-muted-foreground">you</span>
-            ) : null}
-            {message.createdAt ? (
-              <time
-                dateTime={message.createdAt}
-                title={new Date(message.createdAt).toLocaleString()}
-                className="shrink-0 font-mono text-[11px] text-muted-foreground"
-              >
-                {timeLabel(message.createdAt)}
-              </time>
-            ) : null}
-          </div>
-        ) : null}
-        <p
-          className={cn(
-            "text-[15px] leading-[22px] whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere] transition-opacity duration-200",
-            pending && "opacity-55",
-          )}
-        >
-          {message.text}
-          {pending ? (
-            <span className="ml-2 align-middle font-mono text-[10.5px] text-muted-foreground">
-              Sending
-            </span>
-          ) : null}
-        </p>
-      </div>
-      {isSelf && !pending ? (
-        <button
-          type="button"
-          onClick={() => onDelete(message.id)}
-          aria-label="Delete message"
-          title="Delete message"
-          className="delete-action absolute top-1 right-2 inline-flex size-7 items-center justify-center rounded-md bg-card text-muted-foreground shadow-sm ring-1 ring-border transition-opacity duration-150 hover:text-destructive"
-        >
-          <Trash2 className="size-3.5" strokeWidth={1.75} aria-hidden />
-        </button>
-      ) : null}
-    </div>
-  );
-}

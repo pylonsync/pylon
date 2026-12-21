@@ -1,4 +1,3 @@
-import React from "react";
 import {
   Armchair,
   Bike,
@@ -28,13 +27,7 @@ const ICONS: Record<string, LucideIcon> = {
   apparel: Shirt,
 };
 
-export function CategoryIcon({
-  category,
-  className,
-}: {
-  category: string;
-  className?: string;
-}) {
+export function CategoryIcon({ category, className }: { category: string; className?: string }) {
   const Icon = ICONS[category] ?? Package;
   return <Icon className={className} strokeWidth={1.25} aria-hidden />;
 }

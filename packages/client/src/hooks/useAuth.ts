@@ -12,7 +12,12 @@ export function useAuth() {
 	const session = useSession(db.sync);
 	return {
 		isSignedIn: session.isAuthenticated,
-		isLoaded: true,
+		// False until the server answers who the token belongs to. Until then
+		// `isSignedIn` is false because the answer has not arrived, so an auth
+		// gate shows a loading state, not the sign-in form. A page the server
+		// rendered for a signed-in user is loaded from the first paint, with
+		// the session the server read from the request's cookie.
+		isLoaded: session.resolved,
 		userId: session.userId,
 		tenantId: session.tenantId,
 		isAdmin: session.isAdmin,

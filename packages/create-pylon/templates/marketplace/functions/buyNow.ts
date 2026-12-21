@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { closeListing, lockActiveListing } from "../lib/listing-lock";
 
 /**
  * Buy a listing outright at its asking price. Records the purchase as an
@@ -28,22 +29,15 @@ export default mutation<BuyNowArgs, BuyNowResult>({
     _optimisticId: v.optional(v.string()),
   },
   async handler(ctx, args) {
-    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "sign in first");
+    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "Sign in first.");
 
-    const listing = await ctx.db.get("Listing", args.listingId) as {
-      id: string;
-      title: string;
-      price: number;
-      status: string;
-      sellerId: string;
-    } | null;
-    if (!listing) throw ctx.error("NOT_FOUND", "listing not found");
-    if (listing.status !== "active")
-      throw ctx.error("INVALID_ARGS", "this listing is no longer available");
-    if (listing.sellerId === ctx.auth.userId)
-      throw ctx.error("INVALID_ARGS", "you can't buy your own listing");
+    const listing = await lockActiveListing(ctx, args.listingId);
+    if (listing.sellerId === ctx.auth.userId) {
+      throw ctx.error("INVALID_ARGS", "You cannot buy your own listing.");
+    }
 
-    const id = await ctx.db.insert("Offer", {
+    // Offer denies client writes. The checks above are the gate.
+    const id = await ctx.db.unsafe.insert("Offer", {
       id: args._optimisticId,
       listingId: args.listingId,
       listingTitle: listing.title,
@@ -55,24 +49,7 @@ export default mutation<BuyNowArgs, BuyNowResult>({
       status: "accepted",
       createdAt: new Date().toISOString(),
     });
-
-    // Mark sold and decline the rest — same reconciliation respondToOffer does
-    // on an accept.
-    await ctx.db.update("Listing", args.listingId, { status: "sold" });
-    const siblings = (await ctx.db.list("Offer")) as Array<{
-      id: string;
-      listingId: string;
-      status: string;
-    }>;
-    for (const o of siblings) {
-      if (
-        o.listingId === args.listingId &&
-        o.id !== id &&
-        o.status === "pending"
-      ) {
-        await ctx.db.update("Offer", o.id, { status: "declined" });
-      }
-    }
+    await closeListing(ctx, args.listingId);
     return { id };
   },
 });

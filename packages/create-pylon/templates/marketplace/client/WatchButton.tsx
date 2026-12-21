@@ -1,8 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { db } from "@pylonsync/react";
 import { Heart } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { reportFailure } from "@/lib/report-failure";
 import { cn } from "@/lib/utils";
 import { bootClient, readIdentity, type Watch } from "./market";
 
@@ -56,7 +58,7 @@ function Inner({
     : undefined;
   const watched = !!mine;
 
-  function toggle(e: React.MouseEvent) {
+  function toggle(e: MouseEvent) {
     // Stop the click from bubbling into the surrounding card link.
     e.preventDefault();
     e.stopPropagation();
@@ -66,21 +68,25 @@ function Inner({
       return;
     }
     if (mine) {
-      db.delete("Watch", mine.id).catch(console.warn);
+      void reportFailure("The listing was not removed from your watchlist", () => db.delete("Watch", mine.id)).catch(
+        () => {},
+      );
     } else {
-      db.insert("Watch", { userId: identity.userId, listingId, listingTitle }).catch(console.warn);
+      void reportFailure("The listing was not saved to your watchlist", () =>
+        db.insert("Watch", { userId: identity.userId, listingId, listingTitle }),
+      ).catch(() => {});
     }
   }
 
   return (
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="icon-lg"
       onClick={toggle}
       aria-pressed={watched}
       aria-label={watched ? "Remove from watchlist" : "Save to watchlist"}
-      title={watched ? "Saved" : "Save to watchlist"}
       className={cn(
-        "grid size-9 place-items-center rounded-full bg-white/92 text-neutral-900 shadow-[var(--shadow-float)] backdrop-blur transition-[scale,background-color] duration-200 hover:bg-white active:scale-90",
+        "rounded-full bg-white/92 text-neutral-900 shadow-[var(--shadow-float)] backdrop-blur hover:bg-white hover:text-neutral-900 active:scale-90 aria-pressed:bg-white dark:hover:bg-white",
         className,
       )}
     >
@@ -89,11 +95,9 @@ function Inner({
         strokeWidth={1.75}
         className={cn(
           "size-[17px] transition-[color,fill,scale] duration-300 ease-[var(--ease-out-soft)]",
-          watched
-            ? "scale-100 fill-signal text-signal"
-            : "scale-95 fill-transparent text-neutral-900",
+          watched ? "scale-100 fill-signal text-signal" : "scale-95 fill-transparent text-neutral-900",
         )}
       />
-    </button>
+    </Button>
   );
 }

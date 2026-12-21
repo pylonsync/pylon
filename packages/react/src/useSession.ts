@@ -1,7 +1,8 @@
 "use client";
 
 import { SyncEngine, type ResolvedSession } from "@pylonsync/sync";
-import { useEffect, useSyncExternalStore } from "react";
+import type React from "react";
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 
 export type { ResolvedSession };
 
@@ -9,9 +10,12 @@ export interface UseSessionReturn {
   /** Server-resolved session. `userId=null` means anonymous. */
   session: ResolvedSession;
   /**
-   * True once `/api/auth/me` has answered during this engine run. Until
-   * then `session` is the empty placeholder: `userId` is null because the
-   * answer has not arrived, not because the user is anonymous. Route
+   * True once `/api/auth/me` has answered during this engine run, or when
+   * the page was server-rendered for a signed-in user: until the engine
+   * answers, `session` is then the one the server read from the request's
+   * cookie. Otherwise, until the answer, `session` is the empty placeholder:
+   * `userId` is null because the answer has not arrived, not because the
+   * user is anonymous. Route
    * guards must not send a user to sign-in while this is false. Stays
    * false on an offline start; the persisted token still authenticates
    * the replica and the next successful pull resolves it.
@@ -43,6 +47,48 @@ export interface UseSessionReturn {
   refresh: () => Promise<void>;
 }
 
+/** Shared with the SSR runtime and the client runtime (their
+ *  `withServerSession`), which provide the value. */
+const SERVER_SESSION_KEY = Symbol.for("@pylonsync/react.serverSession");
+
+interface ServerSession {
+  userId: string;
+  tenantId: string | null;
+  isAdmin: boolean;
+  roles: string[];
+}
+
+/** The context value: `withServerSession` in @pylonsync/functions. */
+interface ServerSessionValue {
+  readonly session: ServerSession | null;
+}
+
+function serverSessionContext(): React.Context<ServerSessionValue | null> {
+  const g = globalThis as Record<symbol, unknown>;
+  const existing = g[SERVER_SESSION_KEY] as React.Context<ServerSessionValue | null> | undefined;
+  if (existing) return existing;
+  const created = createContext<ServerSessionValue | null>(null);
+  g[SERVER_SESSION_KEY] = created;
+  return created;
+}
+
+/** The signed-in session the server rendered this page for, as a
+ *  `ResolvedSession`, or null outside a signed-in server-rendered page.
+ *  With `enabled` false it is null and the context's `session` is not
+ *  read: on the server, a read counts as reading the request's user. */
+function useServerSession(enabled: boolean): ResolvedSession | null {
+  const context = useContext(serverSessionContext());
+  const value = enabled ? (context?.session ?? null) : null;
+  const userId = value?.userId ?? null;
+  const tenantId = value?.tenantId ?? null;
+  const isAdmin = value?.isAdmin === true;
+  const rolesKey = JSON.stringify(value?.roles ?? []);
+  return useMemo(
+    () => (userId ? { userId, tenantId, isAdmin, roles: JSON.parse(rolesKey) as string[] } : null),
+    [userId, tenantId, isAdmin, rolesKey],
+  );
+}
+
 /**
  * Subscribe to the server-resolved session held by the sync engine.
  *
@@ -54,15 +100,21 @@ export interface UseSessionReturn {
  * `notifySessionChanged()` step after every auth mutation.
  */
 export function useSession(sync: SyncEngine): UseSessionReturn {
+  // Until the engine has its own answer, a signed-in page uses the session
+  // the server read from the request. Both the server render and the
+  // hydration see it, so they agree, and a signed-in reload paints signed in.
+  // Only an engine that uses the page's session gets it: an engine with its
+  // own baseUrl or token has its own user (`SyncEngineConfig.pageSession`).
+  const serverSession = useServerSession(sync.usesPageSession());
   const session = useSyncExternalStore(
     (cb) => sync.store.subscribe(cb),
-    () => sync.resolvedSession(),
-    () => sync.resolvedSession(),
+    () => (sync.sessionResolved() ? sync.resolvedSession() : serverSession ?? sync.resolvedSession()),
+    () => serverSession ?? sync.resolvedSession(),
   );
   const resolved = useSyncExternalStore(
     (cb) => sync.store.subscribe(cb),
-    () => sync.sessionResolved(),
-    () => false,
+    () => sync.sessionResolved() || serverSession != null,
+    () => serverSession != null,
   );
 
   // Watch the localStorage token key. If another tab signs in/out, or the

@@ -150,8 +150,8 @@ export const GROUPS: Group[] = [
 			{
 				name: "Barebones",
 				blurb:
-					"One entity, one function, one page. Start from a clean slate.",
-				shows: ["Schema", "One function", "SSR page"],
+					"A notes app with a list, an editor that saves as you type, and live sync between tabs. The default template.",
+				shows: ["Autosave", "Live sync", "One function"],
 				template: "barebones",
 			},
 		],

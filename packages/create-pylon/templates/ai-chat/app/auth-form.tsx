@@ -1,8 +1,12 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { callFn } from "@pylonsync/react";
 import { ApiError, passwordLogin, passwordRegister, persistSession } from "@pylonsync/client";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 
 // Email and password sign-in, in two modes. Before signing in, a guest asks
 // the server for a one-time claim code (`prepareGuestClaim`). After the new
@@ -16,7 +20,7 @@ export function AuthForm({ next }: { next: string }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  async function onSubmit(e: React.FormEvent) {
+  async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setPending(true);
@@ -47,62 +51,61 @@ export function AuthForm({ next }: { next: string }) {
     }
   }
 
-  const inputClass =
-    "h-11 w-full rounded-xl bg-bg px-3.5 text-[15px] text-ink outline-none ring-1 ring-line transition-shadow duration-200 placeholder:text-ink-3 focus:ring-2 focus:ring-brand/40";
-
   return (
     <div className="space-y-5">
-      <form onSubmit={onSubmit} className="space-y-4">
-        <label className="block">
-          <span className="mb-1.5 block text-[13px] font-medium text-ink-2">Email</span>
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-            autoComplete="email"
-            placeholder="you@example.com"
-            className={inputClass}
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1.5 block text-[13px] font-medium text-ink-2">Password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            autoComplete={mode === "login" ? "current-password" : "new-password"}
-            placeholder={mode === "login" ? "Your password" : "At least 10 characters"}
-            className={inputClass}
-          />
-        </label>
-        {error ? (
-          <p className="rounded-xl bg-surface px-3.5 py-2.5 text-[13px] leading-snug text-danger ring-1 ring-danger/25" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <button
-          type="submit"
-          disabled={pending}
-          className="press inline-flex h-11 w-full items-center justify-center rounded-full bg-ink text-[14.5px] font-medium text-bg transition-opacity duration-200 hover:opacity-90 disabled:opacity-60"
-        >
-          {pending ? "Signing in" : mode === "login" ? "Sign in" : "Create account"}
-        </button>
+      <form onSubmit={onSubmit}>
+        <FieldGroup className="gap-4">
+          <Field>
+            <FieldLabel htmlFor="email">Email</FieldLabel>
+            <Input
+              id="email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+              autoComplete="email"
+              placeholder="you@example.com"
+              className="h-11 text-[15px]"
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="password">Password</FieldLabel>
+            <Input
+              id="password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              placeholder={mode === "login" ? "Your password" : "At least 10 characters"}
+              className="h-11 text-[15px]"
+            />
+          </Field>
+          {error ? (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          ) : null}
+          <Button type="submit" size="lg" disabled={pending} className="h-11 w-full rounded-full text-[14.5px]">
+            {pending ? "Signing in…" : mode === "login" ? "Sign in" : "Create account"}
+          </Button>
+        </FieldGroup>
       </form>
 
-      <p className="text-center text-[13.5px] text-ink-2">
+      <p className="text-center text-[13.5px] text-muted-foreground">
         {mode === "login" ? "New here?" : "Already have an account?"}{" "}
-        <button
-          type="button"
+        <Button
+          variant="link"
+          className="h-auto p-0 text-[13.5px]"
+          // A switch during a request would apply its answer to the other mode.
+          disabled={pending}
           onClick={() => {
             setMode(mode === "login" ? "register" : "login");
             setError(null);
           }}
-          className="font-medium text-ink underline decoration-ink/25 underline-offset-4 hover:decoration-ink"
         >
           {mode === "login" ? "Create an account" : "Sign in"}
-        </button>
+        </Button>
       </p>
     </div>
   );

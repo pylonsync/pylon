@@ -1,5 +1,6 @@
 import { mutation } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
+import { touchQueue } from "../lib/queue-signal";
 import { DEMO_SUBMISSIONS, demoDataEnabled } from "../lib/demo";
 
 // seedDemo — owner-only, development-only. Fills an empty review queue with the
@@ -20,7 +21,7 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     if (!demoDataEnabled(ctx.env)) return { seeded: false };
 
     await ctx.db.advisoryLock("directory_seed_demo");
-    const existing = await ctx.db.unsafe.list("Submission");
+    const existing = await ctx.db.unsafe.query("Submission", { $limit: 1 });
     if (existing.length > 0) return { seeded: false };
 
     const nowMs = Date.now();
@@ -38,6 +39,7 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
         createdAt: new Date(nowMs - s.hoursAgo * 3_600_000).toISOString(),
       });
     }
+    await touchQueue(ctx.db.unsafe);
     return { seeded: true };
   },
 });

@@ -1,14 +1,18 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Package } from "lucide-react";
+import { toast } from "@/components/ui/toast";
 import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
+import { MovementDialog, type MovementDraft } from "@/components/movement-dialog";
 import type { SearchItem } from "@/lib/search";
 import {
   onHandByProduct,
+  reasonById,
+  signedQuantity,
   summarize,
   type Movement,
   type Product,
@@ -21,11 +25,23 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
   products: ProductRow[];
   movements: MovementRow[];
+  /** Everyone with an account, and the emails invited to make one. */
+  users: UserRow[];
+  invites: InviteRow[];
+  /** The signed-in member's id. */
+  userId: string | null;
   /** On-hand for every product, computed once per render rather than per row. */
   levels: Map<string, number>;
   productName: (id: string | null | undefined) => string | null;
@@ -37,7 +53,18 @@ export interface WorkspaceData {
    * read the same summary, so the sidebar and the page can't disagree.
    */
   navCounts: Record<string, number>;
+  /** Opens the movement dialog, with a product chosen when one is given. */
+  recordMovement: (productId?: string) => void;
   loading: boolean;
+}
+
+/** True while the person types in a field, where a letter is text, not a shortcut. */
+function isTyping(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  return (
+    !!element &&
+    (element.tagName === "INPUT" || element.tagName === "TEXTAREA" || element.isContentEditable)
+  );
 }
 
 /**
@@ -48,7 +75,7 @@ export interface WorkspaceData {
  * render from fixtures in a test with nothing mocked.
  *
  * The queries are live: a movement recorded at the back door updates the level
- * on the shop floor\'s screen immediately, so nobody sells what was just
+ * on the shop floor's screen immediately, so nobody sells what was just
  * damaged.
  */
 export function Workspace({
@@ -56,7 +83,7 @@ export function Workspace({
   children,
 }: {
   pathname: string;
-  children: (data: WorkspaceData) => React.ReactNode;
+  children: (data: WorkspaceData) => ReactNode;
 }) {
   const router = useRouter();
   // The signed-in identity comes from the CLIENT session, not from an SSR
@@ -67,17 +94,27 @@ export function Workspace({
   const { data: products, loading } = db.useQuery<ProductRow>("Product");
   const { data: movements } = db.useQuery<MovementRow>("Movement");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
-  // SSR prop — see the note on useAuth above.
+  // SSR prop. See the note on useAuth above.
   const me = (users ?? []).find((user) => user.id === userId);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // The movement dialog lives here so every page, the ⌘K menu and the "m"
+  // shortcut open the same one. `undefined` is closed; "" has no product yet.
+  const [movementFor, setMovementFor] = useState<string | undefined>(undefined);
   const seeded = useRef(false);
 
   const productList = products ?? [];
+  // The movement picker's list. Memoized, so typing in the dialog does not
+  // rebuild the picker's labels.
+  const activeProducts = useMemo(() => productList.filter((p) => !p.archived), [productList]);
   const movementList = movements ?? [];
 
+  // A brand-new workspace gets a realistic shelf once, so the app never opens
+  // empty. `seedWorkspace` no-ops when anything exists, and the ref stops a
+  // re-render from firing a second call mid-flight.
   useEffect(() => {
     if (loading || seeded.current) return;
     if (productList.length > 0) {
@@ -90,27 +127,30 @@ export function Workspace({
     });
   }, [loading, productList.length]);
 
+  // ⌘K / Ctrl+K anywhere. "/" opens search and "m" records a movement when
+  // the person is not typing and no dialog or menu is open.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      const target = event.target as HTMLElement | null;
-      const typing =
-        !!target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
-      } else if (event.key === "/" && !typing) {
+        return;
+      }
+      if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (document.querySelector("[role=dialog], [role=alertdialog], [role=menu]")) return;
+      if (event.key === "/") {
         event.preventDefault();
         setPaletteOpen(true);
+      } else if (event.key === "m") {
+        event.preventDefault();
+        setMovementFor("");
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // One pass over the ledger for the whole render — calling onHand() per row
+  // One pass over the ledger for the whole render. Calling onHand() per row
   // would be O(products x movements).
   const levels = useMemo(() => onHandByProduct(movementList), [movementList]);
   const productById = useMemo(
@@ -136,11 +176,18 @@ export function Workspace({
   );
 
   const summary = summarize(productList, movementList);
-  const navCounts = { "/": summary.skuCount, "/movements": movementList.length };
+  const navCounts = {
+    "/": summary.skuCount,
+    "/movements": movementList.length,
+    "/team": (users ?? []).length,
+  };
 
   const data: WorkspaceData = {
     products: productList,
     movements: movementList,
+    users: users ?? [],
+    invites: invites ?? [],
+    userId: userId ?? null,
     levels,
     productName: (id) => productById.get(id ?? "")?.name ?? null,
     actorName: (id) => {
@@ -149,8 +196,23 @@ export function Workspace({
     },
     summary,
     navCounts,
+    recordMovement: (productId) => setMovementFor(productId ?? ""),
     loading,
   };
+
+  async function record(draft: MovementDraft) {
+    await callFn("recordMovement", {
+      productId: draft.productId,
+      delta: draft.delta,
+      reason: draft.reason,
+      ...(draft.note ? { note: draft.note } : {}),
+    });
+    const product = productById.get(draft.productId)?.name ?? "";
+    const reason = reasonById(draft.reason)?.label ?? draft.reason;
+    toast("Movement recorded", {
+      description: `${product}: ${signedQuantity(draft.delta)} (${reason})`,
+    });
+  }
 
   return (
     <AppShell
@@ -164,10 +226,29 @@ export function Workspace({
     >
       {children(data)}
 
+      <MovementDialog
+        open={movementFor !== undefined}
+        products={activeProducts}
+        currentLevel={(id) => levels.get(id) ?? 0}
+        defaultProductId={movementFor || undefined}
+        onOpenChange={(open) => {
+          if (!open) setMovementFor(undefined);
+        }}
+        onProductGone={() =>
+          toast("The product was archived", { description: "The movement was not recorded." })
+        }
+        onRecord={record}
+      />
+
       <CommandPalette
         open={paletteOpen}
         items={searchIndex}
         actions={[
+          {
+            id: "record-movement",
+            label: "Record a movement",
+            run: () => setMovementFor(""),
+          },
           {
             id: "new-product",
             label: "New product",
@@ -182,6 +263,11 @@ export function Workspace({
             id: "go-movements",
             label: "Go to Movements",
             run: () => router.push("/movements"),
+          },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
           },
         ]}
         placeholder="Search products by name, SKU, or category…"

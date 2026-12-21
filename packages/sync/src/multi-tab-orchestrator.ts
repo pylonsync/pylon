@@ -25,7 +25,7 @@
 // for every check.
 
 import { MultiTabBroker } from "./multi-tab";
-import type { PendingMutation } from "./mutation-queue";
+import type { PendingMutation, WriteOwner } from "./mutation-queue";
 import type { SubscriptionCoordinator } from "./subscription-coordinator";
 import type {
   ChangeEvent,
@@ -84,6 +84,9 @@ export interface MultiTabOrchestratorHooks {
   /** Leader → follower: op_ids the leader has saved in the stored
    *  queue. */
   onMutationsStored(opIds: string[]): void;
+  /** Leader → followers: owners (and tenants) the leader gave to
+   *  forwarded writes that had none, as [op id, owner, tenant]. */
+  onMutationsOwned(owners: WriteOwner[]): void;
   /** Follower → leader: the follower's identity changed; read the
    *  session now. */
   onSessionCheckRequested(): void;
@@ -422,7 +425,26 @@ export class MultiTabOrchestrator {
         if (Array.isArray(opIds)) this.hooks.onMutationsStored(opIds);
         break;
       }
-      case "session-check": {
+      case "mutations-owned": {
+        // Leader → followers.
+        if (this._isLeader) return;
+        const owners = msg.owners;
+        if (
+          Array.isArray(owners) &&
+          owners.every(
+            (pair) =>
+              Array.isArray(pair) &&
+              (pair.length === 2 || pair.length === 3) &&
+              typeof pair[0] === "string" &&
+              (pair[1] === null || typeof pair[1] === "string") &&
+              (pair.length === 2 || pair[2] === null || typeof pair[2] === "string"),
+          )
+        ) {
+          this.hooks.onMutationsOwned(owners as WriteOwner[]);
+        }
+        break;
+      }
+            case "session-check": {
         if (!this._isLeader) return;
         this.hooks.onSessionCheckRequested();
         break;

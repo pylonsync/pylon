@@ -9,8 +9,9 @@ export default mutation({
     messageId: v.string(),
     leaseToken: v.string(),
     status: v.union(v.literal("sent"), v.literal("dry_run"), v.literal("failed")),
-    externalId: v.optional(v.string()),
-    error: v.optional(v.string()),
+    // deliverOutbound sends null for the one that does not apply.
+    externalId: v.optional(v.union(v.string(), v.null())),
+    error: v.optional(v.union(v.string(), v.null())),
   },
   async handler(ctx, args) {
     const row = await ctx.db.get("Message", args.messageId);

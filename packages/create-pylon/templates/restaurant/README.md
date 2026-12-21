@@ -25,7 +25,13 @@ time in one tab and watch it change to "Full" in another without refreshing.
   writing — so two parties can't both grab the last table. It writes the
   `Reservation` (guest details) and a `ReservationSlot` marker (just the time).
 - `functions/cancelReservation.ts` deletes the marker, which frees a table on
-  every open picker instantly.
+  every open picker instantly. It and `functions/confirmReservation.ts` lock
+  the reservation first (`lib/reservation-lock.ts`), so a cancelled
+  reservation cannot be confirmed.
+- The functions write `Reservation` and `ReservationSlot` with `ctx.db.unsafe`,
+  because the policies deny client writes. Each one checks the caller or the
+  input first. Run `pylon dev` with `PYLON_STRICT_FN_POLICIES=1` to check that
+  every other write passes the entity policies.
 
 ## Privacy
 
@@ -37,8 +43,13 @@ server-side. A restaurant site must never leak its guests' contact details.
 
 ## The owner dashboard
 
-`/dashboard` shows upcoming reservations grouped by day — party size, contact
-details, notes — with confirm/cancel, plus live covers + counts.
+`/dashboard` shows the next open days with the tables booked on each. Pick a
+day to see its reservations grouped by seating time. A day loads 50
+reservations at a time, and Show more loads the next page. The day counts,
+the tables taken at each seating, and the stat cards are counts in the
+database, so they stay right with any number of reservations. A row menu opens a reservation in a side
+sheet with the guest's contact details and notes, confirms it, or cancels it
+after a confirmation dialog. The book updates live.
 
 Set `PYLON_OWNER_EMAIL` in `.env` (see `.env.example`) to the email you'll sign
 in with, then create that account at `/login`.
@@ -68,9 +79,10 @@ Brand, colors, the menu, seating hours, tables per seating, lead time, reviews,
 location, and FAQ content live in **`lib/site.config.ts`**. Editing or
 generating that file updates both the site and reservation engine.
 
-The tab icon is `app/icon.svg` (with `public/favicon.ico` for browsers that
-request `/favicon.ico`). Both carry this brand's letter and colors; replace
-them when you rename the brand.
+The tab icon is `app/icon.svg`, with `public/favicon.ico` for browsers that
+request `/favicon.ico` and `app/apple-icon.png` for the iOS home screen. All
+three carry this brand's mark and colors. Replace them when you rename the
+brand.
 
 ## Layout
 
@@ -83,12 +95,23 @@ lib/demo.ts                     demo reservations + the dev-only gate
 functions/seedDemo.ts           dev-only demo reservations (see Demo data)
 lib/reservation.ts              shared reservation-row types
 lib/owner.ts                    owner-email gate (PYLON_OWNER_EMAIL)
+lib/reservation-lock.ts         the per-reservation lock confirm and cancel take
+lib/report-failure.ts           shows a failed dashboard action in a toast
 functions/createReservation.ts  public mutation: capacity re-check + reserve
-functions/reservationsForOwner.ts  owner-only query: reservations + guest PII
+functions/reservationsForOwner.ts  owner-only query: one page of a day, with guest PII
+functions/reservationSummaryForOwner.ts  owner-only query: day counts and stat cards
+functions/reservationForOwner.ts  owner-only query: one reservation by id, for the open sheet
 functions/{confirm,cancel}Reservation.ts  owner-only mutations
 app/(marketing)/page.tsx        landing (hero + menu + reviews + location)
 app/(marketing)/reservation-widget.tsx  client island: live table picker + form
 app/dashboard/                  owner dashboard (auth-gated, live)
+components/ui/                  the shadcn kit on ui-sdk (do not edit by hand)
+components/reservation/         day, party, and seating pickers; reservation form
+components/dashboard/           stats, day strip, seating list, sheet, dialogs
+lib/reservations-view.ts        dashboard days and seatings (pure)
+lib/book-query.ts               day ranges, covers, and the page size
+lib/key-page.ts                 key paging for the owner lists
+lib/use-paged-list.ts           the client hook behind Show more
 ```
 
 ## Deploy

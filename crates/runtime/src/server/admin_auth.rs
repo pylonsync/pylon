@@ -374,6 +374,7 @@ mod admin_entities_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 

@@ -1,4 +1,4 @@
-import React, { Suspense, use } from "react";
+import { Suspense, use } from "react";
 import {
   Link,
   useRouteData,
@@ -8,16 +8,28 @@ import {
   type ServerData,
   type SsrResponse,
 } from "@pylonsync/react";
-import { ChevronRight, MapPin } from "lucide-react";
+import { MapPin, PackageX } from "lucide-react";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState } from "@/components/empty-state";
+import { ListingCard } from "@/components/market/listing-card";
+import { PersonAvatar } from "@/components/market/person-avatar";
 import { OfferPanel } from "../../../../client/OfferPanel";
-import { CategoryIcon } from "../../../../components/CategoryIcon";
+import { CategoryIcon } from "@/components/CategoryIcon";
 import { WatchButton } from "../../../../client/WatchButton";
 import { LiveListingStatus } from "../../../../client/LiveListingStatus";
-import { ListingCard } from "../../../../client/ListingCard";
 import {
   conditionLabel,
   gradient,
-  initials,
   money,
   timeAgo,
   type Listing,
@@ -79,18 +91,13 @@ function Detail({
   if (!listing) {
     response.setStatus(404);
     return (
-      <div className="mx-auto flex min-h-[60vh] max-w-xl flex-col items-center justify-center text-center">
-        <h1 className="font-display text-5xl">This listing is gone</h1>
-        <p className="mt-3 text-muted-foreground">
-          The seller removed it, or the link is wrong.
-        </p>
-        <Link
-          href="/"
-          className="mt-6 inline-flex min-h-11 items-center rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground"
-        >
-          Browse listings
-        </Link>
-      </div>
+      <EmptyState
+        icon={<PackageX />}
+        title="This listing is gone"
+        description="The seller removed it, or the link is wrong."
+        className="mx-auto min-h-[60vh] max-w-xl"
+        action={<Button render={<Link href="/" />}>Browse listings</Button>}
+      />
     );
   }
 
@@ -103,28 +110,21 @@ function Detail({
 
   return (
     <div className="pb-6">
-      <nav aria-label="Breadcrumb" className="py-4 text-[13px] text-muted-foreground">
-        <ol className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-          <li>
-            <Link href="/" className="hover:text-foreground">
-              All listings
-            </Link>
-          </li>
-          <ChevronRight aria-hidden="true" className="size-3.5" />
-          <li>
-            <a
-              href={`/?category=${listing.category}`}
-              className="hover:text-foreground"
-            >
-              {categoryLabel(listing.category)}
-            </a>
-          </li>
-          <ChevronRight aria-hidden="true" className="size-3.5" />
-          <li className="min-w-0 truncate text-foreground" aria-current="page">
-            {listing.title}
-          </li>
-        </ol>
-      </nav>
+      <Breadcrumb className="py-4">
+        <BreadcrumbList className="flex-nowrap text-[13px] whitespace-nowrap">
+          <BreadcrumbItem>
+            <BreadcrumbLink render={<Link href="/" />}>All listings</BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbLink href={`/?category=${listing.category}`}>{categoryLabel(listing.category)}</BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem className="min-w-0">
+            <BreadcrumbPage className="truncate">{listing.title}</BreadcrumbPage>
+          </BreadcrumbItem>
+        </BreadcrumbList>
+      </Breadcrumb>
 
       <div className="grid gap-8 lg:grid-cols-[minmax(0,560px)_minmax(0,1fr)] lg:gap-12 xl:gap-16">
         <div className="lg:sticky lg:top-20 lg:self-start">
@@ -195,20 +195,17 @@ function Detail({
             <span suppressHydrationWarning>Listed {timeAgo(listing.createdAt)}</span>
           </p>
 
-          <div className="mt-6 flex items-center gap-3 rounded-2xl bg-card p-3 shadow-[var(--shadow-border)]">
-            <span
-              aria-hidden="true"
-              className="grid size-11 shrink-0 place-items-center rounded-full bg-muted text-sm font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--color-border)]"
-            >
-              {initials(listing.sellerName)}
-            </span>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-medium">{listing.sellerName}</p>
-              <p className="truncate text-[13px] text-muted-foreground">
+          <Item variant="outline" className="mt-6 rounded-2xl bg-card">
+            <ItemMedia>
+              <PersonAvatar name={listing.sellerName} className="size-11" />
+            </ItemMedia>
+            <ItemContent className="min-w-0">
+              <ItemTitle className="truncate">{listing.sellerName}</ItemTitle>
+              <ItemDescription className="truncate">
                 Seller{listing.location ? ` in ${listing.location}` : ""}
-              </p>
-            </div>
-          </div>
+              </ItemDescription>
+            </ItemContent>
+          </Item>
 
           <div className="mt-6">
             <Suspense fallback={<ListingOffers listing={listing} />}>
@@ -223,7 +220,7 @@ function Detail({
             </p>
           </section>
 
-          <dl className="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-border shadow-[var(--shadow-border)]">
+          <dl className="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border bg-border">
             {facts.map(([label, value]) => (
               <div key={label} className="bg-card px-4 py-3">
                 <dt className="text-xs text-muted-foreground">{label}</dt>
@@ -303,15 +300,12 @@ function MoreListings({
   if (others.length === 0) return null;
 
   return (
-    <section className="mt-16 border-t border-border/70 pt-8">
+    <section className="mt-16 border-t pt-8">
       <div className="flex items-end justify-between gap-4">
         <h2 className="font-display text-3xl">More to look at</h2>
-        <Link
-          href="/"
-          className="text-sm font-medium text-muted-foreground hover:text-foreground"
-        >
+        <Button variant="link" className="text-muted-foreground" render={<Link href="/" />}>
           All listings
-        </Link>
+        </Button>
       </div>
       <div className="mt-5 grid grid-cols-2 gap-x-3 gap-y-6 sm:gap-x-4 md:grid-cols-3 lg:grid-cols-5">
         {others.map((l, index) => (
@@ -336,11 +330,11 @@ export default function ListingPage({
     <Suspense
       fallback={
         <div className="grid gap-10 pt-14 lg:grid-cols-[580px_1fr]">
-          <div className="aspect-[4/5] rounded-2xl bg-muted" />
+          <Skeleton className="aspect-[4/5] rounded-2xl" />
           <div className="flex flex-col gap-4">
-            <div className="h-12 w-3/4 rounded-lg bg-muted" />
-            <div className="h-8 w-1/4 rounded-lg bg-muted" />
-            <div className="h-40 rounded-2xl bg-muted" />
+            <Skeleton className="h-12 w-3/4" />
+            <Skeleton className="h-8 w-1/4" />
+            <Skeleton className="h-40 rounded-2xl" />
           </div>
         </div>
       }

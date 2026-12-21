@@ -245,27 +245,58 @@ export function quantity(milli: number | null | undefined): string {
 }
 
 /**
- * Parse a typed amount into cents. Accepts "1,240.50", "$1240.5", "1240".
- * Returns null for anything it can't read, so a bad keystroke can't silently
- * become $0.00 on a bill.
+ * Read a plain decimal: digits with commas between groups of three, and an
+ * optional decimal part. "1,240.5" is 1240.5; "1,5" and "1.2.3" are null.
  */
-export function parseAmount(input: string): number | null {
-  const cleaned = input.replace(/[$,\s]/g, "");
-  if (!cleaned || !/^-?\d*\.?\d*$/.test(cleaned) || cleaned === "." || cleaned === "-") {
-    return null;
-  }
-  const value = Number(cleaned);
-  if (!Number.isFinite(value)) return null;
-  return Math.round(value * 100);
+function readDecimal(text: string): number | null {
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?$|^\.\d+$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", ""));
+  return Number.isFinite(value) ? value : null;
 }
 
-/** Parse a typed quantity into thousandths. */
+/**
+ * Parse a typed amount into cents. Accepts "1,240.50", "$1240.5", "1240",
+ * and a minus sign before or after the "$" for a discount. Returns null for
+ * anything else, so a bad keystroke can't silently become $0.00 on a bill.
+ */
+export function parseAmount(input: string): number | null {
+  let text = input.trim();
+  let negative = false;
+  if (text.startsWith("-")) {
+    negative = true;
+    text = text.slice(1);
+  }
+  if (text.startsWith("$")) text = text.slice(1);
+  if (!negative && text.startsWith("-")) {
+    negative = true;
+    text = text.slice(1);
+  }
+  const value = readDecimal(text);
+  if (value === null) return null;
+  return Math.round((negative ? -value : value) * 100);
+}
+
+/** Parse a typed quantity into thousandths. A quantity is never negative. */
 export function parseQuantity(input: string): number | null {
-  const cleaned = input.replace(/[,\s]/g, "");
-  if (!cleaned || !/^\d*\.?\d*$/.test(cleaned) || cleaned === ".") return null;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value)) return null;
-  return Math.round(value * 1000);
+  const value = readDecimal(input.trim());
+  return value === null ? null : Math.round(value * 1000);
+}
+
+/**
+ * Parse a typed tax rate into basis points: "8.75" or "8.75%" is 875, and an
+ * empty field is 0. Returns null for anything that is not a rate from 0 to
+ * 100, such as "8%5" or "%".
+ */
+export function parseTaxRate(input: string): number | null {
+  let text = input.trim();
+  if (text === "") return 0;
+  if (text.endsWith("%")) text = text.slice(0, -1).trimEnd();
+  // A rate is at most 100, so a comma is a typo or a decimal comma, not a
+  // thousands separator. "0,075" must not read as 75.
+  if (text.includes(",")) return null;
+  const value = readDecimal(text);
+  if (value === null || value > 100) return null;
+  return Math.round(value * 100);
 }
 
 /**

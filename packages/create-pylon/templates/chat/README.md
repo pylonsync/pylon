@@ -20,8 +20,12 @@ unread badges, name changes, and deletes all update in the other window at once.
 ```
 app.ts                        data model: Channel, Member, Message + policies + fonts
 app/page.tsx                  "/" (`?c=<slug>` opens a channel)
-app/chat-client.tsx           client island: guest session, live queries, presence, unread marks
-components/chat/              sidebar, message list, composer, avatar
+app/chat-client.tsx           client island: guest session, live queries, sends, deletes, renames
+app/use-presence.ts           who is online and who is typing (presence room)
+app/use-unread.ts             per-browser unread marks
+app/internal/design/          /internal/design: every design token in app/globals.css
+components/chat/              sidebar, channel header, message list and rows, composer, rename dialog
+components/ui/                the shadcn kit on ui-sdk (do not edit; /internal/components shows each one)
 functions/joinChat.ts         seeds the demo on first boot, creates the caller's Member row
 functions/renameMember.ts     changes the caller's display name
 lib/chat.ts                   pure helpers: guest names, grouping, day labels, unread counts
@@ -32,8 +36,8 @@ tests/                        pure-logic and component tests (`pylon test`)
 ## How it works
 
 - **No sign-up.** `<EnsureGuest>` mints a guest session. `joinChat` gives each
-  guest a name like "Amber Otter" and an avatar color, derived from the user id.
-  Click the pencil next to your name to change it.
+  guest a name like "Amber Otter", derived from the user id.
+  To change it, open the menu under your name and choose **Change name**.
 - **Optimistic send.** The composer calls `db.insert("Message", …)`. The row
   paints at once, marked "Sending", and gets its server timestamp a moment later.
 - **The server decides who and when.** `authorId: field.owner()` stamps the
@@ -44,8 +48,8 @@ tests/                        pure-logic and component tests (`pylon test`)
   renames, and deletes reach every open window with no polling.
 - **Presence.** `useRoom` joins one presence room. The online list and the
   "is typing" line come from it. Nothing about presence is stored.
-- **Delete** asks for confirmation. On touch screens the delete button is
-  always shown on your own messages.
+- **Delete** is in the menu on your own messages and asks for confirmation
+  first. On touch screens the menu button is always shown.
 - **Unread badges** are per browser: the last message you saw in each channel
   is kept in `localStorage`.
 

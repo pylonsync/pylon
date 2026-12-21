@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { publicCount, syncSubscriberCount, type CountDb } from "../lib/stats";
-import { demoDataEnabled, demoSubscribers } from "../lib/demo";
 import { siteConfig } from "../lib/site.config";
 
 describe("publicCount", () => {
@@ -19,14 +18,24 @@ describe("publicCount", () => {
 });
 
 // An in-memory stand-in for ctx.db.unsafe.
-function fakeDb(signups: number): CountDb & { rows: Record<string, Record<string, unknown>[]> } {
+function fakeDb(signups: number) {
   const rows: Record<string, Record<string, unknown>[]> = {
     Subscriber: Array.from({ length: signups }, (_, i) => ({ id: `s${i}` })),
     SubscriberCount: [],
   };
-  return {
+  const calls: string[] = [];
+  const db: CountDb & { rows: typeof rows; calls: string[] } = {
     rows,
+    calls,
+    async advisoryLock(key) {
+      calls.push(`lock:${key}`);
+    },
+    async count(entity) {
+      calls.push(`count:${entity}`);
+      return (rows[entity] ?? []).length;
+    },
     async list(entity) {
+      calls.push(`list:${entity}`);
       return rows[entity] ?? [];
     },
     async insert(entity, data) {
@@ -40,6 +49,7 @@ function fakeDb(signups: number): CountDb & { rows: Record<string, Record<string
       return id;
     },
   };
+  return db;
 }
 
 describe("syncSubscriberCount", () => {
@@ -57,36 +67,10 @@ describe("syncSubscriberCount", () => {
     expect(db.rows.SubscriberCount).toHaveLength(1);
     expect(db.rows.SubscriberCount[0].count).toBe(6);
   });
-});
-
-describe("demoDataEnabled", () => {
-  test("needs a `pylon dev` process when PYLON_DEMO_DATA is unset", () => {
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "1", PYLON_DEV_WATCH_DIR: "/src/app" })).toBe(true);
-    // The Docker base image turns dev mode on by default; without `pylon dev` it must not seed.
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "true" })).toBe(false);
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "true", PYLON_DEV_WATCH_DIR: "/src/app" })).toBe(true);
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "false" })).toBe(false);
-    expect(demoDataEnabled({})).toBe(false);
-  });
-  test("an explicit PYLON_DEMO_DATA wins", () => {
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "1", PYLON_DEV_WATCH_DIR: "/src/app", PYLON_DEMO_DATA: "0" })).toBe(false);
-    expect(demoDataEnabled({ PYLON_DEV_MODE: "false", PYLON_DEMO_DATA: "1" })).toBe(true);
-  });
-});
-
-describe("demoSubscribers", () => {
-  const now = Date.parse("2026-09-26T15:00:00Z");
-  const rows = demoSubscribers(now);
-  test("unique emails, all in the past 30 days", () => {
-    expect(new Set(rows.map((r) => r.email)).size).toBe(rows.length);
-    for (const r of rows) {
-      const t = Date.parse(r.createdAt);
-      expect(t).toBeLessThan(now);
-      expect(t).toBeGreaterThan(now - 31 * 86_400_000);
-    }
-  });
-  test("enough rows to fill the chart, stable for a seed", () => {
-    expect(rows.length).toBeGreaterThan(120);
-    expect(demoSubscribers(now)).toEqual(rows);
+  test("counts in the database under the lock, with no subscriber rows loaded", async () => {
+    const db = fakeDb(5);
+    await syncSubscriberCount(db);
+    expect(db.calls.slice(0, 2)).toEqual(["lock:creator_subscriber_count", "count:Subscriber"]);
+    expect(db.calls).not.toContain("list:Subscriber");
   });
 });

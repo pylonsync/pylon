@@ -1,6 +1,6 @@
 "use client";
 
-import { compareForOrder, compileWhere } from "./queryFilter";
+import { compareRows, compileWhere, orderTerms, type OrderSpec, type OrderTerm } from "./queryFilter";
 import { SyncEngine, generateId, pylonFetch, type Row } from "@pylonsync/sync";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { callFn, clientTransport } from "./index";
@@ -11,7 +11,10 @@ import { callFn, clientTransport } from "./index";
 
 /** Operator-based filter matching the server's query_filtered API. */
 export type QueryFilter = Record<string, unknown> & {
-  $order?: Record<string, "asc" | "desc">;
+  /** One field, `{ createdAt: "desc" }`, or several in priority order,
+   *  `[{ startsAt: "asc" }, { id: "asc" }]`. In `useQuery`, give the order
+   *  here or in `orderBy`; giving both throws. */
+  $order?: OrderSpec;
   $limit?: number;
 };
 
@@ -25,8 +28,13 @@ export interface QueryOptions {
   include?: IncludeSpec;
   /** Limit number of rows. */
   limit?: number;
-  /** Order by field(s). */
-  orderBy?: Record<string, "asc" | "desc">;
+  /**
+   * Order by one field, `{ createdAt: "desc" }`, or by several in priority
+   * order, `[{ startsAt: "asc" }, { id: "asc" }]`. An object with more than
+   * one field throws: use the array form. `where.$order` takes the same
+   * values; giving both throws.
+   */
+  orderBy?: OrderSpec;
 }
 
 export interface UseQueryReturn<T> {
@@ -449,7 +457,9 @@ export function useReactiveQuery<T = unknown>(
 // JSON cannot distinguish equal-content objects used as reference operands.
 function hasReferenceFilter(where?: QueryFilter): boolean {
   if (!where) return false;
-  for (const value of Object.values(where)) {
+  for (const [key, value] of Object.entries(where)) {
+    // `$order` is plain JSON data: equal JSON is an equal order.
+    if (key === "$order") continue;
     if (Array.isArray(value)) return true;
     if (value === null || typeof value !== "object") continue;
     for (const [op, operand] of Object.entries(value)) {
@@ -464,8 +474,18 @@ function hasReferenceFilter(where?: QueryFilter): boolean {
   return false;
 }
 
+/** The sort of a query: `orderBy`, or `where.$order` when `orderBy` is not
+ *  given. Both follow the server's `$order` rules (see `orderTerms`). */
+function queryOrder(options?: QueryOptions): OrderTerm[] {
+  const whereOrder = options?.where?.$order;
+  if (options?.orderBy !== undefined && whereOrder !== undefined) {
+    throw new Error("Give the sort order in orderBy or in where.$order, not in both.");
+  }
+  return orderTerms(options?.orderBy ?? whereOrder);
+}
+
 function canStopAtLimit(options?: QueryOptions): boolean {
-  return (!options?.orderBy || Object.keys(options.orderBy).length === 0) &&
+  return queryOrder(options).length === 0 &&
     typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit >= 0;
 }
 
@@ -473,7 +493,7 @@ function applyClientFilter(rows: Iterable<Row>, options?: QueryOptions): Row[] {
   if (!options) return Array.isArray(rows) ? rows : Array.from(rows);
 
   const matches = options.where ? compileWhere(options.where) : undefined;
-  const order = options.orderBy ? Object.entries(options.orderBy) : [];
+  const order = queryOrder(options);
   const limit = options.limit;
   // Without ordering, the first matching rows are already the final page.
   if (order.length === 0 && typeof limit === "number" && Number.isFinite(limit) && limit >= 0) {
@@ -493,9 +513,7 @@ function applyClientFilter(rows: Iterable<Row>, options?: QueryOptions): Row[] {
   for (const row of rows) {
     if (!matches || matches(row)) out.push(row);
   }
-  for (const [field, dir] of order) {
-    out.sort((a, b) => compareForOrder(a[field], b[field], dir));
-  }
+  if (order.length > 0) out.sort(compareRows(order));
   if (typeof limit === "number") {
     return out.slice(0, limit);
   }

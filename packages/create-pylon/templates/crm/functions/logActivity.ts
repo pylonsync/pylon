@@ -27,6 +27,14 @@ export default mutation<
       throw ctx.error("INVALID_ARGS", `Unknown activity kind "${args.kind}".`);
     }
 
+    if (args.dealId) {
+      // Serializes with deleteDeal, which deletes the deal's activity.
+      await ctx.db.advisoryLock(`deal:${args.dealId}`);
+      if (!(await ctx.db.get("Deal", args.dealId))) {
+        throw ctx.error("NOT_FOUND", "Deal not found.");
+      }
+    }
+
     const id = await ctx.db.insert("Activity", {
       kind: args.kind,
       body,

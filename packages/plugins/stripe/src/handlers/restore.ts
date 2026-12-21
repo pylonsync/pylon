@@ -2,12 +2,19 @@ import { action, v } from "@pylonsync/functions";
 
 import { stripeRequest } from "../client";
 import type { HandlerCtx, StripeConfig } from "../types";
-import { authorizeReference, resolveSecretKey } from "./internal";
+import {
+	authorizeReference,
+	MUTABLE_STATUSES,
+	resolveSecretKey,
+	subscriptionForReference,
+} from "./internal";
 
 /**
- * Factory: returns an action that undoes a pending cancellation
- * (i.e. a subscription with `cancel_at_period_end: true` that
- * hasn't yet reached its period end). Only works while
+ * Factory: returns an action that undoes a pending cancellation of the
+ * subscription `subscriptionId` names (a Stripe subscription id, required;
+ * it must belong to the reference, else NOT_FOUND).
+ * The subscription must be scheduled to cancel
+ * (`cancel_at_period_end: true`) and not yet at its period end. Only works while
  * `subscription.status` is still `active` and the period hasn't
  * expired — once Stripe has actually canceled the sub, restoring
  * requires a new checkout.
@@ -16,8 +23,12 @@ export function restoreSubscriptionHandler(cfg: StripeConfig) {
 	return action({
 		args: {
 			referenceId: v.optional(v.string()),
+			subscriptionId: v.string(),
 		},
-		async handler(ctx: HandlerCtx, args: { referenceId?: string }) {
+		async handler(
+			ctx: HandlerCtx,
+			args: { referenceId?: string; subscriptionId: string },
+		) {
 			const referenceId = args.referenceId ?? defaultReferenceId(ctx, cfg);
 			if (!referenceId) {
 				throw ctx.error(
@@ -27,12 +38,8 @@ export function restoreSubscriptionHandler(cfg: StripeConfig) {
 			}
 			await authorizeReference(ctx, cfg, referenceId, "restore");
 
-			const sub = await ctx.runQuery<{
-				stripeSubscriptionId: string;
-				cancelAtPeriodEnd?: boolean;
-				status: string;
-			} | null>("_pylonStripeFindActiveSubForReference", { referenceId });
-			if (!sub) {
+			const sub = await subscriptionForReference(ctx, referenceId, args.subscriptionId);
+			if (!sub || !MUTABLE_STATUSES.includes(sub.status)) {
 				throw ctx.error("NOT_FOUND", "no subscription for reference");
 			}
 			if (!sub.cancelAtPeriodEnd) {
@@ -46,7 +53,7 @@ export function restoreSubscriptionHandler(cfg: StripeConfig) {
 			await stripeRequest(
 				{ secretKey, apiVersion: cfg.apiVersion },
 				"POST",
-				`/subscriptions/${sub.stripeSubscriptionId}`,
+				`/subscriptions/${encodeURIComponent(sub.stripeSubscriptionId)}`,
 				{ cancel_at_period_end: false },
 			);
 			return { restored: true };

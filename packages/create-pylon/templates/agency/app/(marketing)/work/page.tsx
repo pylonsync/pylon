@@ -1,9 +1,10 @@
-import React, { Suspense, use } from "react";
+import { Suspense, use } from "react";
 import { Link, type Metadata, type PageProps, type ServerData } from "@pylonsync/react";
 import { WRAP, TEXT_LINK, ProjectCard } from "@/components/marketing";
 import { SeedProjects } from "../seeder";
 import { siteConfig } from "@/lib/site.config";
 import { isWideCard, slugify, viewFromRow, type ProjectRow, type ProjectView } from "@/lib/agency";
+import { Skeleton } from "@/components/ui/skeleton";
 
 export const metadata: Metadata = {
   title: `Work — ${siteConfig.brand.name}`,
@@ -37,7 +38,7 @@ function WorkGrid({ serverData }: { serverData: ServerData }) {
   const projects = fromDb.length > 0 ? fromDb : allFromConfig();
 
   if (projects.length === 0) {
-    return <p className="mt-12 text-[15px] text-zinc-600">No published work yet.</p>;
+    return <p className="mt-12 text-[15px] text-muted-foreground">No published work yet.</p>;
   }
   return (
     <div className={WORK_GRID}>
@@ -55,7 +56,7 @@ export default function WorkIndexPage({ serverData }: PageProps) {
         <h1 className="font-display text-[2.75rem] leading-[1.02] tracking-[-0.015em] sm:text-[4rem]">
           {siteConfig.work.headline}
         </h1>
-        <p className="mt-4 max-w-xl text-[16px] leading-relaxed text-zinc-600">
+        <p className="mt-4 max-w-xl text-[16px] leading-relaxed text-muted-foreground">
           Every project we have published, each with a short case study.
         </p>
         <Suspense
@@ -63,8 +64,8 @@ export default function WorkIndexPage({ serverData }: PageProps) {
             <div className={WORK_GRID}>
               {[0, 1, 2, 3].map((i) => (
                 <div key={i}>
-                  <div className="aspect-[4/3] animate-pulse rounded-sm bg-zinc-100" />
-                  <div className="mt-4 h-5 w-1/3 animate-pulse rounded bg-zinc-100" />
+                  <Skeleton className="aspect-[4/3] rounded-sm" />
+                  <Skeleton className="mt-4 h-5 w-1/3 rounded" />
                 </div>
               ))}
             </div>

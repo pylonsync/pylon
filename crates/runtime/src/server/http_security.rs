@@ -297,6 +297,34 @@ pub(super) fn file_confirm_authorized(
     )
 }
 
+/// What `POST /api/files/confirm` does on an ownership-tracking backend.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FileConfirmCheck {
+    /// The caller initialized the upload: confirm it.
+    Confirm,
+    /// The backend could not say who owns the file for now: answer 503, so
+    /// the client tries the confirm again.
+    StorageBusy,
+    /// Any other answer: 404.
+    NotFound,
+}
+
+/// The confirm decision from the owner lookup (see
+/// [`file_confirm_authorized`] and [`file_owner_unavailable`]).
+pub(super) fn file_confirm_check(
+    owner: &Result<Option<pylon_storage::files::FileOwner>, pylon_storage::files::FileStorageError>,
+    caller_user_id: Option<&str>,
+    caller_tenant_id: Option<&str>,
+) -> FileConfirmCheck {
+    if file_owner_unavailable(owner) {
+        FileConfirmCheck::StorageBusy
+    } else if file_confirm_authorized(owner, caller_user_id, caller_tenant_id) {
+        FileConfirmCheck::Confirm
+    } else {
+        FileConfirmCheck::NotFound
+    }
+}
+
 /// True when the owner lookup failed because the storage backend could not
 /// answer for now. `GET /api/files/<id>` answers 503 then, not 404: the file
 /// may exist, and a 404 tells the client to stop asking. No bytes are served
@@ -400,9 +428,9 @@ pub(super) fn upload_size_allowed(actual: usize, maximum: usize) -> bool {
 mod file_auth_tests {
     use super::super::auth_stores::ephemeral_sessions_boot_check;
     use super::{
-        file_confirm_authorized, file_is_public, file_owner_unavailable, file_read_authorized,
-        local_put_owned_by_other, parse_file_visibility, upload_max_bytes_from,
-        upload_size_allowed, DEFAULT_UPLOAD_MAX_BYTES,
+        file_confirm_authorized, file_confirm_check, file_is_public, file_owner_unavailable,
+        file_read_authorized, local_put_owned_by_other, parse_file_visibility,
+        upload_max_bytes_from, upload_size_allowed, FileConfirmCheck, DEFAULT_UPLOAD_MAX_BYTES,
     };
     use pylon_storage::files::{FileOwner, FileStorageError};
 
@@ -476,6 +504,38 @@ mod file_auth_tests {
         })));
         assert!(!file_owner_unavailable(&Ok(None)));
         assert!(!file_owner_unavailable(&owner("u1")));
+    }
+
+    #[test]
+    fn a_confirm_answers_busy_when_storage_cannot_name_the_owner() {
+        let busy: Result<Option<FileOwner>, FileStorageError> = Err(FileStorageError {
+            code: pylon_storage::files::STORAGE_UNAVAILABLE.into(),
+            message: "status code 503".into(),
+        });
+        assert_eq!(
+            file_confirm_check(&busy, Some("u1"), None),
+            FileConfirmCheck::StorageBusy
+        );
+        assert_eq!(
+            file_confirm_check(&owner("u1"), Some("u1"), None),
+            FileConfirmCheck::Confirm
+        );
+        assert_eq!(
+            file_confirm_check(&owner("u2"), Some("u1"), None),
+            FileConfirmCheck::NotFound
+        );
+        assert_eq!(
+            file_confirm_check(&Ok(None), Some("u1"), None),
+            FileConfirmCheck::NotFound
+        );
+        let unreadable: Result<Option<FileOwner>, FileStorageError> = Err(FileStorageError {
+            code: "OWNERSHIP_READ_FAILED".into(),
+            message: "io".into(),
+        });
+        assert_eq!(
+            file_confirm_check(&unreadable, Some("u1"), None),
+            FileConfirmCheck::NotFound
+        );
     }
 
     #[test]

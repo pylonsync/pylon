@@ -154,6 +154,10 @@ base64 = { workspace = true }
 # Used by tests/oidc_provider.rs to pre-generate the OIDC signing key
 # outside the timed HTTP request path (see the comment in start_server).
 pylon-auth = { path = "../auth" }
+# tests/cloud_access_gate.rs parses the routing source to list every route
+# literal.
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = "1"
 
 [[bench]]
 name = "bench"

@@ -54,3 +54,20 @@ export function monogram(name: string): { letters: string } {
       : (words[0] ?? "?").slice(0, 2).replace(/^./, (c) => c.toUpperCase());
   return { letters };
 }
+
+// How long ago an ISO time was, in short form: "5m ago", "3h ago", "2d ago".
+export function ago(iso: string, now = Date.now()): string {
+  const mins = Math.max(0, Math.round((now - Date.parse(iso)) / 60_000));
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours}h ago`;
+  return `${Math.round(hours / 24)}d ago`;
+}
+
+export type SubmissionStatus = "new" | "approved" | "rejected";
+
+export const STATUS_LABEL: Record<SubmissionStatus, string> = {
+  new: "Pending",
+  approved: "Approved",
+  rejected: "Rejected",
+};

@@ -26,7 +26,12 @@ test("info and read emit files_op frames, and read decodes the bytes", async () 
   const dir = mkdtempSync(join(tmpdir(), "pylon-fn-files-"));
   const scriptPath = join(dir, "probe.ts");
   writeFileSync(scriptPath, SCRIPT);
-  const proc = Bun.spawn(["bun", scriptPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["bun", scriptPath], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, PYLON_HOST_OP_IDS: "1" },
+  });
   const frames: Record<string, any>[] = [];
   let replied = false;
   const decoder = new TextDecoder();
@@ -78,7 +83,12 @@ test("storeFromUrl and externalUrl emit files_op frames, and externalUrl returns
   const dir = mkdtempSync(join(tmpdir(), "pylon-fn-files-url-"));
   const scriptPath = join(dir, "probe.ts");
   writeFileSync(scriptPath, FETCH_SCRIPT);
-  const proc = Bun.spawn(["bun", scriptPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["bun", scriptPath], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, PYLON_HOST_OP_IDS: "1" },
+  });
   const frames: Record<string, any>[] = [];
   const decoder = new TextDecoder();
   let buffered = "";
@@ -121,14 +131,20 @@ test("storeFromUrl and externalUrl emit files_op frames, and externalUrl returns
 });
 
 /** Run a probe script; `reply` answers frames. Returns every frame and probe line. */
+/** A host that sets PYLON_HOST_OP_IDS=1 and echoes each files op's op_id. */
+const OP_ID_HOST = { PYLON_HOST_OP_IDS: "1" };
+
 async function runProbe(
   script: string,
   reply: (frame: Record<string, any>, send: (msg: unknown) => void) => void,
+  env: Record<string, string> = OP_ID_HOST,
 ): Promise<Record<string, any>[]> {
   const dir = mkdtempSync(join(tmpdir(), "pylon-fn-files-probe-"));
   const scriptPath = join(dir, "probe.ts");
   writeFileSync(scriptPath, script);
-  const proc = Bun.spawn(["bun", scriptPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const hostEnv: Record<string, string | undefined> = { ...process.env, ...env };
+  if (!("PYLON_HOST_OP_IDS" in env)) delete hostEnv.PYLON_HOST_OP_IDS;
+  const proc = Bun.spawn(["bun", scriptPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: hostEnv });
   const send = (msg: unknown) => {
     proc.stdin.write(JSON.stringify(msg) + "\n");
     proc.stdin.flush();
@@ -244,17 +260,93 @@ process.exit(0);
 `;
 
 test("ctx.files.store resolves when a legacy host replies without echoing op_id", async () => {
-  const frames = await runProbe(LEGACY_STORE_SCRIPT, (frame, send) => {
-    if (frame.type !== "files_op" || frame.op !== "store") return;
-    // Simulate a pre-0.22.96 host that saves the file and replies with call_id only.
-    send({
-      type: "result",
-      call_id: "c_legacy",
-      data: { id: "asset_1", url: "https://cdn.example.com/photo.jpg", size: 11 },
-    });
-  });
+  const frames = await runProbe(
+    LEGACY_STORE_SCRIPT,
+    (frame, send) => {
+      if (frame.type !== "files_op" || frame.op !== "store") return;
+      // Simulate a pre-0.22.96 host that saves the file and replies with call_id only.
+      send({
+        type: "result",
+        call_id: "c_legacy",
+        data: { id: "asset_1", url: "https://cdn.example.com/photo.jpg", size: 11 },
+      });
+    },
+    {},
+  );
   expect(frames.find((f) => f.probe === "stored")).toEqual({
     probe: "stored",
     stored: { id: "asset_1", url: "https://cdn.example.com/photo.jpg", size: 11 },
   });
+});
+
+const LEGACY_CONCURRENT_SCRIPT = `
+import { buildActionFiles } from ${JSON.stringify(RUNTIME)};
+
+const files = buildActionFiles("c_two");
+const [info, url] = await Promise.all([files.info("one"), files.signedUrl("two")]);
+process.stdout.write(JSON.stringify({ probe: "results", info, url }) + "\\n");
+process.exit(0);
+`;
+
+test("on a host that does not echo op_id, the files ops of a call run one at a time", async () => {
+  let inFlight = 0;
+  let most = 0;
+  const frames = await runProbe(
+    LEGACY_CONCURRENT_SCRIPT,
+    (frame, send) => {
+      if (frame.type !== "files_op" && frame.type !== "sign_file_url") return;
+      inFlight += 1;
+      most = Math.max(most, inFlight);
+      // The host answers with the call id only.
+      const data = frame.type === "files_op" ? { id: frame.file_id, size: 1 } : `https://signed/${frame.file_id}`;
+      setTimeout(() => {
+        inFlight -= 1;
+        send({ type: "result", call_id: "c_two", data });
+      }, 20);
+    },
+    {},
+  );
+  expect(frames.find((f) => f.type === "files_op")?.op_id).toBeUndefined();
+  expect(most).toBe(1);
+  expect(frames.find((f) => f.probe === "results")).toEqual({
+    probe: "results",
+    info: { id: "one", size: 1 },
+    url: "https://signed/two",
+  });
+});
+
+const LEGACY_TIMEOUT_SCRIPT = `
+import { buildActionFiles } from ${JSON.stringify(RUNTIME)};
+
+// The RPC safety net is 60s; here it fires after 50 ms.
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((fn, ms, ...rest) => realSetTimeout(fn, ms >= 60000 ? 50 : ms, ...rest)) as typeof setTimeout;
+
+const files = buildActionFiles("c_late");
+const settle = (p) => p.then((data) => ({ data }), (e) => ({ error: e.code ?? String(e) }));
+const first = await settle(files.info("one"));
+const second = await settle(files.info("two"));
+await new Promise((r) => realSetTimeout(r, 300));
+process.stdout.write(JSON.stringify({ probe: "results", first, second }) + "\\n");
+process.exit(0);
+`;
+
+test("on a host that does not echo op_id, a late reply to a timed-out files op does not settle the next op", async () => {
+  const sent: string[] = [];
+  const frames = await runProbe(
+    LEGACY_TIMEOUT_SCRIPT,
+    (frame, send) => {
+      if (frame.type !== "files_op") return;
+      sent.push(frame.file_id);
+      // The host answers with the call id only, after the op timed out.
+      setTimeout(() => send({ type: "result", call_id: "c_late", data: { id: frame.file_id } }), 150);
+    },
+    {},
+  );
+  expect(frames.find((f) => f.probe === "results")).toEqual({
+    probe: "results",
+    first: { error: expect.stringContaining("timed out") },
+    second: { error: "RPC_TIMED_OUT" },
+  });
+  expect(sent).toEqual(["one"]);
 });

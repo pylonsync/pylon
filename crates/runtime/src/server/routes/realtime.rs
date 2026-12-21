@@ -704,6 +704,10 @@ pub(super) fn try_handle(
             let hub_call = Arc::clone(stream_hub);
             let entry_call = Arc::clone(&stream_entry);
             let sid_for_call = stream_id.clone();
+            // Set when the handler reads `ctx.stream.id`. The runner reports
+            // the read before the result, so it is final by `Done`.
+            let id_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let id_read_call = Arc::clone(&id_read);
             std::thread::spawn(move || {
                 // If FnOps::call panics after the first chunk, the
                 // negotiation channel is already detached and nobody
@@ -734,8 +738,16 @@ pub(super) fn try_handle(
                 let tx_cb = ev_tx_call.clone();
                 let hub_cb = Arc::clone(&hub_call);
                 let entry_cb = Arc::clone(&entry_call);
+                let id_read_cb = Arc::clone(&id_read_call);
                 let on_stream: pylon_functions::runner::StreamCallback =
-                    Box::new(move |chunk: pylon_functions::runner::StreamChunk<'_>| {
+                    Box::new(move |event: pylon_functions::runner::StreamEvent<'_>| {
+                        let chunk = match event {
+                            pylon_functions::runner::StreamEvent::Chunk(chunk) => chunk,
+                            pylon_functions::runner::StreamEvent::IdRead => {
+                                id_read_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                                return;
+                            }
+                        };
                         hub_cb.append(&entry_cb, chunk.event, chunk.data);
                         // Fleet byte budget — enforced OUTSIDE the
                         // entry lock (map→entry lock order).
@@ -823,9 +835,21 @@ pub(super) fn try_handle(
                 Ok(FnEvent::Done(result)) => {
                     // Never streamed — answer as plain JSON with the
                     // router path's exact shapes (raw value on 200,
-                    // json_error on 400). Nothing to resume; drop
-                    // the buffer.
-                    stream_hub.remove(&stream_id);
+                    // json_error on 400). When the handler read
+                    // `ctx.stream.id`, the hub entry stays: the call
+                    // thread already buffered the terminal result/error
+                    // frame, and the handler may have stored the id (an
+                    // agent run, a message row). A resume on it replays
+                    // the outcome within retention like any completed
+                    // stream, for every way a call ends before its first
+                    // write: a returned value, a thrown error, a timeout,
+                    // and a client that disconnected first. When the
+                    // handler did not read the id, no client can know it
+                    // (this answer does not name it), so the entry goes
+                    // and frees its stream slot.
+                    if !id_read.load(std::sync::atomic::Ordering::SeqCst) {
+                        stream_hub.remove(&stream_id);
+                    }
                     let (status, resp_body) = match result {
                         Ok(value) => (
                             200u16,

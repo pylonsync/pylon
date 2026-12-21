@@ -1,11 +1,11 @@
 {
-  "about": "Filters answered from the local replica must match the server's answer. packages/react/src/queryFilter.test.ts runs these on the client; crates/runtime/tests/query_filter_parity.rs runs them on the server. Rows are stored as the server returns them (datetimes in canonical UTC form).",
+  "about": "Filters answered from the local replica must match the server's answer. packages/react/src/queryFilter.test.ts runs these on the client; crates/runtime/tests/query_filter_parity.rs runs them on the server. Rows are stored as the server returns them (datetimes in canonical UTC form). Each orders entry sorts every row by its $order; each invalidOrders entry must be rejected.",
   "rows": [
-    { "key": "k1", "title": "apple", "occurredAt": "2026-09-30T23:59:59.999Z", "rank": 1 },
-    { "key": "k2", "title": "Banana", "occurredAt": "2026-10-01T00:00:00.000Z", "rank": 2 },
-    { "key": "k3", "title": "cherry", "occurredAt": "2026-10-01T12:30:00.000Z", "rank": 3 },
-    { "key": "k4", "title": "banana", "occurredAt": "2026-10-02T00:00:00.000Z", "rank": 4 },
-    { "key": "k5", "title": "", "occurredAt": null, "rank": 5 }
+    { "key": "k1", "title": "apple", "occurredAt": "2026-09-30T23:59:59.999Z", "rank": 1, "lane": "x" },
+    { "key": "k2", "title": "Banana", "occurredAt": "2026-10-01T00:00:00.000Z", "rank": 2, "lane": "y" },
+    { "key": "k3", "title": "cherry", "occurredAt": "2026-10-01T12:30:00.000Z", "rank": 3, "lane": "x" },
+    { "key": "k4", "title": "banana", "occurredAt": "2026-10-02T00:00:00.000Z", "rank": 4, "lane": "y" },
+    { "key": "k5", "title": "", "occurredAt": null, "rank": 5, "lane": "x" }
   ],
   "cases": [
     { "where": { "occurredAt": { "$gte": "2026-10-01T00:00:00Z" } }, "keys": ["k2", "k3", "k4"] },
@@ -19,5 +19,19 @@
     { "where": { "title": { "$lt": "a" } }, "keys": ["k2", "k5"] },
     { "where": { "rank": { "$gt": 2 } }, "keys": ["k3", "k4", "k5"] },
     { "where": { "rank": { "$gte": 2, "$lte": 3 } }, "keys": ["k2", "k3"] }
+  ],
+  "orders": [
+    { "order": [{ "lane": "asc" }, { "rank": "desc" }], "keys": ["k5", "k3", "k1", "k4", "k2"] },
+    { "order": [{ "lane": "desc" }, { "title": "asc" }], "keys": ["k2", "k4", "k5", "k1", "k3"] },
+    { "order": [{ "title": "desc" }], "keys": ["k3", "k4", "k1", "k2", "k5"] },
+    { "order": { "rank": "desc" }, "keys": ["k5", "k4", "k3", "k2", "k1"] },
+    { "order": [{ "occurredAt": "asc" }, { "key": "asc" }], "keys": ["k1", "k2", "k3", "k4", "k5"] },
+    { "order": [{ "occurredAt": "desc" }, { "key": "asc" }], "keys": ["k5", "k4", "k3", "k2", "k1"] }
+  ],
+  "invalidOrders": [
+    { "lane": "asc", "rank": "desc" },
+    [{ "lane": "asc", "rank": "desc" }],
+    [{ "lane": "sideways" }],
+    "rank"
   ]
 }

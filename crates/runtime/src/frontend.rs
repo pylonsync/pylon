@@ -841,6 +841,124 @@ fn serve_og_image(
     Ok(())
 }
 
+/// The app icon files `/favicon.ico` redirects to, in the order the SSR icon
+/// link picks them (`ICON_EXTS`, then `favicon.ico`, in ssr-runtime.ts).
+const FAVICON_FALLBACK_FILES: &[&str] = &[
+    "icon.png",
+    "icon.svg",
+    "icon.ico",
+    "icon.jpg",
+    "icon.jpeg",
+    "favicon.ico",
+];
+
+/// Where `GET /favicon.ico` redirects: the `/_pylon/og` URL of the app's root
+/// icon, with the same `v=<mtime ms>` the icon link carries. `None` (the
+/// request takes the usual path) when a `favicon.ico` file exists in
+/// `<cwd>/public` or in the built frontend dir, when a route is declared at
+/// exactly `/favicon.ico`, or when the app has no icon file. With no
+/// `frontend_dir`, the built frontend dir is looked up as the disk handler
+/// looks it up, so a build that finished after startup counts.
+fn favicon_redirect_location(
+    cwd: &Path,
+    frontend_dir: Option<&Path>,
+    routes: &[pylon_kernel::ManifestRoute],
+) -> Option<String> {
+    let frontend_dir = frontend_dir
+        .map(Path::to_path_buf)
+        .or_else(|| discover_dist_dir(cwd));
+    if resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
+        || frontend_dir
+            .as_deref()
+            .is_some_and(|dir| resolve_safe(dir, "/favicon.ico").is_some())
+        || routes.iter().any(|r| r.path == "/favicon.ico")
+    {
+        return None;
+    }
+    favicon_app_icon_location(cwd, routes)
+}
+
+/// How `GET /favicon.ico` is answered when the built frontend dir (found
+/// as in [`favicon_redirect_location`]) holds `favicon.ico`, no route is
+/// declared at exactly `/favicon.ico`, and `public/` has no `favicon.ico`.
+/// The request is answered at once, so a dynamic SSR route such as
+/// `/:slug` does not answer it.
+#[derive(Debug, PartialEq, Eq)]
+enum BuiltFavicon<'a> {
+    /// Serve the file from this dir.
+    Serve(PathBuf),
+    /// Forward to the dev server, which serves the current favicon.
+    Proxy(&'a str),
+    /// The last build failed: the build-failed page, as for other built
+    /// files.
+    BuildFailed(String),
+}
+
+/// See [`BuiltFavicon`]. `None` when the built dir has no favicon or a
+/// public file or an exact route serves it.
+fn built_favicon<'a>(
+    cwd: &Path,
+    frontend_dir: Option<&Path>,
+    routes: &[pylon_kernel::ManifestRoute],
+    dev_proxy: Option<&'a str>,
+    build: &BuildState,
+) -> Option<BuiltFavicon<'a>> {
+    if resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
+        || routes.iter().any(|r| r.path == "/favicon.ico")
+    {
+        return None;
+    }
+    let dir = frontend_dir
+        .map(Path::to_path_buf)
+        .or_else(|| discover_dist_dir(cwd))
+        .filter(|dir| resolve_safe(dir, "/favicon.ico").is_some())?;
+    Some(match (dev_proxy, build) {
+        (Some(base), _) => BuiltFavicon::Proxy(base),
+        (None, BuildState::Failed(msg)) => BuiltFavicon::BuildFailed(msg.clone()),
+        (None, _) => BuiltFavicon::Serve(dir),
+    })
+}
+
+/// The `/_pylon/og` URL of the app's root icon. See
+/// [`favicon_redirect_location`].
+fn favicon_app_icon_location(cwd: &Path, routes: &[pylon_kernel::ManifestRoute]) -> Option<String> {
+    let app_dir = derive_app_dir(routes);
+    let app_dir = app_dir.as_str();
+    let app_root = cwd.join(app_dir).canonicalize().ok()?;
+    FAVICON_FALLBACK_FILES.iter().find_map(|name| {
+        let rel = format!("{app_dir}/{name}");
+        if !is_valid_colocated_asset_rel(&rel, app_dir) {
+            return None;
+        }
+        let canon = cwd.join(&rel).canonicalize().ok()?;
+        if !canon.starts_with(&app_root) || !canon.is_file() {
+            return None;
+        }
+        let v = std::fs::metadata(&canon)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        // encodeURIComponent, as the SSR icon link builds it.
+        let src: String = rel
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        Some(if v > 0 {
+            format!("/_pylon/og?src={src}&v={v}")
+        } else {
+            format!("/_pylon/og?src={src}")
+        })
+    })
+}
+
 /// True when this runtime was launched by `pylon dev` (which exports
 /// `PYLON_DEV_MODE=1`). Gates dev-only surfaces — currently the
 /// live-reload SSE endpoint — so they can never exist in production.
@@ -1632,6 +1750,53 @@ pub fn try_handle(
         // control-plane frontend — e.g. pylonsync.com under `web/app`.)
         let app_dir = derive_app_dir(&cfg.ssr_routes);
         return serve_og_image(request, &url, cors_origin, &app_dir);
+    }
+
+    // `/favicon.ico` for clients that request it without reading the page's
+    // `<link rel="icon">` (feed readers, bookmark tools, crawlers). A
+    // `favicon.ico` in `public/` or the built frontend dir, or an exact
+    // `/favicon.ico` route, is served by the code below. Otherwise this
+    // redirects to the app icon (`<appDir>/icon.*` or `<appDir>/favicon.ico`),
+    // the same file the icon link points at. With no app icon the request
+    // falls through to the usual 404.
+    if path_only == "/favicon.ico" && matches!(request.method(), Method::Get | Method::Head) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match built_favicon(
+            &cwd,
+            cfg.dir.as_deref(),
+            &cfg.ssr_routes,
+            cfg.dev_proxy.as_deref(),
+            &read_build_state(&shared_build_state()),
+        ) {
+            Some(BuiltFavicon::Serve(dir)) => {
+                return serve_from_disk(&dir, request, &url, cors_origin);
+            }
+            Some(BuiltFavicon::Proxy(base)) => return serve_via_proxy(base, request, cors_origin),
+            Some(BuiltFavicon::BuildFailed(msg)) => {
+                return serve_build_failed(request, &msg, cors_origin);
+            }
+            None => {}
+        }
+        if let Some(location) = favicon_redirect_location(&cwd, cfg.dir.as_deref(), &cfg.ssr_routes)
+        {
+            let cache = if is_dev_mode() {
+                "no-cache, must-revalidate"
+            } else {
+                "public, max-age=3600"
+            };
+            let mut resp = Response::from_data(Vec::new()).with_status_code(308);
+            for (k, v) in [
+                ("Location", location.as_str()),
+                ("Cache-Control", cache),
+                ("Access-Control-Allow-Origin", cors_origin),
+            ] {
+                if let Ok(h) = Header::from_bytes(k, v) {
+                    resp = resp.with_header(h);
+                }
+            }
+            let _ = respond(request, resp);
+            return Ok(());
+        }
     }
 
     // Dev-only browser live-reload signal. `pylon dev` injects a tiny
@@ -2801,6 +2966,10 @@ fn serve_via_ssr_rpc(
     // all render styled. Already-warm boots pay one uncontended lock. On
     // build failure we log and fall through to the unstyled render — which
     // `maybe_cache_render` now refuses to store.
+    //
+    // The render holds `bundle_read` until it ends, so a dev rebuild of the
+    // bundle does not rewrite the manifest under it (see `BundleUse`).
+    let bundle_read = BundleRead::enter();
     if let Err(e) = warm_client_bundle(&fn_ops, &derive_app_dir(&cfg.ssr_routes)) {
         tracing::warn!("SSR render proceeding without client bundle (build failed): {e}");
     }
@@ -3010,6 +3179,7 @@ fn serve_via_ssr_rpc(
         .stack_size(512 * 1024)
         .spawn(move || {
             let _render_in_flight = render_in_flight;
+            let _bundle_read = bundle_read.on_this_thread();
             let on_response_start: pylon_functions::runner::ResponseStartCallback = Box::new(
                 move |status: u16, headers: std::collections::HashMap<String, String>| {
                     if headers.keys().any(|k| {
@@ -3233,7 +3403,18 @@ fn serve_via_ssr_rpc(
             status,
             (render_ms * 10.0).round() / 10.0,
         ) {
-            tracing::info!("[pylon:dev] SSR {} → {}", path_only, summary);
+            // A page that did not opt into caching gets the same verdict on
+            // every render; `pylon diagnostics` and the dev HUD still have it.
+            if crate::dev_diagnostics::opted_into_caching(dev_header) {
+                tracing::info!("[pylon:dev] SSR {} → {}", path_only, summary);
+            } else {
+                tracing::info!(
+                    target: crate::log_targets::SSR_UNCACHED,
+                    "[pylon:dev] SSR {} → {}",
+                    path_only,
+                    summary
+                );
+            }
         }
     }
 
@@ -5299,6 +5480,263 @@ fn cached_bundle_outdir() -> &'static std::sync::Mutex<Option<std::path::PathBuf
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// The longest a dev rebuild of the client bundle waits for the renders in
+/// flight to finish. A render still running after it may read the manifest
+/// while the rebuild rewrites it.
+const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps renders and a dev rebuild of the client bundle apart. A render
+/// reads `client-build/manifest.json` from disk, and a render that finds it
+/// missing builds the bundle itself, in its own runner process. A rebuild
+/// deletes the build directory and the staged entries first, so a render
+/// during a rebuild either fails or starts a second build that deletes the
+/// first build's entries. A rebuild waits for the renders in flight (up to
+/// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
+/// A reload that also swaps the runtime waits for the renders again after
+/// the swap. A render that took its read before the rebuild and runs on a
+/// child published after the rebuild started (it was sent after the swap,
+/// or the swap cut it off and it runs again) leaves the renders the rebuild
+/// waits for. It runs after the rebuild, so it reads the new manifest (see
+/// [`wait_for_bundle_rebuild_on_new_child`] and
+/// [`wait_for_bundle_rebuild_before_retry`]).
+struct BundleUse {
+    state: std::sync::Mutex<BundleUseState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct BundleUseState {
+    renders: usize,
+    rebuilding: bool,
+    /// Renders waiting for a rebuild to end.
+    waiting: usize,
+    /// The runner child epoch when the rebuild in progress started (see
+    /// [`pylon_functions::runner::child_epoch`]).
+    rebuild_epoch: u64,
+    /// True after the reload that holds the rebuild has swapped the runtime.
+    swapped: bool,
+}
+
+impl BundleUse {
+    fn new() -> Self {
+        BundleUse {
+            state: std::sync::Mutex::new(BundleUseState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+}
+
+fn bundle_use() -> &'static BundleUse {
+    static USE: std::sync::OnceLock<BundleUse> = std::sync::OnceLock::new();
+    USE.get_or_init(BundleUse::new)
+}
+
+/// True while a dev rebuild of the client bundle holds new renders. For
+/// tests that need a request to arrive during the rebuild.
+#[doc(hidden)]
+pub fn bundle_rebuild_in_progress() -> bool {
+    bundle_use()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rebuilding
+}
+
+thread_local! {
+    /// The bundle gate of the render this thread runs, while it holds a
+    /// read on it (see [`BundleRead::on_this_thread`]).
+    static READ_ON_THREAD: std::cell::Cell<Option<&'static BundleUse>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Called before a render that a runtime swap cut off runs again (the
+/// runner's render retry hook). When this thread's render holds a read and
+/// a rebuild is in progress, the render stops counting as in flight, waits
+/// for the rebuild to end, and counts again. The rebuild does not wait for
+/// it, and it runs with the new manifest.
+pub(crate) fn wait_for_bundle_rebuild_before_retry() {
+    if let Some(gate) = READ_ON_THREAD.with(|r| r.get()) {
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding {
+            wait_out_rebuild(gate, state);
+        }
+    }
+}
+
+/// Called when this thread's render has picked its runner child, before it
+/// sends anything (the runner's render start hook). When a rebuild is in
+/// progress and the child was published after the rebuild started, the
+/// render took its read before a runtime swap and now runs the new server
+/// code. It stops counting as in flight, waits for the rebuild to end, and
+/// counts again, so it reads the new manifest.
+pub(crate) fn wait_for_bundle_rebuild_on_new_child(child_epoch: u64) {
+    if let Some(gate) = READ_ON_THREAD.with(|r| r.get()) {
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding && child_epoch > state.rebuild_epoch {
+            wait_out_rebuild(gate, state);
+        }
+    }
+}
+
+/// Move this thread's render from in flight to waiting until the rebuild
+/// ends. The rebuild does not wait for it.
+fn wait_out_rebuild(gate: &BundleUse, mut state: std::sync::MutexGuard<'_, BundleUseState>) {
+    state.renders -= 1;
+    state.waiting += 1;
+    gate.changed.notify_all();
+    while state.rebuilding {
+        state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.waiting -= 1;
+    state.renders += 1;
+}
+
+/// True after a dev reload that holds a client bundle rebuild has swapped
+/// the runtime, until the rebuild ends. For tests that need to act after
+/// the swap.
+#[doc(hidden)]
+pub fn bundle_rebuild_after_swap() -> bool {
+    let state = bundle_use().state.lock().unwrap_or_else(|e| e.into_inner());
+    state.rebuilding && state.swapped
+}
+
+/// The number of renders that wait for a dev rebuild of the client bundle
+/// to end. For tests that need a request to be held at that point.
+#[doc(hidden)]
+pub fn renders_waiting_for_bundle_rebuild() -> usize {
+    bundle_use()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting
+}
+
+/// Holds the bundle like a request that has not sent its render yet, until
+/// the returned value drops.
+#[doc(hidden)]
+pub fn bundle_read_for_test() -> impl Drop {
+    BundleRead::enter()
+}
+
+/// Held by a render from before its bundle check until the render ends.
+/// It holds no lock, so it can move to the render thread.
+pub(crate) struct BundleRead(&'static BundleUse);
+
+impl BundleRead {
+    pub(crate) fn enter() -> Self {
+        Self::enter_on(bundle_use())
+    }
+
+    fn enter_on(gate: &'static BundleUse) -> Self {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding {
+            state.waiting += 1;
+            while state.rebuilding {
+                state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.waiting -= 1;
+        }
+        state.renders += 1;
+        BundleRead(gate)
+    }
+
+    /// Mark this read as the one the render on this thread holds, until the
+    /// returned guard drops. A retried render on this thread then waits for
+    /// a rebuild (see [`wait_for_bundle_rebuild_before_retry`]).
+    pub(crate) fn on_this_thread(self) -> BundleReadOnThread {
+        let previous = READ_ON_THREAD.with(|r| r.replace(Some(self.0)));
+        BundleReadOnThread {
+            _read: self,
+            previous,
+        }
+    }
+}
+
+/// A [`BundleRead`] bound to the thread that runs its render.
+pub(crate) struct BundleReadOnThread {
+    _read: BundleRead,
+    previous: Option<&'static BundleUse>,
+}
+
+impl Drop for BundleReadOnThread {
+    fn drop(&mut self) {
+        READ_ON_THREAD.with(|r| r.set(self.previous));
+    }
+}
+
+impl Drop for BundleRead {
+    fn drop(&mut self) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.renders -= 1;
+        gate.changed.notify_all();
+    }
+}
+
+/// Held by a dev rebuild of the client bundle. New renders wait while it is
+/// held.
+struct BundleRebuild(&'static BundleUse);
+
+impl BundleRebuild {
+    fn begin(drain: std::time::Duration) -> Self {
+        Self::begin_on(bundle_use(), drain)
+    }
+
+    fn begin_on(gate: &'static BundleUse, drain: std::time::Duration) -> Self {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.rebuilding {
+            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.rebuilding = true;
+        state.swapped = false;
+        state.rebuild_epoch = pylon_functions::runner::child_epoch();
+        drop(state);
+        let rebuild = BundleRebuild(gate);
+        rebuild.drain(drain);
+        rebuild
+    }
+
+    /// Record that the reload swapped the runtime.
+    fn mark_swapped(&self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.swapped = true;
+    }
+
+    /// Wait for the renders in flight to end, up to `drain`. New renders
+    /// cannot start while the rebuild is held, so the renders it waits for
+    /// started before the rebuild.
+    fn drain(&self, drain: std::time::Duration) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + drain;
+        while state.renders > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    renders = state.renders,
+                    "rebuilding the client bundle with renders still in flight"
+                );
+                break;
+            }
+            state = gate
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for BundleRebuild {
+    fn drop(&mut self) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.rebuilding = false;
+        state.swapped = false;
+        gate.changed.notify_all();
+    }
+}
+
 /// Record `dir` as the built client bundle. For tests whose renderer is a
 /// stub: a render is stored in the page cache only when a bundle exists.
 #[doc(hidden)]
@@ -5412,7 +5850,7 @@ pub fn warm_ssr(
     let deadline = ssr_warm_deadline();
     let done = |what: String| {
         SSR_WARMING.store(false, std::sync::atomic::Ordering::Release);
-        tracing::info!("  SSR {what} in {:?}", started.elapsed());
+        tracing::info!(target: crate::log_targets::STARTUP, "  SSR {what} in {:?}", started.elapsed());
     };
     let Some(route) = warm_route(routes) else {
         return done("ready (no page without parameters to warm)".into());
@@ -5548,15 +5986,30 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     let Some((fn_ops, app_dir)) = dev_rebuild_ctx().lock().unwrap().clone() else {
         return Err("no reload context registered by the dev server".to_string());
     };
+    // No SSR routes means no client bundle: the respawn below is the whole
+    // reload. Open tabs (a legacy `web/dist` frontend) still get the ping.
+    let app_dir = app_dir.filter(|_| what.rebuild_client);
+    // A reload that rebuilds the client holds new renders from before the
+    // runtime swap until the rebuild ends. Otherwise a render could run the
+    // new server code against the old client manifest.
+    let rebuild = app_dir
+        .as_ref()
+        .map(|_| BundleRebuild::begin(BUNDLE_REBUILD_DRAIN));
     let mut fn_count = 0;
     if what.respawn_runtime {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
+        // A read taken before the rebuild can still be held after the swap.
+        // A render that sends on the new child, or that the swap cut off,
+        // leaves the renders in flight and waits for the rebuild. Wait for
+        // the other reads before the rebuild deletes the bundle they read.
+        if let Some(rebuild) = &rebuild {
+            rebuild.mark_swapped();
+            rebuild.drain(BUNDLE_REBUILD_DRAIN);
+        }
     }
-    // No SSR routes means no client bundle: the respawn above is the whole
-    // reload. Open tabs (a legacy `web/dist` frontend) still get the ping.
-    let Some(app_dir) = app_dir.filter(|_| what.rebuild_client) else {
+    let Some(app_dir) = app_dir else {
         ping_dev_reload_clients();
         return Ok(fn_count);
     };
@@ -5565,8 +6018,9 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     // re-memoizes the cache and rewrites `client-build/manifest.json` (read by
     // the SSR render path), keeping the reloaded HTML + its assets coherent.
     *cached_bundle_outdir().lock().unwrap() = None;
-    warm_client_bundle(&fn_ops, &app_dir)
-        .map_err(|e| format!("client bundle rebuild failed: {e}"))?;
+    let built = warm_client_bundle(&fn_ops, &app_dir);
+    drop(rebuild);
+    built.map_err(|e| format!("client bundle rebuild failed: {e}"))?;
     ping_dev_reload_clients();
     Ok(fn_count)
 }
@@ -6113,6 +6567,111 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bundle_rebuild_waits_for_renders_and_holds_new_renders() {
+        use super::{BundleRead, BundleRebuild, BundleUse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let render = BundleRead::enter_on(gate);
+        let rebuilt = Arc::new(AtomicBool::new(false));
+        let rebuild_done = Arc::new(AtomicBool::new(false));
+        let rebuild = {
+            let rebuilt = Arc::clone(&rebuilt);
+            let rebuild_done = Arc::clone(&rebuild_done);
+            std::thread::spawn(move || {
+                let guard = BundleRebuild::begin_on(gate, Duration::from_secs(10));
+                rebuilt.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                rebuild_done.store(true, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !rebuilt.load(Ordering::SeqCst),
+            "the rebuild started while a render was in flight"
+        );
+        drop(render);
+        while !rebuilt.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A render that arrives during the rebuild waits for it to end.
+        let render = BundleRead::enter_on(gate);
+        assert!(
+            rebuild_done.load(Ordering::SeqCst),
+            "a render entered while the rebuild was running"
+        );
+        drop(render);
+        rebuild.join().unwrap();
+    }
+
+    #[test]
+    fn a_render_sent_on_a_child_newer_than_the_rebuild_waits_for_the_rebuild() {
+        use super::{wait_for_bundle_rebuild_on_new_child, BundleRead, BundleRebuild, BundleUse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let rebuilding = || gate.state.lock().unwrap().rebuilding;
+        let rebuild_done = Arc::new(AtomicBool::new(false));
+        // A render took its read before the rebuild. It is sent on a child
+        // published after the rebuild started.
+        let read_taken = Arc::new(AtomicBool::new(false));
+        let render = {
+            let rebuild_done = Arc::clone(&rebuild_done);
+            let read_taken = Arc::clone(&read_taken);
+            std::thread::spawn(move || {
+                let _read = BundleRead::enter_on(gate).on_this_thread();
+                read_taken.store(true, Ordering::SeqCst);
+                while !gate.state.lock().unwrap().rebuilding {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // A child from before the rebuild: the render runs at once.
+                wait_for_bundle_rebuild_on_new_child(0);
+                assert!(!rebuild_done.load(Ordering::SeqCst));
+                assert_eq!(gate.state.lock().unwrap().renders, 1);
+                wait_for_bundle_rebuild_on_new_child(u64::MAX);
+                assert!(
+                    rebuild_done.load(Ordering::SeqCst),
+                    "the render on the new child ran before the rebuild ended"
+                );
+                assert_eq!(gate.state.lock().unwrap().renders, 1);
+            })
+        };
+        while !read_taken.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let rebuild = BundleRebuild::begin_on(gate, Duration::from_secs(10));
+        // The drain ended when the render moved to the new child.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(rebuilding());
+        assert_eq!(gate.state.lock().unwrap().waiting, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        rebuild_done.store(true, Ordering::SeqCst);
+        drop(rebuild);
+        render.join().unwrap();
+        assert_eq!(gate.state.lock().unwrap().renders, 0);
+    }
+
+    #[test]
+    fn a_bundle_rebuild_stops_waiting_for_renders_after_the_drain() {
+        use super::{BundleRead, BundleRebuild, BundleUse};
+        use std::time::{Duration, Instant};
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let render = BundleRead::enter_on(gate);
+        let started = Instant::now();
+        let rebuild = BundleRebuild::begin_on(gate, Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(rebuild);
+        drop(render);
+    }
+
     #[test]
     fn client_build_files_get_their_content_types() {
         use super::bundle_content_type_for;
@@ -8886,6 +9445,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -8991,6 +9551,192 @@ mod tests {
         // these).
         for p in ["/studios", "/eventsfeed", "/metrics-report", "/apiary", "/"] {
             assert!(is_spa_eligible(p), "{p} must be SPA-eligible");
+        }
+    }
+
+    /// An empty built frontend dir in `tmp`, so a test does not look up the
+    /// shared build dirs outside it.
+    fn empty_dist(tmp: &TempDir) -> PathBuf {
+        let d = tmp.path().join("empty-dist");
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_built_favicon_is_served_from_its_dir() {
+        use super::BuiltFavicon::{BuildFailed, Proxy, Serve};
+        let routes = vec![route_in("app", "/"), route_in("app", "/:slug")];
+        let ready = BuildState::Ready;
+        let tmp = favicon_app(&["app/icon.svg", "dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon(tmp.path(), Some(&dist), &routes, None, &ready),
+            Some(Serve(dist.clone()))
+        );
+        // Found after startup, as the disk handler finds it.
+        let tmp = favicon_app(&["web/dist/index.html", "web/dist/favicon.ico"]);
+        assert_eq!(
+            built_favicon(tmp.path(), None, &routes, None, &ready),
+            Some(Serve(tmp.path().join("web/dist")))
+        );
+        // `public/` and an exact route come first; no built favicon, no dir.
+        let tmp = favicon_app(&["public/favicon.ico", "dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon(tmp.path(), Some(&dist), &routes, None, &ready),
+            None
+        );
+        let tmp = favicon_app(&["dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        let exact = vec![route_in("app", "/favicon.ico")];
+        assert_eq!(
+            built_favicon(tmp.path(), Some(&dist), &exact, None, &ready),
+            None
+        );
+        let tmp = favicon_app(&["dist/index.html"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon(tmp.path(), Some(&dist), &routes, None, &ready),
+            None
+        );
+        // A dev proxy serves the favicon, and a failed build answers with
+        // the build-failed page, so a favicon left by an earlier build is
+        // not served and no SSR route answers the request.
+        let tmp = favicon_app(&["dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon(
+                tmp.path(),
+                Some(&dist),
+                &routes,
+                Some("http://127.0.0.1:5173"),
+                &ready
+            ),
+            Some(Proxy("http://127.0.0.1:5173"))
+        );
+        assert_eq!(
+            built_favicon(
+                tmp.path(),
+                Some(&dist),
+                &routes,
+                None,
+                &BuildState::Failed("x".into())
+            ),
+            Some(BuildFailed("x".into()))
+        );
+    }
+
+    /// An app tree under a temp dir: `app/page`, plus the given files.
+    fn favicon_app(files: &[&str]) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("app")).unwrap();
+        for f in files {
+            let p = tmp.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"icon").unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn favicon_redirects_to_the_app_icon() {
+        let tmp = favicon_app(&["app/icon.svg"]);
+        let routes = vec![route_in("app", "/")];
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes)
+            .expect("redirects");
+        assert!(loc.starts_with("/_pylon/og?src=app%2Ficon.svg&v="), "{loc}");
+
+        // The icon link's order: icon.png before icon.svg.
+        let tmp = favicon_app(&["app/icon.svg", "app/icon.png"]);
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes).unwrap();
+        assert!(loc.starts_with("/_pylon/og?src=app%2Ficon.png&"), "{loc}");
+
+        // A legacy app/favicon.ico counts as the app icon.
+        let tmp = favicon_app(&["app/favicon.ico"]);
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes).unwrap();
+        assert!(
+            loc.starts_with("/_pylon/og?src=app%2Ffavicon.ico&"),
+            "{loc}"
+        );
+
+        // A subdir appDir resolves its own icon.
+        let tmp = favicon_app(&["web/app/icon.svg"]);
+        let web = vec![route_in("web/app", "/")];
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &web).unwrap();
+        assert!(
+            loc.starts_with("/_pylon/og?src=web%2Fapp%2Ficon.svg&"),
+            "{loc}"
+        );
+    }
+
+    #[test]
+    fn favicon_file_in_public_or_dist_wins_over_the_app_icon() {
+        let routes = vec![route_in("app", "/")];
+        let tmp = favicon_app(&["app/icon.svg", "public/favicon.ico"]);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
+
+        let tmp = favicon_app(&["app/icon.svg", "dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&dist), &routes),
+            None
+        );
+
+        // A frontend build that finished after startup: the boot config has
+        // no dir, and the build is found where the disk handler finds it.
+        let tmp = favicon_app(&[
+            "app/icon.svg",
+            "web/dist/index.html",
+            "web/dist/favicon.ico",
+        ]);
+        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+
+        // An exact `/favicon.ico` route is served by the route.
+        let tmp = favicon_app(&["app/icon.svg"]);
+        let with_route = vec![route_in("app", "/"), route_in("app", "/favicon.ico")];
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &with_route),
+            None
+        );
+    }
+
+    #[test]
+    fn favicon_without_an_app_icon_is_not_redirected() {
+        let routes = vec![route_in("app", "/")];
+        let tmp = favicon_app(&[]);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
+        // Icons below the app root are per-page icons, not the site icon.
+        let tmp = favicon_app(&["app/blog/icon.svg", "app/apple-icon.png"]);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
+        // A directory named like an icon is not a file.
+        let tmp = favicon_app(&[]);
+        fs::create_dir_all(tmp.path().join("app/icon.svg")).unwrap();
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
+        // A symlinked icon that points outside the app dir is refused.
+        #[cfg(unix)]
+        {
+            let tmp = favicon_app(&["secret.svg"]);
+            std::os::unix::fs::symlink(
+                tmp.path().join("secret.svg"),
+                tmp.path().join("app/icon.svg"),
+            )
+            .unwrap();
+            assert_eq!(
+                favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+                None
+            );
         }
     }
 }

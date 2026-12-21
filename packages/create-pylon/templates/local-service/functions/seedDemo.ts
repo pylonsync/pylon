@@ -22,9 +22,11 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     if (!demoDataEnabled(ctx.env)) return { seeded: false };
 
     await ctx.db.advisoryLock("local_service_seed_demo");
-    const existing = await ctx.db.unsafe.list("Booking");
+    const existing = await ctx.db.unsafe.query("Booking", { $limit: 1 });
     if (existing.length > 0) return { seeded: false };
 
+    // Booking and BookedSlot deny client writes. The demo flag and the
+    // empty-book check above are the gate.
     for (const b of demoBookings(Date.now(), siteConfig)) {
       const bookingId = await ctx.db.unsafe.insert("Booking", {
         serviceSlug: b.serviceSlug,

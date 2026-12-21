@@ -1,13 +1,14 @@
 "use client";
 
-import React from "react";
+import type { ReactNode } from "react";
+import { BookOpen } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { siteConfig } from "@/lib/site.config";
 import { ProviderSetup } from "./setup";
-import { BookIcon } from "./icons";
 
 export interface EmptyStateProps {
   // The composer, placed under the headline.
-  composer: React.ReactNode;
+  composer: ReactNode;
   onPick: (prompt: string) => void;
   providerConfigured: boolean | null;
   exampleCount: number;
@@ -29,17 +30,17 @@ export function EmptyState({ composer, onPick, providerConfigured, exampleCount,
 
       <div className="rise mt-4 grid grid-cols-2 gap-2 [animation-delay:120ms] max-md:mt-8">
         {chat.suggestions.map((s) => (
-          <button
+          <Button
             key={s.title}
-            type="button"
+            variant="outline"
             onClick={() => onPick(s.prompt)}
-            className="press group/s rounded-2xl px-4 py-3 text-left ring-1 ring-line transition-[background-color,box-shadow] duration-300 hover:bg-surface hover:shadow-soft"
+            className="group/s h-auto min-w-0 flex-col items-start gap-0.5 rounded-2xl bg-transparent px-4 py-3 text-left whitespace-normal hover:bg-card hover:shadow-soft dark:bg-transparent"
           >
-            <span className="block text-[14px] font-medium text-ink">{s.title}</span>
-            <span className="mt-0.5 line-clamp-2 text-[13px] text-ink-3 sm:line-clamp-1 transition-colors duration-300 group-hover/s:text-ink-2">
+            <span className="block w-full truncate text-[14px] font-medium text-foreground">{s.title}</span>
+            <span className="line-clamp-2 w-full text-[13px] font-normal text-muted-foreground transition-colors duration-300 group-hover/s:text-ink-2 sm:line-clamp-1">
               {s.prompt}
             </span>
-          </button>
+          </Button>
         ))}
       </div>
 
@@ -47,16 +48,14 @@ export function EmptyState({ composer, onPick, providerConfigured, exampleCount,
         <div className="rise mt-8 space-y-3 [animation-delay:180ms]">
           <ProviderSetup />
           {exampleCount > 0 && onOpenExample ? (
-            <button
-              type="button"
+            <Button
+              variant="outline"
               onClick={onOpenExample}
-              className="press flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left ring-1 ring-line transition-colors duration-300 hover:bg-surface"
+              className="h-auto w-full justify-start gap-3 rounded-2xl bg-transparent px-4 py-3 text-left font-normal whitespace-normal hover:bg-card dark:bg-transparent"
             >
-              <BookIcon size={18} className="shrink-0 text-ink-3" />
-              <span className="flex-1 text-[13.5px] text-ink-2">
-                Open an example conversation to see how replies are laid out.
-              </span>
-            </button>
+              <BookOpen className="text-muted-foreground" />
+              <span className="flex-1 text-[13.5px] text-ink-2">Open an example conversation to see how replies look.</span>
+            </Button>
           ) : null}
         </div>
       ) : null}

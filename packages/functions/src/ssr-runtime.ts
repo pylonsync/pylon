@@ -7,7 +7,7 @@
 // the dispatch arm) so projects without SSR routes pay nothing — no
 // react-dom dependency requirement, no startup cost.
 
-import { withMetaSlot } from "./ssr-page-tree";
+import { withMetaSlot, withServerSession, type ServerSession } from "./ssr-page-tree";
 import { moduleKey, serverBundle } from "./server-bundle";
 import {
   modulepreloadFiles,
@@ -944,6 +944,23 @@ function routeGroupDirsIn(fs: any, path: any, cwd: string, dir: string): string[
 }
 
 /**
+ * The signed-in session a render gives `useSession` (see `withServerSession`),
+ * from the request's auth: a signed-in user, or null. A guest session and an
+ * anonymous request give null, so those renders keep the loading state an
+ * auth gate shows until the browser asks the server.
+ */
+export function serverSessionFromAuth(auth: any): ServerSession | null {
+  if (!auth || typeof auth.user_id !== "string" || auth.user_id === "") return null;
+  if (auth.is_guest === true) return null;
+  return {
+    userId: auth.user_id,
+    tenantId: typeof auth.tenant_id === "string" ? auth.tenant_id : null,
+    isAdmin: auth.is_admin === true,
+    roles: Array.isArray(auth.roles) ? auth.roles.filter((r: unknown) => typeof r === "string") : [],
+  };
+}
+
+/**
  * Wrap a leaf element in its layout chain (leaf → root). Resolves ALL
  * layouts first so a missing one fails before any chunk is emitted. Reused
  * by the page render and by the not-found / error boundary render.
@@ -1780,7 +1797,8 @@ const DEV_LIVE_RELOAD_SNIPPET =
   "}catch(_){}})();</script>";
 
 /**
- * The dev HUD (a floating bottom-left overlay, dev-only): surfaces the framework
+ * The dev HUD (a floating overlay, dev-only, bottom-left until the developer
+ * drags it to another corner): surfaces the framework
  * decisions a dev otherwise can't see — the cache verdict + WHY a page isn't
  * cached, render mode + timing, sync connection + offline-outbox depth, /api
  * activity + policy denials, and client errors. The cache / api / errors rows
@@ -1807,8 +1825,10 @@ function pylonDevHud() {
   // Tailwind compile failed and the page is serving unstyled), paint an
   // unmissable fixed banner. This is the loud path for failures that
   // would otherwise masquerade as app bugs.
+  let warningBanner: any = null;
   if (info.buildWarning) {
     const b = d.createElement("div");
+    warningBanner = b;
     b.textContent = "⚠ " + String(info.buildWarning);
     b.style.cssText =
       "position:fixed;top:0;left:0;right:0;z-index:2147483647;" +
@@ -1905,16 +1925,85 @@ function pylonDevHud() {
 
   const box = make(
     "div",
-    "position:fixed;left:12px;bottom:12px;z-index:2147483646;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
+    "position:fixed;z-index:2147483646;display:flex;gap:6px;direction:ltr;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
   );
   const panel = make(
     "div",
-    "background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 11px;margin-bottom:6px;min-width:260px;max-width:380px;box-shadow:0 8px 28px rgba(0,0,0,.45)",
+    "background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 11px;min-width:260px;max-width:380px;box-shadow:0 8px 28px rgba(0,0,0,.45)",
   );
   const pill = make(
     "button",
-    "display:flex;align-items:center;gap:6px;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:5px 11px;color:#e6edf3;cursor:pointer;font:inherit;box-shadow:0 2px 10px rgba(0,0,0,.35)",
+    "display:flex;align-items:center;gap:6px;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:5px 11px;color:#e6edf3;cursor:grab;font:inherit;box-shadow:0 2px 10px rgba(0,0,0,.35);touch-action:none",
   );
+
+  // The HUD sits in one corner of the viewport. Dragging the pill moves it to
+  // the nearest corner, and the choice is kept in localStorage, so the HUD can
+  // move off an app's own controls. The panel opens toward the middle of the
+  // screen. A top corner sits below the build warning banner when one shows.
+  const CORNERS = ["bottom-left", "bottom-right", "top-left", "top-right"];
+  let corner = "bottom-left";
+  try {
+    const saved = g.localStorage && g.localStorage.getItem("pylon.hud.corner");
+    if (CORNERS.indexOf(saved) >= 0) corner = saved;
+  } catch (_e) {}
+  const place = (c: string) => {
+    const top = c.indexOf("top") === 0;
+    const left = c.indexOf("left") > 0;
+    const st = box.style;
+    const bannerHeight = warningBanner ? warningBanner.offsetHeight || 0 : 0;
+    st.top = top ? 12 + bannerHeight + "px" : "auto";
+    st.bottom = top ? "auto" : "12px";
+    st.left = left ? "12px" : "auto";
+    st.right = left ? "auto" : "12px";
+    st.flexDirection = top ? "column-reverse" : "column";
+    st.alignItems = left ? "flex-start" : "flex-end";
+    st.transform = "";
+    box.setAttribute("data-corner", c);
+  };
+  place(corner);
+
+  let drag: { x: number; y: number; moved: boolean } | null = null;
+  let suppressClick = false;
+  pill.addEventListener("pointerdown", (e: any) => {
+    if (e.button !== 0) return;
+    // A touch drag may end with no click, so a new press clears the
+    // suppression left by the last drag.
+    suppressClick = false;
+    drag = { x: e.clientX, y: e.clientY, moved: false };
+    try {
+      pill.setPointerCapture(e.pointerId);
+    } catch (_e) {}
+  });
+  pill.addEventListener("pointermove", (e: any) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+    drag.moved = true;
+    pill.style.cursor = "grabbing";
+    box.style.transform = "translate(" + dx + "px," + dy + "px)";
+  });
+  const endDrag = (e: any) => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    pill.style.cursor = "grab";
+    if (!moved) return;
+    suppressClick = true;
+    const w = g.innerWidth || 0;
+    const h = g.innerHeight || 0;
+    corner = (e.clientY < h / 2 ? "top" : "bottom") + "-" + (e.clientX < w / 2 ? "left" : "right");
+    place(corner);
+    try {
+      g.localStorage && g.localStorage.setItem("pylon.hud.corner", corner);
+    } catch (_e) {}
+  };
+  pill.addEventListener("pointerup", endDrag);
+  pill.addEventListener("pointercancel", () => {
+    drag = null;
+    pill.style.cursor = "grab";
+    place(corner);
+  });
 
   // The expandable detail area below the rows.
   let activeDrawer: string | null = null;
@@ -2055,7 +2144,7 @@ function pylonDevHud() {
   panel.appendChild(drawer);
 
   pill.title =
-    "Pylon dev HUD — cache verdict, render timing, sync + /api activity, errors. Click to expand.";
+    "Pylon dev HUD — cache verdict, render timing, sync + /api activity, errors. Click to expand. Drag to move it to another corner.";
   pill.appendChild(dot(cache.verdict === "dynamic" ? C.warn : C.ok));
   pill.appendChild(make("span", "font-weight:600;color:#e6edf3", "pylon"));
   const pillSyncDot = dot(C.dim);
@@ -2067,6 +2156,10 @@ function pylonDevHud() {
   } catch (_e) {}
   panel.style.display = open ? "block" : "none";
   pill.onclick = () => {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
     open = !open;
     panel.style.display = open ? "block" : "none";
     try {
@@ -2107,7 +2200,11 @@ function pylonDevHud() {
 
   box.appendChild(panel);
   box.appendChild(pill);
-  const mount = () => (d.body || d.documentElement).appendChild(box);
+  const mount = () => {
+    (d.body || d.documentElement).appendChild(box);
+    place(corner);
+  };
+  if (warningBanner && g.addEventListener) g.addEventListener("resize", () => place(corner));
   if (d.body) mount();
   else if (g.addEventListener) g.addEventListener("DOMContentLoaded", mount);
   refresh();
@@ -2463,6 +2560,9 @@ export function buildHydrationTail(args: {
   // user's identity to another (the #277 leak class, at the body level). The
   // raw `auth` is replaced AFTER the live-handle strip below.
   bucketAuth?: { signedIn: boolean };
+  /** The session the server render gave `useSession`. The browser hydrates
+   *  with the same value. Never written to a bucketed tail. */
+  serverSession?: ServerSession | null;
   /** The app opted into `buildManifest({ offline })`: the client registers
    *  the service worker (production only), and `useAppUpdate` compares this
    *  build's version with `/_pylon/version`. */
@@ -2523,6 +2623,19 @@ export function buildHydrationTail(args: {
     props: serializableProps,
     ssrData: args.ssrData,
   };
+  // A signed-in render's tail already carries `props.auth`, so this adds no
+  // identity the page does not have. Null is written too: a navigation sets
+  // the browser's server session from it. A bucketed or offline-shell tail
+  // leaves the field out, and the browser keeps the session it has.
+  if (!args.bucketAuth) {
+    const session = args.serverSession ?? null;
+    hydrationPayload.serverSession = session && {
+      userId: session.userId,
+      tenantId: session.tenantId,
+      isAdmin: session.isAdmin,
+      roles: [...session.roles],
+    };
+  }
   // App name (from the manifest, surfaced by the runtime as PYLON_APP_NAME) so
   // the client namespaces its localStorage/IndexedDB per-app at hydrate. Without
   // it every app on a shared origin (all localhost:4321 in dev) collides on the
@@ -2674,6 +2787,7 @@ async function renderBoundaryToClient(
     ssrData: Record<string, any>;
     kind: "error" | "not-found";
     errorForClient?: { message: string; digest?: string };
+    serverSession?: ServerSession | null;
   },
   // Design render: no hydration tail, inlined CSS, `<base href>`.
   design?: { headers: Record<string, string | undefined> },
@@ -2756,6 +2870,7 @@ async function renderBoundaryToClient(
       polyfills,
       kind: tail.kind,
       errorForClient: tail.errorForClient,
+      serverSession: tail.serverSession,
     });
     sendChunk(tailHtml);
   }
@@ -2855,6 +2970,9 @@ async function tryRenderBoundary(
       React.createElement(Comp, compProps),
     );
     tree = await buildLayoutTree(cwd, tree, boundaryLayouts, compProps, React);
+    // A boundary is never cached, so reading the auth here vetoes nothing.
+    const serverSession = serverSessionFromAuth(compProps?.auth);
+    tree = withServerSession(React.createElement, React.createContext, serverSession, tree);
     await renderBoundaryToClient(
       React,
       renderToReadableStream,
@@ -2872,6 +2990,7 @@ async function tryRenderBoundary(
         ssrData: {},
         kind: fileName === "error" ? "error" : "not-found",
         errorForClient,
+        serverSession,
       },
       opts.design,
       boundaryMetaHtml,
@@ -3926,6 +4045,26 @@ export async function handleRenderRoute(
     // (ssr-page-tree.ts), empty on both sides, so useId values match.
     let tree: any = withMetaSlot(React.createElement, React.Fragment, null, pageLeaf);
     tree = await buildLayoutTree(cwd, tree, msg.layouts, props, React);
+    // A signed-in request renders signed in: `useSession` reads this session
+    // until the browser's sync engine has asked the server itself. Reading it
+    // is reading the identity, so it counts like `props.auth`, and a render
+    // that reads it is never stored in a shared cache. A guest gets null, but
+    // its read counts too: the host caches a guest in the signed-in bucket.
+    // An offline shell is kept on the device for whoever opens it, so it gets
+    // null and its read does not count.
+    const serverSession = offlineShell ? null : serverSessionFromAuth(msg.auth);
+    const hasUser = !offlineShell && typeof msg.auth?.user_id === "string" && msg.auth.user_id !== "";
+    tree = withServerSession(
+      React.createElement,
+      React.createContext,
+      serverSession,
+      tree,
+      hasUser
+        ? () => {
+            authTouched = true;
+          }
+        : undefined,
+    );
     const element = tree;
     // Tracks whether the HTTP head (response_start) has actually gone out. A
     // redirect()/notFound() from a suspended subtree is only genuinely IGNORED
@@ -4169,6 +4308,9 @@ export async function handleRenderRoute(
                 reason: devVerdict.reason,
                 mode: renderMode,
                 component: msg.component,
+                // The page exported `revalidate` or `cache = "auth-bucketed"`.
+                // The dev server logs the verdict line only for such a page.
+                optedIn: bucketOptIn || revalidateSecs != null,
               }),
             }
           : {}),
@@ -4401,6 +4543,7 @@ export async function handleRenderRoute(
         bucketAuth: bucketable || shellOk
           ? { signedIn: msg.session_present === true }
           : undefined,
+        serverSession,
         offline: offlineApp,
         dataOnly: navRender,
       });

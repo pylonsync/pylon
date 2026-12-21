@@ -1,10 +1,9 @@
-import React from "react";
 import { cn } from "@/lib/utils";
 
 const TONE: Record<string, string> = {
   primary: "bg-primary",
   neutral: "bg-foreground/45",
-  warn: "bg-stage-proposal",
+  warn: "bg-warning",
   danger: "bg-destructive",
 };
 
@@ -37,7 +36,7 @@ export function Meter({
       </span>
       <span
         className={cn(
-          "tabular shrink-0 text-[12.5px]",
+          "tabular shrink-0 text-xs",
           tone === "danger" ? "font-medium text-destructive" : "text-muted-foreground",
         )}
       >

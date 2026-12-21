@@ -554,10 +554,16 @@ pub(crate) fn sso_sign_in_user(
             }
             id
         }
-        _ => ctx
-            .store
-            .insert(
-                &user_entity,
+        _ => {
+            // The IdP proved the email; a limited sign-up still needs it
+            // invited.
+            if let Some((code, message)) =
+                signup_refusal_reason(ctx, Some(email), EmailProof::Proven)
+            {
+                return Err((code.to_string(), message.to_string()));
+            }
+            insert_new_user(
+                ctx,
                 &stamp_user_fields(
                     ctx,
                     serde_json::json!({
@@ -567,13 +573,15 @@ pub(crate) fn sso_sign_in_user(
                         "createdAt": now,
                     }),
                 ),
+                Some(email),
             )
             .map_err(|e| {
                 (
                     "USER_CREATE_FAILED".to_string(),
                     format!("{}: {}", e.code, e.message),
                 )
-            })?,
+            })?
+        }
     };
     // Idempotent: an existing member keeps their role (an admin is not
     // downgraded to member by signing in through SSO again).
@@ -1250,6 +1258,84 @@ fn accept_invites_for_verified_email(ctx: &RouterContext, user_id: &str, email: 
     }
 }
 
+/// Insert a new row in the user entity. When `proven_email` is set and
+/// `auth.signup.invites` names an entity, the same write transaction
+/// deletes that entity's rows for the email: each invite creates one
+/// account. Both backends run the two writes in one transaction.
+pub(crate) fn insert_new_user(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    proven_email: Option<&str>,
+) -> Result<String, pylon_http::DataError> {
+    let manifest = ctx.store.manifest();
+    let user_entity = manifest.auth.user.entity.clone();
+    let invite_entity = manifest
+        .auth
+        .signup
+        .as_ref()
+        .and_then(|s| s.invite_entity.clone());
+    let (Some(invite_entity), Some(email)) = (invite_entity, proven_email) else {
+        return ctx.store.insert(&user_entity, row);
+    };
+    let email = email.to_lowercase();
+    let mut id = None;
+    ctx.store.write_atomically(&mut |tx| {
+        let new_id = tx.insert(&user_entity, row)?;
+        delete_signup_invites(tx, &invite_entity, &email)?;
+        id = Some(new_id);
+        Ok(())
+    })?;
+    id.ok_or_else(|| pylon_http::DataError {
+        code: "TRANSACTION_DID_NOT_RUN".into(),
+        message: "the store committed without creating the user".into(),
+    })
+}
+
+/// Invite rows read per query in [`delete_signup_invites`].
+const INVITE_BATCH: usize = 200;
+
+/// Delete every row of `entity` whose `email` is `email`, inside the
+/// caller's write transaction. Each row is locked and checked again
+/// before the delete, so a row whose email changed after the read stays.
+fn delete_signup_invites(
+    tx: &dyn pylon_http::DataStore,
+    entity: &str,
+    email: &str,
+) -> Result<(), pylon_http::DataError> {
+    let filter = serde_json::json!({ "email": email, "$limit": INVITE_BATCH });
+    // Ids this transaction has locked. A locked row that no longer matches
+    // stays, and the loop ends when a read returns only locked rows. A row
+    // that was gone when locked is not added: another transaction can
+    // insert a row with the same id, and the next read returns it.
+    let mut locked = std::collections::HashSet::new();
+    loop {
+        let rows = tx.query_filtered(entity, &filter)?;
+        let fresh: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get("id").and_then(|v| v.as_str())?.to_string();
+                (!locked.contains(&id)).then_some((id, row))
+            })
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        for (id, row) in fresh {
+            let current = match tx.lock_row(entity, &id) {
+                Ok(Some(current)) => current,
+                Ok(None) => continue,
+                // SQLite holds the write lock for the whole transaction.
+                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => row,
+                Err(e) => return Err(e),
+            };
+            locked.insert(id.clone());
+            if current.get("email").and_then(|v| v.as_str()) == Some(email) {
+                tx.delete(entity, &id)?;
+            }
+        }
+    }
+}
+
 /// Record an accepted invite. `method` names the route that accepted it.
 fn audit_invite_accept(ctx: &RouterContext, user_id: &str, org_id: &str, method: &str) {
     ctx.audit.log(
@@ -1306,6 +1392,198 @@ const OPTIONAL_USER_STAMPS: &[&str] = &[
     "createdAt",
     "updatedAt",
 ];
+
+/// Whether a sign-up proved that the person owns the email address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmailProof {
+    /// An email code or link, an invite token, or a provider that marks
+    /// the email verified.
+    Proven,
+    /// The email was typed in and not confirmed.
+    Unproven,
+}
+
+/// True when the app limits who may create an account (`auth.signup`).
+pub(crate) fn signup_is_limited(ctx: &RouterContext) -> bool {
+    ctx.store.manifest().auth.signup.is_some()
+}
+
+/// The response that refuses to create an account for `email`, or `None`
+/// when the account may be created. Call it before every insert of a new
+/// User row that a sign-up causes. Open sign-up allows every email.
+///
+/// A limited sign-up needs an email that `auth.signup` invites (see
+/// [`pylon_kernel::ManifestSignupConfig`]) and a proven address.
+pub(crate) fn signup_refusal(
+    ctx: &RouterContext,
+    email: Option<&str>,
+    proof: EmailProof,
+) -> Option<(u16, String)> {
+    signup_refusal_reason(ctx, email, proof).map(|(code, message)| (403, json_error(code, message)))
+}
+
+/// [`signup_refusal`] as an error code and message, for callers that
+/// build their own response (redirects, SSO errors).
+pub(crate) fn signup_refusal_reason(
+    ctx: &RouterContext,
+    email: Option<&str>,
+    proof: EmailProof,
+) -> Option<(&'static str, &'static str)> {
+    let manifest = ctx.store.manifest();
+    let signup = manifest.auth.signup.as_ref()?;
+    let email = email
+        .map(pylon_auth::normalize_email)
+        .filter(|e| !e.is_empty());
+    let Some(email) = email else {
+        return Some((
+            "SIGNUP_RESTRICTED",
+            "This app creates accounts only for invited email addresses. Sign up with an email address.",
+        ));
+    };
+    if !signup_email_is_invited(ctx, signup, &email) {
+        return Some((
+            "SIGNUP_RESTRICTED",
+            "This email address is not invited to this app. Ask a member of the team to invite you.",
+        ));
+    }
+    if proof == EmailProof::Unproven {
+        return Some((
+            "SIGNUP_NEEDS_EMAIL_CODE",
+            "Confirm the email address with the code that was sent to it, then create the account.",
+        ));
+    }
+    None
+}
+
+/// `email` (lowercase) matches `signup.allow`, has a row in the invite
+/// entity, or has a pending org invite. A store error counts as "not
+/// invited".
+fn signup_email_is_invited(
+    ctx: &RouterContext,
+    signup: &pylon_kernel::ManifestSignupConfig,
+    email: &str,
+) -> bool {
+    if signup.allows_email(email) {
+        return true;
+    }
+    if let Some(entity) = signup.invite_entity.as_deref() {
+        match ctx
+            .store
+            .query_filtered(entity, &serde_json::json!({ "email": email }))
+        {
+            Ok(rows) if !rows.is_empty() => return true,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                "[auth] signup: could not read the {entity} invites for {}: {e}",
+                redact_email(email)
+            ),
+        }
+    }
+    !ctx.orgs.pending_invites_for_email(email).is_empty()
+}
+
+/// The refusal for an email code or link to `email` (lowercase) while
+/// sign-up is limited and `email` has no account and no invite, so the
+/// app never mails strangers. `None` otherwise.
+fn sign_in_email_refusal(ctx: &RouterContext, email: &str) -> Option<(u16, String)> {
+    if !signup_is_limited(ctx) {
+        return None;
+    }
+    let user_entity = &ctx.store.manifest().auth.user.entity;
+    if matches!(ctx.store.lookup(user_entity, "email", email), Ok(Some(_))) {
+        return None;
+    }
+    signup_refusal(ctx, Some(email), EmailProof::Proven)
+}
+
+/// The refusal for a guest session while sign-up is limited. A guest has
+/// an `auth.userId`, so a policy such as `auth.userId != null` would let
+/// it read the team's data.
+fn guests_refused() -> (u16, String) {
+    (
+        403,
+        json_error(
+            "GUESTS_DISABLED",
+            "This app does not allow guest sessions. Sign in with an invited email address.",
+        ),
+    )
+}
+
+/// Issue an email code for `email` and send it with `template`. `brand`
+/// names the product in the mail (`emailBrand`, see
+/// pylon_auth::email_templates). Returns the code, or the response to send
+/// instead (throttled, locked, or the email failed outside dev mode).
+fn issue_email_code(
+    ctx: &RouterContext,
+    email: &str,
+    template: pylon_auth::email_templates::EmailTemplate,
+    brand: Option<&str>,
+) -> Result<String, (u16, String)> {
+    let code = match ctx.magic_codes.try_create(email) {
+        Ok(c) => c,
+        Err(pylon_auth::MagicCodeError::Throttled { retry_after_secs }) => {
+            return Err((
+                429,
+                json_error_with_hint(
+                    "RATE_LIMITED",
+                    "A sign-in code was requested too recently.",
+                    &format!("Try again in {retry_after_secs} seconds."),
+                ),
+            ));
+        }
+        Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
+            return Err(code_locked(retry_after_secs));
+        }
+        Err(e) => {
+            return Err((
+                500,
+                json_error(
+                    "EMAIL_SEND_FAILED",
+                    &format!("Could not issue code: {:?}", e),
+                ),
+            ));
+        }
+    };
+    let mut vars = std::collections::HashMap::from([("code", code.as_str())]);
+    if let Some(name) = brand {
+        vars.insert("app_name", name);
+    }
+    let (subject, body_text) = pylon_auth::email_templates::render(template, &vars);
+    if let Err(e) = ctx.email.send(
+        &pylon_kernel::EmailMessage::plain(email, &subject, &body_text)
+            .with_from_name(brand.map(str::to_string)),
+    ) {
+        if !ctx.is_dev {
+            tracing::warn!(
+                "[email] Failed to send a code to {}: {e}",
+                redact_email(email)
+            );
+            return Err((
+                500,
+                json_error("EMAIL_SEND_FAILED", "Could not send sign-in email"),
+            ));
+        }
+    }
+    Ok(code)
+}
+
+/// Check an email code for `email`; the response to send when it fails.
+fn check_email_code(ctx: &RouterContext, email: &str, code: &str) -> Result<(), (u16, String)> {
+    match ctx.magic_codes.try_verify(email, code) {
+        Ok(()) => Ok(()),
+        Err(pylon_auth::MagicCodeError::TooManyAttempts) => Err((
+            429,
+            json_error(
+                "RATE_LIMITED",
+                "Too many verification attempts. Request a new code.",
+            ),
+        )),
+        Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
+            Err(code_locked(retry_after_secs))
+        }
+        Err(_) => Err((401, json_error("INVALID_CODE", "Invalid or expired code"))),
+    }
+}
 
 /// `row` without the [`OPTIONAL_USER_STAMPS`] the User entity does not
 /// declare.
@@ -1475,6 +1753,9 @@ pub(crate) fn handle(
 
     // POST /api/auth/guest
     if url == "/api/auth/guest" && method == HttpMethod::Post {
+        if signup_is_limited(ctx) {
+            return Some(guests_refused());
+        }
         if let Some(denied) = guest_issue_rate_limited(ctx) {
             return Some(denied);
         }
@@ -1675,58 +1956,18 @@ pub(crate) fn handle(
                 ));
             }
         }
-        let code = match ctx.magic_codes.try_create(&email) {
-            Ok(c) => c,
-            Err(pylon_auth::MagicCodeError::Throttled { retry_after_secs }) => {
-                return Some((
-                    429,
-                    json_error_with_hint(
-                        "RATE_LIMITED",
-                        "A sign-in code was requested too recently.",
-                        &format!("Try again in {retry_after_secs} seconds."),
-                    ),
-                ));
-            }
-            Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
-            }
-            Err(e) => {
-                return Some((
-                    500,
-                    json_error(
-                        "EMAIL_SEND_FAILED",
-                        &format!("Could not issue code: {:?}", e),
-                    ),
-                ));
-            }
-        };
-        // `emailBrand` names the product in the mail, for an app that
-        // signs people in for several (pylon_auth::email_templates).
-        let brand = pylon_auth::email_templates::brand_from_body(&data);
-        let mut vars = std::collections::HashMap::new();
-        vars.insert("code", code.as_str());
-        if let Some(name) = brand.as_deref() {
-            vars.insert("app_name", name);
+        if let Some(refusal) = sign_in_email_refusal(ctx, &email) {
+            return Some(refusal);
         }
-        let (subject, body_text) = pylon_auth::email_templates::render(
+        let code = match issue_email_code(
+            ctx,
+            &email,
             pylon_auth::email_templates::EmailTemplate::MagicCode,
-            &vars,
-        );
-        if let Err(e) = ctx.email.send(
-            &pylon_kernel::EmailMessage::plain(&email, &subject, &body_text)
-                .with_from_name(brand.clone()),
+            pylon_auth::email_templates::brand_from_body(&data).as_deref(),
         ) {
-            if !ctx.is_dev {
-                tracing::warn!(
-                    "[email] Failed to send magic code to {}: {e}",
-                    redact_email(&email)
-                );
-                return Some((
-                    500,
-                    json_error("EMAIL_SEND_FAILED", "Could not send sign-in email"),
-                ));
-            }
-        }
+            Ok(c) => c,
+            Err(resp) => return Some(resp),
+        };
         let code_length = ctx.magic_codes.code_length();
         if ctx.is_dev {
             return Some((
@@ -1824,8 +2065,12 @@ pub(crate) fn handle(
                         // cause is a User entity whose field types do not
                         // match what is stamped here, which is exactly the
                         // thing a silent fallback hides.
-                        match ctx.store.insert(
-                            &ctx.store.manifest().auth.user.entity,
+                        if let Some(refusal) = signup_refusal(ctx, Some(email), EmailProof::Proven)
+                        {
+                            return Some(refusal);
+                        }
+                        match insert_new_user(
+                            ctx,
                             &stamp_user_fields(
                                 ctx,
                                 serde_json::json!({
@@ -1835,6 +2080,7 @@ pub(crate) fn handle(
                                     "createdAt": now,
                                 }),
                             ),
+                            Some(email),
                         ) {
                             Ok(id) => id,
                             Err(e) => {
@@ -2127,8 +2373,12 @@ pub(crate) fn handle(
         if let Err(e) = pylon_auth::password::validate_length(password) {
             return Some((400, json_error("WEAK_PASSWORD", &e.to_string())));
         }
-        // CAPTCHA gate (no-op when unconfigured).
-        if let Some(cfg) = pylon_auth::captcha::CaptchaConfig::from_env() {
+        // CAPTCHA gate (no-op when unconfigured). A limited sign-up's second
+        // request (with `code`) skips it: the first request passed it, a
+        // provider rejects a token it already verified, and the code itself
+        // is single-use with a per-email wrong-guess limit.
+        let code_step = signup_is_limited(ctx) && data.get("code").is_some();
+        if let (Some(cfg), false) = (pylon_auth::captcha::CaptchaConfig::from_env(), code_step) {
             let token = data
                 .get("captchaToken")
                 .and_then(|v| v.as_str())
@@ -2157,8 +2407,63 @@ pub(crate) fn handle(
             return Some((409, json_error("EMAIL_TAKEN", "Email already registered")));
         }
 
-        let hash = pylon_auth::password::hash_password(password);
         let now = pylon_kernel::util::now_iso();
+        // A limited sign-up (`auth.signup`) needs an invited email and proof
+        // that the person owns it. The first request sends a code and
+        // creates nothing; the client repeats the request with `code`.
+        let mut email_verified = false;
+        if signup_is_limited(ctx) {
+            if let Some(refusal) = signup_refusal(ctx, Some(&email), EmailProof::Proven) {
+                return Some(refusal);
+            }
+            match data.get("code").and_then(|v| v.as_str()) {
+                Some(code) => {
+                    if let Err(resp) = check_email_code(ctx, &email, code) {
+                        return Some(resp);
+                    }
+                    email_verified = true;
+                }
+                None => {
+                    let rl = pylon_auth::rate_limit::AuthRateLimiter::shared();
+                    if let pylon_auth::rate_limit::RateLimitDecision::Deny { retry_after_secs } = rl
+                        .check(
+                            pylon_auth::rate_limit::AuthBucket::Send,
+                            ctx.peer_ip,
+                            Some(&email),
+                        )
+                    {
+                        return Some((
+                            429,
+                            json_error_with_hint(
+                                "RATE_LIMITED",
+                                "Too many sign-up requests",
+                                &format!("Try again in {retry_after_secs}s"),
+                            ),
+                        ));
+                    }
+                    let code = match issue_email_code(
+                        ctx,
+                        &email,
+                        pylon_auth::email_templates::EmailTemplate::EmailVerify,
+                        pylon_auth::email_templates::brand_from_body(&data).as_deref(),
+                    ) {
+                        Ok(c) => c,
+                        Err(resp) => return Some(resp),
+                    };
+                    let mut response = serde_json::json!({
+                        "code_required": true,
+                        "email": email,
+                        "codeLength": ctx.magic_codes.code_length(),
+                    });
+                    if ctx.is_dev {
+                        response["dev_code"] = serde_json::Value::String(code);
+                    }
+                    return Some((202, response.to_string()));
+                }
+            }
+        }
+
+        let hash = pylon_auth::password::hash_password(password);
 
         let palette = [
             "#8b5cf6", "#6366f1", "#3b82f6", "#06b6d4", "#10b981", "#84cc16", "#eab308", "#f97316",
@@ -2170,22 +2475,42 @@ pub(crate) fn handle(
         }
         let avatar_color = palette[(hash_val.unsigned_abs() as usize) % palette.len()];
 
-        let user_id = match ctx.store.insert(
-            &ctx.store.manifest().auth.user.entity,
-            &stamp_user_fields(
-                ctx,
-                serde_json::json!({
+        let user_id = match insert_new_user(
+            ctx,
+            &stamp_user_fields(ctx, {
+                let mut row = serde_json::json!({
                     "email": email,
                     "displayName": display_name,
                     "avatarColor": avatar_color,
                     "passwordHash": hash,
                     "createdAt": now,
-                }),
-            ),
+                });
+                if email_verified {
+                    row["emailVerified"] = serde_json::Value::String(now.clone());
+                }
+                row
+            }),
+            email_verified.then_some(email.as_str()),
         ) {
             Ok(id) => id,
             Err(e) => return Some(store_failure(&e)),
         };
+        if email_verified {
+            accept_invites_for_verified_email(ctx, &user_id, &email);
+            let session = create_session_with_device(ctx, user_id.clone());
+            ctx.maybe_set_session_cookie(&session.token);
+            merge_guest_into(ctx, &user_id, GuestMerge::Caller);
+            return Some((
+                200,
+                serde_json::json!({
+                    "token": session.token,
+                    "user_id": user_id,
+                    "expires_at": session.expires_at,
+                    "verification_email_sent": false,
+                })
+                .to_string(),
+            ));
+        }
 
         // Mint + send a verification code immediately so the user has
         // it waiting in their inbox by the time the dashboard mounts.
@@ -2959,6 +3284,7 @@ pub(crate) fn handle(
             name: Some(format!("Steam {}", steam.steam_id)),
             avatar_url: None,
             orgs: None,
+            email_verified: false,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: String::new(),
@@ -3154,6 +3480,8 @@ pub(crate) fn handle(
                 .and_then(|v| v.as_str())
                 .map(String::from),
             orgs: pylon_auth::parse_external_orgs(claims.get("orgs")),
+            // Checked above: an unverified address returns EMAIL_NOT_VERIFIED.
+            email_verified: true,
         };
         // When the access token expires: `expires_in` from the body (the
         // token exchange answer carries it), else the id_token's own `exp`,
@@ -3339,6 +3667,8 @@ pub(crate) fn handle(
             name,
             avatar_url: identity.picture.clone(),
             orgs: None,
+            // Google is checked above; Apple's claim passes through.
+            email_verified: identity.email_verified,
         };
         // No OAuth access token exists on this path; the Account row keeps
         // the id_token so the link is inspectable.
@@ -3744,7 +4074,7 @@ pub(crate) fn handle(
                     );
                 }
                 let row = serde_json::Value::Object(row);
-                let id = match ctx.store.insert(&user_entity, &row) {
+                let id = match insert_new_user(ctx, &row, Some(&email)) {
                     Ok(id) => id,
                     Err(e) => {
                         audit_failed(&format!("user_insert_failed:{}", e.code), None, &intent);
@@ -5977,6 +6307,11 @@ pub(crate) fn handle(
                 .unwrap_or_default()
                 .to_string(),
             _ => {
+                // A phone number carries no email, so a limited sign-up
+                // (`auth.signup`) cannot create an account from it.
+                if let Some(refusal) = signup_refusal(ctx, None, EmailProof::Unproven) {
+                    return Some(refusal);
+                }
                 let now = pylon_kernel::util::now_iso();
                 let dn = display_name.unwrap_or_else(|| normalized.clone());
                 match ctx.store.insert(
@@ -6095,6 +6430,11 @@ pub(crate) fn handle(
                 .unwrap_or_default()
                 .to_string(),
             _ => {
+                // A wallet carries no email, so a limited sign-up
+                // (`auth.signup`) cannot create an account from it.
+                if let Some(refusal) = signup_refusal(ctx, None, EmailProof::Unproven) {
+                    return Some(refusal);
+                }
                 let now = pylon_kernel::util::now_iso();
                 let dn = display_name.unwrap_or_else(|| {
                     format!("{}…{}", &recovered[..6], &recovered[recovered.len() - 4..])
@@ -7724,6 +8064,9 @@ pub(crate) fn handle(
                 return Some((400, json_error("CAPTCHA_FAILED", "CAPTCHA failed")));
             }
         }
+        if let Some(refusal) = sign_in_email_refusal(ctx, &email) {
+            return Some(refusal);
+        }
         // The payload carries the guest that asked for the link
         // (GuestMerge::StartedBy).
         let minted = ctx.verification.mint(
@@ -7792,15 +8135,23 @@ pub(crate) fn handle(
                     .unwrap_or_default()
                     .to_string(),
                 _ => {
+                    // The link proved the email; a limited sign-up still
+                    // needs it invited.
+                    if let Some(refusal) =
+                        signup_refusal(ctx, Some(&consumed.email), EmailProof::Proven)
+                    {
+                        return Some(refusal);
+                    }
                     let now = pylon_kernel::util::now_iso();
-                    match ctx.store.insert(
-                        entity,
+                    match insert_new_user(
+                        ctx,
                         &serde_json::json!({
                             "email": consumed.email,
                             "displayName": consumed.email,
                             "emailVerified": now.clone(),
                             "createdAt": now,
                         }),
+                        Some(&consumed.email),
                     ) {
                         Ok(id) => id,
                         Err(e) => return Some((400, json_error(&e.code, &e.message))),
@@ -8101,6 +8452,9 @@ pub(crate) fn handle(
     // behavior is /api/auth/guest; this is the better-auth-compatible
     // alias).
     if url == "/api/auth/anonymous" && method == HttpMethod::Post {
+        if signup_is_limited(ctx) {
+            return Some(guests_refused());
+        }
         if let Some(denied) = guest_issue_rate_limited(ctx) {
             return Some(denied);
         }
@@ -8336,6 +8690,130 @@ fn handle_org_refresh(ctx: &RouterContext) -> (u16, String) {
 
 #[cfg(test)]
 mod tests {
+    mod signup_invites {
+        use pylon_http::{DataError, DataStore};
+        use pylon_kernel::AppManifest;
+        use serde_json::{json, Value};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        /// Invite rows in memory. `lock_row` returns `None` once for each
+        /// id in `gone_once`, as Postgres does when another transaction
+        /// deleted the row and then inserted a row with the same id.
+        #[derive(Default)]
+        struct InviteRows {
+            manifest: AppManifest,
+            rows: Mutex<Vec<Value>>,
+            gone_once: Mutex<HashSet<String>>,
+        }
+
+        impl InviteRows {
+            fn ids(&self) -> Vec<String> {
+                let rows = self.rows.lock().unwrap();
+                rows.iter()
+                    .map(|r| r["id"].as_str().unwrap().to_string())
+                    .collect()
+            }
+        }
+
+        fn unused<T>() -> Result<T, DataError> {
+            Err(DataError {
+                code: "UNUSED".into(),
+                message: "not used by these tests".into(),
+            })
+        }
+
+        impl DataStore for InviteRows {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(&self, _: &str, _: &Value) -> Result<String, DataError> {
+                unused()
+            }
+            fn get_by_id(&self, _: &str, id: &str) -> Result<Option<Value>, DataError> {
+                let rows = self.rows.lock().unwrap();
+                Ok(rows.iter().find(|r| r["id"] == id).cloned())
+            }
+            fn lock_row(&self, entity: &str, id: &str) -> Result<Option<Value>, DataError> {
+                if self.gone_once.lock().unwrap().remove(id) {
+                    return Ok(None);
+                }
+                self.get_by_id(entity, id)
+            }
+            fn list(&self, _: &str) -> Result<Vec<Value>, DataError> {
+                unused()
+            }
+            fn list_after(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: usize,
+            ) -> Result<Vec<Value>, DataError> {
+                unused()
+            }
+            fn update(&self, _: &str, _: &str, _: &Value) -> Result<bool, DataError> {
+                unused()
+            }
+            fn delete(&self, _: &str, id: &str) -> Result<bool, DataError> {
+                let mut rows = self.rows.lock().unwrap();
+                let before = rows.len();
+                rows.retain(|r| r["id"] != id);
+                Ok(rows.len() < before)
+            }
+            fn lookup(&self, _: &str, _: &str, _: &str) -> Result<Option<Value>, DataError> {
+                unused()
+            }
+            fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                unused()
+            }
+            fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                unused()
+            }
+            fn query_filtered(&self, _: &str, filter: &Value) -> Result<Vec<Value>, DataError> {
+                let limit = filter["$limit"].as_u64().unwrap() as usize;
+                let rows = self.rows.lock().unwrap();
+                Ok(rows
+                    .iter()
+                    .filter(|r| r["email"] == filter["email"])
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn query_graph(&self, _: &Value) -> Result<Value, DataError> {
+                unused()
+            }
+            fn transact(&self, _: &[Value]) -> Result<(bool, Vec<Value>), DataError> {
+                unused()
+            }
+        }
+
+        #[test]
+        fn a_row_gone_at_lock_time_is_read_again() {
+            let store = InviteRows::default();
+            *store.rows.lock().unwrap() = vec![
+                json!({ "id": "i1", "email": "sam@acme.test" }),
+                json!({ "id": "i2", "email": "sam@acme.test" }),
+                json!({ "id": "i3", "email": "rae@acme.test" }),
+            ];
+            // i1 was replaced by a row with the same id while this
+            // transaction waited for the lock.
+            store.gone_once.lock().unwrap().insert("i1".into());
+            super::super::delete_signup_invites(&store, "Invite", "sam@acme.test").unwrap();
+            assert_eq!(store.ids(), vec!["i3".to_string()]);
+        }
+
+        #[test]
+        fn more_rows_than_one_batch_are_all_deleted() {
+            let store = InviteRows::default();
+            let n = super::super::INVITE_BATCH * 2 + 3;
+            *store.rows.lock().unwrap() = (0..n)
+                .map(|i| json!({ "id": format!("i{i}"), "email": "sam@acme.test" }))
+                .collect();
+            super::super::delete_signup_invites(&store, "Invite", "sam@acme.test").unwrap();
+            assert!(store.ids().is_empty());
+        }
+    }
+
     #[test]
     fn code_locked_body_and_retry_hint() {
         let (status, body) = super::code_locked(3 * 3600 - 10);

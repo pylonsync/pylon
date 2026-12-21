@@ -13,9 +13,9 @@ const SITE = process.env.SITE_URL ?? "http://localhost:4321";
 export default function llms(): LlmsTxt {
   return {
     title: "__APP_NAME__",
-    summary: "A starter app with one entity and a live list.",
+    summary: "A notes app. Each visitor gets a guest account and private notes.",
     details: [
-      "Use this app to read and create items. Every change is pushed to open clients over the sync connection.",
+      "Use this app to write notes. A note saves as you type and syncs to each open tab over the sync connection. Notes are private to the account that made them.",
       "Every page here is also readable as markdown: add `.md` to any path, or send `Accept: text/markdown`.",
     ],
     sections: [

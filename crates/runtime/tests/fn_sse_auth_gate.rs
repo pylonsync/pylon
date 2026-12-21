@@ -39,6 +39,7 @@ fn def(name: &str, auth: FnAuthMode) -> FnDef {
         internal: false,
         auth,
         timeout_secs: None,
+        webhook: false,
     }
 }
 

@@ -14,11 +14,13 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   OUTBOX_CHANNEL,
   SyncEngine,
+  createSyncEngine,
   type MutationQueuePersistence,
   type PendingMutation,
   type ReplicaPersistence,
   type Row,
   type SyncCursor,
+  type SyncEngineConfig,
 } from "./index";
 
 class MemoryPersistence implements ReplicaPersistence {
@@ -93,12 +95,13 @@ function offlineFetch(): typeof fetch {
     Promise.reject(new TypeError("network down"))) as unknown as typeof fetch;
 }
 
-function makeEngine(persistence: ReplicaPersistence): SyncEngine {
+function makeEngine(persistence: ReplicaPersistence, extra: Partial<SyncEngineConfig> = {}): SyncEngine {
   return new SyncEngine({
     baseUrl: "http://sync-test.invalid",
     transport: "poll",
     persistence,
     appName: "custom-persistence-test",
+    ...extra,
   });
 }
 
@@ -132,6 +135,195 @@ test("cold OFFLINE start hydrates the store from a custom adapter", async () => 
     "Cached Leg Day",
     "Cached Push Day",
   ]);
+});
+
+// A server-rendered page records the signed-in user it was rendered for
+// (setServerSession in the SSR client runtime). The page can render signed in
+// before the engine asks the server, so the stored rows of another user must
+// not reach the store.
+const SERVER_USER = Symbol.for("@pylonsync/sync.serverUserId");
+
+function cachedWorkouts(identity: string): MemoryPersistence {
+  const mem = new MemoryPersistence();
+  mem.identity = identity;
+  mem.cursor = { last_seq: 42 };
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached", ownerId: identity }]]));
+  return mem;
+}
+
+test("rows stored for another user stay hidden on a page rendered for a signed-in user", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
+    await engine.start();
+    expect(engine.store.list("Workout")).toEqual([]);
+    // The first pull starts from 0, not from the other user's cursor.
+    expect(engine.getCursor()).toEqual({ last_seq: 0 });
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("rows stored for the page's user hydrate as before", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-1";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
+    await engine.start();
+    expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+/** A stored replica and queue of user-1, with one offline insert of user-1. */
+async function storedWriteOfUser1(): Promise<MemoryPersistenceWithQueue> {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = "user-1";
+  mem.cursor = { last_seq: 42 };
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached", ownerId: "user-1" }]]));
+  globalThis.fetch = offlineFetch();
+  const first = makeEngine(mem);
+  await first.start();
+  await first.insert("Workout", { title: "User 1 offline" });
+  await first.stop();
+  expect(mem.queued.map((m) => m.owner)).toEqual(["user-1"]);
+  return mem;
+}
+
+/** A server that answers `/api/auth/me` for `userId` and nothing else. */
+function sessionOnlyFetch(userId: string): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/auth/me")) {
+      return new Response(
+        JSON.stringify({ user_id: userId, tenant_id: null, is_admin: false, roles: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new TypeError("network down");
+  }) as typeof fetch;
+}
+
+const titles = (e: SyncEngine) => e.store.list("Workout").map((r) => r.title);
+
+test("another user's queued writes stay stored but hidden on a page rendered for a signed-in user", async () => {
+  const mem = await storedWriteOfUser1();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    expect(titles(engine)).toEqual([]);
+    expect(engine.outbox().pending).toEqual([]);
+    // The write stays queued until the session says whose it is.
+    expect(engine.pendingCount()).toBe(1);
+    expect(mem.queued.map((m) => m.owner)).toEqual(["user-1"]);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+/** Run an offline engine on a page rendered for `pageUser`. */
+async function offlineRunOnPage(mem: MemoryPersistenceWithQueue, pageUser: string, write?: string) {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = pageUser;
+  try {
+    globalThis.fetch = offlineFetch();
+    const run = makeEngine(mem, { pageSession: true });
+    await run.start();
+    if (write) await run.insert("Workout", { title: write });
+    return run;
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+}
+
+test("a new write on such a page belongs to the page's user, also in a later run for another user", async () => {
+  const mem = await storedWriteOfUser1();
+  const second = await offlineRunOnPage(mem, "user-2", "User 2 offline");
+  expect(titles(second)).toEqual(["User 2 offline"]);
+  const added = mem.queued.find((m) => m.change.data?.title === "User 2 offline");
+  expect(added?.owner).toBe("user-2");
+  expect(added?.ownerPending).toBeUndefined();
+  await second.stop();
+
+  // Before user 2's session ever resolved, user 3 opens the app.
+  engine = await offlineRunOnPage(mem, "user-3");
+  expect(titles(engine)).toEqual([]);
+  expect(engine.outbox().pending).toEqual([]);
+  expect(mem.queued.map((m) => m.owner)).toEqual(["user-1", "user-2"]);
+});
+
+test("on a new install, a write on a page for a signed-in user belongs to that user", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  engine = await offlineRunOnPage(mem, "user-2", "User 2 offline");
+  expect(mem.queued.map((m) => [m.owner, m.ownerPending])).toEqual([["user-2", undefined]]);
+});
+
+test("a page for the replica's user does not show another user's queued write", async () => {
+  const mem = await storedWriteOfUser1();
+  await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();
+  expect(mem.identity).toBe("user-1");
+  engine = await offlineRunOnPage(mem, "user-1");
+  expect(titles(engine).sort()).toEqual(["Cached", "User 1 offline"]);
+  expect(engine.outbox().pending.length).toBe(1);
+});
+
+test("when the session confirms the page's user, that user's queued writes stay on screen after the replica reset", async () => {
+  const mem = await storedWriteOfUser1();
+  await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = sessionOnlyFetch("user-2");
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    for (let i = 0; i < 50 && !engine.sessionResolved(); i++) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(engine.sessionResolved()).toBe(true);
+    // user 1's stored row and write are gone; user 2's write still shows.
+    expect(titles(engine)).toEqual(["User 2 offline"]);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("when the session names the stored replica's user, that user's queued writes show again", async () => {
+  const mem = await storedWriteOfUser1();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = sessionOnlyFetch("user-1");
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    for (let i = 0; i < 50 && !engine.sessionResolved(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(engine.sessionResolved()).toBe(true);
+    expect(titles(engine)).toContain("User 1 offline");
+    expect(engine.outbox().pending.length).toBe(1);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+// An engine for another server (its own baseUrl) or with its own token
+// has its own user. The page's user says nothing about its rows.
+test("an engine that does not use the page's session ignores the page's user", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true, token: "other-token" });
+    expect(engine.usesPageSession()).toBe(false);
+    await engine.start();
+    expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
+    expect(engine.getCursor()).toEqual({ last_seq: 42 });
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("createSyncEngine uses the page's session only without a baseUrl and a token", () => {
+  expect(createSyncEngine().usesPageSession()).toBe(true);
+  expect(createSyncEngine("").usesPageSession()).toBe(true);
+  expect(createSyncEngine("https://api.other.test").usesPageSession()).toBe(false);
+  expect(createSyncEngine(undefined, { token: "t" }).usesPageSession()).toBe(false);
 });
 
 test("applied changes persist through the adapter", async () => {
@@ -559,6 +751,9 @@ test("a follower that leads and cannot read the stored queue keeps showing its c
       }
       return json({});
     }) as typeof fetch;
+    // The old leader stops first, as it does when its tab closes; otherwise
+    // it would send its own copy of `op-offline`.
+    leader.stop();
     tab.hooks.onLatePromote();
     await until(() => ctl.reads > 1);
     await new Promise((r) => setTimeout(r, 50));

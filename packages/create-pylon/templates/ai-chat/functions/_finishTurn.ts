@@ -28,6 +28,11 @@ export default mutation({
     if (!log || log.userId !== ctx.auth.userId) return { ok: false };
     await ctx.db.unsafe.update("ReplyLog", log.id, { finishedAt: new Date().toISOString() });
 
+    const found = (await ctx.db.unsafe.get("Message", args.messageId)) as { conversationId: string } | null;
+    if (!found) return { ok: true };
+    // Serializes with deleteConversation and stopResponse; the message is
+    // read again under the lock.
+    await ctx.db.advisoryLock(`conversation:${found.conversationId}`);
     const msg = (await ctx.db.unsafe.get("Message", args.messageId)) as
       | { status: string; content: string; conversationId: string }
       | null;

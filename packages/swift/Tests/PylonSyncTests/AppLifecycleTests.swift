@@ -203,6 +203,36 @@ final class AppLifecycleTests: XCTestCase {
         }
     }
 
+    /// A write queue backend whose first delta write fails.
+    actor FailOnceQueueStore: IncrementalMutationQueuePersistence {
+        private(set) var calls = 0
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            calls += 1
+            if calls == 1 { throw URLError(.cannotWriteToFile) }
+        }
+    }
+
+    func testBackgroundStoresTheWriteQueueAtOnce() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        let store = FailOnceQueueStore()
+        await engine.mutations.attachPersistence(store)
+        await engine.mutations.hydrate()
+        _ = await engine.mutations.add(ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
+        let failed = await store.calls
+        XCTAssertEqual(failed, 1)
+        // The push fails and changes nothing in the queue: only the
+        // background step saves it.
+        await server.setOffline(true)
+        // The retry waits 1 s. The process can end while the app is away.
+        await engine.enterBackground()
+        try await waitUntil("the queue is stored before the retry", timeout: 0.5) { await store.calls >= 2 }
+    }
+
     func testBackgroundClosesTheSocketAndForegroundReconnectsAtOnce() async throws {
         let server = Server()
         let sockets = Sockets()
@@ -323,6 +353,81 @@ final class AppLifecycleTests: XCTestCase {
         await engine.applyLifecycle(.background, sequence: 1)
         let connected = await engine.connected
         XCTAssertTrue(connected)
+        XCTAssertFalse(sockets.last?.isClosed ?? true)
+        await engine.stop()
+    }
+
+    /// A write queue backend whose first write fails and whose second
+    /// write blocks its caller for `hold` seconds. The queue calls it from
+    /// inside its actor, so the queue stays busy meanwhile. A GCD timer,
+    /// not a Swift task, ends the block, so it ends also when every
+    /// cooperative thread waits; the wait itself is bounded.
+    final class BlockingQueueStore: OrderedMutationQueuePersistence, @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private var _blocked = false
+        private let gate = DispatchSemaphore(value: 0)
+        private let hold: TimeInterval
+        private let probe: @Sendable () -> Bool
+        private var _probed: Bool?
+        /// `probe` runs when the second write starts; `probed` is its result.
+        init(hold: TimeInterval, probe: @escaping @Sendable () -> Bool = { false }) {
+            self.hold = hold
+            self.probe = probe
+        }
+        var blocked: Bool { lock.lock(); defer { lock.unlock() }; return _blocked }
+        var probed: Bool? { lock.lock(); defer { lock.unlock() }; return _probed }
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {}
+        func startSaveChanges(
+            upserts: [PendingMutation],
+            removedIds: [String],
+            done: @escaping @Sendable (Error?) -> Void
+        ) {
+            lock.lock()
+            calls += 1
+            let call = calls
+            if call == 2 { _blocked = true }
+            lock.unlock()
+            if call == 1 { done(URLError(.cannotWriteToFile)); return }
+            if call == 2 {
+                let seen = probe()
+                lock.lock(); _probed = seen; lock.unlock()
+                DispatchQueue.global().asyncAfter(deadline: .now() + hold) { [gate] in gate.signal() }
+                _ = gate.wait(timeout: .now() + hold + 5)
+            }
+            done(nil)
+        }
+    }
+
+    func testAForegroundDuringTheBackgroundSaveLeavesTheAppConnected() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        guard let socket = sockets.last else { return XCTFail("no socket at start") }
+        let store = BlockingQueueStore(hold: 0.3, probe: { socket.isClosed })
+        await engine.mutations.attachPersistence(store)
+        await engine.mutations.hydrate()
+        // The first save fails, so the background step saves again.
+        _ = await engine.mutations.add(ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
+        let background = Task { await engine.enterBackground() }
+        let deadline = Date().addingTimeInterval(5)
+        while !store.blocked {
+            guard Date() < deadline else { return XCTFail("the background save never started") }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        // The foreground step runs while the background step waits for the
+        // write queue, which stays blocked for 0.3 s.
+        let foreground = Task { await engine.enterForeground() }
+        await background.value
+        await foreground.value
+        // The background step closes the socket before it saves, so a
+        // foreground step that runs during the save sees the app as away.
+        XCTAssertEqual(store.probed, true, "the socket was open when the background save started")
+        let connected = await engine.connected
+        XCTAssertTrue(connected, "the app is back: it stays connected")
         XCTAssertFalse(sockets.last?.isClosed ?? true)
         await engine.stop()
     }

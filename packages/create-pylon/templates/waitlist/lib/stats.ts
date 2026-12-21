@@ -47,6 +47,8 @@ export function publicCount(
 // The subset of `ctx.db.unsafe` the recount needs. Typed structurally so the
 // helper runs against the real handle and a test double.
 export interface StatDb {
+  advisoryLock(key: string): Promise<void>;
+  count(entity: string, filter?: Record<string, unknown>): Promise<number>;
   list(entity: string): Promise<unknown[]>;
   insert(entity: string, data: Record<string, unknown>): Promise<unknown>;
   update(entity: string, id: string, data: Record<string, unknown>): Promise<unknown>;
@@ -54,9 +56,12 @@ export interface StatDb {
 
 // Write the Signup row count into the single WaitlistStat row, creating it if
 // missing. Every writer of Signup calls this in the same transaction, so the
-// public number is always the table's count.
+// public number is always the table's count. The lock makes concurrent
+// writers count one after the other, so the last writer sees every row. The
+// count runs in the database, so it has no row limit.
 export async function syncWaitlistStat(db: StatDb): Promise<number> {
-  const total = (await db.list("Signup")).length;
+  await db.advisoryLock("waitlist_stat");
+  const total = await db.count("Signup");
   const stat = (await db.list("WaitlistStat"))[0] as { id: string } | undefined;
   const now = new Date().toISOString();
   if (stat) await db.update("WaitlistStat", stat.id, { count: total, updatedAt: now });

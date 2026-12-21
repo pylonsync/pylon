@@ -131,9 +131,34 @@ pub fn record_from_header(
     ))
 }
 
+/// Whether the page in an `x-pylon-dev` header opted into caching
+/// (`export const revalidate` or `cache = "auth-bucketed"`). For such a page
+/// the verdict line says why a render was or was not cached. A header without
+/// the field comes from an older runtime and counts as opted in, so its line
+/// still shows.
+pub fn opted_into_caching(header_value: Option<&str>) -> bool {
+    header_value
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("optedIn").and_then(|x| x.as_bool()))
+        .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opted_into_caching_reads_the_header() {
+        assert!(opted_into_caching(Some(
+            r#"{"verdict":"cacheable","optedIn":true}"#
+        )));
+        assert!(!opted_into_caching(Some(
+            r#"{"verdict":"dynamic","optedIn":false}"#
+        )));
+        // An older runtime's header has no field.
+        assert!(opted_into_caching(Some(r#"{"verdict":"dynamic"}"#)));
+        assert!(opted_into_caching(None));
+    }
 
     #[test]
     fn record_from_header_parses_and_summarizes() {

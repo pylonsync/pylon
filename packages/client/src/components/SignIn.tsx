@@ -10,6 +10,7 @@ import {
 import {
 	ApiError,
 	type AuthProvider,
+	isSignupCodeSent,
 	listAuthProviders,
 	passwordLogin,
 	persistSession,
@@ -288,9 +289,23 @@ function PasswordPanel({
 	const [displayName, setDisplayName] = useState("");
 	const [error, setError] = useState<string | null>(null);
 	const [pending, setPending] = useState(false);
+	// Set when an app that limits sign-up emailed a code to confirm the
+	// address; the form then asks for it. Changing the email, or asking
+	// for a new code, goes back to the first step.
+	const [codeSent, setCodeSent] = useState<string | null>(null);
+	const [code, setCode] = useState("");
+	function restartCodeStep() {
+		setCodeSent(null);
+		setCode("");
+	}
 
 	async function onSubmit(e: FormEvent) {
 		e.preventDefault();
+		await submit(codeSent ? code.trim() : undefined);
+	}
+
+	// `signupCode` is the emailed code, or undefined to ask for one.
+	async function submit(signupCode: string | undefined) {
 		setError(null);
 		setPending(true);
 		try {
@@ -303,6 +318,7 @@ function PasswordPanel({
 							email,
 							password,
 							displayName: displayName || undefined,
+							code: signupCode,
 						});
 			persistSession(session);
 			onSignedIn?.();
@@ -310,7 +326,15 @@ function PasswordPanel({
 				window.location.assign(afterSignInUrl);
 			}
 		} catch (err) {
-			setError(messageFromError(err));
+			if (isSignupCodeSent(err)) {
+				setCodeSent(err.message);
+				setCode("");
+			} else {
+				// The server replaces the code before it sends the email, so
+				// after a failed send the code on screen no longer works.
+				if (codeSent && errorCode(err) === "EMAIL_SEND_FAILED") restartCodeStep();
+				setError(messageFromError(err));
+			}
 		} finally {
 			setPending(false);
 		}
@@ -331,7 +355,12 @@ function PasswordPanel({
 				label="Email"
 				type="email"
 				value={email}
-				onChange={setEmail}
+				onChange={(next) => {
+					setEmail(next);
+					if (codeSent) restartCodeStep();
+				}}
+				// A code that arrives after an edit would belong to the old address.
+				disabled={pending}
 				required
 				autoComplete="email"
 				placeholder="you@example.com"
@@ -344,6 +373,31 @@ function PasswordPanel({
 				required
 				autoComplete={mode === "login" ? "current-password" : "new-password"}
 			/>
+			{codeSent ? (
+				<>
+					<p className="text-xs text-[var(--pylon-ink-2,#52525b)]">{codeSent}</p>
+					<Field
+						label="Code"
+						value={code}
+						onChange={setCode}
+						required
+						autoComplete="one-time-code"
+						inputMode="numeric"
+						// A new code replaces this field when it arrives.
+						disabled={pending}
+					/>
+					<button
+						type="button"
+						disabled={pending}
+						// The code step stays until the server sends a new code:
+						// a refused resend leaves the first code usable.
+						onClick={() => void submit(undefined)}
+						className="text-xs text-[var(--pylon-ink-3,#71717a)] hover:underline"
+					>
+						Send a new code
+					</button>
+				</>
+			) : null}
 			<SubmitButton
 				pending={pending}
 				label={mode === "login" ? "Sign in" : "Create account"}
@@ -426,6 +480,7 @@ function Field({
 	autoComplete,
 	placeholder,
 	inputMode,
+	disabled,
 }: {
 	label: string;
 	value: string;
@@ -435,6 +490,7 @@ function Field({
 	autoComplete?: string;
 	placeholder?: string;
 	inputMode?: "text" | "numeric";
+	disabled?: boolean;
 }) {
 	return (
 		<label className="block space-y-1.5">
@@ -449,6 +505,7 @@ function Field({
 				autoComplete={autoComplete}
 				placeholder={placeholder}
 				inputMode={inputMode}
+				disabled={disabled}
 				className="w-full rounded-md border border-[var(--pylon-rule,#e5e7eb)] bg-[var(--pylon-paper,#ffffff)] px-3 py-2 text-sm text-[var(--pylon-ink,#0a0a0a)] placeholder:text-[var(--pylon-ink-3,#a1a1aa)] focus:border-[var(--pylon-ink,#0a0a0a)] focus:outline-none"
 			/>
 		</label>
@@ -484,6 +541,12 @@ function Divider({ label }: { label: string }) {
 			<span className="h-px flex-1 bg-[var(--pylon-rule,#e5e7eb)]" />
 		</div>
 	);
+}
+
+function errorCode(err: unknown): string | undefined {
+	return err && typeof err === "object" && "code" in err && typeof err.code === "string"
+		? err.code
+		: undefined;
 }
 
 function messageFromError(err: unknown): string {

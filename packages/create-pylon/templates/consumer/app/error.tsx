@@ -1,43 +1,23 @@
-import React from "react";
-import { type ErrorBoundaryProps } from "@pylonsync/react";
+import type { ErrorBoundaryProps } from "@pylonsync/react";
+import { TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/empty-state";
 
-// `app/error.tsx` → the error boundary for this segment. It catches a throw
-// in any page/layout below it and renders at HTTP 500. It's HYDRATED, so
-// this is a real interactive client component: `reset()` re-attempts the
-// route, and useState/onClick work. The thrown error reaches the client as
-// `{ message, digest }` only — the stack stays in the dev overlay
-// (PYLON_DEV_MODE) and the server logs, never in the page.
+// `app/error.tsx` → the global error boundary. At the app root (outside the
+// `(app)` group), it catches a throw from any page and renders at HTTP 500
+// in the bare root shell. Hydrated:
+// `reset()` tries the route again. The thrown error reaches the client as
+// `{ message, digest }` only; the stack stays in the dev overlay and the
+// server logs.
 export default function Error({ error, reset }: ErrorBoundaryProps) {
-  const [tries, setTries] = React.useState(0);
   return (
-    <div className="mx-auto max-w-md space-y-6 px-6 py-24">
-      <section>
-        <h1 className="text-2xl font-semibold tracking-tight">
-          Something went wrong
-        </h1>
-        <p className="mt-2 text-muted-foreground">{error.message}</p>
-        {error.digest ? (
-          <p className="mt-1 text-xs text-muted-foreground/70">
-            Reference: <code>{error.digest}</code>
-          </p>
-        ) : null}
-      </section>
-      <div className="flex items-center gap-3">
-        <Button
-          onClick={() => {
-            setTries((n) => n + 1);
-            reset();
-          }}
-        >
-          Try again
-        </Button>
-        {tries > 0 ? (
-          <span className="text-sm text-muted-foreground">
-            Retried {tries} {tries === 1 ? "time" : "times"}
-          </span>
-        ) : null}
-      </div>
+    <div className="mx-auto flex min-h-[60vh] w-full max-w-3xl items-center px-6">
+      <EmptyState
+        icon={<TriangleAlert />}
+        title="Something went wrong"
+        description={error.digest ? `${error.message} Reference: ${error.digest}` : error.message}
+        action={<Button onClick={reset}>Try again</Button>}
+      />
     </div>
   );
 }

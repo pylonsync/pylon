@@ -1,4 +1,4 @@
-import React, { Suspense, use } from "react";
+import { Suspense, use } from "react";
 import {
   Link,
   type GenerateMetadata,
@@ -11,6 +11,7 @@ import { WRAP, WRAP_NARROW, TEXT_LINK, ImagePlaceholder } from "@/components/mar
 import { SeedProjects } from "../../seeder";
 import { siteConfig } from "@/lib/site.config";
 import { slugify, viewFromRow, type ProjectRow, type ProjectView } from "@/lib/agency";
+import { Skeleton } from "@/components/ui/skeleton";
 
 // Resolve a case study from the URL slug. Prefer the live Project row; if the
 // row exists but is a draft (`published === false`) it's NOT public → treat as
@@ -91,25 +92,25 @@ function CaseStudy({
           {p.title}
         </h1>
         <div className="mt-6 grid gap-6 sm:grid-cols-[1fr_auto] sm:items-end">
-          <p className="max-w-xl text-[17px] leading-relaxed text-zinc-700">{p.summary}</p>
+          <p className="max-w-xl text-[17px] leading-relaxed text-foreground/80">{p.summary}</p>
           <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-[14px] sm:text-right">
-            <dt className="text-zinc-500">Client</dt>
+            <dt className="text-muted-foreground">Client</dt>
             <dd>{p.client}</dd>
             {p.year ? (
               <>
-                <dt className="text-zinc-500">Year</dt>
+                <dt className="text-muted-foreground">Year</dt>
                 <dd>{p.year}</dd>
               </>
             ) : null}
             {p.tags.length > 0 ? (
               <>
-                <dt className="text-zinc-500">Scope</dt>
+                <dt className="text-muted-foreground">Scope</dt>
                 <dd>{p.tags.join(", ")}</dd>
               </>
             ) : null}
             {p.liveUrl ? (
               <>
-                <dt className="text-zinc-500">Site</dt>
+                <dt className="text-muted-foreground">Site</dt>
                 <dd>
                   <a href={p.liveUrl} target="_blank" rel="noopener noreferrer" className={TEXT_LINK}>
                     Visit
@@ -131,14 +132,14 @@ function CaseStudy({
         <CaseSection title="Our approach" body={p.approach} />
         <CaseSection title="The outcome" body={p.outcome} />
         {!p.challenge && !p.approach && !p.outcome ? (
-          <p className="text-[17px] leading-relaxed text-zinc-700">
+          <p className="text-[17px] leading-relaxed text-foreground/80">
             The full write-up is not published yet. In short, {p.summary.charAt(0).toLowerCase() + p.summary.slice(1)}
           </p>
         ) : null}
 
-        <div className="border-t border-zinc-200 pt-10">
+        <div className="border-t border-border pt-10">
           <h2 className="font-display text-[2rem] leading-tight">Have a project like this?</h2>
-          <p className="mt-3 text-[16px] leading-relaxed text-zinc-600">
+          <p className="mt-3 text-[16px] leading-relaxed text-muted-foreground">
             We take on a few projects at a time. Tell us what you are building.
           </p>
           <Link href="/#contact" className={`mt-4 inline-block text-[15px] ${TEXT_LINK}`}>
@@ -157,7 +158,7 @@ function CaseSection({ title, body }: { title: string; body?: string | null }) {
   return (
     <section>
       <h2 className="font-display text-[2rem] leading-tight">{title}</h2>
-      <p className="mt-4 whitespace-pre-wrap text-[17px] leading-relaxed text-zinc-700">{body}</p>
+      <p className="mt-4 whitespace-pre-wrap text-[17px] leading-relaxed text-foreground/80">{body}</p>
     </section>
   );
 }
@@ -171,10 +172,10 @@ export default function CaseStudyPage({ params, serverData, response }: PageProp
       <Suspense
         fallback={
           <div className={`${WRAP} pt-10 sm:pt-14`}>
-            <div className="h-4 w-16 animate-pulse rounded bg-zinc-100" />
-            <div className="mt-8 h-14 w-2/3 animate-pulse rounded bg-zinc-100" />
-            <div className="mt-6 h-4 w-1/2 animate-pulse rounded bg-zinc-100" />
-            <div className="mt-10 aspect-[4/3] animate-pulse rounded-sm bg-zinc-100" />
+            <Skeleton className="h-4 w-16 rounded" />
+            <Skeleton className="mt-8 h-14 w-2/3 rounded" />
+            <Skeleton className="mt-6 h-4 w-1/2 rounded" />
+            <Skeleton className="mt-10 aspect-[4/3] rounded-sm" />
           </div>
         }
       >

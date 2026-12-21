@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pylon_policy::PolicyEngine;
 use pylon_sync::{ChangeEvent, ChangeKind, ChangeLog};
 
+use crate::log_targets::STARTUP;
 use crate::Runtime;
 
 /// Build the boot-time change log: the durable head and log tables, the
@@ -59,6 +60,7 @@ pub(crate) fn build_persistent_change_log(
         .with_initial_seq(head.seq)
         .with_gap_floor(head.gap_floor);
     tracing::info!(
+        target: STARTUP,
         seq = head.seq,
         gap_floor = head.gap_floor,
         "[change_log] durable head ready"
@@ -238,6 +240,7 @@ mod change_log_wiring_tests {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 }],
                 indexes: vec![],
                 relations: vec![],
@@ -375,6 +378,7 @@ pub(super) fn build_cluster_bus(
             std::process::exit(1);
         }
         tracing::info!(
+            target: STARTUP,
             "[cluster] PYLON_CLUSTER_BUS unset — running with single-machine fanout (NoopBus)"
         );
         return (Arc::new(pylon_cluster::NoopBus::new()), None);

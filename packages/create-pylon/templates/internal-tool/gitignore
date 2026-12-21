@@ -1,0 +1,21 @@
+node_modules/
+.pylon/
+pylon.manifest.json
+pylon.client.ts
+web/dist/
+dist/
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+!.env.*.example
+.DS_Store
+
+# Local OIDC signing keys
+oidc-signing-key.pem
+*.oidc-key.pem
+
+# fix-layout-shift: the saved browser session and the recordings
+auth.json
+out/layout-shift/

@@ -1,9 +1,16 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
+import { CircleCheck } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import type { WaitlistConfig } from "@/lib/site.config";
+import { normalizeEmail } from "@/lib/email";
+import { requestDemoSignups } from "@/lib/seed-demo";
 import { publicCount } from "@/lib/stats";
 
 // The two client islands on the landing page: the email-capture form (in the
@@ -33,26 +40,31 @@ export function SignupForm({
   const [alreadyJoined, setAlreadyJoined] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function onSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const value = email.trim();
-    if (!value || status === "sending") return;
+  async function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (status === "sending") return;
+    // noValidate turns off the browser's own bubble, so the form checks the
+    // address with the server's rules and shows the error in the field.
+    const value = normalizeEmail(email);
+    if (!value) {
+      setError("Enter a valid email address.");
+      return;
+    }
     setStatus("sending");
     setError(null);
     try {
-      const res = await callFn<{ ok: boolean; alreadyJoined: boolean }>(
-        "joinWaitlist",
-        { email: value },
-      );
+      const res = await callFn<{ ok: boolean; alreadyJoined: boolean }>("joinWaitlist", {
+        email: value,
+      });
       setAlreadyJoined(res.alreadyJoined);
       setStatus("done");
-      // The live count updates itself via the reactive push.
+      // The live count updates from the sync push.
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(
         /valid email|INVALID_ARGS/i.test(msg)
           ? "Enter a valid email address."
-          : "Something went wrong. Try again in a moment.",
+          : "The request failed. Try again in a moment.",
       );
       setStatus("idle");
     }
@@ -60,44 +72,54 @@ export function SignupForm({
 
   if (status === "done") {
     return (
-      <div className="border-t border-brand pt-4">
-        <p className="text-[15px] font-medium text-chalk">
+      <Alert className="border-primary/60 px-4 py-3">
+        <CircleCheck className="text-primary" />
+        <AlertTitle className="text-[15px]">
           {alreadyJoined ? "You are already on the list." : hero.successMessage}
-        </p>
+        </AlertTitle>
         {!alreadyJoined && showCountNote ? (
-          <p className="mt-1 font-mono-ui text-[12px] text-chalk-2">
+          <AlertDescription className="font-mono-ui text-xs">
             The count below now includes you.
-          </p>
+          </AlertDescription>
         ) : null}
-      </div>
+      </Alert>
     );
   }
 
   return (
-    <form onSubmit={onSubmit}>
-      <div className="flex flex-col gap-2 sm:flex-row">
-        <input
-          type="email"
-          inputMode="email"
-          autoComplete="email"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder={hero.emailPlaceholder}
-          aria-label="Email address"
-          required
-          className="h-11 w-full min-w-0 rounded-md border border-line bg-paper sm:flex-1 px-3.5 text-[15px] text-chalk outline-none transition placeholder:text-chalk-2 focus:border-brand"
-        />
-        <button
-          type="submit"
-          disabled={status === "sending"}
-          className="inline-flex h-11 shrink-0 items-center justify-center rounded-md bg-brand px-5 text-[15px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
-        >
-          {status === "sending" ? "Joining…" : hero.ctaLabel}
-        </button>
-      </div>
-      <p className={`mt-2.5 font-mono-ui text-[12px] ${error ? "text-red-400" : "text-chalk-2"}`}>
-        {error ?? hero.formHint}
-      </p>
+    <form onSubmit={onSubmit} noValidate>
+      <Field data-invalid={error ? true : undefined}>
+        <FieldLabel htmlFor="waitlist-email" className="sr-only">
+          Email address
+        </FieldLabel>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Input
+            id="waitlist-email"
+            type="email"
+            inputMode="email"
+            autoComplete="email"
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            placeholder={hero.emailPlaceholder}
+            aria-invalid={error ? true : undefined}
+            aria-describedby="waitlist-email-note"
+            required
+            className="h-11 bg-card px-3.5 text-[15px] sm:flex-1"
+          />
+          <Button type="submit" disabled={status === "sending"} className="h-11 px-5 text-[15px]">
+            {status === "sending" ? "Joining…" : hero.ctaLabel}
+          </Button>
+        </div>
+        {error ? (
+          <FieldError id="waitlist-email-note" className="font-mono-ui text-xs">
+            {error}
+          </FieldError>
+        ) : (
+          <FieldDescription id="waitlist-email-note" className="font-mono-ui text-xs">
+            {hero.formHint}
+          </FieldDescription>
+        )}
+      </Field>
     </form>
   );
 }
@@ -158,20 +180,22 @@ function useSeedWhenEmpty(empty: boolean) {
   useEffect(() => {
     if (!empty || sent.current) return;
     sent.current = true;
-    void callFn("seedDemo", {}).catch(() => {});
+    // The landing page has no toast area. A failed seed leaves the count at
+    // zero and logs the reason; the dashboard shows the error in a toast.
+    void requestDemoSignups().catch((err: unknown) => console.warn("seedDemo failed", err));
   }, [empty]);
 }
 
 function CountView({ value, label }: { value: number; label: string }) {
   const shown = useCountUp(value);
   return (
-    <p className="flex items-center gap-3 font-mono-ui text-[14px] text-chalk-2">
-      <span aria-hidden className="size-2 rounded-full bg-brand" />
-      <span className="tabular-nums text-chalk" data-testid="live-count">
+    <p className="flex items-center gap-3 font-mono-ui text-sm text-muted-foreground">
+      <span aria-hidden className="size-2 rounded-full bg-primary" />
+      <span className="tabular-nums text-foreground" data-testid="live-count">
         {shown.toLocaleString("en-US")}
       </span>
       <span>{label}</span>
-      <span className="text-[12px]">live</span>
+      <span className="text-xs">live</span>
     </p>
   );
 }

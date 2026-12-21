@@ -341,6 +341,31 @@ final class ConnectionFenceTests: XCTestCase {
         await engine.stop()
     }
 
+    /// An entity the server removed (404) keeps the row a change event
+    /// wrote during the fetch, and is read again.
+    func testAnEmptyAnswerKeepsARowAChangeWroteDuringTheFetch() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await startedEngine(server, sockets)
+        await server.gateList()
+        await server.setFailNextList(404)
+        let before = await server.listReads
+        let sweep = Task { await engine.reconcile(["Todo"]) }
+        try await waitUntil("the gated read") { await server.listReads == before + 1 }
+        sockets.last!.deliver(await server.insert("t9"))
+        try await waitUntil("the live row") { await self.row(engine, "t9") }
+        await server.openList()
+        await sweep.value
+        let kept = await row(engine, "t9")
+        XCTAssertTrue(kept)
+        let dropped = await row(engine, "t1")
+        XCTAssertFalse(dropped)
+        // The kept row may predate the failing read, so the entity is read
+        // again.
+        try await waitUntil("the entity is read again") { await server.listReads > before + 1 }
+        await engine.stop()
+    }
+
     /// A fetch that a replica reset overtook does not queue a retry for
     /// the new replica.
     func testAFailedFetchFromBeforeAResetIsNotRetried() async throws {
@@ -953,6 +978,29 @@ final class ConnectionFenceTests: XCTestCase {
     private actor FirstOnly {
         private var used = false
         func take() -> Bool { defer { used = true }; return !used }
+    }
+
+    /// `sync-ready` can be read before the connection's wait for it is set
+    /// up. The engine must not wait out the 2 s timeout for a frame that
+    /// already came: the connection pull starts at once.
+    func testASyncReadyReadBeforeTheWaitStartsIsNotLost() async throws {
+        for attempt in 0..<40 {
+            let server = LogServer()
+            let sockets = Sockets()
+            let engine = await makeEngine(server, sockets)
+            await engine.start()
+            sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+            let started = Date()
+            var pulled = false
+            // The start pull, then the connection pull.
+            while Date().timeIntervalSince(started) < 1 {
+                if await server.paths.filter({ $0 == "/api/sync/pull" }).count >= 2 { pulled = true; break }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            await engine.stop()
+            XCTAssertTrue(pulled, "attempt \(attempt): the connection waited for a sync-ready that already came")
+            if !pulled { return }
+        }
     }
 
     func testACatchUpPullCutOffByAResetStillRetries() async throws {

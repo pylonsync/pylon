@@ -12,13 +12,14 @@ export default mutation({
   args: {
     issueId: v.id("Issue"),
     title: v.optional(v.string()),
-    description: v.optional(v.string()),
+    // null clears the field; an omitted field does not change.
+    description: v.optional(v.union(v.string(), v.null())),
     state: v.optional(v.string()),
     priority: v.optional(v.number()),
-    assigneeId: v.optional(v.id("User")),
-    cycleId: v.optional(v.id("Cycle")),
-    projectId: v.optional(v.id("Project")),
-    estimate: v.optional(v.number()),
+    assigneeId: v.optional(v.union(v.id("User"), v.null())),
+    cycleId: v.optional(v.union(v.id("Cycle"), v.null())),
+    projectId: v.optional(v.union(v.id("Project"), v.null())),
+    estimate: v.optional(v.union(v.number(), v.null())),
   },
   async handler(ctx, args) {
     if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "log in first");

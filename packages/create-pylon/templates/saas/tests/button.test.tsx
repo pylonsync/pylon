@@ -1,6 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-// This project uses the classic JSX transform, so .tsx tests import React.
-import React from "react";
 import { render, screen, cleanup } from "@testing-library/react";
 import { Button } from "../components/ui/button";
 

@@ -1,6 +1,5 @@
-import React from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
-import { AuthForm } from "../auth-form";
+import { AuthForm } from "@/components/auth-form";
 import { siteConfig } from "@/lib/site.config";
 
 export const metadata: Metadata = {
@@ -29,8 +28,8 @@ export default function LoginPage({ auth, response }: PageProps) {
       <div className="flex flex-1 items-center justify-center px-6 py-16">
         <div className="w-full max-w-[400px]">
           <h1 className="font-display text-[3.5rem] leading-none">Owner sign in</h1>
-          <p className="mt-3 text-[15px] text-ink/70">Bookings, confirmations, and cancellations.</p>
-          <div className="mt-8 border border-ink bg-paper/60 p-6">
+          <p className="mt-3 text-[15px] text-muted-foreground">See, confirm, and cancel bookings.</p>
+          <div className="mt-8 border border-ink bg-paper p-6">
             <AuthForm />
           </div>
         </div>

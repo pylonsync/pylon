@@ -203,6 +203,109 @@ describe("mutation owner", () => {
     persistence.connection?.close();
   });
 
+  test("a leader whose session is known pushes a follower's write made before that tab knew the user", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uB" });
+    await env.start();
+    (env.engine as unknown as { broadcastToTabs: (p: unknown) => void }).broadcastToTabs = () => {};
+    const forwarded: PendingMutation = {
+      id: "op-p",
+      change: { entity: "Note", row_id: "n-p", kind: "insert", data: { id: "n-p" }, op_id: "op-p" },
+      status: "pending",
+      ownerPending: true,
+    };
+    (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    })
+      .multiTabHooks()
+      .onMutationsForwarded([forwarded]);
+    await env.flush(20);
+    expect(env.server.receivedPushKeys).toContain("Note/n-p");
+    expect(env.engine.pendingCount()).toBe(0);
+  });
+
+  test("a leader whose token changed does not give a follower's write to the previous user", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uA" });
+    await env.start();
+    const sent: { type?: string; owners?: unknown }[] = [];
+    (env.engine as unknown as { broadcastToTabs: (p: unknown) => void }).broadcastToTabs = (p) =>
+      sent.push(p as { type?: string });
+    // uB signs in (in another tab); this tab has not read the session yet.
+    env.signIn({ userId: "uB" });
+    const forwarded: PendingMutation = {
+      id: "op-p",
+      change: { entity: "Note", row_id: "n-p", kind: "insert", data: { id: "n-p" }, op_id: "op-p" },
+      status: "pending",
+      ownerPending: true,
+    };
+    (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    })
+      .multiTabHooks()
+      .onMutationsForwarded([forwarded]);
+    await env.flush(1_500);
+    // The refresh named uB: the write is uB's and is pushed.
+    expect(env.server.receivedPushKeys).toContain("Note/n-p");
+    expect(sent).toContainEqual({ type: "mutations-owned", owners: [["op-p", "uB", null]] });
+    expect(sent).not.toContainEqual({ type: "mutations-owned", owners: [["op-p", "uA", null]] });
+  });
+
+  test("the leader tells the follower the owner it gave a forwarded write", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uB" });
+    await env.start();
+    const sent: unknown[] = [];
+    (env.engine as unknown as { broadcastToTabs: (p: unknown) => void }).broadcastToTabs = (p) =>
+      sent.push(p);
+    const forwarded: PendingMutation = {
+      id: "op-p",
+      change: { entity: "Note", row_id: "n-p", kind: "insert", data: { id: "n-p" }, op_id: "op-p" },
+      status: "pending",
+      ownerPending: true,
+    };
+    (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    })
+      .multiTabHooks()
+      .onMutationsForwarded([forwarded]);
+    const owned = sent.findIndex((p) => (p as { type?: string }).type === "mutations-owned");
+    // With the tenant of the leader's session (none selected here).
+    expect(sent[owned]).toEqual({ type: "mutations-owned", owners: [["op-p", "uB", null]] });
+
+    // The follower that made it takes the owner, so it can retry the write
+    // after a failure.
+    const follower = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const f = follower as unknown as {
+      isMultiTabLeader: boolean;
+      broadcastToTabs: (p: unknown) => void;
+      multiTabHooks: () => {
+        onMutationsOwned: (owners: [string, string | null][]) => void;
+        onMutationsFailed: (ops: { opId: string; error: string }[]) => void;
+        onSessionReceived: (s: unknown) => void;
+      };
+      sessionChain: Promise<void>;
+    };
+    f.isMultiTabLeader = false;
+    f.broadcastToTabs = () => {};
+    // The leader rejects it below.
+    follower.insert("Note", { title: "draft" }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    const [mine] = follower.mutations.pending();
+    expect(mine!.ownerPending).toBe(true);
+    f.multiTabHooks().onMutationsOwned([[mine!.id, "uB"]]);
+    f.multiTabHooks().onSessionReceived(session("uB"));
+    await f.sessionChain;
+    f.multiTabHooks().onMutationsFailed([{ opId: mine!.id, error: "bad" }]);
+    expect(follower.mutations.get(mine!.id)).toMatchObject({ owner: "uB", status: "failed" });
+    // The retry is not refused (OWNER_UNKNOWN); it waits for a leader.
+    let refused: unknown = null;
+    follower.retryWrite(mine!.id).catch((e) => (refused = e));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(refused).toBeNull();
+    follower.stop();
+  });
+
   test("an update from a follower tab keeps its session owner when forwarded", async () => {
     const engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const internals = engine as unknown as {

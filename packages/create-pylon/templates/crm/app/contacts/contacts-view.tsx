@@ -4,11 +4,13 @@ import React, { useState } from "react";
 import { db } from "@pylonsync/react";
 import { Plus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
 import { RecordDialog } from "@/components/record-dialog";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { relativeTime } from "@/lib/pipeline";
 import { RequireAuth } from "@/components/require-auth";
 import { Workspace, type ContactRow } from "../workspace";
@@ -27,7 +29,7 @@ export function ContactsView() {
             className: "w-[55%] md:w-[22%]",
             cell: (row) => (
               <span className="flex min-w-0 items-center gap-2.5">
-                <Avatar name={row.name} />
+                <PersonAvatar name={row.name} />
                 <span className="min-w-0">
                   <span className="block truncate font-medium">{row.name}</span>
                   <span className="block truncate text-[12px] text-muted-foreground md:hidden">
@@ -153,9 +155,12 @@ export function ContactsView() {
                 { name: "email", label: "Email", type: "email", placeholder: "dana@northwind.co" },
                 { name: "phone", label: "Phone", type: "tel", placeholder: "+1 555 0100" },
               ]}
-              onCreate={async (values) => {
-                await db.insert("Contact", values);
-              }}
+              onCreate={(values) =>
+                reportFailure("The contact was not created", async () => {
+                  await db.insert("Contact", values);
+                  toast("Contact created", { description: values.name });
+                })
+              }
             />
           </>
         );

@@ -1,6 +1,7 @@
-import React from "react";
 import { Link, useRouter, type NotFoundProps } from "@pylonsync/react";
+import { FileQuestion } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/empty-state";
 
 // `app/not-found.tsx` → rendered at HTTP 404 for any unmatched URL (and when
 // a page calls `response.notFound()`). It's HYDRATED, so it's interactive:
@@ -9,19 +10,20 @@ import { Button } from "@/components/ui/button";
 export default function NotFound(_props: NotFoundProps) {
   const router = useRouter();
   return (
-    <div className="space-y-6">
-      <section>
-        <h1 className="text-2xl font-semibold tracking-tight">404</h1>
-        <p className="mt-2 text-muted-foreground">
-          We couldn&apos;t find that page.
-        </p>
-      </section>
-      <div className="flex items-center gap-3">
-        <Button onClick={() => router.back()} variant="outline">
-          ← Go back
-        </Button>
-        <Button render={<Link href="/" />}>Home</Button>
-      </div>
-    </div>
+    <main className="flex min-h-dvh items-center justify-center p-6">
+      <EmptyState
+        icon={<FileQuestion />}
+        title="Page not found"
+        description="The link is wrong, or the page was moved."
+        action={
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={() => router.back()}>
+              Go back
+            </Button>
+            <Button render={<Link href="/" />}>Go to the inbox</Button>
+          </div>
+        }
+      />
+    </main>
   );
 }

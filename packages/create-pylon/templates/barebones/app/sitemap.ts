@@ -6,13 +6,9 @@ import type { Sitemap } from "@pylonsync/react";
 const SITE = process.env.SITE_URL ?? "http://localhost:4321";
 
 export default async function sitemap(): Promise<Sitemap> {
-  // Only public pages belong here — /dashboard is private (and noindex), so
-  // it's intentionally left out.
-  const staticRoutes: Sitemap = [
-    { url: `${SITE}/`, changeFrequency: "weekly", priority: 1 },
-    { url: `${SITE}/login`, changeFrequency: "yearly", priority: 0.3 },
-    { url: `${SITE}/signup`, changeFrequency: "yearly", priority: 0.5 },
-  ];
+  // Only public pages belong here. A note is private (and noindex), so
+  // /notes/* is left out.
+  const staticRoutes: Sitemap = [{ url: `${SITE}/`, changeFrequency: "weekly", priority: 1 }];
 
   // The export is async, so you can enumerate dynamic pages from a DB read:
   //

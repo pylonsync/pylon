@@ -1,4 +1,4 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { type Metadata } from "@pylonsync/react";
 
 export const metadata: Metadata = {
@@ -84,7 +84,7 @@ function Section({
   /** The section id from `sections.ts`. */
   id: string;
   title: string;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <section id={id} className="flex scroll-mt-10 flex-col gap-3">

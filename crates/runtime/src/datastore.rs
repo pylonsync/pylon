@@ -5825,6 +5825,11 @@ impl FnOpsImpl {
 
         match def.fn_type {
             FnType::Mutation => {
+                // Take the runner's swap admission before the permit and the
+                // write connection. A mutation that held them while it
+                // waited at the swap gate would block a draining action's
+                // nested `ctx.runMutation` until the drain ends.
+                let _admission = runner.admit(&def);
                 // Bound concurrent mutation transactions before acquiring a
                 // SQLite write lock or Postgres pool slot so a burst of slow
                 // Bun IPC calls cannot starve reads/auth or pile up HTTP threads.
@@ -6216,13 +6221,15 @@ impl pylon_router::FnOps for FnOpsImpl {
     }
 
     fn reload_runtime(&self) -> Result<usize, String> {
-        // Same sequence the supervisor runs on a crash (`respawn_runner`):
-        // respawn, then replace the registry so a deleted function stops
-        // being callable. Every runner loads the same modules, so the last
-        // definition set is the one to keep.
+        // A planned restart: each runner starts its new child before the
+        // old one stops, and lets the old child's calls finish first
+        // (`FnRunner::replace`). The supervisor's crash path
+        // (`respawn_runner`) still kills first. Then replace the registry so
+        // a deleted function stops being callable. Every runner loads the
+        // same modules, so the last definition set is the one to keep.
         let mut latest: Option<Vec<FnDef>> = None;
         for runner in self.pool.runners() {
-            latest = Some(runner.respawn()?);
+            latest = Some(runner.replace(pylon_functions::runner::DEFAULT_REPLACE_DRAIN)?);
         }
         let defs = latest.unwrap_or_default();
         let count = defs.len();
@@ -6395,6 +6402,11 @@ impl pylon_router::FnOps for FnOpsImpl {
                             // still running when traffic starts takes the
                             // same runner.
                             let _in_flight = crate::frontend::RenderInFlight::start();
+                            // Held like a request's render, so a dev rebuild
+                            // of the client bundle does not delete the
+                            // manifest this render reads.
+                            let _bundle_read =
+                                crate::frontend::BundleRead::enter().on_this_thread();
                             last = runner.render_route(
                                 component,
                                 layouts.clone(),
@@ -6941,6 +6953,7 @@ pub fn try_spawn_functions(
     }
     if runners.len() > 1 {
         tracing::info!(
+            target: crate::log_targets::STARTUP,
             "[functions] Bun runtime pool: {} runners (PYLON_FN_POOL_SIZE)",
             runners.len()
         );
@@ -6968,9 +6981,9 @@ pub fn try_spawn_functions(
     let count = defs.len();
     registry.replace_all(defs);
     if std::env::var("PYLON_SERVER_BUNDLE").is_ok_and(|v| v == "1") {
-        tracing::info!("[functions] Loaded {count} function(s) from the server bundle");
+        tracing::info!(target: crate::log_targets::STARTUP, "[functions] Loaded {count} function(s) from the server bundle");
     } else {
-        tracing::info!("[functions] Loaded {count} function(s) from {fn_dir}");
+        tracing::info!(target: crate::log_targets::STARTUP, "[functions] Loaded {count} function(s) from {fn_dir}");
     }
     // Register schedule + email hooks on EVERY runner in the pool.
     // Logic is identical across runners (calls the same downstream
@@ -8475,6 +8488,7 @@ pub(crate) fn cron_lease_entity() -> pylon_kernel::ManifestEntity {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     pylon_kernel::ManifestEntity {
         name: "_CronLease".into(),
@@ -8631,6 +8645,17 @@ fn run_crdt_op(
 
 fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
     use pylon_functions::protocol::{AuthInfo, FnType};
+
+    // A render that a runtime swap cut off runs again after the client
+    // bundle rebuild that goes with the swap, so it reads the new manifest.
+    runner.set_render_retry_hook(Box::new(
+        crate::frontend::wait_for_bundle_rebuild_before_retry,
+    ));
+    // A render that took its read before a runtime swap and is sent on the
+    // new child also waits for that rebuild.
+    runner.set_render_start_hook(Box::new(
+        crate::frontend::wait_for_bundle_rebuild_on_new_child,
+    ));
 
     let weak = Arc::downgrade(ops);
     let runner_for_hook = Arc::clone(runner);
@@ -9337,8 +9362,10 @@ mod hook_enforcing_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "tenantId".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -9849,6 +9876,7 @@ mod auto_broadcast_tests {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 }],
                 ..Default::default()
             }],
@@ -10311,8 +10339,10 @@ mod user_projection_broadcast_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "email".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -10328,6 +10358,7 @@ mod user_projection_broadcast_tests {
                         unsearchable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "passwordHash".into(),
                         field_type: "string".into(),
                         optional: true,
@@ -10598,8 +10629,10 @@ mod sqlite_transact_tx_safety_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "displayName".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -10878,6 +10911,7 @@ mod ssr_client_read_fence_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -11349,6 +11383,7 @@ mod mutation_read_boundary_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         AppManifest {
             manifest_version: 1,
@@ -11615,6 +11650,7 @@ mod mutation_read_boundary_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         m.entities[0].fields[3].max_length = Some(12); // ssn max_length=12
 
@@ -11835,6 +11871,7 @@ mod resolver_exists_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = AppManifest {
             manifest_version: 1,

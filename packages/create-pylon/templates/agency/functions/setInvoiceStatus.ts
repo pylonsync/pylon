@@ -18,7 +18,8 @@ export default mutation<{ id: string; status: string }, { ok: boolean }>({
     if (!STATUSES.has(status)) {
       throw ctx.error("INVALID_ARGS", "Status must be draft, sent, paid, or overdue.");
     }
-    const invoice = await ctx.db.get("Invoice", args.id);
+    // The owner check above is the gate. The policy denies client reads.
+    const invoice = await ctx.db.unsafe.get("Invoice", args.id);
     if (!invoice) throw ctx.error("NOT_FOUND", "Invoice not found.");
 
     await ctx.db.unsafe.update("Invoice", args.id, { status });

@@ -1,29 +1,19 @@
-import React, { useEffect, useState } from "react";
+"use client";
+
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select } from "@/components/ui/select";
-import { BOARD_STAGES } from "@/lib/pipeline";
+import { DealForm, type DealDraft } from "@/components/deal-form";
 
-export interface DealDraft {
-  title: string;
-  companyId: string;
-  value: number;
-  stage: string;
-  closeDate: string;
-}
+export type { DealDraft };
 
 /**
- * New deal. A dialog rather than an inline row: creating is deliberate and
- * occasional, and a permanent form above the board would push the pipeline —
- * the thing you came to look at — off the screen.
+ * New deal, in a dialog. The form unmounts when the dialog closes, so each
+ * open starts with an empty draft.
  */
 export function DealDialog({
   open,
@@ -38,129 +28,24 @@ export function DealDialog({
   onOpenChange: (open: boolean) => void;
   onCreate: (draft: DealDraft) => void | Promise<void>;
 }) {
-  const [title, setTitle] = useState("");
-  const [companyId, setCompanyId] = useState("");
-  const [value, setValue] = useState("");
-  const [stage, setStage] = useState(defaultStage);
-  const [closeDate, setCloseDate] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  // Reset on each open so a cancelled draft doesn't reappear next time.
-  useEffect(() => {
-    if (!open) return;
-    setTitle("");
-    setCompanyId("");
-    setValue("");
-    setStage(defaultStage);
-    setCloseDate("");
-    setBusy(false);
-  }, [open, defaultStage]);
-
-  const canSubmit = title.trim().length > 0 && !busy;
-
-  async function submit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!canSubmit) return;
-    setBusy(true);
-    try {
-      await onCreate({
-        title: title.trim(),
-        companyId,
-        value: Number(value) || 0,
-        stage,
-        closeDate,
-      });
-      onOpenChange(false);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>New deal</DialogTitle>
+          <DialogDescription>The deal goes on the board in the stage you pick.</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit} className="grid gap-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="deal-title">Title</Label>
-            <Input
-              id="deal-title"
-              autoFocus
-              value={title}
-              placeholder="Fleet dispatch rollout"
-              onChange={(event) => setTitle(event.target.value)}
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="deal-company">Company</Label>
-            <Select
-              id="deal-company"
-              value={companyId}
-              onValueChange={(value) => setCompanyId(value)}
-              items={[
-                { value: "", label: "—" },
-                ...companies.map((company) => ({
-                  value: company.id,
-                  label: company.name,
-                })),
-              ]}
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="deal-value">Value</Label>
-              <Input
-                id="deal-value"
-                type="number"
-                min="0"
-                step="100"
-                inputMode="numeric"
-                value={value}
-                placeholder="10000"
-                onChange={(event) => setValue(event.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="deal-stage">Stage</Label>
-              <Select
-                id="deal-stage"
-                value={stage}
-                onValueChange={(value) => setStage(value)}
-                items={BOARD_STAGES.map((s) => ({
-                  value: s.id,
-                  label: s.label,
-                }))}
-              />
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="deal-close">Expected close</Label>
-            <Input
-              id="deal-close"
-              type="date"
-              value={closeDate}
-              onChange={(event) => setCloseDate(event.target.value)}
-            />
-          </div>
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => onOpenChange(false)}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!canSubmit}>
-              {busy ? "Creating…" : "Create deal"}
-            </Button>
-          </DialogFooter>
-        </form>
+        {open ? (
+          <DealForm
+            companies={companies}
+            defaultStage={defaultStage}
+            onCancel={() => onOpenChange(false)}
+            onSubmit={async (draft) => {
+              await onCreate(draft);
+              onOpenChange(false);
+            }}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

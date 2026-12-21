@@ -73,6 +73,44 @@ export async function authorizeReference(
 	);
 }
 
+/** A subscription row as the plugin stores it. */
+export interface SubscriptionRow {
+	id: string;
+	referenceId: string;
+	stripeSubscriptionId: string;
+	stripeCustomerId?: string | null;
+	status: string;
+	cancelAtPeriodEnd?: boolean;
+}
+
+/** Statuses a customer can still change: cancel, restore, or pay. */
+export const MUTABLE_STATUSES = ["active", "trialing", "past_due"];
+
+/**
+ * The stored row of the subscription `subscriptionId` (a Stripe
+ * subscription id) when it belongs to the reference, else null.
+ *
+ * Invariant: an action acts only on the subscription the caller named.
+ * Nothing here picks a subscription from the reference's current rows:
+ * those rows change between a call and its retry (a webhook can mark the
+ * first subscription canceled and record another one before the retry).
+ */
+export async function subscriptionForReference(
+	ctx: HandlerCtx,
+	referenceId: string,
+	subscriptionId: string,
+): Promise<SubscriptionRow | null> {
+	const rows = await ctx.runQuery<SubscriptionRow[]>(
+		"_pylonStripeListSubsForReference",
+		{ referenceId },
+	);
+	return (
+		rows.find(
+			(r) => r.referenceId === referenceId && r.stripeSubscriptionId === subscriptionId,
+		) ?? null
+	);
+}
+
 /**
  * Find an existing Stripe customer for the reference, or create one
  * and persist its id on the customer-holder entity. Idempotent.

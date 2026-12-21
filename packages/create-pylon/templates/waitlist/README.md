@@ -35,7 +35,15 @@ The counter is the `Signup` table's row count. `counter.importedCount` in
 In `pylon dev`, an empty waitlist gets about 180 fictional signups from the last
 30 days, so the counter, chart, and list have data (`functions/seedDemo.ts`,
 `lib/demo.ts`). Seeding runs only when `PYLON_DEMO_DATA` is on, or when it is unset and the app runs under `pylon dev`, and only while the `Signup` table is empty. `pylon start`, Docker, and Pylon Cloud deploys do not seed, because only `pylon dev` sets `PYLON_DEV_WATCH_DIR`. Set `PYLON_DEMO_DATA=0` to start
-empty in development. Delete both files once you have real signups.
+empty in development.
+
+The landing page and the dashboard ask for the demo signups on each load. Once you have real signups, remove the demo code:
+
+1. Delete `functions/seedDemo.ts`, `lib/demo.ts`, `lib/seed-demo.ts` and `tests/demo.test.ts`.
+2. In `app/(marketing)/waitlist-hero.tsx`, delete the `useSeedWhenEmpty` function, its call, and the `requestDemoSignups` import.
+3. In `app/dashboard/dashboard-client.tsx`, delete the `useEffect` that calls `requestDemoSignups`, and its import.
+
+If you delete only `functions/seedDemo.ts`, the pages still send the request. The server answers 404, and the pages ignore that answer.
 
 ## Privacy
 
@@ -77,12 +85,24 @@ lib/demo.ts                  demo signups + the dev-only gate
 functions/joinWaitlist.ts    public mutation: validate + dedupe + insert
 functions/seedDemo.ts        dev-only demo signups (see Demo data)
 functions/waitlistStats.ts   owner-only reactive query: total + chart + list
+lib/format.ts                date formats and the CSV export
 app/(marketing)/page.tsx     the landing page (server-rendered)
 app/(marketing)/waitlist-hero.tsx  client island: signup form + live counter
-app/login/page.tsx           owner sign-in
-app/dashboard/               owner dashboard (auth-gated, live)
-app/globals.css              Tailwind entrypoint (compiled by Pylon)
+app/login/page.tsx           owner sign-in (components/auth-form.tsx)
+app/dashboard/               owner dashboard (auth-gated, live); the only
+                             dashboard file that calls Pylon is dashboard-client.tsx
+components/dashboard/        stat cards, the 30-day chart, the signup table,
+                             the account menu, the owner-only notice
+components/faq.tsx           the questions, in an accordion
+components/ui/               the shadcn kit on @ui-sdk/react (do not edit)
+app/internal/                /internal/design (tokens) and /internal/components (gallery)
+app/globals.css              Tailwind entry point and design tokens
 ```
+
+The site is dark: `app/layout.tsx` puts `class="dark"` on `<html>`, and the
+`.dark` tokens in `app/globals.css` map the kit onto the brand palette. Screens
+use the kit in `components/ui`. A component in `components/` takes props and
+holds no `db` calls, so the tests render it with plain data.
 
 ## Deploy
 

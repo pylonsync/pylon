@@ -1,21 +1,21 @@
 "use client";
 
-import React, { useState } from "react";
-import { db, useRouter } from "@pylonsync/react";
+import { useState } from "react";
+import { db } from "@pylonsync/react";
 import { Plus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
 import { RecordDialog } from "@/components/record-dialog";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { relativeTime } from "@/lib/format";
 import { isOpen } from "@/lib/tickets";
 import { RequireAuth } from "@/components/require-auth";
 import { Workspace, type CustomerRow } from "../workspace";
 
 export function CustomersView() {
-  const router = useRouter();
   const [open, setOpen] = useState(false);
 
   return (
@@ -36,7 +36,7 @@ export function CustomersView() {
             className: "w-[62%] md:w-[24%]",
             cell: (row) => (
               <span className="flex min-w-0 items-center gap-2.5">
-                <Avatar name={row.name} />
+                <PersonAvatar name={row.name} />
                 <span className="min-w-0">
                   <span className="block truncate font-medium">{row.name}</span>
                   <span className="block truncate text-[12px] text-muted-foreground md:hidden">
@@ -116,8 +116,8 @@ export function CustomersView() {
               empty={
                 <EmptyState
                   icon={<Users />}
-                  title="No customers yet"
-                  description="The people who write in. Add one so a ticket can be attributed to a real account."
+                  title="No customers"
+                  description="A customer is a person who writes in. Add one to link tickets to that person."
                   action={
                     <Button size="sm" onClick={() => setOpen(true)}>
                       <Plus />
@@ -131,7 +131,7 @@ export function CustomersView() {
             <RecordDialog
               open={open}
               title="New customer"
-              submitLabel="Create customer"
+              submitLabel="Add customer"
               onOpenChange={setOpen}
               fields={[
                 { name: "name", label: "Name", required: true, placeholder: "Dana Whitfield" },
@@ -147,7 +147,15 @@ export function CustomersView() {
               onCreate={async (values) => {
                 // A plain policy-checked insert — nothing to validate beyond
                 // the field types, and nothing to stamp the policy doesn't gate.
-                await db.insert("Customer", values);
+                try {
+                  await db.insert("Customer", values);
+                  toast("Customer added", { description: values.name });
+                } catch (err) {
+                  toast("The customer was not added", {
+                    description: err instanceof Error ? err.message : undefined,
+                  });
+                  throw err;
+                }
               }}
             />
           </>

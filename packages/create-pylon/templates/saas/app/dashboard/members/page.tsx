@@ -1,18 +1,18 @@
-import React, { use } from "react";
+import { use } from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
-import { Members, MEMBER_SKELETON_ROWS, type OrgMemberRow } from "../dashboard-client";
+import { MEMBER_SKELETON_ROWS, type OrgMemberRow } from "@/lib/workspace";
+import { MembersView } from "../members-view";
 
 export const metadata: Metadata = {
   title: "Members — Acme",
   robots: "noindex",
 };
 
-// `/dashboard/members` — the active org's roster + invites. The roster (with
-// real emails) is loaded client-side from the framework's org-members endpoint;
-// invites are gated to owners/admins both here and on the server. Auth gate +
-// shell chrome come from the dashboard layout. The page reads up to one more
-// row than the skeleton shows, so the loading rows match the roster that
-// replaces them without loading the whole roster twice.
+// `/dashboard/members`: the active workspace's roster and invites. The roster
+// (with real emails) loads on the client from the framework's members
+// endpoint; invites are limited to owners and admins here and on the server.
+// The page reads at most one more row than the placeholder shows, so the
+// placeholder rows match the roster without reading the whole roster twice.
 export default function MembersPage({ auth, response, serverData }: PageProps) {
   if (!auth.tenant_id) {
     response.redirect("/dashboard");
@@ -25,8 +25,8 @@ export default function MembersPage({ auth, response, serverData }: PageProps) {
     }),
   ).length;
   return (
-    <Members
-      tenantId={auth.tenant_id}
+    <MembersView
+      orgId={auth.tenant_id}
       memberCount={memberCount}
       currentUserId={auth.user_id!}
       role={auth.roles?.[0] ?? ""}

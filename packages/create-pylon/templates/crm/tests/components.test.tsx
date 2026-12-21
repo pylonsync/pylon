@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-// This project uses the classic JSX transform, so .tsx tests import React.
-import React from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { PipelineBoard } from "../components/pipeline-board";
 import { DataTable } from "../components/data-table";
 import { CommandPalette } from "../components/command-palette";
 import { EmptyState } from "../components/empty-state";
+import { MetricsBar } from "../components/metrics-bar";
 import type { Deal } from "../lib/pipeline";
 
 afterEach(cleanup);
@@ -181,14 +180,14 @@ describe("CommandPalette", () => {
     render(
       <CommandPalette open items={items} onClose={() => {}} onSelect={() => {}} />,
     );
-    fireEvent.change(screen.getByLabelText(/^search/i), {
+    fireEvent.change(screen.getByRole("combobox"), {
       target: { value: "acme" },
     });
     expect(screen.getByText("Acme Inc")).toBeDefined();
     expect(screen.queryByText("Fleet dispatch")).toBeNull();
   });
 
-  test("Enter selects the highlighted row and closes", () => {
+  test("Enter selects the highlighted row and closes", async () => {
     const selected: string[] = [];
     let closed = false;
     render(
@@ -201,8 +200,10 @@ describe("CommandPalette", () => {
         onSelect={(item) => selected.push(item.id)}
       />,
     );
-    const input = screen.getByLabelText(/^search/i);
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "fleet" } });
+    // The best match is highlighted once the results render.
+    await waitFor(() => expect(input.getAttribute("aria-activedescendant")).toBeTruthy());
     fireEvent.keyDown(input, { key: "Enter" });
     expect(selected).toEqual(["1"]);
     expect(closed).toBe(true);
@@ -221,7 +222,7 @@ describe("CommandPalette", () => {
         onSelect={(item) => selected.push(item.id)}
       />,
     );
-    fireEvent.keyDown(screen.getByLabelText(/^search/i), { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
     expect(closed).toBe(true);
     expect(selected).toEqual([]);
   });
@@ -237,9 +238,22 @@ describe("CommandPalette", () => {
       />,
     );
     expect(screen.getByText("New deal")).toBeDefined();
-    fireEvent.change(screen.getByLabelText(/^search/i), {
+    fireEvent.change(screen.getByRole("combobox"), {
       target: { value: "acme" },
     });
     expect(screen.queryByText("New deal")).toBeNull();
+  });
+});
+
+describe("MetricsBar", () => {
+  test("shows the totals", () => {
+    render(<MetricsBar deals={deals} />);
+    expect(screen.getByText("2 deals")).toBeTruthy();
+  });
+
+  test("shows no amounts while loading", () => {
+    const { container } = render(<MetricsBar deals={[]} loading />);
+    expect(container.textContent).not.toMatch(/\$0|0%|0 deals/);
+    expect(container.querySelector("dl")!.getAttribute("aria-busy")).toBe("true");
   });
 });

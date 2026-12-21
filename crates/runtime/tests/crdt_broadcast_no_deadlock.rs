@@ -52,6 +52,7 @@ fn crdt_manifest() -> AppManifest {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],

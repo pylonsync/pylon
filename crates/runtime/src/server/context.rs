@@ -92,6 +92,9 @@ pub(super) struct ServerContext {
     pub(super) stream_limiter: Arc<StreamLimiter>,
     pub(super) stream_hub: Arc<crate::stream_hub::StreamHub>,
     pub(super) frontend_config: Arc<crate::frontend::FrontendConfig>,
+    /// The org-only access gate. `None` unless the control plane set
+    /// `PYLON_CLOUD_ACCESS=org`.
+    pub(super) cloud_access: Option<Arc<crate::cloud_access::CloudAccess>>,
     pub(super) base_allow_credentials: bool,
     pub(super) is_dev: bool,
     pub(super) trust_proxy_hops: usize,

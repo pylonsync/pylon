@@ -1,43 +1,38 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
+import { Button } from "@/components/ui/button";
+import { BrandMark } from "@/components/studio/brand-mark";
 import { siteConfig } from "@/lib/site.config";
 
-// `(studio)` is a ROUTE GROUP: the parens segment is stripped from every URL
-// (so `(studio)/page.tsx` still serves `/`), and this layout wraps only the
-// pages inside the group. /login sits outside it and renders bare in the
-// root shell.
+// `(studio)` is a route group: the folder name is not part of the URL, so
+// `(studio)/page.tsx` serves `/`. This layout wraps only the pages in the
+// group. /login sits outside it and renders without the top bar.
 //
-// App shell: a slim top bar over the studio. `auth.user_id` is resolved
-// server-side from the session cookie before any HTML is sent, so the bar shows
-// the account / "Sign in" with no flash. The header is h-14; the studio page
-// fills the rest of the viewport (min-h-[calc(100vh-3.5rem)]).
+// The top bar: `auth.user_id` comes from the session cookie on the server
+// before any HTML is sent, so "Signed in" or the Sign in button shows with no
+// flash. The bar is h-14; the studio page fills the rest of the viewport.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
   auth: PageAuth;
 }
 
 export default function StudioLayout({ children, auth }: LayoutProps) {
-  const signedIn = Boolean(auth?.user_id);
+  const signedIn = Boolean(auth?.user_id) && !auth.user_id?.startsWith("guest_");
   const { brand } = siteConfig;
 
   return (
     <>
-      <header className="flex h-14 items-center justify-between border-b border-zinc-200 bg-white px-4">
-        <Link href="/" className="flex items-center gap-2">
-          <span className="flex size-6 items-center justify-center rounded-[7px] bg-brand text-[13px] font-bold text-white">
-            {brand.letter}
-          </span>
-          <span className="text-[15px] font-semibold tracking-tight text-zinc-900">{brand.name}</span>
+      <header className="flex h-14 items-center justify-between border-b bg-background px-4">
+        <Link href="/" className="flex items-center gap-2 rounded-md">
+          <BrandMark />
+          <span className="text-[15px] font-semibold tracking-tight">{brand.name}</span>
         </Link>
         {signedIn ? (
-          <span className="text-[13px] text-zinc-400">Signed in</span>
+          <span className="text-[13px] text-muted-foreground">Signed in</span>
         ) : (
-          <Link
-            href="/login"
-            className="rounded-full border border-zinc-300 px-3.5 py-1.5 text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
-          >
+          <Button variant="outline" className="rounded-full" render={<Link href="/login" />}>
             Sign in
-          </Link>
+          </Button>
         )}
       </header>
       {children}

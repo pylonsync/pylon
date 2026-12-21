@@ -1,41 +1,42 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
+import { Button } from "@/components/ui/button";
 import { siteConfig } from "@/lib/site.config";
 import { WRAP } from "@/components/marketing";
 
-// `(marketing)` is a ROUTE GROUP: the parens segment is stripped from every
-// URL (so `(marketing)/page.tsx` still serves `/`), and this layout wraps only
-// the pages inside the group. A one-line nav up top and a one-line footer
-// below, both driven by lib/site.config.ts. /login and /dashboard sit outside
-// the group and render bare in the root shell. `auth.user_id` is resolved
-// server-side from the session cookie before any HTML is sent, so the nav
-// shows "Dashboard" once the owner is signed in and "Sign in" otherwise.
-interface LayoutProps {
-  children: React.ReactNode;
+// `(marketing)` is a route group: the segment is not in the URL, so
+// `(marketing)/page.tsx` still serves `/`, and this layout wraps only the pages
+// in the group. A nav row on top and a footer row below, both from
+// lib/site.config.ts. The server resolves `auth.user_id` from the session
+// cookie before it sends HTML, so the nav shows "Dashboard" for the signed-in
+// owner and "Sign in" for everyone else.
+export default function MarketingLayout({
+  children,
+  auth,
+}: {
+  children: ReactNode;
   auth: PageAuth;
-}
-
-export default function MarketingLayout({ children, auth }: LayoutProps) {
-  // A guest session (minted by <EnsureGuest> for the live counter) has a
-  // `guest_…` user id. That is an anonymous visitor, not the signed-in owner,
-  // so it must not flip the nav to "Dashboard".
+}) {
+  // A guest session (minted by <EnsureGuest> for the live count) has a
+  // `guest_…` user id. That is an anonymous visitor, not the owner.
   const signedIn = Boolean(auth?.user_id && !auth.user_id.startsWith("guest_"));
   const { brand } = siteConfig;
 
   return (
-    <div className="flex min-h-screen flex-col bg-ink text-chalk">
+    <div className="flex min-h-dvh flex-col">
       <header>
         <div className={`${WRAP} flex h-16 items-center justify-between`}>
-          <Link href="/" className="font-display text-[17px] font-bold tracking-tight text-chalk">
+          <Link href="/" className="font-display text-[17px] font-bold tracking-tight">
             {brand.name}
           </Link>
-          <nav>
-            <Link
-              href={signedIn ? "/dashboard" : "/login"}
-              className="text-[14px] text-chalk-2 transition-colors hover:text-chalk"
+          <nav aria-label="Site">
+            <Button
+              variant="ghost"
+              className="text-muted-foreground"
+              render={<Link href={signedIn ? "/dashboard" : "/login"} />}
             >
               {signedIn ? "Dashboard" : "Sign in"}
-            </Link>
+            </Button>
           </nav>
         </div>
       </header>
@@ -50,23 +51,23 @@ export default function MarketingLayout({ children, auth }: LayoutProps) {
 function SiteFooter() {
   const { brand } = siteConfig;
   return (
-    <footer className="border-t border-line">
+    <footer className="border-t">
       <div
-        className={`${WRAP} flex flex-col gap-3 py-6 font-mono-ui text-[12px] text-chalk-2 sm:flex-row sm:items-center sm:justify-between`}
+        className={`${WRAP} flex flex-col gap-3 py-6 font-mono-ui text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between`}
       >
         <span>
           {brand.copyrightName} {new Date().getFullYear()}
         </span>
-        <div className="flex items-center gap-5">
-          {brand.socials.map((s) => (
-            <a key={s.label} href={s.href} className="transition-colors hover:text-chalk">
-              {s.label}
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          {brand.socials.map((social) => (
+            <a key={social.label} href={social.href} className="transition-colors hover:text-foreground">
+              {social.label}
             </a>
           ))}
-          <a href={`mailto:${brand.email}`} className="transition-colors hover:text-chalk">
+          <a href={`mailto:${brand.email}`} className="transition-colors hover:text-foreground">
             {brand.email}
           </a>
-          <a href="https://pylonsync.com" className="transition-colors hover:text-chalk">
+          <a href="https://pylonsync.com" className="transition-colors hover:text-foreground">
             Built with Pylon
           </a>
         </div>

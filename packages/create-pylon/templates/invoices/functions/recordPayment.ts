@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { totals, type LineItem, type Payment } from "../lib/billing";
+import { lockInvoice } from "../lib/invoice-lock";
 
 /**
  * Record money received against an invoice.
@@ -30,8 +31,9 @@ export default mutation<
       throw ctx.error("INVALID_ARGS", "A payment must be a positive amount.");
     }
 
-    const invoice = await ctx.db.get("Invoice", args.invoiceId);
-    if (!invoice) throw ctx.error("NOT_FOUND", "Invoice not found.");
+    // Two payments recorded at once are checked against the balance one after
+    // the other, so together they cannot pay more than is owed.
+    const invoice = await lockInvoice(ctx, args.invoiceId);
     if (invoice.status === "void") {
       throw ctx.error("INVALID_ARGS", "That invoice is void.");
     }
@@ -55,7 +57,9 @@ export default mutation<
     }
 
     const now = new Date().toISOString();
-    await ctx.db.insert("Payment", {
+    // The Payment policy denies client writes, so the balance check above
+    // always runs. The insert uses the server-trust surface.
+    await ctx.db.unsafe.insert("Payment", {
       invoiceId: args.invoiceId,
       amountCents,
       method: args.method ?? "other",

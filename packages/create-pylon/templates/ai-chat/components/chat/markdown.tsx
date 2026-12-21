@@ -1,9 +1,11 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
+import { Check, Copy } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { parseMarkdown, type Block, type Inline, type ListItem } from "@/lib/markdown";
 import { highlight } from "@/lib/highlight";
-import { CheckIcon, CopyIcon } from "./icons";
 
 // Renders a reply's Markdown as React elements. Text is always set as text
 // content, so model output cannot inject HTML or scripts; links are limited
@@ -13,7 +15,7 @@ export function Markdown({ text }: { text: string }) {
   return <div className="prose-reply">{blocks.map((b, i) => renderBlock(b, i))}</div>;
 }
 
-function renderBlock(b: Block, key: number): React.ReactNode {
+function renderBlock(b: Block, key: number): ReactNode {
   switch (b.type) {
     case "heading": {
       const Tag = (["h2", "h2", "h3", "h4"] as const)[b.level - 1];
@@ -59,7 +61,7 @@ function renderBlock(b: Block, key: number): React.ReactNode {
   }
 }
 
-function renderList(ordered: boolean, start: number, items: ListItem[], key: number): React.ReactNode {
+function renderList(ordered: boolean, start: number, items: ListItem[], key: number): ReactNode {
   const children = items.map((item, i) => (
     <li key={i}>
       {renderInline(item.children)}
@@ -75,7 +77,7 @@ function renderList(ordered: boolean, start: number, items: ListItem[], key: num
   );
 }
 
-function renderInline(nodes: Inline[]): React.ReactNode[] {
+function renderInline(nodes: Inline[]): ReactNode[] {
   return nodes.map((n, i) => {
     switch (n.type) {
       case "text":
@@ -135,7 +137,7 @@ export function CodeBlock({ code, lang }: { code: string; lang: string }) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      /* clipboard blocked; the code stays selectable */
+      toast("The code was not copied", { description: "The browser blocked the clipboard. Select the text and copy it." });
     }
   }
 
@@ -143,10 +145,16 @@ export function CodeBlock({ code, lang }: { code: string; lang: string }) {
     <div className="code-block">
       <div className="code-block-bar">
         <span>{LANG_LABELS[lang.toLowerCase()] ?? (lang || "Code")}</span>
-        <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy code"}>
-          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-          <span>{copied ? "Copied" : "Copy"}</span>
-        </button>
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={copy}
+          aria-label={copied ? "Copied" : "Copy code"}
+          className="text-code-ink/70 hover:bg-code-ink/10 hover:text-code-ink"
+        >
+          {copied ? <Check /> : <Copy />}
+          {copied ? "Copied" : "Copy"}
+        </Button>
       </div>
       <pre>
         <code>

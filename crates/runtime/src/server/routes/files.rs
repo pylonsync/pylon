@@ -111,6 +111,63 @@ pub(super) fn try_handle(
                 return None;
             }
         };
+        // The client names the session it queued the upload in. The file
+        // is recorded with the request's user and tenant, so a session
+        // that changed since (an org switch, a sign-in as someone else)
+        // would give the file to the wrong owner: refuse with 409
+        // SESSION_CHANGED before anything is stored. No `expect` (older
+        // clients) skips the check.
+        let expect = match v.get("expect").filter(|e| !e.is_null()) {
+            None => None,
+            Some(raw) => match serde_json::from_value::<pylon_sync::SessionExpect>(raw.clone()) {
+                Ok(expect) => Some(expect),
+                Err(e) => {
+                    let err = json_error("INVALID_EXPECT", &format!("expect: {e}"));
+                    let response = with_security_headers(
+                        Response::from_string(&err)
+                            .with_status_code(400u16)
+                            .with_header(
+                                Header::from_bytes("Content-Type", "application/json").unwrap(),
+                            )
+                            .with_header(
+                                Header::from_bytes(
+                                    "Access-Control-Allow-Origin",
+                                    cors_origin.as_bytes(),
+                                )
+                                .unwrap(),
+                            ),
+                    );
+                    let _ = request.respond(response);
+                    mt.record_request("POST", 400);
+                    return None;
+                }
+            },
+        };
+        if let Some(expect) = expect {
+            if !expect.matches(auth_ctx.user_id.as_deref(), auth_ctx.tenant_id.as_deref()) {
+                let err = json_error(
+                    pylon_sync::SESSION_CHANGED,
+                    "The session changed since this upload was queued. Read the session again.",
+                );
+                let response = with_security_headers(
+                    Response::from_string(&err)
+                        .with_status_code(409u16)
+                        .with_header(
+                            Header::from_bytes("Content-Type", "application/json").unwrap(),
+                        )
+                        .with_header(
+                            Header::from_bytes(
+                                "Access-Control-Allow-Origin",
+                                cors_origin.as_bytes(),
+                            )
+                            .unwrap(),
+                        ),
+                );
+                let _ = request.respond(response);
+                mt.record_request("POST", 409);
+                return None;
+            }
+        }
         let filename = v["filename"].as_str().unwrap_or("upload");
         // The declared type is stored and later sent as a header, so
         // it must be a plain `type/subtype` (no line breaks, which would
@@ -372,13 +429,22 @@ pub(super) fn try_handle(
         let storage = &file_ops.storage;
         let storage: &dyn pylon_storage::files::FileStorage = storage.as_ref();
         let requires_owner_check = storage.requires_owner_check();
-        if requires_owner_check
-            && !file_confirm_authorized(
+        let check = if requires_owner_check {
+            file_confirm_check(
                 &storage.owner_of(&asset_id),
                 auth_ctx.user_id.as_deref(),
                 auth_ctx.tenant_id.as_deref(),
             )
-        {
+        } else {
+            FileConfirmCheck::Confirm
+        };
+        // Storage could not say who owns the file: the client tries again.
+        if check == FileConfirmCheck::StorageBusy {
+            let _ = request.respond(storage_busy(cors_origin));
+            mt.record_request("POST", 503);
+            return None;
+        }
+        if check == FileConfirmCheck::NotFound {
             let err = json_error("NOT_FOUND", "File not found");
             let response = with_security_headers(
                 Response::from_string(&err)

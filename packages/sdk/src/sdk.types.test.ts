@@ -110,6 +110,26 @@ describe("auth() account deletion hook", () => {
   });
 });
 
+describe("auth() sign-up limit", () => {
+  test("is absent unless configured", () => {
+    expect("signup" in auth({})).toBe(false);
+  });
+
+  test("lowercases allow entries and names the invite entity", () => {
+    expect(
+      auth({ signup: { allow: [" Ada@Example.com ", "@Acme.test"], invites: "Invite" } }).signup,
+    ).toEqual({ allow: ["ada@example.com", "@acme.test"], invite_entity: "Invite" });
+    // Invites only: no allow list in the manifest.
+    expect(auth({ signup: {} }).signup).toEqual({});
+  });
+
+  test("throws on an entry that is not an email or an @domain", () => {
+    for (const bad of ["ada", "@", "@acme", "ada@", "a b@x.com", "x@y@z.com"]) {
+      expect(() => auth({ signup: { allow: [bad] } })).toThrow("is not an email or an @domain");
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // requiredEnv
 // ---------------------------------------------------------------------------

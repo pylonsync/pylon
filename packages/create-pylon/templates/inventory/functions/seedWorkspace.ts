@@ -29,7 +29,12 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
 
     // Position 0 is the person who signed in; SEED_TEAM follows.
     const team: Array<string | null> = [me];
-    for (const person of SEED_TEAM) team.push(await ensureDemoUser(ctx.db, person));
+    const user = await ctx.db.get("User", me);
+    const names: Array<string | null> = [String(user?.displayName || user?.email || "") || null];
+    for (const person of SEED_TEAM) {
+      team.push(await ensureDemoUser(ctx.db, person));
+      names.push(person.name);
+    }
 
     const productIds = new Map<string, string>();
     for (const product of seed.products) {
@@ -38,10 +43,12 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     }
 
     for (const movement of seed.movements) {
-      await ctx.db.insert("Movement", {
+      // The Movement policy denies client inserts. Seed rows are server data.
+      await ctx.db.unsafe.insert("Movement", {
         ...movement.row,
         productId: productIds.get(movement.product) ?? null,
         actorId: team[movement.actor] ?? me,
+        actorName: names[movement.actor] ?? names[0],
       });
     }
 

@@ -26,6 +26,11 @@ export interface StripeClientConfig {
 	baseUrl?: string;
 	/** Optional idempotency key for non-GET requests. */
 	idempotencyKey?: string;
+	/**
+	 * Optional limit for the whole request, in milliseconds. The request is
+	 * aborted when it passes, and the call rejects with a TimeoutError.
+	 */
+	timeoutMs?: number;
 }
 
 /**
@@ -71,7 +76,11 @@ export async function stripeRequest<T>(
 	if (cfg.idempotencyKey) {
 		headers["Idempotency-Key"] = cfg.idempotencyKey;
 	}
-	let init: RequestInit = { method, headers };
+	let init: RequestInit = {
+		method,
+		headers,
+		...(cfg.timeoutMs !== undefined ? { signal: AbortSignal.timeout(cfg.timeoutMs) } : {}),
+	};
 	if (method !== "GET" && body) {
 		headers["Content-Type"] = "application/x-www-form-urlencoded";
 		init = { ...init, body: encodeFormBody(body) };

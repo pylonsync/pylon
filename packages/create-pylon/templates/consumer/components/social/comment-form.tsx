@@ -1,51 +1,58 @@
 "use client";
 
-import React, { useState } from "react";
-import { callFn } from "@pylonsync/react";
-import { COMMENT_MAX } from "@/lib/social";
+import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { COMMENT_MAX } from "@/lib/social";
 
-/** "Add a comment" with a Post button that appears once there is text. */
-export function CommentForm({ postId, className, autoFocus }: { postId: string; className?: string; autoFocus?: boolean }) {
+/** "Add a comment", with a Post button that shows once there is text. */
+export function CommentForm({
+  onSubmit,
+  className,
+  inputId,
+}: {
+  onSubmit: (text: string) => Promise<void>;
+  className?: string;
+  /** Lets a Comment button focus the field. */
+  inputId?: string;
+}) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submit(event: FormEvent) {
+    event.preventDefault();
     const value = text.trim();
     if (!value || busy) return;
     setBusy(true);
-    setError(null);
     try {
-      await callFn("addComment", { postId, text: value });
+      await onSubmit(value);
       setText("");
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not post that comment.");
+    } catch {
+      // The text stays. The caller shows the error.
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <form onSubmit={submit} className={cn("flex items-center gap-2", className)}>
-      <input
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        maxLength={COMMENT_MAX}
-        placeholder={error ?? "Add a comment…"}
-        aria-label="Add a comment"
-        autoFocus={autoFocus}
-        className={cn(
-          "min-w-0 flex-1 bg-transparent py-2 text-sm outline-none placeholder:text-zinc-500",
-          error ? "placeholder:text-red-600" : "",
-        )}
-      />
-      {text.trim() ? (
-        <button type="submit" disabled={busy} className="text-sm font-semibold text-brand hover:text-zinc-900 disabled:opacity-50">
-          Post
-        </button>
-      ) : null}
+    <form onSubmit={submit} className={cn("flex flex-col", className)}>
+      <div className="flex items-center gap-2">
+        <Input
+          id={inputId}
+          value={text}
+          maxLength={COMMENT_MAX}
+          placeholder="Add a comment…"
+          aria-label="Add a comment"
+          className="h-9 min-w-0 flex-1 border-0 bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
+          onChange={(event) => setText(event.target.value)}
+        />
+        {text.trim() ? (
+          <Button type="submit" variant="ghost" size="sm" disabled={busy} className="text-brand hover:text-foreground">
+            Post
+          </Button>
+        ) : null}
+      </div>
     </form>
   );
 }

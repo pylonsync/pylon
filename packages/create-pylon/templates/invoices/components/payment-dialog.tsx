@@ -1,27 +1,141 @@
-import React, { useEffect, useState } from "react";
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
+import {
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select } from "@/components/ui/select";
+import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { money, parseAmount } from "@/lib/billing";
 
-const METHODS = ["bank", "card", "cash", "other"];
+const METHODS = [
+  { value: "bank", label: "Bank" },
+  { value: "card", label: "Card" },
+  { value: "cash", label: "Cash" },
+  { value: "other", label: "Other" },
+];
 
 /**
- * Record a payment against an invoice.
- *
- * Defaults to the outstanding balance, because "paid in full" is what happens
- * most of the time and retyping the figure is how a typo gets in. Over-payment
- * is rejected here rather than silently producing a negative balance — a credit
- * is a decision, not a rounding outcome.
+ * The payment fields. The amount starts at the balance due, because most
+ * payments settle the invoice. An amount above the balance is refused: a
+ * credit is a decision, not a typo.
  */
+export function PaymentForm({
+  balanceCents,
+  onRecord,
+  onCancel,
+}: {
+  balanceCents: number;
+  onRecord: (amountCents: number, method: string, reference: string) => void | Promise<void>;
+  onCancel: () => void;
+}) {
+  const [amount, setAmount] = useState((balanceCents / 100).toFixed(2));
+  const [method, setMethod] = useState("bank");
+  const [reference, setReference] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const parsed = parseAmount(amount);
+  const tooMuch = parsed !== null && parsed > balanceCents;
+  const unreadable = parsed === null && amount.trim() !== "";
+  const canSubmit = parsed !== null && parsed > 0 && !tooMuch && !busy;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!canSubmit) return;
+    setBusy(true);
+    try {
+      await onRecord(parsed as number, method, reference.trim());
+    } catch {
+      // The form stays open with what was typed. The caller shows the error.
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const invalid = tooMuch || unreadable;
+  return (
+    <form onSubmit={submit} className="grid gap-6">
+      <FieldGroup>
+        <Field data-invalid={invalid || undefined}>
+          <FieldLabel htmlFor="payment-amount">Amount</FieldLabel>
+          <InputGroup>
+            <InputGroupAddon>
+              <InputGroupText>$</InputGroupText>
+            </InputGroupAddon>
+            <InputGroupInput
+              id="payment-amount"
+              autoFocus
+              inputMode="decimal"
+              className="tabular"
+              aria-invalid={invalid || undefined}
+              value={amount}
+              onChange={(event) => setAmount(event.target.value)}
+            />
+          </InputGroup>
+          {tooMuch ? (
+            <FieldError>The amount is more than the balance. Enter the amount you received.</FieldError>
+          ) : unreadable ? (
+            <FieldError>Enter an amount, such as 250.00.</FieldError>
+          ) : (
+            <FieldDescription>Balance due {money(balanceCents)}</FieldDescription>
+          )}
+        </Field>
+        <FieldSet>
+          <FieldLegend variant="label">Method</FieldLegend>
+          <ToggleGroup
+            aria-label="Method"
+            variant="outline"
+            spacing={0}
+            value={[method]}
+            deselectable={false}
+            onValueChange={(next) => next[0] && setMethod(next[0])}
+            className="w-full"
+          >
+            {METHODS.map((option) => (
+              <ToggleGroupItem key={option.value} value={option.value} className="flex-1">
+                {option.label}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        </FieldSet>
+        <Field>
+          <FieldLabel htmlFor="payment-reference">Reference</FieldLabel>
+          <Input
+            id="payment-reference"
+            placeholder="Transfer ID or check number"
+            value={reference}
+            onChange={(event) => setReference(event.target.value)}
+          />
+        </Field>
+      </FieldGroup>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={!canSubmit}>
+          {busy ? "Recording…" : "Record payment"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/** `PaymentForm` in a dialog. Each open starts at the current balance. */
 export function PaymentDialog({
   open,
   balanceCents,
@@ -33,97 +147,23 @@ export function PaymentDialog({
   onOpenChange: (open: boolean) => void;
   onRecord: (amountCents: number, method: string, reference: string) => void | Promise<void>;
 }) {
-  const [amount, setAmount] = useState("");
-  const [method, setMethod] = useState("bank");
-  const [reference, setReference] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setAmount((balanceCents / 100).toFixed(2));
-    setMethod("bank");
-    setReference("");
-    setBusy(false);
-  }, [open, balanceCents]);
-
-  const parsed = parseAmount(amount);
-  const tooMuch = parsed !== null && parsed > balanceCents;
-  const canSubmit = parsed !== null && parsed > 0 && !tooMuch && !busy;
-
-  async function submit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!canSubmit) return;
-    setBusy(true);
-    try {
-      await onRecord(parsed as number, method, reference.trim());
-      onOpenChange(false);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Record payment</DialogTitle>
+          <DialogTitle>Record a payment</DialogTitle>
+          <DialogDescription>A payment that covers the balance marks the invoice as paid.</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit} className="grid gap-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="payment-amount">Amount</Label>
-            <Input
-              id="payment-amount"
-              autoFocus
-              inputMode="decimal"
-              value={amount}
-              onChange={(event) => setAmount(event.target.value)}
-            />
-            <p className="text-[11px] text-muted-foreground">
-              Balance due {money(balanceCents)}
-            </p>
-            {tooMuch ? (
-              <p className="text-[11px] text-destructive">
-                More than the balance — record the exact amount received.
-              </p>
-            ) : null}
-            {parsed === null && amount.trim() ? (
-              <p className="text-[11px] text-destructive">That isn't an amount.</p>
-            ) : null}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="payment-method">Method</Label>
-              <Select
-                id="payment-method"
-                value={method}
-                onValueChange={(value) => setMethod(value)}
-                items={METHODS.map((m) => ({
-                  value: m,
-                  label: m[0].toUpperCase() + m.slice(1),
-                }))}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="payment-reference">Reference</Label>
-              <Input
-                id="payment-reference"
-                placeholder="Optional"
-                value={reference}
-                onChange={(event) => setReference(event.target.value)}
-              />
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!canSubmit}>
-              {busy ? "Recording…" : "Record payment"}
-            </Button>
-          </DialogFooter>
-        </form>
+        {open ? (
+          <PaymentForm
+            balanceCents={balanceCents}
+            onCancel={() => onOpenChange(false)}
+            onRecord={async (amountCents, method, reference) => {
+              await onRecord(amountCents, method, reference);
+              onOpenChange(false);
+            }}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

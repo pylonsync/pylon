@@ -68,7 +68,7 @@ export {
   notFound,
   NotFoundError,
 } from "./useRouter";
-export type { PylonRouter } from "./useRouter";
+export type { NavigateOptions, PylonRouter } from "./useRouter";
 
 import {
   clearRejectedToken,
@@ -106,6 +106,7 @@ export {
   useAggregate,
   useSearch,
 } from "./hooks";
+export type { OrderDirection, OrderSpec } from "./queryFilter";
 export type {
   QueryOptions,
   QueryFilter,

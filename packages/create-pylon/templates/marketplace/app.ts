@@ -1,7 +1,7 @@
 /**
  * Reprise — a live resale marketplace.
  *
- * Anyone (a guest session) can list an item for sale; anyone else can make
+ * A signed-in user can list an item for sale; anyone else signed in can make
  * an offer. Sellers watch offers arrive in realtime and accept/decline them.
  *
  * The Pylon story this demo tells:
@@ -47,7 +47,7 @@ const User = entity(
 // gradient placeholder.
 // `status` flips active → sold when an offer is accepted.
 //
-// `sellerId: field.owner()` is what lets SellForm create a listing with a
+// `sellerId: field.owner()` is what lets the sell sheet create a listing with a
 // plain, optimistic `db.insert` (it shows in every open browse grid the
 // instant you post, before the server round-trip) while the seller id stays unspoofable:
 // the framework stamps it from the session and rejects any forged value.
@@ -68,7 +68,9 @@ const Listing = entity(
     price: field.float(),
     category: field.string(),
     condition: field.string(), // new | like-new | good | fair
-    status: field.string().default("active"), // active | sold
+    // active | sold. Only server functions change it (buyNow, respondToOffer),
+    // because a sold listing must not take new offers.
+    status: field.string().default("active").readonly(),
     imageUrl: field.string().optional(),
     seed: field.string(),
     createdAt: field.datetime().defaultNow(),
@@ -99,7 +101,8 @@ const Offer = entity(
     buyerName: field.string(),
     amount: field.float(),
     message: field.string().optional(),
-    status: field.string().default("pending"), // pending | accepted | declined
+    // pending | accepted | declined. Only server functions change it.
+    status: field.string().default("pending").readonly(),
     createdAt: field.datetime().defaultNow(),
   },
   {
@@ -133,9 +136,8 @@ const Watch = entity(
 );
 
 // Public marketplace: everyone can read listings + offers (so buyers and
-// sellers both see the live state). Writes require a session and are
-// owner-scoped; the heavy lifting (accept = mark sold + decline siblings)
-// runs in functions where it can enforce "only the seller responds".
+// sellers both see the live state). A listing write requires a session and is
+// owner-scoped; every offer write runs in a function (see the Offer policy).
 // Signed-in users can read profiles (to render seller/buyer names). The
 // auth subsystem owns writes — registration/login go through
 // /api/auth/password/*, not the entity API, so direct inserts/updates are
@@ -159,24 +161,28 @@ const watchPolicy = policy({
   allowDelete: "auth.userId == data.userId",
 });
 
+// A seller edits their own listing, except `status` (readonly above). A
+// listing is not deleted from the client: its offers point at it, and a
+// deleted listing would leave them behind.
 const listingPolicy = policy({
   name: "listing_access",
   entity: "Listing",
   allowRead: "true",
   allowInsert: "auth.userId != null",
   allowUpdate: "auth.userId == data.sellerId",
-  allowDelete: "auth.userId == data.sellerId",
+  allowDelete: "false",
 });
 
+// Every offer write goes through a server function (makeOffer, buyNow,
+// respondToOffer). Each one locks the listing and checks that it is still for
+// sale, so an offer can never land on, or be accepted for, a sold listing.
 const offerPolicy = policy({
   name: "offer_access",
   entity: "Offer",
   allowRead: "true",
-  allowInsert: "auth.userId != null",
-  // Buyers can withdraw their own offer; the seller's accept/decline goes
-  // through respondToOffer (which checks ownership of the listing).
-  allowUpdate: "auth.userId == data.buyerId || auth.userId == data.sellerId",
-  allowDelete: "auth.userId == data.buyerId",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
 });
 
 // Every non-internal function in functions/ becomes a manifest entry —

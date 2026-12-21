@@ -232,6 +232,10 @@ fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(pylon_auth::relay_blob::DEFAULT_TTL_SECS);
+    let ttl = match pylon_auth::relay_blob::max_ttl_secs() {
+        Some(cap) => ttl.min(cap),
+        None => ttl,
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1247,6 +1251,28 @@ fn handle_gdpr(ctx: &RouterContext, method: HttpMethod, url: &str) -> Option<(u1
 // Push path
 // ---------------------------------------------------------------------------
 
+/// `409 SESSION_CHANGED` when the request's session is not the one
+/// `expect` names. `None` (no `expect`) passes.
+pub(crate) fn session_changed(
+    ctx: &RouterContext,
+    expect: Option<&pylon_sync::SessionExpect>,
+) -> Option<(u16, String)> {
+    let expect = expect?;
+    if expect.matches(
+        ctx.auth_ctx.user_id.as_deref(),
+        ctx.auth_ctx.tenant_id.as_deref(),
+    ) {
+        return None;
+    }
+    Some((
+        409,
+        crate::json_error(
+            pylon_sync::SESSION_CHANGED,
+            "The session changed since these writes were made. Read the session again.",
+        ),
+    ))
+}
+
 /// POST /api/sync/push — client-safe public write path. Each op runs
 /// through the same mutation pipeline as the entity-API handlers
 /// (apply_mutation), so a non-admin caller's write must pass the
@@ -1270,6 +1296,15 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             );
         }
     };
+
+    // The client names the session it made these writes in. A session
+    // that changed since (an org switch, a sign-in as someone else) would
+    // apply them as the wrong user or in the wrong tenant, so the batch is
+    // refused whole, before any op id is claimed: a retry under the right
+    // session applies every op.
+    if let Some(err) = session_changed(ctx, push_req.expect.as_ref()) {
+        return err;
+    }
 
     let mut applied = 0u32;
     let mut errors: Vec<String> = Vec::new();

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { db } from "@pylonsync/react";
 import { bootClient, type Listing } from "./market";
 
@@ -46,22 +47,18 @@ function Status({ sold, mode }: { sold: boolean; mode: Mode }) {
   if (mode === "overlay") {
     return sold ? (
       <span className="market-rise absolute inset-0 grid place-items-center bg-black/45">
-        <span className="rounded-full bg-white px-5 py-2 font-display text-2xl text-neutral-900">
-          Sold
-        </span>
+        <span className="rounded-full bg-white px-5 py-2 font-display text-2xl text-neutral-900">Sold</span>
       </span>
     ) : null;
   }
   if (mode === "pill") {
     return sold ? (
-      <span className="inline-flex items-center rounded-full bg-foreground px-3 py-1 text-xs font-semibold text-background">
-        Sold
-      </span>
+      <Badge>Sold</Badge>
     ) : (
-      <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs font-semibold text-foreground">
+      <Badge variant="outline">
         <span className="size-1.5 rounded-full bg-success" aria-hidden="true" />
         Available
-      </span>
+      </Badge>
     );
   }
   return <>{sold ? "Sold" : "Available"}</>;

@@ -30,7 +30,12 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
 
     // Position 0 is the person who signed in; SEED_TEAM follows.
     const team: Array<string | null> = [me];
-    for (const person of SEED_TEAM) team.push(await ensureDemoUser(ctx.db, person));
+    const user = await ctx.db.get("User", me);
+    const names: Array<string | null> = [String(user?.displayName || user?.email || "") || null];
+    for (const person of SEED_TEAM) {
+      team.push(await ensureDemoUser(ctx.db, person));
+      names.push(person.name);
+    }
 
     const clientIds = new Map<string, string>();
     for (const client of seed.clients) {
@@ -47,24 +52,28 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       projectIds.set(project.key, id as string);
     }
 
-    const tasks = new Map<string, { id: string; assignee: string | null }>();
+    const tasks = new Map<string, { id: string; assignee: string | null; name: string | null }>();
     for (const task of seed.tasks) {
       const assignee = task.assignee === null ? null : (team[task.assignee] ?? me);
-      const id = await ctx.db.insert("Task", {
+      const name = task.assignee === null ? null : (names[task.assignee] ?? names[0]);
+      // The Task policy denies client inserts. Seed rows are server data.
+      const id = await ctx.db.unsafe.insert("Task", {
         ...task.row,
         projectId: projectIds.get(task.project) ?? null,
         assigneeId: assignee,
       });
-      tasks.set(task.key, { id: id as string, assignee });
+      tasks.set(task.key, { id: id as string, assignee, name });
     }
 
     for (const entry of seed.entries) {
       const task = tasks.get(entry.task);
-      await ctx.db.insert("TimeEntry", {
+      // The TimeEntry policy denies client inserts. Seed rows are server data.
+      await ctx.db.unsafe.insert("TimeEntry", {
         ...entry.row,
         taskId: task?.id ?? null,
         projectId: projectIds.get(entry.project) ?? null,
         userId: task?.assignee ?? me,
+        authorName: task?.assignee ? task.name : names[0],
       });
     }
 

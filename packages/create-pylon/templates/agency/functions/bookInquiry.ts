@@ -15,12 +15,15 @@ export default mutation<{ inquiryId: string }, { ok: boolean; openSlots: number 
       throw ctx.error("POLICY_DENIED", "Only the owner can manage inquiries.");
     }
 
-    const inquiry = (await ctx.db.get("Inquiry", args.inquiryId)) as
+    // book, decline, and setCapacity share this lock. The status is read
+    // under it, so two clicks on Book change the slot count once.
+    await ctx.db.advisoryLock("agency_capacity");
+    // The owner check above is the gate. The policy denies client reads.
+    const inquiry = (await ctx.db.unsafe.get("Inquiry", args.inquiryId)) as
       | { status: string }
       | null;
     if (!inquiry) throw ctx.error("NOT_FOUND", "Inquiry not found.");
 
-    await ctx.db.advisoryLock("agency_capacity");
     const cap = ((await ctx.db.unsafe.list("Capacity")) as unknown as {
       id: string;
       openSlots: number;

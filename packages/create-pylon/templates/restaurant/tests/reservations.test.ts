@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { demoDataEnabled, demoReservations } from "../lib/demo";
 import { clock, directionsUrl, hoursRows } from "../lib/hours";
 import { siteConfig } from "../lib/site.config";
-import { weekdayOf } from "../lib/slots";
+import { checkSeating } from "../lib/slots";
 
 describe("hoursRows", () => {
   test("groups days with the same service hours", () => {
@@ -44,14 +44,23 @@ describe("demo reservations", () => {
     expect([...perSeat.values()].some((n) => n === cfg.tablesPerSlot)).toBe(true);
   });
 
+  test("a midnight seating shared by two days gets no more active tables than one seating has", () => {
+    // Every day from 00:00 to "24:00", so each midnight ends one day and starts the next.
+    const allDay = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [d, { open: "00:00", close: "24:00" }]));
+    const roundTheClock = { reservations: { ...cfg, hours: allDay, tablesPerSlot: 1 } };
+    const perSeat = new Map<string, number>();
+    for (const r of demoReservations(now, roundTheClock)) {
+      if (r.status !== "cancelled") perSeat.set(r.startsAt, (perSeat.get(r.startsAt) ?? 0) + 1);
+    }
+    expect(Math.max(...perSeat.values())).toBe(1);
+  });
+
   test("only on open days, within the seating window, with valid parties", () => {
     for (const r of rows) {
-      const d = new Date(r.startsAt);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      const hours = cfg.hours[weekdayOf(key)];
-      expect(hours).not.toBeNull();
-      const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-      expect(hhmm >= hours!.open && hhmm <= hours!.close).toBe(true);
+      // The seating is a time the server accepts.
+      expect(
+        checkSeating({ startMs: Date.parse(r.startsAt), hours: cfg.hours, timeZone: cfg.timeZone, slotMinutes: cfg.slotMinutes }),
+      ).toBeNull();
       expect(r.partySize).toBeGreaterThanOrEqual(1);
       expect(r.partySize).toBeLessThanOrEqual(cfg.maxPartySize);
       expect(Date.parse(r.createdAt)).toBeLessThan(now);

@@ -1,141 +1,134 @@
 "use client";
 
-import React, { useState } from "react";
-import { db } from "@pylonsync/react";
+import { useSyncExternalStore } from "react";
+import { db, useOutbox, useSyncStatus } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
-import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
+import { TodoComposer } from "@/components/todo-composer";
+import { TodoList, TodoListSkeleton } from "@/components/todo-list";
+import { OutboxNotice } from "@/components/outbox-notice";
+import { isOffline, isQueued, sortTodos, type Todo } from "@/lib/todos";
 
-export interface Todo {
-  id: string;
-  title: string;
-  done: boolean;
-}
-
-// `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on first load
-// if the browser doesn't already have one, so the list works with no login —
-// every visitor implicitly becomes their own user and their todos stay
-// private. The list itself is gated to the owner by the policy in app.ts.
+// `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
+// load, so the list works with no sign-in. Each visitor is their own user,
+// and the policy in app.ts keeps their todos private.
 export function TodoApp() {
   return (
-    <EnsureGuest fallback={<ListSkeleton />}>
-      <TodoList />
+    <EnsureGuest fallback={<TodoListSkeleton />}>
+      <LiveTodos />
     </EnsureGuest>
   );
 }
 
-// `db.useQuery` is a LIVE subscription — it re-renders the instant a Todo is
-// added, toggled, or removed, in this tab or another. `db.insert` /
-// `db.update` / `db.delete` are OPTIMISTIC: they apply to the local store
-// immediately (zero-latency UI) and sync in the background, rolling back
-// automatically if a policy rejects the write.
-function TodoList() {
-  const [title, setTitle] = useState("");
-  const { data: todos, loading } = db.useQuery<Todo>("Todo");
+// The only component that touches `db`. `db.useQuery` is a live
+// subscription: it re-renders when a todo changes in this tab or another.
+// `db.insert`, `db.update` and `db.delete` are optimistic: they change the
+// local store at once and roll back if the server refuses the write.
+function LiveTodos() {
+  const { data, loading } = db.useQuery<Todo>("Todo");
+  const todos = sortTodos(data ?? []);
+  const outbox = useOutbox();
+  // With no network the engine can still report "reconnecting", so the
+  // browser's own flag counts too.
+  const status = useSyncStatus();
+  const offline = isOffline(useOnline(), status);
+  const queued = (kind: string, ids: string[]) => isQueued(db.sync.outbox().pending, kind, ids);
+  const LATER = "The change syncs when the connection comes back.";
 
-  async function addTodo(e: React.FormEvent) {
-    e.preventDefault();
-    const text = title.trim();
-    if (!text) return;
-    setTitle("");
+  async function add(title: string) {
     try {
-      // We don't send userId — `field.owner()` stamps it from the session
-      // server-side and rejects any forged value, so this optimistic insert is
-      // safe.
-      await db.insert("Todo", { title: text, done: false });
+      // No userId is sent: `field.owner()` stamps it from the session on the
+      // server and rejects a forged value.
+      await db.insert("Todo", { title, done: false });
     } catch (err) {
-      // The server refused the write and rolled the row back. Put the text
-      // back unless the user has typed something new. The dev HUD also lists
-      // the refused request.
-      setTitle((current) => current || text);
-      console.error(err);
+      toast.error("The todo was not saved", { description: message(err) });
+      throw err;
     }
   }
 
-  const remaining = todos.filter((t) => !t.done).length;
+  function toggle(todo: Todo, done: boolean) {
+    db.update("Todo", todo.id, { done }).catch(
+      (err: unknown) => {
+        toast.error("The todo was not changed", { description: message(err) });
+      },
+    );
+  }
+
+  async function rename(todo: Todo, title: string) {
+    try {
+      await db.update("Todo", todo.id, { title });
+      if (queued("update", [todo.id])) toast("Todo saved on this device", { description: LATER });
+      else toast("Todo saved", { description: title });
+    } catch (err) {
+      toast.error("The todo was not saved", { description: message(err) });
+      throw err;
+    }
+  }
+
+  async function remove(todo: Todo) {
+    try {
+      await db.delete("Todo", todo.id);
+      if (queued("delete", [todo.id])) toast("Todo deleted on this device", { description: LATER });
+      else toast("Todo deleted", { description: todo.title });
+    } catch (err) {
+      toast.error("The todo was not deleted", { description: message(err) });
+      throw err;
+    }
+  }
+
+  async function clearDone(done: Todo[]) {
+    try {
+      await Promise.all(done.map((todo) => db.delete("Todo", todo.id)));
+      const label = `${done.length} ${done.length === 1 ? "todo" : "todos"} deleted`;
+      if (queued("delete", done.map((t) => t.id))) toast(`${label} on this device`, { description: LATER });
+      else toast(label);
+    } catch (err) {
+      toast.error("Some todos were not deleted", { description: message(err) });
+      throw err;
+    }
+  }
 
   return (
-    <div className="space-y-5">
-      <form onSubmit={addTodo} className="flex items-center gap-2">
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="Add a todo…"
-          aria-label="Todo"
-          autoComplete="off"
-          className="flex h-10 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        />
-        <Button type="submit">Add</Button>
-      </form>
-
+    <div className="flex flex-col gap-5">
+      <TodoComposer onAdd={add} />
+      <OutboxNotice
+        pending={outbox.pending}
+        failed={outbox.failed}
+        todos={todos}
+        offline={offline}
+        // A retry the server refuses again goes back to the failed list.
+        onRetry={(id) => void outbox.retry(id).catch(() => {})}
+        onDiscard={outbox.dismiss}
+      />
       {loading && todos.length === 0 ? (
-        <ListSkeleton />
-      ) : todos.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          Nothing yet — add a todo above. It appears instantly (optimistic) and
-          syncs; open this page in a second tab to watch it arrive live.
-        </p>
+        <TodoListSkeleton />
       ) : (
-        <>
-          <ul className="space-y-2">
-            {todos.map((todo) => (
-              <li
-                key={todo.id}
-                className="flex items-center gap-3 rounded-md border px-3 py-2.5 text-sm"
-              >
-                <button
-                  type="button"
-                  aria-label={todo.done ? "Mark not done" : "Mark done"}
-                  onClick={() => db.update("Todo", todo.id, { done: !todo.done })}
-                  className={
-                    "flex size-5 items-center justify-center rounded-full border text-xs transition-colors " +
-                    (todo.done
-                      ? "border-emerald-600 bg-emerald-600 text-white"
-                      : "border-muted-foreground/30 text-transparent hover:border-muted-foreground")
-                  }
-                >
-                  ✓
-                </button>
-                <span
-                  className={
-                    todo.done
-                      ? "flex-1 text-muted-foreground line-through"
-                      : "flex-1"
-                  }
-                >
-                  {todo.title}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Delete todo"
-                  onClick={() => db.delete("Todo", todo.id)}
-                  className="text-muted-foreground/40 transition-colors hover:text-red-600"
-                >
-                  ✕
-                </button>
-              </li>
-            ))}
-          </ul>
-          <p className="text-xs text-muted-foreground">
-            {remaining} {remaining === 1 ? "todo" : "todos"} left
-          </p>
-        </>
+        <TodoList
+          todos={todos}
+          onToggle={toggle}
+          onRename={rename}
+          onDelete={remove}
+          onClearDone={clearDone}
+        />
       )}
     </div>
   );
 }
 
-function ListSkeleton() {
-  return (
-    <ul className="space-y-2" aria-hidden>
-      {[0, 1, 2].map((i) => (
-        <li
-          key={i}
-          className="flex items-center gap-3 rounded-md border px-3 py-2.5"
-        >
-          <span className="size-5 rounded-full bg-muted" />
-          <span className="h-4 flex-1 rounded bg-muted" />
-        </li>
-      ))}
-    </ul>
-  );
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function subscribeOnline(onChange: () => void) {
+  window.addEventListener("online", onChange);
+  window.addEventListener("offline", onChange);
+  return () => {
+    window.removeEventListener("online", onChange);
+    window.removeEventListener("offline", onChange);
+  };
+}
+
+/** `navigator.onLine`, updated when the network goes away or comes back. True on the server. */
+function useOnline(): boolean {
+  return useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
 }

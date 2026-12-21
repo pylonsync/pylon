@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useShelf } from "@/lib/shelf-store";
 
 // The live stock line in the hero. The product grid publishes shelf totals to
@@ -10,7 +10,7 @@ import { useShelf } from "@/lib/shelf-store";
 export function ShelfCount() {
   const shelf = useShelf();
   return (
-    <p className="flex items-center gap-3 text-[13.5px] text-ink/75" aria-live="polite">
+    <div className="flex items-center gap-3 text-[13.5px] text-ink/75" aria-live="polite">
       <span className="relative flex size-2">
         <span className="ping-soft absolute inset-0 rounded-full bg-[#5d7a4a]" />
         <span className="relative size-2 rounded-full bg-[#5d7a4a]" />
@@ -29,8 +29,8 @@ export function ShelfCount() {
           ) : null}
         </span>
       ) : (
-        <span className="inline-block h-4 w-56 rounded bg-ink/[0.06]" />
+        <Skeleton className="h-4 w-56" />
       )}
-    </p>
+    </div>
   );
 }

@@ -25,6 +25,16 @@ export const MAX_TIMER_MS = 2_147_483_647;
  */
 export function rpcTimeoutForFunction(timeout: number | undefined): number {
   return typeof timeout === "number" && timeout > 0
-    ? Math.min(MAX_TIMER_MS, Math.max(RPC_TIMEOUT_MS, timeout * 1000 + 30_000))
+    ? rpcTimeoutForHostTimeout(timeout * 1000)
     : RPC_TIMEOUT_MS;
+}
+
+/**
+ * The RPC safety net for a call whose idle timeout on the host is
+ * `timeoutMs` (the call frame's `timeout_ms`): that timeout plus 30s, never
+ * less than the default or more than {@link MAX_TIMER_MS}.
+ */
+export function rpcTimeoutForHostTimeout(timeoutMs: number): number {
+  if (!(timeoutMs > 0)) return RPC_TIMEOUT_MS;
+  return Math.min(MAX_TIMER_MS, Math.max(RPC_TIMEOUT_MS, timeoutMs + 30_000));
 }

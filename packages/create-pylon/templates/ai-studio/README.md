@@ -65,12 +65,16 @@ Brand, colors, the generation kinds, and the starter prompts all live in
 ```
 app.ts                          Generation (owner-scoped) + User
 lib/site.config.ts              brand + kinds + example prompts (edit this)
-lib/studio.ts                   types + the no-token placeholder generator
+lib/studio.ts                   types, relative time, the no-token placeholder generator
 functions/generate.ts           mutation: insert pending + enqueue the job
 functions/pollGeneration.ts     scheduled action: Replicate call + self-poll
 functions/_getGeneration.ts, _updateGeneration.ts   internal read/write
-app/page.tsx                    header + studio island
-app/studio-client.tsx           prompt bar + kind selector + live gallery
+app/(studio)/layout.tsx         top bar
+app/(studio)/page.tsx           headline + studio island
+app/(studio)/studio-client.tsx  the only client code that talks to Pylon
+components/studio/              prompt bar, gallery card, details dialog, delete confirm
+components/ui/                  the shadcn kit (see /internal/components)
+tests/                          studio helpers and component tests
 ```
 
 ## Deploy

@@ -1,12 +1,8 @@
-import React from "react";
-
-interface LayoutProps {
-  children: React.ReactNode;
-}
+import type { ReactNode } from "react";
 
 // The document shell. The app chrome (sidebar and mobile bars) lives in
 // `(app)/layout.tsx`, so a page outside that group renders bare.
-export default function RootLayout({ children }: LayoutProps) {
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <head>

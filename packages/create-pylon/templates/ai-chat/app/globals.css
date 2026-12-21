@@ -4,6 +4,7 @@
 
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "shadcn/tailwind.css";
 
 /* Tailwind v4 scans these globs for class names. */
 @source "../app/**/*.{tsx,ts,jsx,js}";
@@ -11,7 +12,9 @@
 @source "../lib/**/*.{tsx,ts,jsx,js}";
 @source "../node_modules/@pylonsync/client/**/*.{tsx,ts,jsx,js}";
 
-@custom-variant dark (&:where(.dark, .dark *));
+/* The theme follows the operating system setting, so the kit's `dark:`
+   classes do too. */
+@custom-variant dark (@media (prefers-color-scheme: dark));
 
 /* Color tokens. app/layout.tsx sets --brand, --brand-soft-light, and
    --paper-light on <html> from lib/site.config.ts; the values here are
@@ -57,6 +60,21 @@
   --border: var(--line);
   --input: rgb(27 26 23 / 0.14);
   --ring: rgb(29 92 77 / 0.45);
+
+  --sidebar: var(--paper);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--brand);
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: var(--active);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--line);
+  --sidebar-ring: var(--ring);
+
+  --chart-1: var(--brand);
+  --chart-2: #4f9a83;
+  --chart-3: #c98a2b;
+  --chart-4: #6b6459;
+  --chart-5: #b4ada0;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -78,6 +96,10 @@
     --danger: #f07167;
     --ok: #5cc28a;
     --input: rgb(255 255 255 / 0.14);
+    --chart-2: #6cc0a5;
+    --chart-3: #e2a54b;
+    --chart-4: #b3ada2;
+    --chart-5: #6f6a62;
   }
 }
 
@@ -124,6 +146,19 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 
   --font-sans: var(--font-ui, ui-sans-serif), system-ui, sans-serif;
   --font-serif: var(--font-reading, ui-serif), Georgia, serif;
@@ -174,35 +209,6 @@
 
 /* ------------------------------ surfaces ------------------------------ */
 
-/* A card in a tray: a tinted outer shell around a raised inner core, with
-   concentric radii. */
-.bezel {
-  border-radius: 1.5rem;
-  padding: 5px;
-  background: color-mix(in oklab, var(--ink) 4%, transparent);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-.bezel-core {
-  border-radius: calc(1.5rem - 5px);
-  background: var(--surface);
-  box-shadow:
-    0 0 0 1px var(--line),
-    0 1px 2px rgb(27 26 23 / 0.04),
-    inset 0 1px 0 rgb(255 255 255 / 0.6);
-}
-@media (prefers-color-scheme: dark) {
-  .bezel-core {
-    box-shadow:
-      0 0 0 1px var(--line),
-      inset 0 1px 0 rgb(255 255 255 / 0.04);
-  }
-}
-.composer-shell:focus-within .bezel-core {
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--brand) 35%, transparent),
-    0 10px 30px -14px rgb(27 26 23 / 0.25);
-}
-
 .composer-dock::before {
   content: "";
   position: absolute;
@@ -230,14 +236,6 @@
 .thread-scroll {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklab, var(--ink) 18%, transparent) transparent;
-}
-
-/* Row actions sit over the title; the gradient hides the text beneath. */
-.fade-hover {
-  background: linear-gradient(to right, transparent, var(--paper) 12px);
-}
-.fade-active {
-  background: linear-gradient(to right, transparent, color-mix(in oklab, var(--paper) 100%, var(--ink) 7.5%) 12px);
 }
 
 /* ------------------------------ replies ------------------------------ */
@@ -382,20 +380,6 @@
   color: rgb(235 230 220 / 0.55);
   border-bottom: 1px solid rgb(255 255 255 / 0.06);
 }
-.code-block-bar button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 8px;
-  color: rgb(235 230 220 / 0.7);
-  transition: background-color 200ms var(--ease-spring), color 200ms var(--ease-spring);
-}
-.code-block-bar button:hover {
-  background: rgb(255 255 255 / 0.08);
-  color: #fff;
-}
 .code-block pre {
   overflow-x: auto;
   padding: 14px 18px 16px;
@@ -454,16 +438,6 @@
     transform: none;
   }
 }
-@keyframes pop {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
 @keyframes dot {
   0%,
   80%,
@@ -483,16 +457,6 @@
 .msg-in {
   animation: rise 450ms var(--ease-spring) both;
 }
-.menu-in {
-  animation: pop 220ms var(--ease-spring) both;
-  transform-origin: bottom left;
-}
-.dialog-in {
-  animation: pop 320ms var(--ease-spring) both;
-}
-.drawer {
-  transition: transform 420ms var(--ease-spring);
-}
 .press {
   transition-timing-function: var(--ease-spring);
 }
@@ -510,12 +474,7 @@
 @media (prefers-reduced-motion: reduce) {
   .rise,
   .msg-in,
-  .menu-in,
-  .dialog-in,
   .thinking-dot {
     animation: none;
-  }
-  .drawer {
-    transition: none;
   }
 }

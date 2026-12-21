@@ -50,14 +50,102 @@ pub trait LiveTarget: Send + Sync {
     fn invalidate_all(&self);
 }
 
-/// The server's WebSocket and SSE hubs.
+/// The server's WebSocket and SSE hubs, and its session store.
 pub struct Hubs {
     pub ws: Weak<WsHub>,
     pub sse: Weak<SseHub>,
+    /// Sessions of a user whose row is deleted are revoked here. The
+    /// dispatcher gets every numbered change, from this machine and from
+    /// peers, so a delete through any write path on any machine ends the
+    /// sessions every machine holds.
+    pub sessions: Weak<pylon_auth::SessionStore>,
+    /// The entity that holds the app's users (`auth.user.entity`).
+    pub user_entity: String,
+    /// Runs when delivery skips events. A skipped event can be a User
+    /// delete, so this revokes the sessions of users whose row is gone
+    /// (see [`revoke_sessions_of_deleted_users`]).
+    pub on_gap: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// User ids checked per query in [`revoke_sessions_of_deleted_users`].
+const EXISTS_BATCH: usize = 200;
+
+/// Revoke the sessions of signed-in users who have no row in
+/// `user_entity`. Deleting a User row revokes its sessions when the delete
+/// event is delivered; this covers a delete whose event was never
+/// delivered here (the server stopped first, or the event was pruned).
+///
+/// Guest and operator sessions have no User row and are kept. A lookup
+/// error keeps the session: a database problem must not sign everyone
+/// out. Returns the number of users whose sessions were revoked.
+pub fn revoke_sessions_of_deleted_users(
+    runtime: &crate::Runtime,
+    sessions: &pylon_auth::SessionStore,
+    user_entity: &str,
+) -> usize {
+    let ids: Vec<String> = sessions
+        .signed_in_user_ids()
+        .into_iter()
+        .filter(|id| !pylon_auth::operator::is_operator_user_id(id))
+        .collect();
+    let mut users = 0;
+    for batch in ids.chunks(EXISTS_BATCH) {
+        // One count per batch: in the usual case every user exists. Both
+        // calls return a read error as an error on both backends, and a
+        // failed read revokes nothing.
+        let all = serde_json::json!({ "id": { "$in": batch } });
+        match runtime.count_matching(user_entity, &all) {
+            Ok(n) if n as usize == batch.len() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "pylon::auth",
+                    "[auth] could not check that {} users exist; kept their sessions: {}",
+                    batch.len(),
+                    e.message
+                );
+                continue;
+            }
+        }
+        for user_id in batch {
+            match runtime.exists_matching(user_entity, &serde_json::json!({ "id": user_id })) {
+                Ok(false) => {
+                    sessions.revoke_all_for_user(user_id);
+                    users += 1;
+                }
+                Ok(true) => {}
+                Err(e) => tracing::warn!(
+                    target: "pylon::auth",
+                    "[auth] could not check that user {user_id} exists; kept the sessions: {}",
+                    e.message
+                ),
+            }
+        }
+    }
+    if users > 0 {
+        tracing::info!(
+            target: "pylon::auth",
+            users,
+            "[auth] revoked the sessions of deleted users"
+        );
+    }
+    users
 }
 
 impl LiveTarget for Hubs {
     fn deliver(&self, event: &ChangeEvent) {
+        if event.kind == pylon_sync::ChangeKind::Delete && event.entity == self.user_entity {
+            if let Some(sessions) = self.sessions.upgrade() {
+                let revoked = sessions.revoke_all_for_user(&event.row_id);
+                if revoked > 0 {
+                    tracing::info!(
+                        target: "pylon::auth",
+                        revoked,
+                        "[auth] user row deleted; revoked the user's sessions"
+                    );
+                }
+            }
+        }
         if let Some(ws) = self.ws.upgrade() {
             ws.broadcast(event);
         }
@@ -67,6 +155,9 @@ impl LiveTarget for Hubs {
     }
 
     fn invalidate_all(&self) {
+        if let Some(on_gap) = &self.on_gap {
+            on_gap();
+        }
         let ws = self.ws.upgrade().map_or(0, |ws| ws.invalidate_all());
         let sse = self.sse.upgrade().map_or(0, |sse| sse.invalidate_all());
         tracing::warn!(
@@ -875,6 +966,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         pylon_kernel::AppManifest {
             manifest_version: 1,
@@ -1025,5 +1117,46 @@ mod tests {
         let (_seen, dispatcher) = start(&log, GRACE);
         drop(dispatcher);
         log.append_committed(vec![event(1)]);
+    }
+
+    #[test]
+    fn sessions_of_a_user_without_a_row_are_revoked_and_the_rest_kept() {
+        use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, MANIFEST_VERSION};
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "sessions".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "User".into(),
+                fields: vec![ManifestField {
+                    name: "email".into(),
+                    field_type: "string".into(),
+                    ..Default::default()
+                }],
+                crdt: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let runtime = crate::Runtime::in_memory(manifest).unwrap();
+        let kept_id = runtime
+            .insert("User", &serde_json::json!({ "email": "kept@x.test" }))
+            .unwrap();
+        let sessions = pylon_auth::SessionStore::new();
+        let kept = sessions.create(kept_id.clone());
+        let gone = sessions.create("user_deleted_while_down".into());
+        let guest = sessions.create_guest();
+        // A guest session saved before `is_guest` existed.
+        let legacy_guest = sessions.create("guest_legacy".into());
+        let operator = sessions.create("op_studio".into());
+
+        let revoked = revoke_sessions_of_deleted_users(&runtime, &sessions, "User");
+
+        assert_eq!(revoked, 1);
+        assert!(sessions.get(&gone.token).is_none());
+        assert!(sessions.get(&kept.token).is_some());
+        assert!(sessions.get(&guest.token).is_some());
+        assert!(sessions.get(&legacy_guest.token).is_some());
+        assert!(sessions.get(&operator.token).is_some());
     }
 }

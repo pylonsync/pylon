@@ -1,4 +1,3 @@
-import React from "react";
 import { cn } from "@/lib/utils";
 import { budgetState, duration, money, billableCents } from "@/lib/work";
 
@@ -24,7 +23,7 @@ export function BudgetBar({
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-baseline justify-between gap-3 text-[12px]">
+      <div className="flex items-baseline justify-between gap-3 text-xs">
         <span className="text-muted-foreground">
           {state === "none"
             ? "No budget set"
@@ -44,15 +43,15 @@ export function BudgetBar({
               state === "over"
                 ? "bg-destructive"
                 : state === "near"
-                  ? "bg-stage-proposal"
-                  : "bg-stage-won",
+                  ? "bg-warning"
+                  : "bg-positive",
             )}
             style={{ width: `${Math.max(2, pct)}%` }}
           />
         </div>
       ) : null}
       {state === "over" ? (
-        <p className="text-[11px] text-destructive">
+        <p className="text-xs text-destructive">
           Over budget by {duration(loggedMinutes - budget)}
         </p>
       ) : null}

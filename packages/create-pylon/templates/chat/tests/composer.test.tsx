@@ -1,6 +1,4 @@
 import { afterEach, expect, mock, test } from "bun:test";
-// This project uses the classic JSX transform, so .tsx tests import React.
-import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Composer } from "../components/chat/composer";
 
@@ -44,7 +42,10 @@ test("whitespace-only text does not send and the button stays disabled", () => {
   fireEvent.change(field, { target: { value: "   " } });
   fireEvent.keyDown(field, { key: "Enter" });
   expect(onSend).not.toHaveBeenCalled();
-  expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+  const button = screen.getByRole("button", { name: "Send message" });
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.click(button);
+  expect(onSend).not.toHaveBeenCalled();
 });
 
 test("typing reports activity", () => {

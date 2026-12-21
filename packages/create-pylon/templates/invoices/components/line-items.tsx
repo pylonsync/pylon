@@ -1,177 +1,163 @@
-import React, { useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
-  lineTotalCents,
-  money,
-  parseAmount,
-  parseQuantity,
-  quantity,
-  type LineItem,
-} from "@/lib/billing";
+"use client";
 
-export interface LineDraft {
-  description: string;
-  quantityMilli: number;
-  unitPriceCents: number;
-}
+import { useState } from "react";
+import { MoreHorizontal, Pencil, Plus, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { LineItemDialog } from "@/components/line-item-dialog";
+import type { LineDraft } from "@/components/line-item-form";
+import { lineTotalCents, money, quantity, type LineItem } from "@/lib/billing";
+
+export type { LineDraft };
 
 /**
- * The billable lines, and the row that adds one.
- *
- * Editing is deliberately limited to add and remove: an invoice that has been
- * sent is a document someone is paying against, and silently mutating a line
- * after the fact is how the copy in their inbox stops matching yours. Correct a
- * sent invoice by voiding it and issuing another.
+ * The billable lines. On a draft, "Add line" and each row's menu open the line
+ * dialog. A sent invoice is a document someone pays against, so its lines are
+ * read-only: to correct one, void the invoice and issue another.
  */
 export function LineItems({
   items,
   editable,
   onAdd,
+  onUpdate,
   onRemove,
 }: {
-  items: LineItem[];
+  items: Array<LineItem & { position?: number }>;
   /** False once the invoice leaves draft. */
   editable: boolean;
   onAdd: (draft: LineDraft) => void | Promise<void>;
+  onUpdate: (id: string, draft: LineDraft) => void | Promise<void>;
   onRemove: (id: string) => void | Promise<void>;
 }) {
-  const [description, setDescription] = useState("");
-  const [qty, setQty] = useState("1");
-  const [price, setPrice] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const parsedQty = parseQuantity(qty);
-  const parsedPrice = parseAmount(price);
-  const canAdd =
-    description.trim().length > 0 &&
-    parsedQty !== null &&
-    parsedQty > 0 &&
-    parsedPrice !== null &&
-    !busy;
-
-  async function add(event: React.FormEvent) {
-    event.preventDefault();
-    if (!canAdd) return;
-    setBusy(true);
-    try {
-      await onAdd({
-        description: description.trim(),
-        quantityMilli: parsedQty as number,
-        unitPriceCents: parsedPrice as number,
-      });
-      setDescription("");
-      setQty("1");
-      setPrice("");
-    } finally {
-      setBusy(false);
-    }
-  }
-
+  const [dialog, setDialog] = useState<{ open: boolean; line: LineItem | null }>({
+    open: false,
+    line: null,
+  });
   const ordered = [...items].sort(
-    (a, b) =>
-      (Number((a as { position?: number }).position) || 0) -
-      (Number((b as { position?: number }).position) || 0),
+    (a, b) => (Number(a.position) || 0) - (Number(b.position) || 0),
   );
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card">
-      <table className="w-full border-collapse text-[13px]">
-        <thead>
-          <tr className="hairline">
-            <th scope="col" className="h-9 px-3.5 text-left text-[11px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
-              Description
-            </th>
-            <th scope="col" className="hidden h-9 w-20 px-3 text-right text-[11px] font-medium uppercase tracking-[0.04em] text-muted-foreground sm:table-cell">
-              Qty
-            </th>
-            <th scope="col" className="hidden h-9 w-28 px-3 text-right text-[11px] font-medium uppercase tracking-[0.04em] text-muted-foreground sm:table-cell">
-              Unit
-            </th>
-            <th scope="col" className="h-9 w-28 px-3.5 text-right text-[11px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
-              Amount
-            </th>
-            {editable ? <th className="w-10" /> : null}
-          </tr>
-        </thead>
-        <tbody>
-          {ordered.length === 0 ? (
-            <tr>
-              <td
-                colSpan={editable ? 5 : 4}
-                className="px-3 py-6 text-center text-[12px] text-muted-foreground"
-              >
-                No lines yet.
-              </td>
-            </tr>
-          ) : (
-            ordered.map((item) => (
-              <tr key={item.id} className="border-b border-border/60 last:border-0">
-                <td className="px-3.5 py-2.5">
-                  {item.description}
-                  <span className="tabular block text-[12px] text-muted-foreground sm:hidden">
-                    {quantity(item.quantityMilli)} × {money(item.unitPriceCents)}
-                  </span>
-                </td>
-                <td className="tabular hidden px-3 py-2.5 text-right text-muted-foreground sm:table-cell">
-                  {quantity(item.quantityMilli)}
-                </td>
-                <td className="tabular hidden px-3 py-2.5 text-right text-muted-foreground sm:table-cell">
-                  {money(item.unitPriceCents)}
-                </td>
-                <td className="tabular px-3.5 py-2.5 text-right font-medium">
-                  {money(lineTotalCents(item))}
-                </td>
-                {editable ? (
-                  <td className="px-2 py-2 text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={`Remove ${item.description}`}
-                      onClick={() => onRemove(item.id)}
-                      className="size-7 text-muted-foreground hover:text-destructive"
-                    >
-                      <Trash2 />
-                    </Button>
-                  </td>
-                ) : null}
-              </tr>
-            ))
-          )}
-        </tbody>
-      </table>
-
-      {editable ? (
-        <form onSubmit={add} className="flex flex-wrap items-end gap-2 border-t border-border bg-surface-1 p-2.5">
-          <Input
-            aria-label="Description"
-            placeholder="Senior engineering"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            className="h-9 min-w-[12rem] flex-1 bg-background md:h-8"
-          />
-          <Input
-            aria-label="Quantity"
-            inputMode="decimal"
-            value={qty}
-            onChange={(event) => setQty(event.target.value)}
-            className="h-9 w-20 bg-background text-right md:h-8"
-          />
-          <Input
-            aria-label="Unit price"
-            inputMode="decimal"
-            placeholder="165.00"
-            value={price}
-            onChange={(event) => setPrice(event.target.value)}
-            className="h-9 w-28 flex-1 bg-background text-right sm:flex-none md:h-8"
-          />
-          <Button type="submit" size="sm" disabled={!canAdd} className="h-9 md:h-8">
+    <section aria-labelledby="lines-heading" className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="lines-heading" className="text-sm font-semibold">
+          Lines
+          <span className="tabular ml-1.5 font-normal text-muted-foreground">{ordered.length}</span>
+        </h2>
+        {editable ? (
+          <Button size="sm" variant="outline" onClick={() => setDialog({ open: true, line: null })}>
             <Plus />
-            Add
+            Add line
           </Button>
-        </form>
-      ) : null}
-    </div>
+        ) : null}
+      </div>
+      <div className="overflow-hidden rounded-xl border bg-card">
+        <Table aria-label="Lines" className="table-fixed">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="pl-4">Description</TableHead>
+              <TableHead className="hidden w-20 text-right sm:table-cell">Qty</TableHead>
+              <TableHead className="hidden w-28 text-right sm:table-cell">Unit</TableHead>
+              <TableHead className={editable ? "w-28 text-right" : "w-28 pr-4 text-right"}>Amount</TableHead>
+              {editable ? (
+                <TableHead className="w-12 pr-2">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              ) : null}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {ordered.length === 0 ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={editable ? 5 : 4} className="h-20 text-center text-muted-foreground">
+                  {editable ? "This draft has no lines. Add the first line." : "This invoice has no lines."}
+                </TableCell>
+              </TableRow>
+            ) : (
+              ordered.map((item) => (
+                <TableRow key={item.id}>
+                  <TableCell className="pl-4 whitespace-normal">
+                    {item.description}
+                    <span className="tabular block text-xs text-muted-foreground sm:hidden">
+                      {quantity(item.quantityMilli)} × {money(item.unitPriceCents)}
+                    </span>
+                  </TableCell>
+                  <TableCell className="tabular hidden text-right text-muted-foreground sm:table-cell">
+                    {quantity(item.quantityMilli)}
+                  </TableCell>
+                  <TableCell className="tabular hidden text-right text-muted-foreground sm:table-cell">
+                    {money(item.unitPriceCents)}
+                  </TableCell>
+                  <TableCell className={editable ? "tabular text-right font-medium" : "tabular pr-4 text-right font-medium"}>
+                    {money(lineTotalCents(item))}
+                  </TableCell>
+                  {editable ? (
+                    <TableCell className="pr-2 text-right">
+                      <LineActions
+                        description={item.description}
+                        onEdit={() => setDialog({ open: true, line: item })}
+                        onRemove={() => onRemove(item.id)}
+                      />
+                    </TableCell>
+                  ) : null}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <LineItemDialog
+        // The dialog closes when the invoice stops being a draft, such as when
+        // a teammate sends it.
+        open={editable && dialog.open}
+        line={dialog.line}
+        onOpenChange={(open) => setDialog((current) => ({ ...current, open }))}
+        onSave={(draft) => (dialog.line ? onUpdate(dialog.line.id, draft) : onAdd(draft))}
+      />
+    </section>
+  );
+}
+
+function LineActions({
+  description,
+  onEdit,
+  onRemove,
+}: {
+  description: string;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={<Button variant="ghost" size="icon-sm" aria-label={`Actions for ${description}`} />}
+      >
+        <MoreHorizontal />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem onSelect={onEdit}>
+          <Pencil />
+          Edit line
+        </DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={onRemove}>
+          <Trash2 />
+          Remove line
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

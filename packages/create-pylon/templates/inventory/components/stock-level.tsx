@@ -1,16 +1,15 @@
-import React from "react";
 import { cn } from "@/lib/utils";
 import { stockState } from "@/lib/stock";
 
 const TEXT: Record<string, string> = {
   out: "text-destructive",
-  low: "text-[color-mix(in_oklab,var(--stage-proposal)_75%,black)]",
+  low: "text-warning",
   ok: "text-foreground",
 };
 
 const BAR: Record<string, string> = {
   out: "bg-destructive",
-  low: "bg-stage-proposal",
+  low: "bg-warning",
   ok: "bg-primary/70",
 };
 

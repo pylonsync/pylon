@@ -1,5 +1,6 @@
 import { action } from "@pylonsync/functions";
 
+import { stripeRequest } from "../client";
 import { periodEndFromSubscription, planFromSubscription } from "../plans";
 import { verifyStripeSignature } from "../signature";
 import type {
@@ -9,7 +10,11 @@ import type {
 	StripeInvoice,
 	StripeSubscription,
 } from "../types";
-import { resolveWebhookSecret } from "./internal";
+import {
+	resolveSecretKey,
+	resolveWebhookSecret,
+	subscriptionEntity,
+} from "./internal";
 
 /**
  * Factory: returns the unified webhook handler. Verifies signature,
@@ -21,6 +26,10 @@ import { resolveWebhookSecret } from "./internal";
  *   customer.subscription.created   → upsert row, status=active|trialing
  *   customer.subscription.updated   → upsert row, reflect new plan/seats/period
  *   customer.subscription.deleted   → row → status=canceled
+ *   An event older than the row's last event, or a non-canceled event
+ *   for a canceled row, changes nothing and runs no hook. For a second
+ *   event in the same `created` second, the handler reads the
+ *   subscription from Stripe and stores that state.
  *   customer.subscription.trial_will_end → onEvent hook only
  *   invoice.created/finalized/paid/payment_failed/voided → onInvoice hook
  *   anything else                   → cfg.hooks.onEvent
@@ -101,16 +110,52 @@ async function handleSubscriptionEvent(
 		// eventually mark it as failed.
 		return;
 	}
-	const { plan } = planFromSubscription(cfg.plans, sub);
-	const planName = plan?.name ?? "pending";
+	let current = sub;
+	let result = await upsertSubscription(ctx, cfg, event, referenceId, current, false);
+	if (result.conflict) {
+		// Another event for this subscription has the same `created` second,
+		// so the order of the two is unknown. Store the state Stripe has now.
+		current = await stripeRequest<StripeSubscription>(
+			{ secretKey: resolveSecretKey(ctx, cfg), apiVersion: cfg.apiVersion },
+			"GET",
+			`/subscriptions/${encodeURIComponent(sub.id)}`,
+		);
+		result = await upsertSubscription(ctx, cfg, event, referenceId, current, true);
+	}
+	const planName = planFromSubscription(cfg.plans, current).plan?.name ?? "pending";
+	// A stale event: the row holds a newer state, so its hook does not run.
+	if (!result.applied) return;
+	if (event.type === "customer.subscription.created" && cfg.hooks?.onSubscriptionActivate) {
+		await cfg.hooks.onSubscriptionActivate(ctx, { referenceId, plan: planName, subscription: current });
+	} else if (event.type === "customer.subscription.updated" && cfg.hooks?.onSubscriptionUpdate) {
+		await cfg.hooks.onSubscriptionUpdate(ctx, { referenceId, plan: planName, subscription: current });
+	} else if (event.type === "customer.subscription.deleted" && cfg.hooks?.onSubscriptionCancel) {
+		await cfg.hooks.onSubscriptionCancel(ctx, { referenceId, subscription: current });
+	}
+}
+
+/** Stores `sub` as the state of the subscription after `event`. */
+async function upsertSubscription(
+	ctx: HandlerCtx,
+	cfg: StripeConfig,
+	event: StripeEvent,
+	referenceId: string,
+	sub: StripeSubscription,
+	current: boolean,
+): Promise<{ applied: boolean; conflict: boolean }> {
+	const { plan, annual } = planFromSubscription(cfg.plans, sub);
 	const now = new Date().toISOString();
-	await ctx.runMutation("_pylonStripeUpsertSubscription", {
+	return ctx.runMutation<{ applied: boolean; conflict: boolean }>("_pylonStripeUpsertSubscription", {
 		referenceId,
 		stripeCustomerId: sub.customer,
 		stripeSubscriptionId: sub.id,
-		plan: planName,
+		plan: plan?.name ?? "pending",
 		status: sub.status,
 		seats: sub.items.data[0]?.quantity ?? 1,
+		annual,
+		eventCreated: event.created,
+		eventId: event.id,
+		current,
 		currentPeriodEnd: periodEndFromSubscription(sub),
 		cancelAtPeriodEnd: !!sub.cancel_at_period_end,
 		canceledAt: sub.canceled_at
@@ -121,13 +166,6 @@ async function handleSubscriptionEvent(
 		createdAt: now,
 		updatedAt: now,
 	});
-	if (event.type === "customer.subscription.created" && cfg.hooks?.onSubscriptionActivate) {
-		await cfg.hooks.onSubscriptionActivate(ctx, { referenceId, plan: planName, subscription: sub });
-	} else if (event.type === "customer.subscription.updated" && cfg.hooks?.onSubscriptionUpdate) {
-		await cfg.hooks.onSubscriptionUpdate(ctx, { referenceId, plan: planName, subscription: sub });
-	} else if (event.type === "customer.subscription.deleted" && cfg.hooks?.onSubscriptionCancel) {
-		await cfg.hooks.onSubscriptionCancel(ctx, { referenceId, subscription: sub });
-	}
 }
 
 async function handleInvoiceEvent(
@@ -136,17 +174,30 @@ async function handleInvoiceEvent(
 	event: StripeEvent,
 	inv: StripeInvoice,
 ): Promise<void> {
+	const hooks = cfg.hooks;
+	if (!hooks?.onInvoice) return;
 	const referenceId = await referenceFromCustomerId(ctx, cfg, inv.customer);
 	if (!referenceId) return;
-	if (cfg.hooks?.onInvoice) {
-		await cfg.hooks.onInvoice(ctx, {
-			referenceId,
-			eventType: event.type,
-			invoice: inv,
-		});
-	}
+	await hooks.onInvoice(ctx, { referenceId, eventType: event.type, invoice: inv });
 }
 
+/**
+ * The reference of a Stripe customer. Invariant: an event is stored under
+ * a reference only when its holder row exists and the reference owns the
+ * customer. In order:
+ *
+ *   1. The customer-holder row with that customer id.
+ *   2. A stored subscription row of that customer. A customer belongs to
+ *      one reference, and the row was stored under it. This also maps a
+ *      customer deleted in Stripe, which keeps no metadata.
+ *   3. The customer read from Stripe. The holder row keeps only the last
+ *      customer of a reference (two first Checkouts at the same time make
+ *      two customers); the plugin creates each customer with
+ *      `metadata.referenceId` and `metadata.referenceType`. That reference
+ *      is used when its type is `cfg.referenceType`.
+ *
+ * 2 and 3 use the reference only when its holder row exists.
+ */
 async function referenceFromCustomerId(
 	ctx: HandlerCtx,
 	cfg: StripeConfig,
@@ -158,5 +209,32 @@ async function referenceFromCustomerId(
 		"_pylonStripeFindByCustomerId",
 		{ entity: holder, stripeCustomerId: customerId },
 	);
-	return row?.id ?? null;
+	if (row) return row.id;
+
+	const holderExists = async (id: string) =>
+		(await ctx.runQuery<{ id: string } | null>("_pylonStripeGetCustomerHolder", {
+			entity: holder,
+			id,
+		})) !== null;
+
+	const stored = await ctx.runQuery<{ referenceId?: string } | null>(
+		"_pylonStripeFindByCustomerId",
+		{ entity: subscriptionEntity(cfg), stripeCustomerId: customerId },
+	);
+	if (stored?.referenceId) {
+		return (await holderExists(stored.referenceId)) ? stored.referenceId : null;
+	}
+
+	const customer = await stripeRequest<{
+		deleted?: boolean;
+		metadata?: Record<string, string>;
+	}>(
+		{ secretKey: resolveSecretKey(ctx, cfg), apiVersion: cfg.apiVersion },
+		"GET",
+		`/customers/${encodeURIComponent(customerId)}`,
+	);
+	const referenceId = customer.metadata?.referenceId;
+	if (customer.deleted || !referenceId) return null;
+	if (customer.metadata?.referenceType !== cfg.referenceType) return null;
+	return (await holderExists(referenceId)) ? referenceId : null;
 }

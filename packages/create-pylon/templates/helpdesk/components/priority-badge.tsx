@@ -1,4 +1,4 @@
-import React from "react";
+import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { priorityById, statusById } from "@/lib/tickets";
 
@@ -81,7 +81,7 @@ const STATUS_DOT: Record<string, string> = {
   closed: "bg-muted-foreground/50",
 };
 
-/** Status as a neutral chip with a colored dot. Agents filter on it most. */
+/** Status as a neutral badge with a colored dot. Agents filter on it most. */
 export function StatusBadge({
   status,
   className,
@@ -91,15 +91,15 @@ export function StatusBadge({
 }) {
   const meta = statusById(status);
   return (
-    <span
-      className={cn(
-        "inline-flex h-5 items-center gap-1.5 rounded bg-foreground/[0.06] px-1.5 text-[11.5px] font-medium whitespace-nowrap",
-        status === "closed" ? "text-muted-foreground" : "text-foreground/80",
-        className,
-      )}
+    <Badge
+      variant="outline"
+      className={cn(status === "closed" && "text-muted-foreground", className)}
     >
-      <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", STATUS_DOT[status] ?? "bg-muted-foreground/50")} />
+      <span
+        aria-hidden="true"
+        className={cn("size-1.5 shrink-0 rounded-full", STATUS_DOT[status] ?? "bg-muted-foreground/50")}
+      />
       {meta?.label ?? status}
-    </span>
+    </Badge>
   );
 }

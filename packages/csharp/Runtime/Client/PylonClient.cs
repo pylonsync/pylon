@@ -127,9 +127,36 @@ namespace Pylon
         public Task<SessionResponse> SignInWithPasswordAsync(string email, string password, CancellationToken ct = default) =>
             SignInAsync("/api/auth/password/login", PylonValue.Object(("email", email), ("password", password)), ct);
 
-        /// <summary>Create an account with a password. Registering signs in.</summary>
+        /// <summary>
+        /// Create an account with a password. Registering signs in.
+        /// On an app that limits sign-up (<c>auth({ signup })</c>), this
+        /// emails a code, creates no account, and throws a
+        /// <see cref="PylonException"/> with status 202 and code
+        /// <c>SIGNUP_CODE_SENT</c>. Then call the overload that takes the code.
+        /// </summary>
         public Task<SessionResponse> RegisterWithPasswordAsync(string email, string password, CancellationToken ct = default) =>
-            SignInAsync("/api/auth/password/register", PylonValue.Object(("email", email), ("password", password)), ct);
+            RegisterWithPasswordAsync(email, password, null, ct);
+
+        /// <summary>
+        /// Create an account with a password and the code that a limited
+        /// sign-up emailed. With a null <paramref name="code"/> this is the
+        /// first step: see the overload without a code.
+        /// </summary>
+        public async Task<SessionResponse> RegisterWithPasswordAsync(string email, string password, string? code, CancellationToken ct = default)
+        {
+            var body = string.IsNullOrEmpty(code)
+                ? PylonValue.Object(("email", email), ("password", password))
+                : PylonValue.Object(("email", email), ("password", password), ("code", code!));
+            var res = await RequestAsync("POST", "/api/auth/password/register", body, ct).ConfigureAwait(SocketFactory.ContinueOnContext);
+            if (res["code_required"].Kind == PylonValueKind.Bool && res["code_required"].AsBool())
+            {
+                var to = res["email"].AsStringOr(null) ?? email;
+                throw PylonException.Http(202, "SIGNUP_CODE_SENT", $"We sent a code to {to}. Enter it to create the account.");
+            }
+            var session = SessionResponse.FromValue(res);
+            SetSession(session.Token);
+            return session;
+        }
 
         /// <summary>
         /// Sign in with Apple (<c>POST /api/auth/native/apple</c>) using the

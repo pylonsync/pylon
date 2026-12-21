@@ -61,6 +61,7 @@ fn fingerprint_manifest() -> AppManifest {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     AppManifest {
         entities: vec![ManifestEntity {
@@ -94,6 +95,7 @@ fn fresh_runtime(url: &str) -> Runtime {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "name".into(),
@@ -109,6 +111,7 @@ fn fresh_runtime(url: &str) -> Runtime {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],
@@ -309,6 +312,7 @@ fn typed_columns_roundtrip_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "active".into(),
@@ -324,6 +328,7 @@ fn typed_columns_roundtrip_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "score".into(),
@@ -339,6 +344,7 @@ fn typed_columns_roundtrip_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "ownerId".into(),
@@ -354,6 +360,7 @@ fn typed_columns_roundtrip_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],
@@ -607,6 +614,7 @@ fn alter_field_drops_not_null_when_manifest_makes_field_optional() {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -645,6 +653,7 @@ fn alter_field_drops_not_null_when_manifest_makes_field_optional() {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -709,6 +718,7 @@ fn alter_field_set_not_null_succeeds_when_data_compatible() {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -742,6 +752,7 @@ fn alter_field_set_not_null_succeeds_when_data_compatible() {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -797,6 +808,7 @@ fn timestamptz_binds_iso_string_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "createdAt".into(),
@@ -812,6 +824,7 @@ fn timestamptz_binds_iso_string_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "verifiedAt".into(),
@@ -827,6 +840,7 @@ fn timestamptz_binds_iso_string_correctly() {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],
@@ -1022,6 +1036,7 @@ fn crdt_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "body".into(),
@@ -1037,6 +1052,7 @@ fn crdt_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],
@@ -1259,6 +1275,7 @@ fn fts_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "description".into(),
@@ -1274,6 +1291,7 @@ fn fts_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "brand".into(),
@@ -1289,6 +1307,7 @@ fn fts_manifest() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],
@@ -1547,6 +1566,7 @@ fn counter_runtime(url: &str) -> Runtime {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {
@@ -1863,6 +1883,7 @@ fn schema_fingerprint_round_trips_and_tracks_real_changes() {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
     assert_ne!(
         schema_fingerprint(&changed),
@@ -1900,6 +1921,7 @@ fn vector_runtime(url: &str) -> Runtime {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {
@@ -2030,6 +2052,7 @@ fn legacy_integer_column_rejects_overflow_then_widens() {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -2096,6 +2119,7 @@ fn prune_crdt_snapshots_on_postgres() {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {
@@ -2177,6 +2201,7 @@ fn encryption_key_rotation_reencrypts_postgres_rows() {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {
@@ -2440,6 +2465,7 @@ fn pg_transact_encrypts_fields_canonicalizes_datetimes_and_preserves_crdt_id() {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {
@@ -2584,6 +2610,7 @@ fn pg_buffered_tx_canonicalizes_datetimes() {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     let manifest = AppManifest {
         entities: vec![ManifestEntity {

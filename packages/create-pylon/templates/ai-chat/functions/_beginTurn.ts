@@ -30,6 +30,9 @@ export default mutation({
     const userId = ctx.auth.userId;
     if (!userId) throw ctx.error("UNAUTHENTICATED", "A session is required.");
 
+    // Serializes with deleteConversation and claimGuestHistory, so the
+    // messages below never land in a deleted or moved conversation.
+    await ctx.db.advisoryLock(`conversation:${args.conversationId}`);
     const convo = (await ctx.db.unsafe.get("Conversation", args.conversationId)) as
       | { userId: string; example?: boolean }
       | null;

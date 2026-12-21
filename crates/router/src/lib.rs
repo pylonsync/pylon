@@ -585,11 +585,12 @@ pub trait FnOps: Send + Sync {
     /// List all registered functions.
     fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef>;
 
-    /// Respawn every function runner so it re-imports the app's modules,
-    /// and replace the registry with what the fresh runners report.
+    /// Replace every function runner's child so it re-imports the app's
+    /// modules, and replace the registry with what the fresh runners report.
     /// `pylon dev` calls this when a source file changes and the manifest
     /// did not, so an edit to a function or a page component takes effect
-    /// without restarting the process. Returns the function count.
+    /// without restarting the process. Calls in flight finish on the old
+    /// child first (see `FnRunner::replace`). Returns the function count.
     fn reload_runtime(&self) -> Result<usize, String> {
         Err("runtime reload is not supported by this backend".to_string())
     }
@@ -1139,6 +1140,8 @@ pub(crate) fn complete_oauth_login_pkce(
             // is exercised through the real OIDC path (see the
             // oidc_self_federation integration test).
             orgs: None,
+            // Dev mode stands in for a provider that verified the email.
+            email_verified: true,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: "dev_access_token".into(),
@@ -1426,6 +1429,21 @@ fn stamp_email_verified_if_vouched(
     );
 }
 
+/// Whether an OAuth identity proves its email for a limited sign-up: the
+/// provider said the email is verified, and it is a real address rather
+/// than a placeholder (`EmailLink::Never`).
+#[cfg(not(target_arch = "wasm32"))]
+fn oauth_email_proof(
+    email_link: EmailLink,
+    userinfo: &pylon_auth::UserInfo,
+) -> routes::auth::EmailProof {
+    if email_link == EmailLink::ByEmail && userinfo.email_verified {
+        routes::auth::EmailProof::Proven
+    } else {
+        routes::auth::EmailProof::Unproven
+    }
+}
+
 /// Common path for OAuth callbacks that need to either match an
 /// existing User by email and link the provider, OR create a fresh
 /// User row. Called from two places:
@@ -1481,7 +1499,20 @@ fn handle_oauth_user_lookup_or_create(
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
     }
-    // Brand-new user. Create the User row + the Account link.
+    // Brand-new user. A limited sign-up (`auth.signup`) needs the email
+    // invited and verified by the provider.
+    if let Some((code, message)) = routes::auth::signup_refusal_reason(
+        ctx,
+        Some(canonical_email),
+        oauth_email_proof(email_link, userinfo),
+    ) {
+        return Err(OAuthError {
+            status: 403,
+            code,
+            message: message.into(),
+        });
+    }
+    // Create the User row + the Account link.
     // Both fail loudly — a silent failure here is what produced
     // the "session for nonexistent user" bug.
     let display_name = userinfo.name.as_deref().unwrap_or(canonical_email);
@@ -1494,22 +1525,25 @@ fn handle_oauth_user_lookup_or_create(
     if email_link == EmailLink::ByEmail {
         row["emailVerified"] = serde_json::Value::String(now.to_string());
     }
-    let id = ctx
-        .store
-        .insert(user_entity_name, &row)
-        .map_err(|e| OAuthError {
-            status: 500,
-            code: "USER_CREATE_FAILED",
-            // Preserve the full upstream code/message — a failed
-            // insert is almost always "the User entity in your
-            // manifest has a field this OAuth handler doesn't set"
-            // (NOT NULL violation), and the operator needs to see
-            // exactly which column.
-            message: format!(
-                "failed to create User row for OAuth signup ({}): {}",
-                e.code, e.message
-            ),
-        })?;
+    let proof = oauth_email_proof(email_link, userinfo);
+    let id = crate::routes::auth::insert_new_user(
+        ctx,
+        &row,
+        (proof == routes::auth::EmailProof::Proven).then_some(canonical_email),
+    )
+    .map_err(|e| OAuthError {
+        status: 500,
+        code: "USER_CREATE_FAILED",
+        // Preserve the full upstream code/message — a failed
+        // insert is almost always "the User entity in your
+        // manifest has a field this OAuth handler doesn't set"
+        // (NOT NULL violation), and the operator needs to see
+        // exactly which column.
+        message: format!(
+            "failed to create User row for OAuth signup ({}): {}",
+            e.code, e.message
+        ),
+    })?;
     ctx.account_store
         .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
     Ok(id)
@@ -1967,9 +2001,10 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
             .unwrap_or("asc")
             .to_lowercase();
         let dir = if order == "desc" { "desc" } else { "asc" };
-        let mut order_obj = serde_json::Map::new();
-        order_obj.insert(sort_field.clone(), serde_json::Value::String(dir.into()));
-        filter.insert("$order".into(), serde_json::Value::Object(order_obj));
+        filter.insert(
+            "$order".into(),
+            serde_json::json!([{ sort_field.as_str(): dir }]),
+        );
     }
 
     // ---- Text search ------------------------------------------------
@@ -3478,10 +3513,10 @@ pub(crate) fn validate_public_filter(
     if let Some(fields) = filter.as_object() {
         for (field, value) in fields {
             if field == "$order" {
-                if let Some(order) = value.as_object() {
-                    for name in order.keys() {
-                        require_public_field(manifest, entity, name)?;
-                    }
+                let terms = pylon_kernel::query_order::parse_order(value)
+                    .map_err(|e| (400, json_error(e.code, &e.message)))?;
+                for term in &terms {
+                    require_public_field(manifest, entity, &term.field)?;
                 }
             } else if field == "$and" || field == "$or" {
                 if let Some(filters) = value.as_array() {
@@ -6076,6 +6111,7 @@ mod auth_gate_tests {
             name: Some("Alice".into()),
             avatar_url: None,
             orgs: None,
+            email_verified: true,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: "at".into(),
@@ -6086,6 +6122,26 @@ mod auth_gate_tests {
             refresh_token_expires_at: None,
         };
         (info, tokens)
+    }
+
+    #[test]
+    fn oauth_sign_up_proves_the_email_only_when_the_provider_verified_it() {
+        use crate::routes::auth::EmailProof;
+        let (mut info, _) = linked_identity("alice@example.com");
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::ByEmail, &info),
+            EmailProof::Proven
+        );
+        // A placeholder address (Steam) proves nothing, verified or not.
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::Never, &info),
+            EmailProof::Unproven
+        );
+        info.email_verified = false;
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::ByEmail, &info),
+            EmailProof::Unproven
+        );
     }
 
     fn stamped_email_verified(store: &UserStubStore) -> bool {
@@ -6392,6 +6448,7 @@ mod auth_gate_tests {
                     internal,
                     auth,
                     timeout_secs: None,
+                    webhook: false,
                 }
             })
         }
@@ -6576,6 +6633,16 @@ mod auth_gate_tests {
                     "token": { "type": "string" },
                     "rawBody": { "type": "string", "optional": true },
                 }),
+            )
+            .define_with_args(
+                "typedWithRequiredRaw",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({
+                    "rawBody": { "type": "string" },
+                    "token": { "type": "string" },
+                }),
             );
 
         let payload = r#"{"token":"tok_1","message":"hi"}"#;
@@ -6631,10 +6698,31 @@ mod auth_gate_tests {
                 None,
             );
             assert_eq!(opt_raw_status, 200, "{opt_raw_body}");
+
+            // A required `rawBody` next to a required typed field: the JSON
+            // fields are parsed, and `rawBody` is the raw request string even
+            // when the body has a `rawBody` field.
+            let (req_raw_status, req_raw_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/typedWithRequiredRaw",
+                r#"{"token":"tok_3","rawBody":"forged"}"#,
+                None,
+            );
+            assert_eq!(req_raw_status, 200, "{req_raw_body}");
+            let (req_bad_status, req_bad_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/typedWithRequiredRaw",
+                "token=tok_3",
+                None,
+            );
+            assert_eq!(req_bad_status, 400, "{req_bad_body}");
+            assert!(req_bad_body.contains("INVALID_JSON"), "{req_bad_body}");
         });
 
         let calls = fns.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
         assert_eq!(calls[0].0, "chatbotReply");
         assert_eq!(
             calls[0].1,
@@ -6654,6 +6742,11 @@ mod auth_gate_tests {
         assert_eq!(
             calls[3].1,
             serde_json::json!({"token": "tok_2", "rawBody": r#"{"token":"tok_2"}"#})
+        );
+        assert_eq!(calls[4].0, "typedWithRequiredRaw");
+        assert_eq!(
+            calls[4].1,
+            serde_json::json!({"token": "tok_3", "rawBody": r#"{"token":"tok_3","rawBody":"forged"}"#})
         );
     }
 
@@ -11184,6 +11277,7 @@ mod privileged_user_write_tests {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 }],
                 ..Default::default()
             }],

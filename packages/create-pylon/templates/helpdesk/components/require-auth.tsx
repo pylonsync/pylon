@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useAuth } from "@pylonsync/client";
 import { BRAND } from "@/lib/brand";
 import { AuthForm, type AuthMode } from "@/components/auth-form";
@@ -20,7 +20,7 @@ import { BrandMark } from "@/components/brand-mark";
  * It also removes a full page load from the sign-in path: authenticating swaps
  * this component's children in place instead of navigating.
  */
-export function RequireAuth({ children }: { children: React.ReactNode }) {
+export function RequireAuth({ children }: { children: ReactNode }) {
   const { isSignedIn, isLoaded } = useAuth();
   const [mode, setMode] = useState<AuthMode>("login");
 

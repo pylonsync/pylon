@@ -2343,6 +2343,7 @@ pub fn start_ws_server(
     };
 
     tracing::info!(
+        target: crate::log_targets::STARTUP,
         "[ws] WebSocket server listening on ws://localhost:{port} (sharded, {NUM_SHARDS} shards)"
     );
 
@@ -4405,6 +4406,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "tenantId".into(),
@@ -4420,6 +4422,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 ..Default::default()
@@ -4479,6 +4482,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = pylon_kernel::AppManifest {
             manifest_version: pylon_kernel::MANIFEST_VERSION,
@@ -4996,6 +5000,7 @@ mod tests {
                 internal: false,
                 auth: pylon_functions::registry::FnAuthMode::Public,
                 timeout_secs: None,
+                webhook: false,
             })
         }
         fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef> {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { FileText, User } from "lucide-react";
@@ -24,6 +24,13 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
@@ -31,6 +38,11 @@ export interface WorkspaceData {
   invoices: InvoiceRow[];
   items: LineItemRow[];
   payments: PaymentRow[];
+  /** Everyone with an account, and the emails invited to make one. */
+  users: UserRow[];
+  invites: InviteRow[];
+  /** The signed-in member's id. */
+  userId: string | null;
   clientName: (id: string | null | undefined) => string | null;
   /**
    * The number beside each nav link, keyed by href. Page headers read the
@@ -56,7 +68,7 @@ export function Workspace({
   children,
 }: {
   pathname: string;
-  children: (data: WorkspaceData) => React.ReactNode;
+  children: (data: WorkspaceData) => ReactNode;
 }) {
   const router = useRouter();
   // The signed-in identity comes from the CLIENT session, not from an SSR
@@ -69,6 +81,7 @@ export function Workspace({
   const { data: items } = db.useQuery<LineItemRow>("LineItem");
   const { data: payments } = db.useQuery<PaymentRow>("Payment");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
   // SSR prop — see the note on useAuth above.
@@ -140,13 +153,20 @@ export function Workspace({
     [invoiceList, clientList, clientById],
   );
 
-  const navCounts = { "/": invoiceList.length, "/clients": clientList.length };
+  const navCounts = {
+    "/": invoiceList.length,
+    "/clients": clientList.length,
+    "/team": (users ?? []).length,
+  };
 
   const data: WorkspaceData = {
     clients: clientList,
     invoices: invoiceList,
     items: items ?? [],
     payments: payments ?? [],
+    users: users ?? [],
+    invites: invites ?? [],
+    userId: userId ?? null,
     clientName: (id) => clientById.get(id ?? "")?.name ?? null,
     navCounts,
     loading,
@@ -177,6 +197,11 @@ export function Workspace({
             id: "go-clients",
             label: "Go to Clients",
             run: () => router.push("/clients"),
+          },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
           },
         ]}
         placeholder="Search invoices and clients…"

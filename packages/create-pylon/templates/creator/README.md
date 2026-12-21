@@ -33,7 +33,7 @@ In `pylon dev`, an empty list gets about 180 fictional subscribers from the last
 30 days, so the counter, chart, and list have data (`functions/seedDemo.ts`,
 `lib/demo.ts`). Seeding runs only when `PYLON_DEMO_DATA` is on, or when it is unset and the app runs under `pylon dev`, and only while the `Subscriber` table is
 empty. `pylon start`, Docker, and Pylon Cloud deploys do not seed, because only `pylon dev` sets `PYLON_DEV_WATCH_DIR`. Set `PYLON_DEMO_DATA=0`
-to start empty in development. Delete both files once you have real subscribers.
+to start empty in development. Once you have real subscribers, delete the two files and `tests/demo.test.ts`.
 
 ## Privacy
 

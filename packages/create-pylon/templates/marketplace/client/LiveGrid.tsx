@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useRef } from "react";
+import { useRef } from "react";
 import { db } from "@pylonsync/react";
 import { browseListings, pendingOfferCounts } from "../lib/catalog";
-import { ListingCard } from "./ListingCard";
+import { ListingCard } from "@/components/market/listing-card";
 import { MarketProvider } from "./MarketProvider";
 import type { Listing, Offer } from "./market";
 

@@ -200,14 +200,29 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
         Some(g) => g,
         None => return Err(request),
     };
+    let log_context = crate::metrics::take_current_request();
     let _ = std::thread::Builder::new()
         .name("pylon-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _slot = slot;
-            let _ = request.respond(response);
+            crate::metrics::resume_current_request(log_context);
+            let mut sent = 0;
+            let _ = request.respond_counting(response, &mut sent);
+            crate::metrics::set_current_response_bytes(sent);
             metrics.record_request(&method, status);
         });
+    Ok(())
+}
+
+/// Send `bytes` on a streaming response and add them to `sent`.
+fn send_counted(
+    body: &mut crate::http_transport::ResponseStream,
+    sent: &mut usize,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    body.send(bytes)?;
+    *sent += bytes.len();
     Ok(())
 }
 
@@ -370,13 +385,17 @@ pub(super) fn spawn_hub_sse(
         metrics.record_request(method, 200);
         return Ok(());
     };
+    let log_context = crate::metrics::take_current_request();
     let _ = std::thread::Builder::new()
         .name("pylon-fn-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _slot = slot;
+            crate::metrics::resume_current_request(log_context);
+            let mut sent = 0usize;
             let prelude = if legacy_quiet { "" } else { "retry: 1000\n\n" };
-            if body.send(prelude.as_bytes()).is_err() {
+            if send_counted(&mut body, &mut sent, prelude.as_bytes()).is_err() {
+                crate::metrics::set_current_response_bytes(sent);
                 metrics.record_request(method, 200);
                 return;
             }
@@ -403,7 +422,7 @@ pub(super) fn spawn_hub_sse(
                             out.push('\n');
                             after = f.seq;
                         }
-                        if body.send(out.as_bytes()).is_err() {
+                        if send_counted(&mut body, &mut sent, out.as_bytes()).is_err() {
                             break; // client gone — buffer lives on
                         }
                         if ended {
@@ -415,7 +434,7 @@ pub(super) fn spawn_hub_sse(
                         if legacy_quiet {
                             continue; // old parsers would yield "" per comment
                         }
-                        if body.send(b": hb\n\n").is_err() {
+                        if send_counted(&mut body, &mut sent, b": hb\n\n").is_err() {
                             break;
                         }
                     }
@@ -435,13 +454,14 @@ pub(super) fn spawn_hub_sse(
                                 "oldestSeq": oldest,
                             })
                         );
-                        if body.send(frame.as_bytes()).is_ok() {
+                        if send_counted(&mut body, &mut sent, frame.as_bytes()).is_ok() {
                             let _ = body.finish();
                         }
                         break;
                     }
                 }
             }
+            crate::metrics::set_current_response_bytes(sent);
             metrics.record_request(method, 200);
         });
     Ok(())
@@ -574,5 +594,67 @@ mod bounded_stream_tests {
         let mut rest = Vec::new();
         body.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"second");
+    }
+}
+
+#[cfg(test)]
+mod streaming_log_tests {
+    use super::{bounded_stream, spawn_streaming_response, StreamLimiter};
+    use crate::http_transport::{Response, Server, StatusCode};
+    use crate::metrics::Metrics;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_streamed_response_logs_the_bytes_it_sent() {
+        crate::log_ring::init_log_ring();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /api/shards/bytes-test/connect HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let request = server.recv().unwrap();
+        crate::metrics::set_current_request(request.url(), Instant::now());
+
+        let (tx, body) = bounded_stream(4);
+        tx.send(b"data: one\n\n".to_vec()).unwrap();
+        tx.send(b"data: two\n\n".to_vec()).unwrap();
+        drop(tx);
+        let response = Response::new(StatusCode(200), vec![], body, None, None);
+        let spawned = spawn_streaming_response(
+            request,
+            response,
+            &StreamLimiter::new(4),
+            addr.ip(),
+            Arc::new(Metrics::new()),
+            "GET".to_string(),
+            200,
+        );
+        assert!(spawned.is_ok());
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = client.read_to_end(&mut got);
+        assert!(String::from_utf8_lossy(&got).contains("data: two"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = crate::log_ring::log_ring().unwrap().tail_since(None);
+            if let Some(row) = rows
+                .iter()
+                .find(|r| r.path == "/api/shards/bytes-test/connect")
+            {
+                assert_eq!(row.bytes_out, 22);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no request log row for the stream"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

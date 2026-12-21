@@ -62,7 +62,10 @@ real texts arrive.
   four bubbles along paragraph breaks (`lib/chunk.ts`).
 - **Dashboard.** Owner-only. Every entity policy is `auth.isAdmin`, and the
   owner is the account whose verified email is in `PYLON_ADMIN_EMAILS`.
-  Anonymous visitors and other accounts read nothing.
+  Anonymous visitors and other accounts read nothing. The screens are built
+  from the shadcn kit in `components/ui` (see `/internal/components`); the
+  view components in `components/` take props, and only `app/console.tsx` and
+  `app/messages-screen.tsx` read data.
 
 ### How a turn runs the agent
 
@@ -171,7 +174,9 @@ idempotency, the allowlist and rate limit, STOP/START, relay token auth,
 AppleScript argument passing (including a real `osascript` echo run on macOS
 with quotes, backslashes, newlines, and unicode), the chat.db reader against a
 fixture database built in a temp directory, the agent turn and its tool
-fence, and reply chunking. Nothing in the suite sends a message or calls Sendblue.
+fence, and reply chunking. `tests/components.test.tsx` renders the allowlist,
+the contact details, and the composer from fixtures. Nothing in the suite
+sends a message or calls Sendblue.
 
 ## Deploy
 

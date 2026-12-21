@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Per-runner demux table: `call_id` → the channel feeding that call's recv
@@ -20,22 +20,262 @@ use std::time::{Duration, Instant};
 /// [`CallRoute`] (RAII).
 type RouteTable = Mutex<HashMap<String, Sender<TsMessage>>>;
 
-/// RAII registration for one call's demux route — removes the `call_id` from
-/// the table (and decrements the in-flight gauge) when the call's frame drops,
-/// whether it returned, errored, or unwound on a panic.
-struct CallRoute {
-    table: Arc<RouteTable>,
-    gauge: Arc<AtomicUsize>,
-    call_id: String,
+/// One Bun child and its pipes. A call keeps the `ChildConn` it registered
+/// on for its whole life: its replies (db results, cancel frames) go to that
+/// child, and a wedge kill stops that child, even after
+/// [`FnRunner::replace`] has published a new one.
+struct ChildConn {
+    process: Mutex<Option<Child>>,
+    /// Shared (`Arc`) with the threads that run `ctx.llm.stream` provider
+    /// calls, which write `llm_event` frames and their terminal reply
+    /// while the call's read loop keeps running.
+    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    /// Per-call demux table for this child. The reader thread routes each
+    /// inbound message to the waiting call by `call_id`.
+    routes: Arc<RouteTable>,
+    /// Set by [`ChildConn::kill`] before it clears `routes`. A call checks
+    /// it under the `routes` lock when it registers, so it never registers
+    /// on a child that has stopped.
+    stopped: AtomicBool,
+    /// Set when a planned [`FnRunner::replace`] stopped this child. An SSR
+    /// render that failed on a retired child, before it sent anything, runs
+    /// again on the new child.
+    retired: AtomicBool,
+    /// The child's runtime reports reads of `ctx.stream.id` (its ready
+    /// handshake said so). See [`StreamEvent::IdRead`].
+    reports_stream_id_read: bool,
+    /// The functions this child registered in its ready handshake, by name.
+    /// Set when the child is published.
+    defs: HashMap<String, crate::registry::FnDef>,
+    /// The value of [`child_epoch`] after this child was published. A child
+    /// published later, in any runner of the process, has a larger epoch.
+    epoch: u64,
 }
-impl Drop for CallRoute {
-    fn drop(&mut self) {
-        if let Ok(mut g) = self.table.lock() {
-            g.remove(&self.call_id);
+
+/// Counts the children published in this process, in every runner.
+static CHILD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch of the child published last in this process. A child that a
+/// later start, respawn or replace publishes has a larger epoch (see
+/// [`FnRunner::set_render_start_hook`]).
+pub fn child_epoch() -> u64 {
+    CHILD_EPOCH.load(Ordering::SeqCst)
+}
+
+impl ChildConn {
+    fn new(
+        child: Child,
+        stdin: std::process::ChildStdin,
+        routes: Arc<RouteTable>,
+        reports_stream_id_read: bool,
+    ) -> Self {
+        ChildConn {
+            reports_stream_id_read,
+            process: Mutex::new(Some(child)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            routes,
+            stopped: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            defs: HashMap::new(),
+            epoch: 0,
         }
-        self.gauge.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Kill the child, and fail every call on it at once: clearing the route
+    /// senders makes each waiting `recv` return Disconnected (RUNNER_EXITED)
+    /// without waiting for the reader to see EOF. Dropping stdin makes a
+    /// later write fail instead of reaching a dead pipe.
+    fn kill(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(mut child) = self.process.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        *self.stdin.lock().unwrap() = None;
+        if let Ok(mut g) = self.routes.lock() {
+            g.clear();
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        let mut guard = self.process.lock().unwrap();
+        match guard.as_mut() {
+            None => false,
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Say HOW it died (exit code vs signal): stderr is
+                    // inherited, so a clean exit(0) prints nothing, and the
+                    // supervisor's respawn otherwise hides that the child is
+                    // exiting at all.
+                    tracing::warn!("[functions] runner child exited: {status:?}");
+                    false
+                }
+                Ok(None) => true, // still running
+                Err(_) => false,  // can't tell — assume dead
+            },
+        }
+    }
+
+    /// Stop this child for a planned replacement.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.kill();
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 }
+
+impl Drop for ChildConn {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A call or an admission this thread holds on a runner.
+#[derive(Clone)]
+struct Binding {
+    /// The runner's address.
+    runner: usize,
+    /// The child it uses. `None` for an admission taken while the runner
+    /// was not started.
+    conn: Option<Arc<ChildConn>>,
+    /// For a top-level admission whose call has not registered yet (see
+    /// [`FnRunner::admit`]): the definition the caller checked the call
+    /// against. The admission counts in `FnRunner::admitted` while this is
+    /// set. `None` for a call, for an admission taken inside a call, and for
+    /// an admission whose call has registered.
+    unsent: Option<Arc<crate::registry::FnDef>>,
+}
+
+/// The settings a caller checks before it calls a function: which callers
+/// may call it, and how. A call admitted under one definition runs on a new
+/// child only when the new child's definition has the same settings.
+fn same_access(a: &crate::registry::FnDef, b: &crate::registry::FnDef) -> bool {
+    a.fn_type == b.fn_type && a.internal == b.internal && a.auth == b.auth && a.webhook == b.webhook
+}
+
+#[cfg(test)]
+type DrainReadHook = Box<dyn FnOnce(&FnRunner)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between the two counter reads of the next
+    /// `FnRunner::drain_count` on this thread.
+    static DRAIN_READ_HOOK: std::cell::RefCell<Option<DrainReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// The calls and admissions this thread holds. A nested call
+    /// (`ctx.runQuery` from a handler) runs on its caller's thread. It does
+    /// not wait at a closed swap gate, because the caller it runs for is
+    /// one of the calls the swap is draining, and it runs on its caller's
+    /// child, not on a child published after the caller started.
+    static ACTIVE_RUNNERS: std::cell::RefCell<Vec<Binding>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The innermost call or admission this thread holds on runner
+/// `runner_id`. `None` when the thread holds nothing on it.
+fn bound(runner_id: usize) -> Option<Binding> {
+    ACTIVE_RUNNERS.with(|active| {
+        active
+            .borrow()
+            .iter()
+            .rev()
+            .find(|b| b.runner == runner_id)
+            .cloned()
+    })
+}
+
+fn bind(binding: Binding) {
+    ACTIVE_RUNNERS.with(|active| active.borrow_mut().push(binding));
+}
+
+fn unbind(runner_id: usize) -> Option<Binding> {
+    ACTIVE_RUNNERS.with(|active| {
+        let mut active = active.borrow_mut();
+        let i = active.iter().rposition(|b| b.runner == runner_id)?;
+        Some(active.remove(i))
+    })
+}
+
+/// The innermost unsent admission this thread holds on `runner_id` has
+/// registered its call on `conn`: it is sent from now on.
+fn mark_admission_sent(runner_id: usize, conn: &Arc<ChildConn>) {
+    ACTIVE_RUNNERS.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(b) = active
+            .iter_mut()
+            .rev()
+            .find(|b| b.runner == runner_id && b.unsent.is_some())
+        {
+            b.unsent = None;
+            b.conn = Some(Arc::clone(conn));
+        }
+    });
+}
+
+/// A top-level call's place on a runner, from [`FnRunner::admit`]. While it
+/// is held, a swap drain waits for it, and the calls this thread makes on
+/// the runner pass the swap gate and run on the child it was admitted to.
+/// It belongs to the thread that took it.
+pub struct RunnerAdmission<'a> {
+    runner: &'a FnRunner,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for RunnerAdmission<'_> {
+    fn drop(&mut self) {
+        if unbind(self.runner.id()).is_some_and(|b| b.unsent.is_some()) {
+            self.runner.admitted.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// RAII registration for one call's demux route — removes the `call_id` from
+/// its child's table (and decrements the in-flight gauge) when the call's
+/// frame drops, whether it returned, errored, or unwound on a panic.
+struct CallRoute {
+    conn: Arc<ChildConn>,
+    gauge: Arc<AtomicUsize>,
+    call_id: String,
+    runner_id: usize,
+}
+
+impl CallRoute {
+    /// Write a frame to the child this call runs on.
+    fn send<T: serde::Serialize>(&self, msg: &T) -> Result<(), FnCallError> {
+        write_frame(&self.conn.stdin, msg)
+    }
+}
+
+impl Drop for CallRoute {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.conn.routes.lock() {
+            g.remove(&self.call_id);
+        }
+        self.gauge.fetch_sub(1, Ordering::SeqCst);
+        unbind(self.runner_id);
+    }
+}
+
+/// A started child that has not been published yet. [`FnRunner::start`]
+/// publishes it at once; [`FnRunner::replace`] publishes it after the old
+/// child's calls drain.
+struct SpawnedChild {
+    conn: ChildConn,
+    defs: Vec<crate::registry::FnDef>,
+    workflows: Vec<crate::protocol::WorkflowInfo>,
+}
+
+/// How long [`FnRunner::replace`] waits for the old child's calls to finish
+/// before it stops the child. A call still running then fails with
+/// RUNNER_EXITED; an SSR render that had sent nothing yet runs again on the
+/// new child.
+pub const DEFAULT_REPLACE_DRAIN: Duration = Duration::from_secs(5);
 
 use pylon_http::DataStore;
 
@@ -90,11 +330,23 @@ pub struct StreamChunk<'a> {
     pub event: Option<&'a str>,
 }
 
-/// Callback invoked for each stream chunk during function execution.
-/// The server layer converts these into SSE events on the HTTP response
-/// (framing `event:` when present — pre-widening, `writeEvent`'s event
-/// type was silently dropped here).
-pub type StreamCallback = Box<dyn FnMut(StreamChunk<'_>) + Send>;
+/// What a call reports about its `ctx.stream` while it runs.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamEvent<'a> {
+    /// A chunk from `ctx.stream.write` or `ctx.stream.writeEvent`.
+    Chunk(StreamChunk<'a>),
+    /// The handler read `ctx.stream.id`, so the id can be stored outside
+    /// the call (a run row, a message row). Sent at most once per call,
+    /// before the call's result. When the runtime does not report reads,
+    /// it is sent for every call that has a stream id, before the call
+    /// starts.
+    IdRead,
+}
+
+/// Callback invoked for each stream event during function execution.
+/// The server layer converts chunks into SSE events on the HTTP response
+/// (framing `event:` when present).
+pub type StreamCallback = Box<dyn FnMut(StreamEvent<'_>) + Send>;
 
 /// Byte-flavored stream callback for SSR. Receives base64-decoded
 /// chunks of the rendered response body. Kept separate from
@@ -189,6 +441,12 @@ pub type NestedCallHookFn = dyn Fn(
     + Send
     + Sync;
 pub type NestedCallHook = Box<NestedCallHookFn>;
+
+/// See [`FnRunner::set_render_retry_hook`].
+pub type RenderRetryHookFn = dyn Fn() + Send + Sync;
+
+/// See [`FnRunner::set_render_start_hook`].
+pub type RenderStartHookFn = dyn Fn(u64) + Send + Sync;
 
 /// Callback for `ctx.files.signedUrl(fileId, {ttlSecs})`. Takes the file id
 /// and an optional TTL, returns the signed download path (or an error pair).
@@ -504,23 +762,34 @@ pub enum PolicyOp {
 
 /// Manages the TypeScript process and executes function calls.
 pub struct FnRunner {
-    process: Mutex<Option<Child>>,
-    /// Stdin half — guarded so concurrent senders don't interleave bytes.
-    /// Shared (`Arc`) with the threads that run `ctx.llm.stream` provider
-    /// calls, which write `llm_event` frames and their terminal reply
-    /// while the call's read loop keeps running.
-    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
-    /// Per-call demux table for the CURRENT child. The reader thread routes
-    /// each inbound message to the waiting call by `call_id`, so concurrent
-    /// calls (renders, functions) multiplex over the one Bun connection
-    /// instead of serializing. `None` until `start()`; replaced on respawn (a
-    /// fresh table per child so a dead child's reader can't touch the new one).
-    routes: Mutex<Option<Arc<RouteTable>>>,
+    /// The CURRENT child. New calls register on it; a call keeps the one it
+    /// registered on (see [`ChildConn`]). Concurrent calls (renders,
+    /// functions) multiplex over the child's one connection through its
+    /// demux table. `None` until `start()` and after `kill()`; each child
+    /// has its own table, so a dead child's reader can't touch the next one.
+    conn: Mutex<Option<Arc<ChildConn>>>,
+    /// True while [`FnRunner::replace`] drains the old child. A new
+    /// top-level call waits on `swap_cv` until the new child is published.
+    swapping: Mutex<bool>,
+    swap_cv: Condvar,
+    /// Counts planned replacements.
+    swap_generation: AtomicU64,
+    /// Held for the whole of a [`FnRunner::replace`] or
+    /// [`FnRunner::respawn`], so two child changes run one after the other.
+    /// Two overlapping replaces would share the one swap gate: the first to
+    /// finish would open it while the second still drains.
+    lifecycle: Mutex<()>,
     /// Number of calls currently in flight on this runner. Shared with each
     /// call's `CallRoute` guard. Feeds the health probe: an idle runner
     /// (in_flight == 0) is healthy; a busy one is healthy only while messages
     /// keep flowing (`last_msg_at`).
     in_flight: Arc<AtomicUsize>,
+    /// Number of admissions held (see [`FnRunner::admit`]). A swap drain
+    /// waits for them as well as for `in_flight`. Kept apart from
+    /// `in_flight`: an admitted call that has not reached the child yet
+    /// (it waits for a database connection) does not make the child busy
+    /// for the health probe.
+    admitted: AtomicUsize,
     /// Epoch-millis of the last message the reader received from the child.
     /// Shared with the reader thread. With multiplexing there's no held lock to
     /// probe for "wedged", so the health signal is "are messages still flowing
@@ -539,6 +808,12 @@ pub struct FnRunner {
     /// call can nest again (an agent started by `ctx.agents.run` calls
     /// `ctx.runMutation`), and concurrent calls must not serialize here.
     nested_call_hook: Mutex<Option<Arc<NestedCallHookFn>>>,
+    /// Runs before a render that a planned replace cut off runs again (see
+    /// [`FnRunner::set_render_retry_hook`]).
+    render_retry_hook: Mutex<Option<Arc<RenderRetryHookFn>>>,
+    /// Runs when a render has picked its child, before it sends anything
+    /// (see [`FnRunner::set_render_start_hook`]).
+    render_start_hook: Mutex<Option<Arc<RenderStartHookFn>>>,
     file_url_signer: Mutex<Option<FileUrlSigner>>,
     files_op_hook: Mutex<Option<Arc<FilesOpHookFn>>>,
     crdt_op_hook: Mutex<Option<Arc<CrdtOpHookFn>>>,
@@ -612,16 +887,21 @@ impl FnRunner {
     /// Create a new runner with the given trace log capacity.
     pub fn new(trace_capacity: usize) -> Self {
         Self {
-            process: Mutex::new(None),
-            stdin: Arc::new(Mutex::new(None)),
-            routes: Mutex::new(None),
+            conn: Mutex::new(None),
+            swapping: Mutex::new(false),
+            swap_cv: Condvar::new(),
+            swap_generation: AtomicU64::new(0),
+            lifecycle: Mutex::new(()),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            admitted: AtomicUsize::new(0),
             last_msg_at: Arc::new(AtomicU64::new(0)),
             call_counter: AtomicU64::new(0),
             trace_log: TraceLog::new(trace_capacity),
             schedule_hook: Mutex::new(None),
             cancel_schedule_hook: Mutex::new(None),
             nested_call_hook: Mutex::new(None),
+            render_retry_hook: Mutex::new(None),
+            render_start_hook: Mutex::new(None),
             file_url_signer: Mutex::new(None),
             files_op_hook: Mutex::new(None),
             crdt_op_hook: Mutex::new(None),
@@ -784,6 +1064,24 @@ impl FnRunner {
         *self.nested_call_hook.lock().unwrap() = Some(Arc::from(hook));
     }
 
+    /// Install the hook that runs before a render that a planned replace
+    /// cut off runs again on the new child. It runs on the render's thread
+    /// and may block: the runtime waits there for a client bundle rebuild
+    /// that goes with the replace, so the render reads the new manifest.
+    pub fn set_render_retry_hook(&self, hook: Box<RenderRetryHookFn>) {
+        *self.render_retry_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
+    /// Install the hook that runs when a render has registered on its
+    /// child, before it sends the render. It gets the child's epoch (see
+    /// [`child_epoch`]) and runs on the render's thread. It may block: the
+    /// runtime holds a render that a replace moved to a new child until the
+    /// client bundle rebuild that goes with the replace ends. The render's
+    /// timeout starts after the hook returns.
+    pub fn set_render_start_hook(&self, hook: Box<RenderStartHookFn>) {
+        *self.render_start_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
     /// Install the signed-file-URL minter backing `ctx.files.signedUrl`.
     /// The runtime installs this with a closure over its signing secret.
     pub fn set_shard_ticket_signer(&self, hook: ShardTicketSigner) {
@@ -896,12 +1194,23 @@ impl FnRunner {
         command: &str,
         args: &[&str],
     ) -> Result<Vec<crate::registry::FnDef>, String> {
+        let spawned = self.spawn_child(command, args)?;
+        Ok(self.publish(spawned, command, args, None))
+    }
+
+    /// Spawn a child and complete its handshake without publishing it. The
+    /// current child (if any) keeps serving meanwhile.
+    fn spawn_child(&self, command: &str, args: &[&str]) -> Result<SpawnedChild, String> {
         let mut child = Command::new(command)
             .args(args)
             // The host calls Cloud for `ctx.services` with this token and
             // adds each instance's own token to the requests it makes.
             // App code gets neither.
             .env_remove("PYLON_SERVICES_TOKEN")
+            // This host echoes the `op_id` of a `files_op` frame in its
+            // reply. A runtime that does not see it sends one files op of a
+            // call at a time, keyed by the call id.
+            .env("PYLON_HOST_OP_IDS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -951,66 +1260,82 @@ impl FnRunner {
                 ));
             }
         };
-        let defs = match ready_msg {
+        match ready_msg {
             TsMessage::Ready(r) => {
                 if let Some(err) = r.error {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("Runtime startup error: {err}"));
                 }
-                // Workflows declared in the app's workflows/ dir ride the
-                // same handshake; the host registers them with the
-                // WorkflowEngine after spawn (see try_spawn_functions).
-                *self.workflows.lock().unwrap() = r.workflows;
-                r.functions
+                Ok(SpawnedChild {
+                    conn: ChildConn::new(child, stdin, routes, r.reports_stream_id_read),
+                    defs: r.functions,
+                    // Workflows declared in the app's workflows/ dir ride the
+                    // same handshake; the host registers them with the
+                    // WorkflowEngine after spawn (see try_spawn_functions).
+                    workflows: r.workflows,
+                })
             }
             other => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("expected Ready handshake, got {other:?}"));
+                Err(format!("expected Ready handshake, got {other:?}"))
             }
-        };
+        }
+    }
 
-        // Handshake succeeded — publish.
-        *self.stdin.lock().unwrap() = Some(stdin);
-        *self.routes.lock().unwrap() = Some(routes);
-        *self.process.lock().unwrap() = Some(child);
+    /// Make `spawned` the current child and return its definitions. With
+    /// `old_out`, the replaced child is handed to the caller, which stops it
+    /// later; without, it is stopped here.
+    fn publish(
+        &self,
+        spawned: SpawnedChild,
+        command: &str,
+        args: &[&str],
+        old_out: Option<&mut Option<Arc<ChildConn>>>,
+    ) -> Vec<crate::registry::FnDef> {
+        let SpawnedChild {
+            conn,
+            defs,
+            workflows,
+        } = spawned;
+        *self.workflows.lock().unwrap() = workflows;
         *self.started_with.lock().unwrap() = Some((
             command.to_string(),
             args.iter().map(|s| s.to_string()).collect(),
         ));
         // Record per-function timeout overrides from this handshake so calls +
-        // the supervisor honor them. `respawn()` routes through `start()`, so a
-        // redeploy that changes a timeout is picked up here too.
+        // the supervisor honor them. `respawn()` and `replace()` route through
+        // here, so a redeploy that changes a timeout is picked up too.
         self.record_fn_timeouts(&defs);
-
-        Ok(defs)
+        let mut conn = conn;
+        conn.defs = defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
+        let mut slot = self.conn.lock().unwrap();
+        conn.epoch = CHILD_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        let old = slot.replace(Arc::new(conn));
+        drop(slot);
+        match old_out {
+            Some(slot) => *slot = old,
+            // `start` on a running runner: stop the child it replaced.
+            None => {
+                if let Some(old) = old {
+                    old.kill();
+                }
+            }
+        }
+        defs
     }
 
     /// Check if the TypeScript process is running.
     pub fn is_running(&self) -> bool {
-        self.process.lock().unwrap().is_some()
+        self.conn.lock().unwrap().is_some()
     }
 
     /// Returns true if the child process is alive. Distinct from `is_running`
     /// which only checks that we ever started one — supervisor uses this.
     pub fn is_alive(&self) -> bool {
-        let mut guard = self.process.lock().unwrap();
-        match guard.as_mut() {
-            None => false,
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => {
-                    // Say HOW it died (exit code vs signal): stderr is
-                    // inherited, so a clean exit(0) prints nothing, and the
-                    // supervisor's respawn otherwise hides that the child is
-                    // exiting at all.
-                    tracing::warn!("[functions] runner child exited: {status:?}");
-                    false
-                }
-                Ok(None) => true, // still running
-                Err(_) => false,  // can't tell — assume dead
-            },
-        }
+        let conn = self.conn.lock().unwrap().clone();
+        conn.is_some_and(|c| c.is_alive())
     }
 
     /// Deeper "is the runtime responsive?" probe — distinct from
@@ -1058,9 +1383,12 @@ impl FnRunner {
     }
 
     /// Restart the underlying process using the command/args from the original
-    /// `start()` call. The supervisor uses this; callers should not need it.
-    /// Returns the freshly-handshaked function definitions. On any failure
-    /// the new child has already been killed by `start()`.
+    /// `start()` call. The supervisor uses this for a crashed or wedged child:
+    /// the old child is killed FIRST (a wedged child cannot finish its
+    /// calls), so every call on it fails with RUNNER_EXITED. A planned
+    /// restart uses [`FnRunner::replace`] instead. Returns the
+    /// freshly-handshaked function definitions. On any failure the new child
+    /// has already been killed by `start()`.
     pub fn respawn(&self) -> Result<Vec<crate::registry::FnDef>, String> {
         let started = self
             .started_with
@@ -1068,6 +1396,7 @@ impl FnRunner {
             .unwrap()
             .clone()
             .ok_or_else(|| "Cannot respawn: runner was never started".to_string())?;
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         // Drop the dead child + IO before spawning a new one.
         self.kill();
         let arg_refs: Vec<&str> = started.1.iter().map(|s| s.as_str()).collect();
@@ -1078,21 +1407,106 @@ impl FnRunner {
     /// or when the runtime is shutting down. The reader thread will exit
     /// cleanly when its stdout closes.
     pub fn kill(&self) {
-        if let Some(mut child) = self.process.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Unpublish first so no new call registers on the dying child, then
+        // fail every call on it (see `ChildConn::kill`).
+        let conn = self.conn.lock().unwrap().take();
+        if let Some(conn) = conn {
+            conn.kill();
         }
-        // Drop stdin so the reader thread sees EOF and exits.
-        *self.stdin.lock().unwrap() = None;
-        // Disconnect every in-flight call NOW (clear the route senders) so each
-        // recv returns Disconnected → RUNNER_EXITED immediately, rather than
-        // waiting for the reader to observe EOF. Then drop our handle to the
-        // table so no new call registers on a dead child.
-        if let Some(table) = self.routes.lock().unwrap().take() {
-            if let Ok(mut g) = table.lock() {
-                g.clear();
+    }
+
+    /// The calls and admissions a swap drain waits for. A call that an
+    /// admission was taken for adds itself to `in_flight` before it leaves
+    /// `admitted`, so `admitted` is read first: read the other way, a call
+    /// that moves between the two reads is in neither count.
+    fn drain_count(&self) -> usize {
+        let admitted = self.admitted.load(Ordering::SeqCst);
+        #[cfg(test)]
+        DRAIN_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(self);
             }
+        });
+        admitted + self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Replace the child for a planned restart (a dev reload) without
+    /// failing requests:
+    ///
+    /// 1. Start the new child while the old one keeps serving. If it fails
+    ///    to start, the old child is untouched and still serving.
+    /// 2. Hold new top-level calls at the swap gate, and wait up to `drain`
+    ///    for the old child's calls to finish. Nested calls of those calls
+    ///    pass the gate and run on the old child.
+    /// 3. If the new child has exited, open the gate and return an error;
+    ///    the old child keeps serving. Otherwise publish the new child, open
+    ///    the gate, and stop the old child. A call still running on it fails.
+    ///    Nothing is retried here; `render_route` runs a render again once
+    ///    when the swap cut it off before it sent anything.
+    ///
+    /// Returns the new child's function definitions.
+    pub fn replace(&self, drain: Duration) -> Result<Vec<crate::registry::FnDef>, String> {
+        let (command, args) = self
+            .started_with
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "Cannot replace: runner was never started".to_string())?;
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let spawned = self.spawn_child(&command, &arg_refs)?;
+
+        let gate = SwapGate::close(self);
+        let deadline = Instant::now() + drain;
+        while self.drain_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let cut_off = self.in_flight.load(Ordering::SeqCst);
+        let waiting = self.admitted.load(Ordering::SeqCst);
+        // The new child can exit after its handshake while the old one
+        // drains. Do not publish a dead child: keep the old one.
+        if !spawned.conn.is_alive() {
+            drop(gate);
+            spawned.conn.kill();
+            return Err(
+                "the new function runner child exited before it took over; the old child keeps serving"
+                    .to_string(),
+            );
+        }
+        let mut old = None;
+        let defs = self.publish(spawned, &command, &arg_refs, Some(&mut old));
+        self.swap_generation.fetch_add(1, Ordering::SeqCst);
+        drop(gate);
+        if cut_off > 0 {
+            tracing::warn!(
+                "[functions] runner replaced with {cut_off} call(s) still running after {drain:?}; they fail with RUNNER_EXITED"
+            );
+        }
+        if waiting > 0 {
+            tracing::info!(
+                "[functions] runner replaced with {waiting} admitted call(s) not sent after {drain:?}"
+            );
+        }
+        if let Some(old) = old {
+            old.retire();
+        }
+        Ok(defs)
+    }
+
+    /// The number of calls (renders, functions, nested calls) in flight.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// True while [`FnRunner::replace`] drains the old child. A new
+    /// top-level call on this runner waits until the swap ends.
+    pub fn is_swapping(&self) -> bool {
+        *self.swapping.lock().unwrap()
+    }
+
+    /// The number of planned replacements so far.
+    pub fn swap_generation(&self) -> u64 {
+        self.swap_generation.load(Ordering::SeqCst)
     }
 
     /// Backwards-compatible: `start()` now performs the handshake itself
@@ -1166,24 +1580,91 @@ impl FnRunner {
         on_response_start: Option<ResponseStartCallback>,
         on_chunk: ByteStreamCallback,
     ) -> Result<(), FnCallError> {
-        self.render_route_inner(
+        // A render is a read, so it may run twice. It runs again once, on
+        // the new child, when a planned `replace` stopped the child under it
+        // before it sent the response start or any byte. The error code then
+        // depends on where the render was (RUNNER_EXITED while it waited,
+        // RUNNER_NOT_STARTED or IO_ERROR while the host answered a db read),
+        // so the test is the child's `retired` flag, not the code. A crash
+        // (no planned swap) or a render that already answered is not retried.
+        let emitted = Arc::new(AtomicBool::new(false));
+        let on_response_start = on_response_start.map(|f| Arc::new(Mutex::new(f)));
+        let on_chunk = Arc::new(Mutex::new(on_chunk));
+        let callbacks = || -> (Option<ResponseStartCallback>, ByteStreamCallback) {
+            let start = on_response_start.as_ref().map(|f| {
+                let f = Arc::clone(f);
+                let emitted = Arc::clone(&emitted);
+                Box::new(move |status: u16, headers: HashMap<String, String>| {
+                    emitted.store(true, Ordering::SeqCst);
+                    (f.lock().unwrap())(status, headers);
+                }) as ResponseStartCallback
+            });
+            let chunk = {
+                let f = Arc::clone(&on_chunk);
+                let emitted = Arc::clone(&emitted);
+                Box::new(move |bytes: &[u8]| {
+                    emitted.store(true, Ordering::SeqCst);
+                    (f.lock().unwrap())(bytes);
+                }) as ByteStreamCallback
+            };
+            (start, chunk)
+        };
+        let mut child = None;
+        let (start, chunk) = callbacks();
+        let first = self.render_route_inner(
             component,
-            layouts,
+            layouts.clone(),
             route_path,
             url,
             host,
-            params,
-            search_params,
-            headers,
-            cookies,
-            auth,
+            params.clone(),
+            search_params.clone(),
+            headers.clone(),
+            cookies.clone(),
+            auth.clone(),
             session_present,
             initial_status,
             design,
             store,
-            on_response_start,
-            on_chunk,
-        )
+            start,
+            chunk,
+            &mut child,
+        );
+        match first {
+            Err(_)
+                if !emitted.load(Ordering::SeqCst)
+                    && child.as_ref().is_some_and(|c| c.is_retired()) =>
+            {
+                tracing::info!(
+                    "[functions] SSR render of {route_path} was cut off by a runner reload; rendering again"
+                );
+                let hook = self.render_retry_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let (start, chunk) = callbacks();
+                self.render_route_inner(
+                    component,
+                    layouts,
+                    route_path,
+                    url,
+                    host,
+                    params,
+                    search_params,
+                    headers,
+                    cookies,
+                    auth,
+                    session_present,
+                    initial_status,
+                    design,
+                    store,
+                    start,
+                    chunk,
+                    &mut None,
+                )
+            }
+            other => other,
+        }
     }
 
     /// Body of `render_route()` — registers a demux route, then streams.
@@ -1206,20 +1687,27 @@ impl FnRunner {
         store: &dyn DataStore,
         mut on_response_start: Option<ResponseStartCallback>,
         mut on_chunk: ByteStreamCallback,
+        child_out: &mut Option<Arc<ChildConn>>,
     ) -> Result<(), FnCallError> {
         use base64::Engine;
-        let timeout = *self.call_timeout.lock().unwrap();
-        // Idle timeout, same semantics as the call loop: streamed chunks and
-        // serverData round-trips restart the budget, the hard deadline caps a
-        // chatty runaway.
-        let mut deadline = Instant::now() + timeout;
-        let hard_deadline = Instant::now() + timeout.saturating_mul(MAX_CALL_LIFETIME_MULTIPLIER);
-        let started_ms = now_millis();
         let call_id = format!("r_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
         // Register this render's demux route BEFORE sending so the reader can
         // route every reply (response_start, chunks, db round-trips, done) to
         // THIS render's channel. `_route` unregisters on scope exit.
-        let (_route, rx) = self.register_call(&call_id)?;
+        let (route, rx) = self.register_call(&call_id)?;
+        *child_out = Some(Arc::clone(&route.conn));
+        let hook = self.render_start_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(route.conn.epoch);
+        }
+        // The budget starts after registration and the start hook, which
+        // can wait at the swap gate and for a client bundle rebuild. Idle timeout, same semantics as the call loop: streamed
+        // chunks and serverData round-trips restart the budget, the hard
+        // deadline caps a chatty runaway.
+        let timeout = *self.call_timeout.lock().unwrap();
+        let mut deadline = Instant::now() + timeout;
+        let hard_deadline = Instant::now() + timeout.saturating_mul(MAX_CALL_LIFETIME_MULTIPLIER);
+        let started_ms = now_millis();
 
         // The page can reach the DB mid-render via the `serverData` handle
         // (React 19 `use()` + Suspense). Those arrive as `{type:"db",...}`
@@ -1249,7 +1737,7 @@ impl FnRunner {
             initial_status,
             design,
         );
-        self.send(&msg)?;
+        route.send(&msg)?;
 
         loop {
             // Cancel this render if it wedges — the caller then serves
@@ -1257,6 +1745,7 @@ impl FnRunner {
             // its co-tenants; a render that blocked the whole event loop
             // (the homepage outage) is the supervisor's wedge-strike kill.
             let m = self.recv_or_cancel(
+                &route,
                 &rx,
                 deadline.min(hard_deadline),
                 &call_id,
@@ -1308,7 +1797,7 @@ impl FnRunner {
                              call a mutation/action from a client event handler instead",
                         )
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
                 TsMessage::RenderChunk(c) if c.call_id == call_id => {
                     let bytes = match base64::engine::general_purpose::STANDARD.decode(&c.data) {
@@ -1379,7 +1868,7 @@ impl FnRunner {
                             }
                         }
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
                 TsMessage::RenderDone(d) if d.call_id == call_id => {
                     return Ok(());
@@ -1458,14 +1947,16 @@ impl FnRunner {
         mut on_chunk: ByteStreamCallback,
     ) -> Result<(), FnCallError> {
         use base64::Engine;
+        let call_id = format!("f_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
+        // Register the demux route before send (same as render) so concurrent
+        // form handlers can't receive each other's messages.
+        let (route, rx) = self.register_call(&call_id)?;
+        // The budget starts after registration, which can wait at the swap
+        // gate.
         let timeout = *self.call_timeout.lock().unwrap();
         let mut deadline = Instant::now() + timeout;
         let hard_deadline = Instant::now() + timeout.saturating_mul(MAX_CALL_LIFETIME_MULTIPLIER);
         let started_ms = now_millis();
-        let call_id = format!("f_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
-        // Register the demux route before send (same as render) so concurrent
-        // form handlers can't receive each other's messages.
-        let (_route, rx) = self.register_call(&call_id)?;
 
         let form_auth = auth.clone();
         let policy_gate_snapshot = self.policy_gate.lock().unwrap().clone();
@@ -1486,12 +1977,13 @@ impl FnRunner {
             cookies,
             auth,
         );
-        self.send(&msg)?;
+        route.send(&msg)?;
 
         loop {
             // Cancel a wedged form handler (same rationale as the SSR render
             // loop); the child stays alive for its co-tenants.
             let m = self.recv_or_cancel(
+                &route,
                 &rx,
                 deadline.min(hard_deadline),
                 &call_id,
@@ -1529,7 +2021,7 @@ impl FnRunner {
                             &e.message,
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
                 TsMessage::RenderChunk(c) if c.call_id == call_id => {
                     let bytes = match base64::engine::general_purpose::STANDARD.decode(&c.data) {
@@ -1563,18 +2055,21 @@ impl FnRunner {
     /// path (for SSR-side script-tag emission) and the output
     /// directory (for serving files at `/_pylon/build/<rel>`).
     pub fn bundle_client(&self, app_dir: &str) -> Result<BundleClientPaths, FnCallError> {
+        let call_id = format!("b_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
+        let (route, rx) = self.register_call(&call_id)?;
+        // The budget starts after registration, which can wait at the swap
+        // gate.
         let timeout = *self.call_timeout.lock().unwrap();
         let mut deadline = Instant::now() + timeout;
         let hard_deadline = Instant::now() + timeout.saturating_mul(MAX_CALL_LIFETIME_MULTIPLIER);
         let started_ms = now_millis();
-        let call_id = format!("b_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
-        let (_route, rx) = self.register_call(&call_id)?;
         let msg = crate::protocol::BundleClientMessage::new(call_id.clone(), app_dir.to_string());
-        self.send(&msg)?;
+        route.send(&msg)?;
         loop {
             // Cancel a wedged client-bundle build; the child stays alive for
             // its co-tenants.
             let m = self.recv_or_cancel(
+                &route,
                 &rx,
                 deadline.min(hard_deadline),
                 &call_id,
@@ -1774,19 +2269,19 @@ impl FnRunner {
         // long agent runs mid-token-stream at exactly the moment they were
         // demonstrably making progress. `hard_deadline` is the runaway
         // backstop: no call outlives timeout × MAX_CALL_LIFETIME_MULTIPLIER
-        // however chatty it is.
-        let (timeout, max_lifetime) = self.budgets_for(fn_name, fn_type);
-        let mut deadline = Instant::now() + timeout;
-        let hard_deadline = Instant::now() + max_lifetime;
-        let call_started_ms = now_millis();
-
+        // however chatty it is. The budget starts after registration, which
+        // can wait at the swap gate.
         let call_id = format!("c_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
         // Register this call's demux route before send so its replies route to
         // THIS call's channel — even when it runs concurrently with a render or
         // another call (or is itself a nested action→query call) on the same
         // runner. `_route` unregisters + decrements the in-flight gauge on any
         // exit path (return, error, early `?`).
-        let (_route, rx) = self.register_call(&call_id)?;
+        let (route, rx) = self.register_call(&call_id)?;
+        let (timeout, max_lifetime) = self.budgets_for(fn_name, fn_type);
+        let mut deadline = Instant::now() + timeout;
+        let hard_deadline = Instant::now() + max_lifetime;
+        let call_started_ms = now_millis();
         let mut trace = TraceBuilder::new_with_tenant(
             call_id.clone(),
             fn_name.to_string(),
@@ -1804,17 +2299,28 @@ impl FnRunner {
         // caller provided it — this lets TypeScript actions invoked via
         // /api/webhooks/:name see raw headers + body for signature checks.
         let mut call_msg =
-            CallMessage::new(call_id.clone(), fn_name.to_string(), fn_type, args, auth);
+            CallMessage::new(call_id.clone(), fn_name.to_string(), fn_type, args, auth)
+                .with_timeout(timeout);
         if let Some(r) = request {
             call_msg = call_msg.with_request(r);
         }
+        // `IdRead` goes to `on_stream` at most once per call.
+        let mut id_read_reported = false;
         if let Some(sid) = stream_id {
             call_msg = call_msg.with_stream_id(sid);
+            // A runtime that does not report reads may store the id without
+            // a report, so the id counts as read.
+            if !route.conn.reports_stream_id_read {
+                if let Some(ref mut cb) = on_stream {
+                    cb(StreamEvent::IdRead);
+                    id_read_reported = true;
+                }
+            }
         }
         if let Some(invocation) = agent {
             call_msg = call_msg.with_agent(invocation);
         }
-        self.send(&call_msg)?;
+        route.send(&call_msg)?;
 
         // Snapshot the policy gate + the strict-mode env flag for
         // this call. Strict mode read once per call instead of per
@@ -1867,7 +2373,7 @@ impl FnRunner {
                             "[functions] Killing TS runtime: call \"{}\" timed out with ZERO frames from the child since it started — event loop wedged",
                             fn_name
                         );
-                        self.kill();
+                        route.conn.kill();
                     } else {
                         tracing::warn!(
                             "[functions] Cancelling call \"{}\": no activity within {:?} (call_id {})",
@@ -1875,7 +2381,7 @@ impl FnRunner {
                             timeout,
                             call_id
                         );
-                        let _ = self.send(&crate::protocol::CancelCallMessage::new(
+                        let _ = route.send(&crate::protocol::CancelCallMessage::new(
                             call_id.clone(),
                             format!("idle timeout {timeout:?} exceeded"),
                         ));
@@ -1939,16 +2445,25 @@ impl FnRunner {
                             &e.message,
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::Stream(chunk) if chunk.call_id == call_id => {
                     trace.record_stream_chunk(chunk.data.len());
                     if let Some(ref mut cb) = on_stream {
-                        cb(StreamChunk {
+                        cb(StreamEvent::Chunk(StreamChunk {
                             data: &chunk.data,
                             event: chunk.event.as_deref(),
-                        });
+                        }));
+                    }
+                }
+
+                TsMessage::StreamIdRead(read) if read.call_id == call_id => {
+                    if let Some(ref mut cb) = on_stream {
+                        if !id_read_reported {
+                            cb(StreamEvent::IdRead);
+                            id_read_reported = true;
+                        }
                     }
                 }
 
@@ -1981,7 +2496,7 @@ impl FnRunner {
                         ),
                         Err(e) => DbResultMessage::err(call_id.clone(), "SCHEDULE_FAILED", &e),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::CancelSchedule(cancel) if cancel.call_id == call_id => {
@@ -2005,7 +2520,7 @@ impl FnRunner {
                             "this host has no job queue wired, so the schedule cannot be cancelled",
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::ElevateAuth(req) if req.call_id == call_id => {
@@ -2047,7 +2562,7 @@ impl FnRunner {
                         caller_is_admin = true;
                         DbResultMessage::ok(call_id.clone(), serde_json::json!({"elevated": true}))
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::SignFileUrl(req) if req.call_id == call_id => {
@@ -2072,7 +2587,7 @@ impl FnRunner {
                             "this host does not support signed file URLs",
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::FilesOp(req) if req.call_id == call_id => {
@@ -2116,7 +2631,7 @@ impl FnRunner {
                             ),
                         }
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::SignShardTicket(req) if req.call_id == call_id => {
@@ -2141,7 +2656,7 @@ impl FnRunner {
                             "this host does not sign shard tickets",
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::CrdtOp(req) if req.call_id == call_id => {
@@ -2180,7 +2695,7 @@ impl FnRunner {
                             ),
                         }
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::ShardOp(req) if req.call_id == call_id => {
@@ -2223,7 +2738,7 @@ impl FnRunner {
                             ),
                         }
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::AuditOp(req) if req.call_id == call_id => {
@@ -2243,7 +2758,7 @@ impl FnRunner {
                             "this host has no audit log wired",
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::ApiKeyOp(req) if req.call_id == call_id => {
@@ -2276,7 +2791,7 @@ impl FnRunner {
                                 }
                             }
                         };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::AuthOp(req) if req.call_id == call_id => {
@@ -2314,7 +2829,7 @@ impl FnRunner {
                             }
                         }
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::WorkflowOp(req) if req.call_id == call_id => {
@@ -2337,7 +2852,7 @@ impl FnRunner {
                             "this host has no workflow engine wired (no workflows/ dir was declared)",
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::RunFn(run) if run.call_id == call_id => {
@@ -2402,7 +2917,7 @@ impl FnRunner {
                     // or a nested call longer than the caller's timeout
                     // times the caller out the moment it returns.
                     deadline = Instant::now() + timeout;
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::RunAgent(req) if req.call_id == call_id => {
@@ -2455,7 +2970,7 @@ impl FnRunner {
                     };
                     // Same as RunFn: the agent ran on this thread.
                     deadline = Instant::now() + timeout;
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::LlmComplete(req) if req.call_id == call_id => {
@@ -2470,7 +2985,7 @@ impl FnRunner {
                             "LLM_NOT_AVAILABLE_IN_QUERY",
                             "ctx.llm.complete is not available in query handlers (queries are reactive — LLM calls belong in mutations or actions).",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     }
                     // Build an AuthInfo snapshot for the hook so it can
@@ -2490,7 +3005,7 @@ impl FnRunner {
                         Ok(value) => DbResultMessage::ok(call_id.clone(), value),
                         Err((code, msg)) => DbResultMessage::err(call_id.clone(), &code, &msg),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::LlmEmbed(req) if req.call_id == call_id => {
@@ -2505,7 +3020,7 @@ impl FnRunner {
                             "LLM_NOT_AVAILABLE_IN_QUERY",
                             "ctx.llm.embed is not available in query handlers (queries are reactive — embed in a mutation or action and store the result).",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     }
                     let auth_snapshot = current_auth_snapshot(&gate_auth, caller_is_admin);
@@ -2530,7 +3045,7 @@ impl FnRunner {
                             &msg,
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::LlmStream(req) if req.call_id == call_id => {
@@ -2544,7 +3059,7 @@ impl FnRunner {
                             "LLM_NOT_AVAILABLE_IN_QUERY",
                             "ctx.llm.stream is not available in query handlers (queries are reactive — LLM calls belong in mutations or actions).",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     }
                     let hook = self.llm_stream_hook.lock().unwrap().clone();
@@ -2555,7 +3070,7 @@ impl FnRunner {
                             "LLM_NOT_CONFIGURED",
                             "ctx.llm.stream: no LLM provider configured (set PYLON_LLM_PROVIDER + API key)",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     };
                     // The provider call runs on its own thread so this
@@ -2574,7 +3089,7 @@ impl FnRunner {
                         Arc::clone(&llm_streams.active),
                         Arc::clone(&llm_streams.last_finished_ms),
                     );
-                    let stdin = Arc::clone(&self.stdin);
+                    let stdin = Arc::clone(&route.conn.stdin);
                     let auth_snapshot = current_auth_snapshot(&gate_auth, caller_is_admin);
                     let stream_call_id = call_id.clone();
                     let op_id = req.op_id.clone();
@@ -2618,7 +3133,7 @@ impl FnRunner {
                             "LLM_STREAM_FAILED",
                             &format!("could not start the stream thread: {e}"),
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                     }
                 }
 
@@ -2634,7 +3149,7 @@ impl FnRunner {
                             "SERVICES_ACTIONS_ONLY",
                             "ctx.services is available in actions only (a query runs again when its reads change, and a mutation's rollback cannot undo a machine or a request)",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     }
                     let hook = self.services_op_hook.lock().unwrap().clone();
@@ -2645,7 +3160,7 @@ impl FnRunner {
                             "SERVICES_NOT_CONFIGURED",
                             "ctx.services: this app declares no service with `per`; add `per: \"<Entity>\"` to a service({...}) in app.ts",
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     };
                     // On its own thread, like a model stream: making an
@@ -2663,7 +3178,7 @@ impl FnRunner {
                         Arc::clone(&llm_streams.active),
                         Arc::clone(&llm_streams.last_finished_ms),
                     );
-                    let stdin = Arc::clone(&self.stdin);
+                    let stdin = Arc::clone(&route.conn.stdin);
                     let op_call_id = call_id.clone();
                     let op_id = req.op_id.clone();
                     let op_auth = AuthInfo {
@@ -2704,7 +3219,7 @@ impl FnRunner {
                             "SERVICES_OP_FAILED",
                             &format!("could not start the services thread: {e}"),
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                     }
                 }
 
@@ -2747,7 +3262,7 @@ impl FnRunner {
                             &msg,
                         ),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::Connection(req) if req.call_id == call_id => {
@@ -2770,7 +3285,7 @@ impl FnRunner {
                         Ok(value) => DbResultMessage::ok(call_id.clone(), value),
                         Err((code, msg)) => DbResultMessage::err(call_id.clone(), &code, &msg),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::SendEmail(req) if req.call_id == call_id => {
@@ -2792,7 +3307,7 @@ impl FnRunner {
                                 EMAIL_MAX_ATTACHMENT_B64_BYTES
                             ),
                         );
-                        self.send(&reply)?;
+                        route.send(&reply)?;
                         continue;
                     }
                     // Hand off to the runtime's email transport (configured
@@ -2822,7 +3337,7 @@ impl FnRunner {
                         }
                         Err(e) => DbResultMessage::err(call_id.clone(), "EMAIL_SEND_FAILED", &e),
                     };
-                    self.send(&reply)?;
+                    route.send(&reply)?;
                 }
 
                 TsMessage::Return(ret) if ret.call_id == call_id => {
@@ -2847,8 +3362,58 @@ impl FnRunner {
         }
     }
 
-    fn send<T: serde::Serialize>(&self, msg: &T) -> Result<(), FnCallError> {
-        write_frame(&self.stdin, msg)
+    /// This runner's identity in [`ACTIVE_RUNNERS`].
+    fn id(&self) -> usize {
+        self as *const FnRunner as usize
+    }
+
+    /// Wait while a `replace` drains the old child, then count a new call
+    /// and return the current child. The count and the child are read under
+    /// the gate's lock, so a call is either counted before the gate closes
+    /// (the drain waits for it, on the old child) or enters after the swap
+    /// (on the new child).
+    fn enter_gate(&self, count: &AtomicUsize) -> Option<Arc<ChildConn>> {
+        let mut swapping = self.swapping.lock().unwrap();
+        while *swapping {
+            swapping = self.swap_cv.wait(swapping).unwrap();
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        self.conn.lock().unwrap().clone()
+    }
+
+    /// Admit a top-level call before it takes resources that a draining
+    /// call may need, such as a mutation's write connection or permit.
+    /// Without it, the call could hold the resource while it waits at the
+    /// swap gate, and a nested `ctx.runMutation` of a draining call would
+    /// wait for the resource until the drain ends. The calls this thread
+    /// makes on this runner while the admission is held run on the child it
+    /// was admitted to. On a thread that already holds a call on this
+    /// runner, it does not wait.
+    ///
+    /// `def` is the definition the caller checked the call against. When a
+    /// swap replaced the child before the call was sent, the call runs on
+    /// the new child only if the new child's definition has the same access
+    /// settings; otherwise it fails with FN_CHANGED.
+    pub fn admit(&self, def: &crate::registry::FnDef) -> RunnerAdmission<'_> {
+        let runner_id = self.id();
+        let binding = match bound(runner_id) {
+            // Inside a call: the call holds the drain, and this admission
+            // uses its child.
+            Some(outer) => Binding {
+                unsent: None,
+                ..outer
+            },
+            None => Binding {
+                runner: runner_id,
+                conn: self.enter_gate(&self.admitted),
+                unsent: Some(Arc::new(def.clone())),
+            },
+        };
+        bind(binding);
+        RunnerAdmission {
+            runner: self,
+            _not_send: std::marker::PhantomData,
+        }
     }
 
     /// Register a demux route for `call_id` and return its receiver + an RAII
@@ -2860,18 +3425,84 @@ impl FnRunner {
         &self,
         call_id: &str,
     ) -> Result<(CallRoute, Receiver<TsMessage>), FnCallError> {
-        let table = self
-            .routes
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| FnCallError {
+        let runner_id = self.id();
+        // A thread that already holds a call or an admission on this runner
+        // registers on that call's child without waiting: it is a nested
+        // call of a call the drain is waiting for, or the call an admission
+        // was taken for. Any other call waits at the swap gate.
+        let binding = bound(runner_id);
+        let admitted = binding.as_ref().and_then(|b| b.unsent.clone());
+        let conn = match binding {
+            // The call an admission was taken for has sent nothing: it runs
+            // on the child published now, which is a new child when a swap
+            // replaced the one it was admitted to. It does not wait at the
+            // gate: a swap draining now counts the admission and waits for
+            // it. It counts in `in_flight` before it leaves `admitted`, so
+            // a drain never sees it in neither.
+            Some(b) if b.unsent.is_some() => {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                self.conn.lock().unwrap().clone()
+            }
+            Some(b) => {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                b.conn
+            }
+            None => self.enter_gate(&self.in_flight),
+        };
+        let gauge = Arc::clone(&self.in_flight);
+        let Some(conn) = conn else {
+            gauge.fetch_sub(1, Ordering::SeqCst);
+            return Err(FnCallError {
                 code: "RUNNER_NOT_STARTED".into(),
                 message: "TypeScript function runner is not running".into(),
-            })?;
+            });
+        };
+        // The caller checked who may call the function against the
+        // definition it read before admission. The child this call runs on
+        // can define it with other access settings: a swap can publish a
+        // new child between that read and the admission, or after it. The
+        // check holds only when this child's definition has the same ones.
+        if let Some(def) = &admitted {
+            if !conn
+                .defs
+                .get(&def.name)
+                .is_some_and(|now| same_access(def, now))
+            {
+                gauge.fetch_sub(1, Ordering::SeqCst);
+                return Err(FnCallError {
+                    code: "FN_CHANGED".into(),
+                    message: format!(
+                        "Function \"{}\" changed while the call waited. Send the call again.",
+                        def.name
+                    ),
+                });
+            }
+        }
         let (tx, rx) = mpsc::channel();
-        table.lock().unwrap().insert(call_id.to_string(), tx);
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        {
+            // `kill` sets `stopped` before it clears the table, so a call
+            // either sees the flag here or has its route cleared by the kill.
+            let mut routes = conn.routes.lock().unwrap();
+            if conn.stopped.load(Ordering::SeqCst) {
+                drop(routes);
+                gauge.fetch_sub(1, Ordering::SeqCst);
+                return Err(FnCallError {
+                    code: "RUNNER_EXITED".into(),
+                    message: "The function runner child that this call belongs to has stopped"
+                        .into(),
+                });
+            }
+            routes.insert(call_id.to_string(), tx);
+        }
+        if admitted.is_some() {
+            mark_admission_sent(runner_id, &conn);
+            self.admitted.fetch_sub(1, Ordering::SeqCst);
+        }
+        bind(Binding {
+            runner: runner_id,
+            conn: Some(Arc::clone(&conn)),
+            unsent: None,
+        });
         // Stamp busy_since (NOT last_msg_at). The probe measures silence
         // from max(last_msg_at, busy_since), so a runner that sat idle past
         // the probe window and then takes a call doesn't read as wedged on
@@ -2885,9 +3516,10 @@ impl FnRunner {
         self.busy_since.store(now_millis(), Ordering::Relaxed);
         Ok((
             CallRoute {
-                table,
-                gauge: Arc::clone(&self.in_flight),
+                conn,
+                gauge,
                 call_id: call_id.to_string(),
+                runner_id,
             },
             rx,
         ))
@@ -2908,6 +3540,7 @@ impl FnRunner {
     /// the log.
     fn recv_or_cancel(
         &self,
+        route: &CallRoute,
         rx: &Receiver<TsMessage>,
         deadline: Instant,
         call_id: &str,
@@ -2921,12 +3554,12 @@ impl FnRunner {
                     tracing::warn!(
                         "[functions] Killing TS runtime: {label} (call_id {call_id}) timed out with ZERO frames from the child — event loop wedged"
                     );
-                    self.kill();
+                    route.conn.kill();
                 } else {
                     tracing::warn!(
                         "[functions] Cancelling {label} (call_id {call_id}): exceeded its call timeout"
                     );
-                    let _ = self.send(&crate::protocol::CancelCallMessage::new(
+                    let _ = route.send(&crate::protocol::CancelCallMessage::new(
                         call_id.to_string(),
                         format!("{label} exceeded its call timeout"),
                     ));
@@ -3374,10 +4007,25 @@ fn route_message(routes: &RouteTable, ready_tx: &Sender<TsMessage>, msg: TsMessa
 
 impl Drop for FnRunner {
     fn drop(&mut self) {
-        if let Some(mut child) = self.process.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.kill();
+    }
+}
+
+/// Closes a runner's swap gate for the life of the guard, and opens it (and
+/// wakes the waiting calls) on drop, also when `replace` unwinds.
+struct SwapGate<'a>(&'a FnRunner);
+
+impl<'a> SwapGate<'a> {
+    fn close(runner: &'a FnRunner) -> Self {
+        *runner.swapping.lock().unwrap() = true;
+        SwapGate(runner)
+    }
+}
+
+impl Drop for SwapGate<'_> {
+    fn drop(&mut self) {
+        *self.0.swapping.lock().unwrap() = false;
+        self.0.swap_cv.notify_all();
     }
 }
 
@@ -4263,6 +4911,7 @@ mod tests {
             internal: false,
             auth: FnAuthMode::User,
             timeout_secs: t,
+            webhook: false,
         };
         let runner = FnRunner::new(8);
         runner.set_call_timeout(Duration::from_secs(30));
@@ -4331,6 +4980,7 @@ mod tests {
                 functions: vec![],
                 workflows: vec![],
                 error: None,
+                reports_stream_id_read: true,
             }),
         );
         assert!(matches!(ready_rx.try_recv(), Ok(TsMessage::Ready(_))));
@@ -4356,6 +5006,7 @@ mod tests {
                 functions: vec![],
                 workflows: vec![],
                 error: None,
+                reports_stream_id_read: true,
             })
             .call_id(),
             None
@@ -5709,11 +6360,102 @@ mod tests {
             auth: crate::registry::FnAuthMode::default(),
             internal: false,
             timeout_secs: Some(25),
+            webhook: false,
         }]);
         assert_eq!(
             runner.budgets_for("heavyMutation", FnType::Mutation),
             (Duration::from_secs(25), Duration::from_secs(75))
         );
         assert_eq!(runner.max_fn_timeout_secs(), 45);
+    }
+
+    /// `replace` publishes the new child before it stops the old one. A call
+    /// admitted before the swap that registers in that window has sent
+    /// nothing, so it runs on the published child, not on the old one.
+    /// A call that an admission was taken for moves from `admitted` to
+    /// `in_flight` as it registers. A drain that reads the counts while it
+    /// moves still counts it.
+    #[test]
+    fn a_drain_counts_a_call_that_registers_between_its_reads() {
+        let runner = FnRunner::new(0);
+        runner.admitted.store(1, Ordering::SeqCst);
+        DRAIN_READ_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|runner: &FnRunner| {
+                runner.in_flight.fetch_add(1, Ordering::SeqCst);
+                runner.admitted.fetch_sub(1, Ordering::SeqCst);
+            }));
+        });
+        // Read while it moves, the call can count twice, never zero times.
+        assert!(runner.drain_count() > 0);
+    }
+
+    #[test]
+    fn an_unsent_admitted_call_runs_on_the_published_child() {
+        let bun = std::process::Command::new("bun").arg("--version").output();
+        if !bun.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: bun is not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pylon-runner-published-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("runtime.js");
+        std::fs::write(
+            &script,
+            r#"
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+out({ type: "ready", functions: [{ name: "pid", fn_type: "action", auth: "user" }] });
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "call") out({ type: "return", call_id: m.call_id, value: process.pid });
+});
+"#,
+        )
+        .unwrap();
+        let script = script.to_str().unwrap();
+        let call = |runner: &FnRunner| {
+            let auth = AuthInfo {
+                user_id: Some("u1".into()),
+                is_admin: false,
+                tenant_id: None,
+                roles: vec![],
+                is_guest: false,
+            };
+            runner
+                .call(
+                    &AlwaysOkStore,
+                    "pid",
+                    FnType::Action,
+                    serde_json::json!({}),
+                    auth,
+                    None,
+                    None,
+                    None,
+                )
+                .map(|(v, _)| v.as_u64().unwrap())
+        };
+        let runner = FnRunner::new(8);
+        let defs = runner.start("bun", &[script]).expect("the runtime starts");
+        let old_pid = call(&runner).unwrap();
+        let admission = runner.admit(&defs[0]);
+        // The state inside `replace` after it published the new child and
+        // before it stopped the old one.
+        let spawned = runner.spawn_child("bun", &[script]).unwrap();
+        let mut old = None;
+        runner.publish(spawned, "bun", &[script], Some(&mut old));
+        let new_pid = call(&runner).expect("the admitted call runs");
+        drop(admission);
+        assert_ne!(
+            new_pid, old_pid,
+            "the admitted call ran on the replaced child"
+        );
+        old.unwrap().kill();
+        runner.kill();
     }
 }

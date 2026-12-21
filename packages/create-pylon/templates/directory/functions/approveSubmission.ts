@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
+import { touchQueue } from "../lib/queue-signal";
 
 // approveSubmission — owner-only. Turns a pending Submission into a PUBLIC
 // Listing (copying only the PII-free fields — the submitter's name/email stay
@@ -13,7 +14,10 @@ export default mutation<{ submissionId: string }, { ok: boolean }>({
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can moderate submissions.");
     }
-    const sub = (await ctx.db.get("Submission", args.submissionId)) as
+    // approve and reject share this lock, so a submission is decided once.
+    await ctx.db.advisoryLock(`submission:${args.submissionId}`);
+    // The owner check above is the gate. The policy denies client reads.
+    const sub = (await ctx.db.unsafe.get("Submission", args.submissionId)) as
       | {
           name: string;
           tagline: string;
@@ -26,6 +30,7 @@ export default mutation<{ submissionId: string }, { ok: boolean }>({
       | null;
     if (!sub) throw ctx.error("NOT_FOUND", "Submission not found.");
     if (sub.status === "approved") return { ok: true }; // idempotent
+    if (sub.status === "rejected") throw ctx.error("CONFLICT", "This submission is rejected. It cannot go into the directory.");
 
     // Copy ONLY the public fields — never the submitter's PII.
     await ctx.db.unsafe.insert("Listing", {
@@ -40,6 +45,7 @@ export default mutation<{ submissionId: string }, { ok: boolean }>({
       createdAt: new Date().toISOString(),
     });
     await ctx.db.unsafe.update("Submission", args.submissionId, { status: "approved" });
+    await touchQueue(ctx.db.unsafe);
     return { ok: true };
   },
 });

@@ -9,7 +9,7 @@ export default mutation<
     id: string;
     status?: string;
     resultUrl?: string | null;
-    error?: string | null;
+    error?: string;
     demo?: boolean;
     predictionId?: string;
   },
@@ -19,7 +19,7 @@ export default mutation<
   args: {
     id: v.id("Generation"),
     status: v.optional(v.string()),
-    resultUrl: v.optional(v.string()),
+    resultUrl: v.optional(v.union(v.string(), v.null())),
     error: v.optional(v.string()),
     demo: v.optional(v.boolean()),
     predictionId: v.optional(v.string()),

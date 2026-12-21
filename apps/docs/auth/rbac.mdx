@@ -260,7 +260,7 @@ pylon policy test 'auth.tenantId == existing.orgId && auth.tenantId == data.orgI
 # → {"result":"deny","reason":"..."}
 ```
 
-`pylon lint` also validates policy syntax (`PYL011`) before deploy so unparseable rules are caught early.
+`pylon lint` also validates policy syntax (`PYL012`) before deploy so unparseable rules are caught early.
 
 For rules that use `exists(...)` or full end-to-end checks, assert through the HTTP layer in integration tests:
 

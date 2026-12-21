@@ -1,9 +1,9 @@
-import React from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { siteConfig } from "@/lib/site.config";
 import { SectionScroller } from "@/components/section-scroller";
 
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
 }
 
 // The root layout is only the document shell: <html>, <head>, <body>, and the
@@ -24,7 +24,7 @@ export default function RootLayout({ children }: LayoutProps) {
           "--brand": colors.brand,
           "--brand-soft": colors.brandSoft,
           "--paper": colors.paper,
-        } as React.CSSProperties
+        } as CSSProperties
       }
     >
       <head>

@@ -755,6 +755,7 @@ pub fn start_sse_server(
     };
 
     tracing::info!(
+        target: crate::log_targets::STARTUP,
         "[sse] SSE server listening on http://localhost:{port}/events (sharded, {NUM_SHARDS} shards)"
     );
 

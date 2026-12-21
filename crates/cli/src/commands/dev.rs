@@ -328,8 +328,8 @@ fn run_watch(entry_file: &str, json_mode: bool, port: u16) -> ExitCode {
 
     if !json_mode {
         println!("pylon dev");
-        println!("  Watching: {} (*.ts, *.tsx, *.css)", watch_dir.display());
         println!("  Server:   http://localhost:{port}");
+        println!("  Studio:   http://localhost:{port}/studio");
         if let Ok(scope) = pylon_runtime::listen::ListenScope::from_env() {
             if !scope.is_loopback_only() {
                 println!("  Listening on {}:{port}", scope.display_host());
@@ -342,7 +342,7 @@ fn run_watch(entry_file: &str, json_mode: bool, port: u16) -> ExitCode {
     let mut rebuild_count: u32 = 0;
     let t_codegen = std::time::Instant::now();
     let (manifest, mut last_manifest_json) =
-        match run_rebuild_and_get_manifest(entry_file, json_mode, &mut rebuild_count) {
+        match run_rebuild_and_get_manifest(entry_file, json_mode, &mut rebuild_count, None) {
             Some((m, json)) => (Some(m), json),
             None => (None, String::new()),
         };
@@ -745,9 +745,12 @@ fn reload_for_changes(
     rebuild_count: &mut u32,
     last_manifest_json: &mut String,
 ) {
-    let Some((_manifest, manifest_json)) =
-        run_rebuild_and_get_manifest(entry_file, json_mode, rebuild_count)
-    else {
+    let Some((_manifest, manifest_json)) = run_rebuild_and_get_manifest(
+        entry_file,
+        json_mode,
+        rebuild_count,
+        Some(last_manifest_json.as_str()),
+    ) else {
         return;
     };
     let functions_only = changed.iter().all(|p| p.starts_with(functions_dir));
@@ -767,13 +770,11 @@ fn reload_for_changes(
         match pylon_runtime::frontend::trigger_dev_reload_with(what) {
             Ok(fn_count) => {
                 if !json_mode {
-                    println!();
                     if what.respawn_runtime {
                         println!("  ✓ {reason} — reloaded ({fn_count} functions)");
                     } else {
                         println!("  ✓ {reason} — reloaded");
                     }
-                    println!();
                 }
                 return;
             }
@@ -794,10 +795,16 @@ fn reload_for_changes(
 }
 
 /// Like run_rebuild but returns the manifest on success (for server init).
+///
+/// `previous_manifest_json` is the manifest the server runs, or `None` on the
+/// first build. The `OK` summary line prints only when the manifest differs
+/// from it: an edit that leaves the manifest as it was reloads in place, and
+/// the reload line says so. Errors and warnings print on every build.
 fn run_rebuild_and_get_manifest(
     entry_file: &str,
     json_mode: bool,
     count: &mut u32,
+    previous_manifest_json: Option<&str>,
 ) -> Option<(pylon_kernel::AppManifest, String)> {
     *count += 1;
     let n = *count;
@@ -872,16 +879,9 @@ fn run_rebuild_and_get_manifest(
             eprintln!("[{n}] {d}");
         }
     } else {
-        println!(
-            "[{n}] OK: {} v{} — {} entities, {} queries, {} actions, {} policies, {} routes",
-            manifest.name,
-            manifest.version,
-            manifest.entities.len(),
-            manifest.queries.len(),
-            manifest.actions.len(),
-            manifest.policies.len(),
-            manifest.routes.len(),
-        );
+        if prints_ok_line(previous_manifest_json, &manifest_json) {
+            println!("{}", ok_line(n, &manifest));
+        }
         // Surface policy-lint findings here at dev startup AND on every
         // rebuild. The big one is PYL002: an entity with NO policy
         // default-DENIES at runtime, so reads/writes return 403 with no other
@@ -920,6 +920,26 @@ fn run_rebuild_and_get_manifest(
     } else {
         Some((manifest, manifest_json))
     }
+}
+
+/// Whether a valid build prints its `OK` summary line: on the first build, and
+/// when the manifest differs from the one the server runs.
+fn prints_ok_line(previous_manifest_json: Option<&str>, manifest_json: &str) -> bool {
+    previous_manifest_json != Some(manifest_json)
+}
+
+/// The summary line for a build whose manifest is valid.
+fn ok_line(n: u32, manifest: &pylon_kernel::AppManifest) -> String {
+    format!(
+        "[{n}] OK: {} v{} — {} entities, {} queries, {} actions, {} policies, {} routes",
+        manifest.name,
+        manifest.version,
+        manifest.entities.len(),
+        manifest.queries.len(),
+        manifest.actions.len(),
+        manifest.policies.len(),
+        manifest.routes.len(),
+    )
 }
 
 /// Write generated manifest and client bindings alongside the entry file.
@@ -1536,8 +1556,17 @@ fn run_poll_watch(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_dev_host, resolve_watch_dir};
+    use super::{prints_ok_line, resolve_dev_host, resolve_watch_dir};
     use std::path::PathBuf;
+
+    #[test]
+    fn ok_line_prints_on_the_first_build_and_when_the_manifest_changes() {
+        assert!(prints_ok_line(None, r#"{"a":1}"#));
+        assert!(prints_ok_line(Some(r#"{"a":1}"#), r#"{"a":2}"#));
+        // An edit that leaves the manifest as it was reloads in place; the
+        // reload line reports it.
+        assert!(!prints_ok_line(Some(r#"{"a":1}"#), r#"{"a":1}"#));
+    }
 
     #[test]
     fn changed_paths_include_deleted_files() {

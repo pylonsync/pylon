@@ -70,7 +70,7 @@ const User = entity(
 );
 
 // Generations are PRIVATE per user: read-your-own, with no client writes at all
-// (the server-side pipeline is the only writer). The gallery stays live via the
+// (the server-side pipeline and deleteGeneration are the only writers). The gallery stays live via the
 // sync engine without ever exposing one user's generations to another.
 const generationPolicy = policy({
   name: "generation_owner_read",
@@ -78,7 +78,7 @@ const generationPolicy = policy({
   allowRead: "auth.userId == data.userId",
   allowInsert: "false", // created only by the generate pipeline (server-side)
   allowUpdate: "false", // updated only by the pollGeneration job
-  allowDelete: "auth.userId == data.userId", // you can delete your own from the gallery
+  allowDelete: "false", // deleted only by deleteGeneration, which checks the owner
 });
 
 const userPolicy = policy({

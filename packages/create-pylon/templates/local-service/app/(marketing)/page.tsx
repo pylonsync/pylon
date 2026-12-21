@@ -1,6 +1,8 @@
-import React from "react";
 import { type Metadata } from "@pylonsync/react";
 import { WRAP, Divider, ImagePlaceholder, LiveBadge } from "@/components/marketing";
+import { FaqList } from "@/components/faq-list";
+import { buttonVariants } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { BookingWidget } from "./booking-widget";
 import { siteConfig } from "@/lib/site.config";
 import { directionsUrl, hoursRows } from "@/lib/hours";
@@ -41,10 +43,7 @@ export default function LandingPage() {
             <p className="max-w-xl text-[17px] leading-relaxed sm:text-[19px]">{hero.subcopy}</p>
             <div>
               <div className="flex flex-wrap items-center gap-4">
-                <a
-                  href="#book"
-                  className="inline-flex h-12 items-center bg-brand px-7 font-display text-[22px] tracking-[0.04em] text-cream transition-opacity hover:opacity-90"
-                >
+                <a href="#book" className={cn(buttonVariants({ size: "lg" }), DISPLAY_BUTTON, "px-7")}>
                   {hero.ctaLabel}
                 </a>
                 <a
@@ -168,13 +167,13 @@ export default function LandingPage() {
                 href={directionsUrl(location.address)}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex h-12 items-center bg-ink px-6 font-display text-[22px] tracking-[0.04em] text-cream transition-opacity hover:opacity-90"
+                className={cn(buttonVariants({ variant: "secondary", size: "lg" }), DISPLAY_BUTTON, "hover:bg-ink/90")}
               >
                 Get directions
               </a>
               <a
                 href={`tel:${location.phone}`}
-                className="inline-flex h-12 items-center border border-ink px-6 font-display text-[22px] tracking-[0.04em] transition-colors hover:bg-ink hover:text-cream"
+                className={cn(buttonVariants({ variant: "outline", size: "lg" }), DISPLAY_BUTTON, "border-ink bg-transparent hover:bg-ink hover:text-cream")}
               >
                 Call {location.phone}
               </a>
@@ -205,18 +204,8 @@ export default function LandingPage() {
           <Divider />
           <section className={`${WRAP} py-12`}>
             <h2 className="font-display text-[3rem] leading-none sm:text-[4rem]">{faq.headline}</h2>
-            <div className="mt-8 divide-y divide-ink border-y border-ink">
-              {faq.items.map((f) => (
-                <details key={f.q} className="group py-5">
-                  <summary className="flex cursor-pointer items-center justify-between text-[16px] font-medium marker:hidden [&::-webkit-details-marker]:hidden">
-                    {f.q}
-                    <span className="font-display text-[24px] leading-none text-brand transition-transform group-open:rotate-45">
-                      +
-                    </span>
-                  </summary>
-                  <p className="mt-3 max-w-2xl text-[14.5px] leading-relaxed text-ink/70">{f.a}</p>
-                </details>
-              ))}
+            <div className="mt-8">
+              <FaqList items={faq.items} />
             </div>
           </section>
         </>
@@ -252,6 +241,9 @@ function HoursBoard() {
     </div>
   );
 }
+
+// The display face on a large button, like the lettering on the board.
+const DISPLAY_BUTTON = "h-12 px-6 font-display text-[22px] tracking-[0.04em]";
 
 function QuickFact({ label, value }: { label: string; value: string }) {
   return (

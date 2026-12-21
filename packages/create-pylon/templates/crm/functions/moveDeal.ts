@@ -23,6 +23,8 @@ export default mutation<
       throw ctx.error("INVALID_ARGS", `Unknown stage "${args.stage}".`);
     }
 
+    // Serializes with deleteDeal, which deletes the deal's activity.
+    await ctx.db.advisoryLock(`deal:${args.dealId}`);
     const deal = await ctx.db.get("Deal", args.dealId);
     if (!deal) throw ctx.error("NOT_FOUND", "Deal not found.");
 

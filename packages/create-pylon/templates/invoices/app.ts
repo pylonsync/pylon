@@ -8,6 +8,7 @@ import {
   discoverFunctions,
   font,
 } from "@pylonsync/sdk";
+import { OWNERS, TEAM_DOMAINS } from "./lib/team";
 
 // ---------------------------------------------------------------------------
 // Billfold (the invoices template) — billing for a small business: clients, invoices with line items,
@@ -22,6 +23,7 @@ import {
 //   • LineItem — description, quantity, unit price. Belongs to one invoice.
 //   • Payment  — an amount received against an invoice.
 //   • User     — a team member (email/password).
+//   • Invite   — an email a member invited. It may then create an account.
 //
 // MONEY IS INTEGER CENTS. Floating-point dollars is how an invoice ends up a
 // penny off after tax, and a penny on a bill is a support ticket. Quantities
@@ -31,12 +33,19 @@ import {
 // passing; deriving it means no nightly job has to flip a column, and the
 // number on screen always matches the line items you can see.
 //
-// TRUST MODEL: an internal tool for ONE business. Every entity is readable and
-// writable by any SIGNED-IN user and by nobody else. There is no client portal —
-// adding one means a separate, narrower policy for that client's own invoices,
-// NOT loosening these.
+// TRUST MODEL: an internal tool for ONE business. Sign-up is invite-only (see
+// `signup` below and lib/team.ts), and guest sessions are off, so every
+// signed-in user is a member. Every entity is readable by any signed-in user
+// and by nobody else. Members write clients and most invoice fields directly;
+// an invoice's status, its lines and its payments change only through server
+// functions, and a draft is deleted only through one. There is no client
+// portal.
+// Adding one means a separate, narrower policy for that client's own
+// invoices, NOT loosening these.
 // ---------------------------------------------------------------------------
 
+// Signed-in members. With sign-up limited, the runtime refuses guest sessions,
+// so a session with a userId belongs to someone who was invited.
 const TEAM = "auth.userId != null";
 
 const Client = entity(
@@ -61,7 +70,9 @@ const Invoice = entity(
     number: field.string().unique(),
     clientId: field.id("Client").optional(),
     // "draft" | "sent" | "paid" | "void" — "overdue" is derived, not stored.
-    status: field.string().default("draft"),
+    // Readonly: clients change it only through setInvoiceStatus and
+    // recordPayment, which keep a sent invoice from becoming a draft again.
+    status: field.string().default("draft").readonly(),
     // Basis points: 875 = 8.75%. Integer, like every other money field.
     taxRateBps: field.number().default(0),
     issueDate: field.datetime().optional(),
@@ -119,6 +130,19 @@ const User = entity(
   { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
 );
 
+// The Team page writes invites through `inviteTeammate`, which lowercases the
+// email and skips people who already have an account. Sign-up compares the
+// lowercase email with this table.
+const Invite = entity(
+  "Invite",
+  {
+    email: field.string().max(320),
+    invitedBy: field.id("User").owner(),
+    createdAt: field.datetime().defaultNow(),
+  },
+  { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
+);
+
 const teamPolicy = (name: string, entityName: string) =>
   policy({
     name,
@@ -127,6 +151,32 @@ const teamPolicy = (name: string, entityName: string) =>
     allowInsert: TEAM,
     allowUpdate: TEAM,
     allowDelete: TEAM,
+  });
+
+// Members edit an invoice's client, dates, tax rate and notes directly. They
+// create an invoice only through `createInvoice`, which starts it as a draft
+// with the next number, and delete a draft only through `deleteDraft`, which
+// deletes its lines with it.
+const invoicePolicy = policy({
+  name: "invoice_team",
+  entity: "Invoice",
+  allowRead: TEAM,
+  allowInsert: "false",
+  allowUpdate: TEAM,
+  allowDelete: "false",
+});
+
+// Members read lines and payments. They change them only through
+// `saveLineItem`, `removeLineItem` and `recordPayment`, which keep a sent
+// invoice's lines fixed and refuse a payment above the balance.
+const serverWrittenPolicy = (name: string, entityName: string) =>
+  policy({
+    name,
+    entity: entityName,
+    allowRead: TEAM,
+    allowInsert: "false",
+    allowUpdate: "false",
+    allowDelete: "false",
   });
 
 const userPolicy = policy({
@@ -138,6 +188,24 @@ const userPolicy = policy({
   allowDelete: "false",
 });
 
+// Members see pending invites. Invites are created and withdrawn through
+// `inviteTeammate` and `withdrawInvite`, so the client cannot write a
+// mixed-case email that sign-up would never match.
+const invitePolicy = policy({
+  name: "invite_team",
+  entity: "Invite",
+  allowRead: TEAM,
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
+if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {
+  throw new Error(
+    "Nobody can sign up: add your email to OWNERS in lib/team.ts, then invite your team from the Team page.",
+  );
+}
+
 // Every non-internal function in functions/ becomes a manifest entry —
 // this is what makes them show up in /api/manifest, the OpenAPI spec,
 // and `pylon codegen`.
@@ -146,17 +214,22 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [Client, Invoice, LineItem, Payment, User],
+  entities: [Client, Invoice, LineItem, Payment, User, Invite],
   queries: fns.queries,
   actions: fns.actions,
   policies: [
     teamPolicy("client_team", "Client"),
-    teamPolicy("invoice_team", "Invoice"),
-    teamPolicy("line_item_team", "LineItem"),
-    teamPolicy("payment_team", "Payment"),
+    invoicePolicy,
+    serverWrittenPolicy("line_item_team", "LineItem"),
+    serverWrittenPolicy("payment_team", "Payment"),
     userPolicy,
+    invitePolicy,
   ],
-  auth: auth(),
+  // Invite-only: an account is created only for OWNERS, TEAM_DOMAINS, or an
+  // email with an Invite row, and only once the person proves the email.
+  auth: auth({
+    signup: { allow: [...OWNERS, ...TEAM_DOMAINS], invites: "Invite" },
+  }),
   fonts: [
     font({
       family: "Hanken Grotesk",

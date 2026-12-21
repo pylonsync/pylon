@@ -49,6 +49,7 @@ fn field(name: &str, ty: &str, crdt: Option<CrdtAnnotation>, optional: bool) -> 
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     }
 }
 

@@ -161,6 +161,64 @@ In a policy:
 - **Sessions can be persisted** to SQLite so they survive restart (see [Sessions](/auth/sessions)).
 - **`/api/auth/session` POST is admin-gated** in production — clients can't forge sessions. In dev it is open only to requests from the same machine.
 
+## Limit who can sign up
+
+By default, anyone can create an account. An app that only a team uses limits sign-up in `app.ts`:
+
+```ts
+import { buildManifest, entity, field } from "@pylonsync/sdk";
+
+const Invite = entity("Invite", {
+  email: field.string(),
+  invitedBy: field.id("User"),
+});
+
+buildManifest({
+  // ...
+  auth: {
+    signup: {
+      allow: ["you@gmail.com", "@acme.com"],
+      invites: "Invite",
+    },
+  },
+});
+```
+
+With `signup` set, a new account is created only for an email that:
+
+- matches an `allow` entry: one address, or `@domain` for every address at that domain,
+- has a row in the `invites` entity whose `email` is that address in lowercase, or
+- has a pending [org invite](/auth/organizations).
+
+Creating the account deletes the matching rows in the `invites` entity. Each invite creates one account.
+
+Your policies decide who may write the invite entity. For example, `allowInsert: "auth.userId != null"` lets every member invite a teammate, and `auth.hasRole("admin")` lets admins only.
+
+The person must also prove that they own the email:
+
+| Sign-up method | Creates an account when |
+|---|---|
+| Email code, email link | The code or link is used |
+| OAuth, Sign in with Apple or Google, SSO | The provider marks the email verified (an `email_verified` claim, or GitHub) |
+| Password | The email code is sent back with the password (see below) |
+| Phone, wallet (SIWE) | Never: these carry no email |
+
+A limited password sign-up takes two requests. The first `POST /api/auth/password/register` checks the invite, emails a code, creates nothing, and answers `202` with `{ "code_required": true }`. The client sends the same request again with `code`; that request needs no CAPTCHA token. After the first request, `passwordRegister()` (`@pylonsync/client`, `@pylonsync/react-native`) and `signupWithPassword()` (`@pylonsync/next`) throw `SignupCodeSentError`, Swift's `registerWithPassword` throws `SignupCodeSent`, and C#'s `RegisterWithPasswordAsync` throws a `PylonException` with code `SIGNUP_CODE_SENT`. `<SignIn>` shows the code field.
+
+Guest sessions are refused while sign-up is limited (`403 GUESTS_DISABLED`), and an older guest token resolves as signed out. A guest has an `auth.userId`, so without this a policy such as `auth.userId != null` would let anyone read the data. With sign-up limited, `auth.userId != null` means a signed-in member.
+
+Accounts that already exist sign in as before. To remove someone, delete their user row and their invite. Deleting a user row ends that user's sessions on every server, including after a restart. Email codes and links go only to existing accounts and invited emails, so the app does not send mail to strangers.
+
+A refused sign-up answers `403` with one of these codes:
+
+| Code | Meaning |
+|---|---|
+| `SIGNUP_RESTRICTED` | The email is not on the allow list and has no invite |
+| `SIGNUP_NEEDS_EMAIL_CODE` | The email is invited, but the method did not prove the person owns it |
+| `GUESTS_DISABLED` | A guest session was requested |
+
+Accounts that the app's own server creates (`/api/auth/sessions/trusted-mint`, SCIM) are not limited.
+
 ## Configuration
 
 Minimal env (most apps):

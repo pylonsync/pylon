@@ -73,7 +73,8 @@ function substitute(text) {
     .replaceAll("__APP_NAME_KEBAB__", APP)
     .replaceAll("__APP_NAME_SNAKE__", APP.replaceAll("-", "_"))
     .replaceAll("__PYLON_VERSION__", PKG_VERSION)
-    .replaceAll("__RUN_DEV__", "pylon dev");
+    .replaceAll("__RUN_DEV__", "pylon dev")
+    .replaceAll("__OWNER_EMAIL__", process.env.PYLON_OWNER_EMAIL ?? "owner@example.com");
 }
 
 const TEXT_EXT = new Set([
@@ -96,15 +97,19 @@ const TEXT_EXT = new Set([
 // fails with `document is not defined` — a spurious failure the real
 // `create-pylon` scaffold never has. Keep this rename set in sync with
 // bin/create-pylon.js.
-function syncFile(rel) {
-  const from = join(srcDir, rel);
+// The shared shadcn kit (templates/_ui) is copied over every frontend
+// template, the same as create-pylon does.
+const uiDir = join(TEMPLATES, "_ui");
+const hasFrontend = existsSync(join(srcDir, "app"));
+
+function destFor(rel) {
+  return rel === "gitignore" ? ".gitignore" : rel === "bunfig" ? "bunfig.toml" : rel;
+}
+
+function syncFile(rel, baseDir = srcDir) {
+  const from = join(baseDir, rel);
   if (!existsSync(from) || statSync(from).isDirectory()) return;
-  const destRel =
-    rel === "gitignore"
-      ? ".gitignore"
-      : rel === "bunfig"
-        ? "bunfig.toml"
-        : rel;
+  const destRel = destFor(rel);
   const to = join(workDir, destRel);
   mkdirSync(dirname(to), { recursive: true });
   const ext = destRel.slice(destRel.lastIndexOf("."));
@@ -118,14 +123,20 @@ function syncFile(rel) {
 // Initial full copy: walk every template file through syncFile (which applies
 // substitution + the gitignore rename). Empty dirs are irrelevant.
 function fullSync() {
-  walk(srcDir);
+  walk(srcDir, srcDir);
+  if (hasFrontend) walk(uiDir, uiDir);
 }
-function walk(dir) {
+// Installed packages and the dev database are never template files. A path
+// with either directory in it is not copied, and its deletion is not mirrored.
+const IGNORED_DIRS = new Set(["node_modules", ".pylon"]);
+const isIgnored = (rel) => rel.split(sep).some((part) => IGNORED_DIRS.has(part));
+
+function walk(dir, baseDir) {
   for (const name of readdirSync(dir)) {
-    if (name === "node_modules" || name === ".pylon") continue;
+    if (IGNORED_DIRS.has(name)) continue;
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full);
-    else syncFile(relative(srcDir, full));
+    if (statSync(full).isDirectory()) walk(full, baseDir);
+    else syncFile(relative(baseDir, full), baseDir);
   }
 }
 
@@ -146,42 +157,54 @@ if (firstRun) {
   }
 }
 
-// Watch the template and re-sync changed files live.
+// Watch the template and the kit, and re-sync changed files live.
 let timer = null;
 const pending = new Set();
-const watcher = watch(srcDir, { recursive: true }, (_event, filename) => {
-  if (!filename) return;
-  const base = filename.split(sep).pop();
-  if (base === "node_modules" || base === ".pylon") return;
-  pending.add(filename);
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    for (const rel of pending) {
-      try {
-        syncFile(rel);
-        console.log(`[tpl-dev] synced ${rel}`);
-      } catch {
-        /* file may have been removed mid-write; ignore */
+function onChange(baseDir) {
+  return (_event, filename) => {
+    if (!filename || isIgnored(filename)) return;
+    pending.add(join(baseDir, filename));
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      for (const full of pending) {
+        const fromKit = full.startsWith(uiDir + sep);
+        const rel = relative(fromKit ? uiDir : srcDir, full);
+        try {
+          // A kit file wins over a template file at the same path, as in a
+          // scaffold. When neither exists any more, the copy is removed so
+          // an import of a deleted file fails here too.
+          if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
+          else if (existsSync(join(srcDir, rel))) syncFile(rel);
+          else rmSync(join(workDir, destFor(rel)), { force: true });
+          console.log(`[tpl-dev] synced ${fromKit ? "_ui/" : ""}${rel}`);
+        } catch {
+          /* file may have been removed mid-write; ignore */
+        }
       }
-    }
-    pending.clear();
-  }, 80);
-});
+      pending.clear();
+    }, 80);
+  };
+}
+const watchers = [watch(srcDir, { recursive: true }, onChange(srcDir))];
+if (hasFrontend) watchers.push(watch(uiDir, { recursive: true }, onChange(uiDir)));
+const closeWatchers = () => {
+  for (const w of watchers) w.close();
+};
 
-console.log(`[tpl-dev] watching ${srcDir} — edit and save to hot-reload`);
+console.log(`[tpl-dev] watching ${srcDir}${hasFrontend ? " and the kit" : ""} — edit and save to hot-reload`);
 const dev = spawn("pylon", ["dev", "--port", port], {
   cwd: workDir,
   stdio: "inherit",
 });
 
 function shutdown() {
-  watcher.close();
+  closeWatchers();
   dev.kill("SIGINT");
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 dev.on("exit", (code) => {
-  watcher.close();
+  closeWatchers();
   process.exit(code ?? 0);
 });

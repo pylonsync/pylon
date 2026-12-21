@@ -1,4 +1,3 @@
-import React from "react";
 import { Link, type NotFoundProps } from "@pylonsync/react";
 import { WRAP, BUTTON_DARK } from "@/components/marketing";
 

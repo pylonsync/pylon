@@ -1,4 +1,3 @@
-import React from "react";
 import type { Metadata, PageProps } from "@pylonsync/react";
 import { Console } from "../console";
 import { ownerGate } from "../gate";

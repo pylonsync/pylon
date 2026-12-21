@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Building2, CircleDollarSign, User } from "lucide-react";
@@ -8,6 +8,8 @@ import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
 import { isOpen } from "@/lib/pipeline";
+import type { SeedHolds } from "@/lib/seed";
+import { useDemoSeed } from "@/lib/use-demo-seed";
 
 export interface CompanyRow {
   id: string;
@@ -51,6 +53,13 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
@@ -58,6 +67,11 @@ export interface WorkspaceData {
   contacts: ContactRow[];
   deals: DealRow[];
   activities: ActivityRow[];
+  /** Everyone with an account, and the emails invited to make one. */
+  users: UserRow[];
+  invites: InviteRow[];
+  /** The signed-in member's id. */
+  userId: string | null;
   companyName: (id: string | null | undefined) => string | null;
   ownerName: (id: string | null | undefined) => string | null;
   /**
@@ -94,38 +108,36 @@ export function Workspace({
   const { signOut, userId } = useAuth();
   const { data: companies, loading: loadingCompanies } =
     db.useQuery<CompanyRow>("Company");
-  const { data: contacts } = db.useQuery<ContactRow>("Contact");
-  const { data: deals } = db.useQuery<DealRow>("Deal");
+  const { data: contacts, loading: loadingContacts } = db.useQuery<ContactRow>("Contact");
+  const { data: deals, loading: loadingDeals } = db.useQuery<DealRow>("Deal");
   const { data: activities } = db.useQuery<ActivityRow>("Activity");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
   // SSR prop — see the note on useAuth above.
   const me = (users ?? []).find((user) => user.id === userId);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const seeded = useRef(false);
 
   const companyList = companies ?? [];
   const contactList = contacts ?? [];
   const dealList = deals ?? [];
 
   // A brand-new workspace gets a realistic pipeline once, so the app never
-  // opens on an empty board. `seedWorkspace` no-ops when anything exists, and
-  // the ref stops a re-render from firing a second call mid-flight.
-  useEffect(() => {
-    if (loadingCompanies || seeded.current) return;
-    if (companyList.length > 0) {
-      seeded.current = true;
-      return;
-    }
-    seeded.current = true;
-    callFn("seedWorkspace", {}).catch(() => {
-      // A failed seed leaves an empty workspace, which is usable — every view
-      // has an empty state that offers to create the first record.
-      seeded.current = false;
-    });
-  }, [loadingCompanies, companyList.length]);
+  // opens on an empty board. `seedWorkspace` writes nothing when anything
+  // exists, and answers how many rows the user can read. Until the replica
+  // holds them, the views show their loading state: the rows sync in more
+  // than one batch, and a half-synced board shows empty stage columns. A
+  // page that mounts again on a route change does not wait again.
+  const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
+  const { seeding } = useDemoSeed({
+    scope: userId ?? "",
+    loading: replicaLoading,
+    holds: { companies: companyList.length, contacts: contactList.length, deals: dealList.length },
+    seed: () => callFn<{ seeded: boolean; holds: SeedHolds }>("seedWorkspace", {}),
+  });
+  const loading = replicaLoading || seeding;
 
   // ⌘K / Ctrl+K anywhere, and "/" when you're not already typing.
   useEffect(() => {
@@ -183,24 +195,31 @@ export function Workspace({
     [dealList, companyList, contactList, byId],
   );
 
-  const navCounts = {
-    "/": dealList.filter(isOpen).length,
-    "/companies": companyList.length,
-    "/contacts": contactList.length,
-  };
+  // No counts while loading: a 0 there reads as an empty workspace.
+  const navCounts: Record<string, number> = loading
+    ? {}
+    : {
+        "/": dealList.filter(isOpen).length,
+        "/companies": companyList.length,
+        "/contacts": contactList.length,
+        "/team": (users ?? []).length,
+      };
 
   const data: WorkspaceData = {
     companies: companyList,
     contacts: contactList,
     deals: dealList,
     activities: activities ?? [],
+    users: users ?? [],
+    invites: invites ?? [],
+    userId: userId ?? null,
     companyName: (id) => byId.companyById.get(id ?? "")?.name ?? null,
     ownerName: (id) => {
       const user = byId.userById.get(id ?? "");
       return user?.displayName || user?.email || null;
     },
     navCounts,
-    loading: loadingCompanies,
+    loading,
   };
 
   return (
@@ -233,6 +252,11 @@ export function Workspace({
             id: "go-contacts",
             label: "Go to Contacts",
             run: () => router.push("/contacts"),
+          },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
           },
         ]}
         placeholder="Search deals, companies, contacts…"

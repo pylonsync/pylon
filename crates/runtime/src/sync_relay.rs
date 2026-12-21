@@ -841,6 +841,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = pylon_kernel::AppManifest {
             manifest_version: 1,

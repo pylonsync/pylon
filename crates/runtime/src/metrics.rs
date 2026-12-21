@@ -268,9 +268,19 @@ pub(crate) fn take_response_status() -> Option<u16> {
     RESPONSE_STATUS.with(|cell| cell.take())
 }
 
-/// Remove query strings and fragments, which can contain credentials.
+/// Remove query strings and fragments, which can contain credentials, and
+/// the id of a resumable function stream: for a stream an anonymous caller
+/// started, the id is the only credential that reads it. The request target
+/// is parsed as a URI, so an absolute-form target
+/// (`http://host/api/fn-streams/<id>`) is redacted by its path too.
 pub(crate) fn request_log_path(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let uri = url.parse::<http::Uri>().ok();
+    let target = uri.as_ref().map_or(path, http::Uri::path);
+    if target.starts_with("/api/fn-streams/") {
+        return "/api/fn-streams/:id";
+    }
+    path
 }
 
 /// Store the request path and start time for the response log.
@@ -286,6 +296,24 @@ pub fn set_current_request(url: &str, started: std::time::Instant) {
             response_bytes: 0,
         }))
     });
+}
+
+/// The response-log context of a request, moved from the thread that read
+/// the request to the thread that sends a streaming response. Without it,
+/// `record_request` on the stream thread has no path and logs no response
+/// line.
+pub struct RequestLogContext(CurrentRequest);
+
+/// Take this thread's request context, to hand to a stream thread with
+/// [`resume_current_request`].
+pub fn take_current_request() -> Option<RequestLogContext> {
+    CURRENT_REQUEST.take().map(RequestLogContext)
+}
+
+/// Make `context` this thread's request context, so the next
+/// `record_request` on this thread logs it.
+pub fn resume_current_request(context: Option<RequestLogContext>) {
+    CURRENT_REQUEST.set(context.map(|c| c.0));
 }
 
 /// Mark the in-flight request as one of Studio's own, before the caller is
@@ -654,6 +682,23 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_response_logs_its_request_from_the_stream_thread() {
+        crate::log_ring::init_log_ring();
+        set_current_request("/api/shards/stream-ctx-test/connect", Instant::now());
+        let context = take_current_request();
+        std::thread::spawn(move || {
+            resume_current_request(context);
+            Metrics::new().record_request("GET", 200);
+        })
+        .join()
+        .unwrap();
+        let rows = log_ring().unwrap().tail_since(None);
+        assert!(rows
+            .iter()
+            .any(|r| r.path == "/api/shards/stream-ctx-test/connect" && r.status == 200));
+    }
+
+    #[test]
     fn request_context_discards_query_credentials() {
         for (url, expected) in [
             (
@@ -663,6 +708,25 @@ mod tests {
             ("/login#access_token=synthetic-secret", "/login"),
             ("/api/items?filter%5Bkey%5D=secret#fragment", "/api/items"),
             ("/api/items", "/api/items"),
+            // The id reads an anonymous caller's stream.
+            ("/api/fn-streams/synthetic-stream-id", "/api/fn-streams/:id"),
+            (
+                "/api/fn-streams/synthetic-stream-id?since=4",
+                "/api/fn-streams/:id",
+            ),
+            // An HTTP/1.1 absolute-form request target.
+            (
+                "http://localhost:4321/api/fn-streams/synthetic-stream-id",
+                "/api/fn-streams/:id",
+            ),
+            (
+                "https://app.example.com/api/fn-streams/synthetic-stream-id?since=4#x",
+                "/api/fn-streams/:id",
+            ),
+            (
+                "http://localhost:4321/api/items?token=secret",
+                "http://localhost:4321/api/items",
+            ),
         ] {
             assert_eq!(request_log_path(url), expected);
             set_current_request(url, Instant::now());

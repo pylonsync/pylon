@@ -1,421 +1,187 @@
 "use client";
 
-import React, { useRef, useState } from "react";
-import { Link, callFn, db } from "@pylonsync/react";
-import { Check, Heart, X } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { useEffect, useRef, useState } from "react";
+import { callFn, db } from "@pylonsync/react";
+import { Plus } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { listingSrcSet, percentOfAsk } from "../lib/catalog";
+import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
+import { AcceptOfferDialog } from "@/components/market/accept-offer-dialog";
+import { MarketStats } from "@/components/market/market-stats";
+import { MarketTabs, type MarketTab } from "@/components/market/market-tabs";
+import { useArrivals } from "@/components/market/use-arrivals";
 import { AuthGate, MarketProvider, useIdentity } from "./MarketProvider";
-import {
-  gradient,
-  money,
-  timeAgo,
-  type Listing,
-  type Offer,
-  type Watch,
-} from "./market";
+import { SellButton } from "./SellSheet";
+import { money, type Listing, type Offer, type Watch } from "./market";
+import { useEntityChanges } from "./use-entity-changes";
+import { hasMoreRows, type MarketCounts } from "@/lib/market-counts";
+import { useMarketCounts } from "./use-market-counts";
 
 function uniqueById<T extends { id: string }>(rows: T[]): T[] {
   return Array.from(new Map(rows.map((row) => [row.id, row])).values());
 }
 
-function Thumb({ listing, className }: { listing?: Listing; className?: string }) {
-  return (
-    <span
-      className={cn("relative block shrink-0 overflow-hidden rounded-lg bg-muted", className)}
-      style={
-        listing && !listing.imageUrl
-          ? { background: gradient(listing.seed || listing.id) }
-          : undefined
-      }
-    >
-      {listing?.imageUrl ? (
-        <img
-          src={listing.imageUrl}
-          srcSet={listingSrcSet(listing.imageUrl)}
-          sizes="64px"
-          alt=""
-          width="64"
-          height="80"
-          loading="lazy"
-          className="size-full object-cover"
-        />
-      ) : null}
-      <span aria-hidden="true" className="absolute inset-0 rounded-lg ring-1 ring-inset ring-black/5" />
-    </span>
-  );
-}
-
-// A neutral pill; the dot carries the status color.
-function StatusTag({ status }: { status: string }) {
-  const dot =
-    status === "pending"
-      ? "bg-signal"
-      : status === "accepted" || status === "sold"
-        ? "bg-success"
-        : null;
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-semibold capitalize",
-        status === "declined" ? "text-muted-foreground" : "text-foreground",
-      )}
-    >
-      {dot ? <span aria-hidden="true" className={cn("size-1.5 rounded-full", dot)} /> : null}
-      {status === "active" ? "Listed" : status}
-    </span>
-  );
-}
-
-function Section({
-  title,
-  count,
-  children,
-  className,
-}: {
-  title: string;
-  count?: number;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <section className={cn("flex flex-col gap-3", className)}>
-      <h2 className="flex items-baseline gap-2 text-base font-semibold">
-        {title}
-        {count !== undefined ? (
-          <span className="text-sm font-normal tabular-nums text-muted-foreground">
-            {count}
-          </span>
-        ) : null}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-function EmptyNote({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="rounded-2xl bg-muted/60 px-4 py-5 text-sm text-muted-foreground">
-      {children}
-    </p>
-  );
-}
+/** Rows each list shows at first, and adds on each "Show more". */
+const PAGE = 24;
 
 function Dashboard() {
   // Rendered inside <AuthGate>, so identity is non-null here.
   const identity = useIdentity();
   const userId = identity?.userId ?? "";
   const name = identity?.name ?? "you";
+  const [tab, setTab] = useState<MarketTab>("waiting");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [accepting, setAccepting] = useState<Offer | null>(null);
+  const [limits, setLimits] = useState<Record<MarketTab, number>>({ waiting: PAGE, listings: PAGE, sent: PAGE, watching: PAGE });
 
-  // Three live queries. Listings and offers are public-read and narrowed to
-  // this user in memory; Watch is policy-scoped to its owner. A new offer on
-  // one of your listings, or a seller answering yours, updates in place.
-  const { data: listings } = db.useQuery<Listing>("Listing", {
-    orderBy: { createdAt: "desc" },
+  // Four live queries, each narrowed to this user and to the rows on screen.
+  // A new offer on one of your listings, or a seller answering yours, updates
+  // in place. The counts come from the server (myMarketCounts), so they stay
+  // right when a list shows only its first rows.
+  const newest = { createdAt: "desc" } as const;
+  const { data: waitingRows, loading: waitingLoading } = db.useQuery<Offer>("Offer", {
+    where: { sellerId: userId, status: "pending" },
+    orderBy: newest,
+    limit: limits.waiting,
   });
-  const { data: offers, loading: offersLoading } = db.useQuery<Offer>("Offer", {
-    orderBy: { createdAt: "desc" },
+  const { data: listingRows } = db.useQuery<Listing>("Listing", {
+    where: { sellerId: userId },
+    orderBy: newest,
+    limit: limits.listings,
   });
-  const { data: watching } = db.useQuery<Watch>("Watch", {
-    where: { userId },
-    orderBy: { createdAt: "desc" },
+  const { data: sentRows, loading: sentLoading } = db.useQuery<Offer>("Offer", {
+    where: { buyerId: userId },
+    orderBy: newest,
+    limit: limits.sent,
   });
+  const { data: watchRows } = db.useQuery<Watch>("Watch", { where: { userId }, orderBy: newest, limit: limits.watching });
 
-  const allListings = uniqueById(listings ?? []);
-  const listingById = new Map(allListings.map((l) => [l.id, l]));
-  const myListings = allListings.filter((l) => l.sellerId === userId);
-  const allOffers = uniqueById(offers ?? []);
-  const myOffers = allOffers.filter((o) => o.buyerId === userId);
-  const inbound = allOffers.filter((o) => o.sellerId === userId);
-  const waiting = inbound.filter((o) => o.status === "pending");
-  const watchlist = uniqueById(watching ?? []);
-  const pendingFor = (listingId: string) =>
-    waiting.filter((o) => o.listingId === listingId).length;
-
-  const seen = useRef<Set<string> | null>(null);
-  if (seen.current === null && !offersLoading) {
-    seen.current = new Set(allOffers.map((o) => o.id));
-  }
-  const isNew = (id: string) => seen.current !== null && !seen.current.has(id);
-
-  const stats: Array<[string, number]> = [
-    ["Listed", myListings.filter((l) => l.status === "active").length],
-    ["Offers waiting", waiting.length],
-    ["Offers sent", myOffers.length],
-    ["Watching", watchlist.length],
-  ];
-
-  return (
-    <div className="flex flex-col gap-10 pb-6 pt-8 sm:pt-10">
-      <header className="flex flex-col items-start justify-between gap-5 sm:flex-row sm:items-end">
-        <div>
-          <h1 className="font-display text-[44px] leading-none sm:text-[52px]">
-            Your market
-          </h1>
-          <p className="mt-3 text-sm text-muted-foreground">
-            Signed in as <span className="font-medium text-foreground">{name}</span>.
-            Offers and sales update here live.
-          </p>
-        </div>
-        <Link
-          href="/sell"
-          className="inline-flex min-h-11 items-center rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground"
-        >
-          Sell an item
-        </Link>
-      </header>
-
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-border shadow-[var(--shadow-border)] sm:grid-cols-4">
-        {stats.map(([label, value]) => (
-          <div key={label} className="bg-card px-5 py-4">
-            <dt className="text-[13px] text-muted-foreground">{label}</dt>
-            <dd className="mt-1 font-display text-[40px] leading-none tabular-nums">
-              {value}
-            </dd>
-          </div>
-        ))}
-      </dl>
-
-      <Section title="Offers waiting for you" count={waiting.length}>
-        {waiting.length === 0 ? (
-          <EmptyNote>
-            No offers waiting. When a buyer sends one, it appears here at once.
-          </EmptyNote>
-        ) : (
-          <ul className="flex flex-col gap-2" aria-live="polite">
-            {waiting.map((o) => (
-              <InboundOffer
-                key={o.id}
-                offer={o}
-                listing={listingById.get(o.listingId)}
-                fresh={isNew(o.id)}
-              />
-            ))}
-          </ul>
-        )}
-      </Section>
-
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] lg:gap-12">
-        <Section title="Your listings" count={myListings.length}>
-          {myListings.length === 0 ? (
-            <EmptyNote>
-              Nothing listed yet.{" "}
-              <Link href="/sell" className="font-medium text-foreground underline underline-offset-4">
-                Post your first item
-              </Link>
-              .
-            </EmptyNote>
-          ) : (
-            <ul className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-4">
-              {myListings.map((l) => (
-                <li key={l.id}>
-                  <Link href={`/listing/${l.slug || l.id}`} seed={l} className="group block">
-                    <span className="relative block">
-                      <Thumb listing={l} className="aspect-[4/5] w-full rounded-xl" />
-                      {l.status === "sold" ? (
-                        <span className="absolute left-2 top-2 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-semibold text-background">
-                          Sold
-                        </span>
-                      ) : pendingFor(l.id) > 0 ? (
-                        <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-white/92 px-2 py-0.5 text-[11px] font-medium text-neutral-900">
-                          <span className="size-1.5 rounded-full bg-signal" aria-hidden="true" />
-                          {pendingFor(l.id)} {pendingFor(l.id) === 1 ? "offer" : "offers"}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span className="mt-2 block text-sm font-semibold tabular-nums">
-                      {money(l.price)}
-                    </span>
-                    <span className="block truncate text-[13px] text-muted-foreground group-hover:text-foreground">
-                      {l.title}
-                    </span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Section>
-
-        <div className="flex flex-col gap-10">
-          <Section title="Offers you sent" count={myOffers.length}>
-            {myOffers.length === 0 ? (
-              <EmptyNote>
-                You have not made an offer.{" "}
-                <Link href="/" className="font-medium text-foreground underline underline-offset-4">
-                  Browse listings
-                </Link>
-                .
-              </EmptyNote>
-            ) : (
-              <ul className="flex flex-col rounded-2xl bg-card shadow-[var(--shadow-border)]">
-                {myOffers.map((o) => {
-                  const listing = listingById.get(o.listingId);
-                  return (
-                    <li key={o.id} className={cn("border-b border-border/60 last:border-b-0", isNew(o.id) && "market-flash")}>
-                      <Link
-                        href={`/listing/${listing?.slug || o.listingId}`}
-                        seed={listing}
-                        className="flex items-center gap-3 p-3"
-                      >
-                        <Thumb listing={listing} className="h-12 w-10" />
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-sm font-medium">{o.listingTitle}</span>
-                          <span className="block text-xs text-muted-foreground">
-                            {timeAgo(o.createdAt)}
-                          </span>
-                        </span>
-                        <span className="text-sm font-semibold tabular-nums">{money(o.amount)}</span>
-                        <StatusTag status={o.status} />
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </Section>
-
-          <Section title="Watching" count={watchlist.length}>
-            {watchlist.length === 0 ? (
-              <EmptyNote>
-                Select the <Heart aria-hidden="true" className="inline size-3.5 align-[-2px]" /> on
-                any listing to save it here. Only you can see this list.
-              </EmptyNote>
-            ) : (
-              <ul className="flex flex-col rounded-2xl bg-card shadow-[var(--shadow-border)]">
-                {watchlist.map((w) => {
-                  const listing = listingById.get(w.listingId);
-                  return (
-                    <li key={w.id} className="border-b border-border/60 last:border-b-0">
-                      <Link
-                        href={`/listing/${listing?.slug || w.listingId}`}
-                        seed={listing}
-                        className="flex items-center gap-3 p-3"
-                      >
-                        <Thumb listing={listing} className="h-12 w-10" />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                          {w.listingTitle}
-                        </span>
-                        {listing ? (
-                          <span className="text-sm font-semibold tabular-nums">
-                            {money(listing.price)}
-                          </span>
-                        ) : null}
-                        {listing?.status === "sold" ? <StatusTag status="sold" /> : null}
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </Section>
-        </div>
-      </div>
-    </div>
+  const waiting = uniqueById(waitingRows ?? []);
+  const myListings = uniqueById(listingRows ?? []);
+  const sent = uniqueById(sentRows ?? []);
+  const watchlist = uniqueById(watchRows ?? []);
+  // The listings the offer and watch rows point to, for their photos and prices.
+  const linkedIds = [...new Set([...waiting, ...sent, ...watchlist].map((row) => row.listingId))];
+  const { data: linkedRows } = db.useQuery<Listing>("Listing", { where: { id: { $in: linkedIds } } });
+  const listingById = new Map([...(linkedRows ?? []), ...myListings].map((l) => [l.id, l]));
+  // The offer in the accept dialog, read by id, so its own status controls
+  // the dialog wherever it sits in the loaded rows. Offers are public, so the
+  // row must also be an offer on this user's listing.
+  const { data: acceptingRow } = db.useQueryOne<Offer>("Offer", accepting?.id ?? "");
+  const acceptingLive =
+    accepting && acceptingRow?.id === accepting.id && acceptingRow.sellerId === userId ? acceptingRow : null;
+  // An answered offer closes the dialog and is not opened again.
+  useEffect(() => {
+    if (acceptingLive && acceptingLive.status !== "pending") setAccepting(null);
+  }, [acceptingLive]);
+  // The account that opened the dialog. When another account signs in, the
+  // dialog closes and is not opened again for the first account.
+  const acceptingFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (accepting && acceptingFor.current !== userId) setAccepting(null);
+  }, [accepting, userId]);
+  const offerCreatedAt = new Map([...waiting, ...sent].map((o) => [o.id, o.createdAt]));
+  const isNew = useArrivals(
+    [...waiting, ...sent].map((o) => o.id),
+    !waitingLoading && !sentLoading,
+    (id) => offerCreatedAt.get(id),
   );
-}
 
-function InboundOffer({
-  offer,
-  listing,
-  fresh,
-}: {
-  offer: Offer;
-  listing?: Listing;
-  fresh: boolean;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  const changes = useEntityChanges(["Listing", "Offer", "Watch"]);
+  const counts = useMarketCounts(
+    myListings.map((l) => l.id),
+    changes,
+    userId,
+  );
+  // While the server counts are unknown, show the loaded rows. They agree
+  // while a list is shorter than its first page.
+  const shown: MarketCounts = counts ?? {
+    listed: myListings.filter((l) => l.status === "active").length,
+    listings: myListings.length,
+    waiting: waiting.length,
+    sent: sent.length,
+    watching: watchlist.length,
+    pendingByListing: {},
+  };
 
-  async function respond(accept: boolean) {
-    setBusy(true);
-    setErr(null);
+  async function respond(offer: Offer, accept: boolean) {
+    setBusyId(offer.id);
     try {
-      await callFn("respondToOffer", { offerId: offer.id, accept });
-    } catch (e) {
-      setErr((e as Error).message ?? "Could not answer the offer.");
-      setBusy(false);
-      setConfirming(false);
+      await reportFailure(accept ? "The offer was not accepted" : "The offer was not declined", () =>
+        callFn("respondToOffer", { offerId: offer.id, accept }),
+      );
+      toast.success(accept ? `Sold for ${money(offer.amount)}` : "Offer declined", { description: offer.listingTitle });
+    } finally {
+      setBusyId(null);
     }
   }
 
+  const sellButton = (
+    <SellButton className="h-11 rounded-full px-5">
+      <Plus aria-hidden="true" />
+      Sell an item
+    </SellButton>
+  );
+
   return (
-    <li
-      className={cn(
-        "flex flex-wrap items-center gap-4 rounded-2xl bg-card p-3 pr-4 shadow-[var(--shadow-border)]",
-        fresh && "market-rise market-flash",
-      )}
-    >
-      <Link
-        href={`/listing/${listing?.slug || offer.listingId}`}
-        seed={listing}
-        className="flex min-w-0 flex-1 items-center gap-3"
-      >
-        <Thumb listing={listing} className="h-16 w-[52px]" />
-        <span className="min-w-0">
-          <span className="block truncate text-sm font-medium">{offer.listingTitle}</span>
-          <span className="block truncate text-[13px] text-muted-foreground">
-            {offer.buyerName} · {timeAgo(offer.createdAt)}
-            {offer.message ? ` · “${offer.message}”` : ""}
-          </span>
-        </span>
-      </Link>
-      <span className="text-right">
-        <span className="block text-lg font-semibold leading-tight tabular-nums">
-          {money(offer.amount)}
-        </span>
-        {listing ? (
-          <span className="block text-[11px] tabular-nums text-muted-foreground">
-            {percentOfAsk(offer.amount, listing.price)}% of {money(listing.price)}
-          </span>
-        ) : null}
-      </span>
-      <span className="flex shrink-0 gap-2">
-        {confirming ? (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => respond(true)}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground disabled:opacity-60"
-            >
-              {busy ? <Spinner /> : <Check className="size-3.5" />}
-              Sell for {money(offer.amount)}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-              className="inline-flex min-h-9 items-center rounded-full px-3 text-[13px] font-medium text-muted-foreground hover:text-foreground"
-            >
-              Cancel
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirming(true)}
-              className="inline-flex min-h-9 items-center rounded-full bg-primary px-3.5 text-[13px] font-medium text-primary-foreground transition-[scale] active:scale-[0.97] disabled:opacity-60"
-            >
-              Accept
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => respond(false)}
-              className="inline-flex min-h-9 items-center gap-1 rounded-full bg-background px-3 text-[13px] font-medium shadow-[var(--shadow-border)] transition-[scale] active:scale-[0.97] disabled:opacity-60"
-            >
-              <X className="size-3.5" />
-              Decline
-            </button>
-          </>
-        )}
-      </span>
-      {err ? <p className="w-full text-sm text-destructive">{err}</p> : null}
-    </li>
+    <div className="flex flex-col gap-8 pt-8 pb-6 sm:pt-10">
+      <header className="flex flex-col items-start justify-between gap-5 sm:flex-row sm:items-end">
+        <div>
+          <h1 className="font-display text-[44px] leading-none sm:text-[52px]">Your market</h1>
+          <p className="mt-3 text-sm text-muted-foreground">
+            You are signed in as <span className="font-medium text-foreground">{name}</span>. Offers and sales update
+            here live.
+          </p>
+        </div>
+        {sellButton}
+      </header>
+
+      <MarketStats
+        stats={[
+          ["Listed", shown.listed],
+          ["Offers waiting", shown.waiting],
+          ["Offers sent", shown.sent],
+          ["Watching", shown.watching],
+        ]}
+      />
+
+      <MarketTabs
+        value={tab}
+        onValueChange={setTab}
+        counts={{ waiting: shown.waiting, listings: shown.listings, sent: shown.sent, watching: shown.watching }}
+        hasMore={{
+          waiting: hasMoreRows(waiting.length, limits.waiting, counts?.waiting ?? null),
+          listings: hasMoreRows(myListings.length, limits.listings, counts?.listings ?? null),
+          sent: hasMoreRows(sent.length, limits.sent, counts?.sent ?? null),
+          watching: hasMoreRows(watchlist.length, limits.watching, counts?.watching ?? null),
+        }}
+        onShowMore={(list) => setLimits((prev) => ({ ...prev, [list]: prev[list] + PAGE }))}
+        waiting={waiting}
+        listings={myListings}
+        sent={sent}
+        watching={watchlist}
+        listingById={listingById}
+        pendingFor={(id) => shown.pendingByListing[id] ?? 0}
+        busyId={busyId}
+        isNew={isNew}
+        onAccept={(offer) => {
+          acceptingFor.current = userId;
+          setAccepting(offer);
+        }}
+        onDecline={(offer) => void respond(offer, false).catch(() => {})}
+        sellAction={sellButton}
+      />
+
+      {/* The dialog closes when the offer stops being pending, for example when
+          the buyer buys the listing at the asking price in another tab. */}
+      <AcceptOfferDialog
+        offer={acceptingLive?.status === "pending" ? acceptingLive : null}
+        onOpenChange={(open) => {
+          if (!open) setAccepting(null);
+        }}
+        onAccept={(offer) => respond(offer, true)}
+      />
+    </div>
   );
 }
 

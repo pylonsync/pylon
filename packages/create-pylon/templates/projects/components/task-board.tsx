@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { TaskCard } from "@/components/task-card";
 import { duration, groupByStatus, type Task } from "@/lib/work";
@@ -69,12 +69,12 @@ export function TaskBoard({
             aria-label={column.status.label}
           >
             <header className="flex items-center gap-2 px-3 pb-2 pt-3">
-              <h2 className="text-[12.5px] font-semibold">{column.status.label}</h2>
-              <span className="tabular text-[12px] text-muted-foreground">
+              <h2 className="text-sm font-semibold">{column.status.label}</h2>
+              <span className="tabular text-xs text-muted-foreground">
                 {column.tasks.length}
               </span>
               {logged > 0 ? (
-                <span className="tabular ml-auto text-[12px] text-muted-foreground">
+                <span className="tabular ml-auto text-xs text-muted-foreground">
                   {duration(logged)}
                 </span>
               ) : null}
@@ -97,7 +97,7 @@ export function TaskBoard({
                 />
               ))}
               {column.tasks.length === 0 ? (
-                <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-[12px] text-muted-foreground">
+                <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
                   {isTarget ? "Drop to move here" : `No tasks in ${column.status.label}`}
                 </p>
               ) : null}

@@ -1,4 +1,4 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
 import { siteConfig } from "@/lib/site.config";
 import { WRAP } from "@/components/marketing";
@@ -12,7 +12,7 @@ import { WRAP } from "@/components/marketing";
 // once the owner is signed in and "Sign in" otherwise. No flash, no client
 // fetch.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
   auth: PageAuth;
 }
 

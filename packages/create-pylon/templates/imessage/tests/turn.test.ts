@@ -138,4 +138,10 @@ describe("appBaseUrl", () => {
     expect(appBaseUrl({ APP_URL: "javascript:alert(1)" })).toBe("http://127.0.0.1:4321");
     expect(appBaseUrl({})).toBe("http://127.0.0.1:4321");
   });
+
+  test("ignores a port that is not only digits", () => {
+    expect(appBaseUrl({ PYLON_PORT: "80x" })).toBe("http://127.0.0.1:4321");
+    expect(appBaseUrl({ PYLON_PORT: "4,541" })).toBe("http://127.0.0.1:4321");
+    expect(appBaseUrl({ PYLON_PORT: "70000" })).toBe("http://127.0.0.1:4321");
+  });
 });

@@ -30,6 +30,7 @@ pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
 pub const INVALID_JSON: &str = "INVALID_JSON";
 pub const INVALID_ARGS: &str = "INVALID_ARGS";
 pub const INVALID_COLUMN: &str = "INVALID_COLUMN";
+pub const INVALID_ORDER: &str = "INVALID_ORDER";
 pub const INVALID_QUERY: &str = "INVALID_QUERY";
 pub const INVALID_DATA: &str = "INVALID_DATA";
 pub const INVALID_FILE_ID: &str = "INVALID_FILE_ID";
@@ -113,6 +114,7 @@ pub const ALL_CODES: &[&str] = &[
     INVALID_JSON,
     INVALID_ARGS,
     INVALID_COLUMN,
+    INVALID_ORDER,
     INVALID_QUERY,
     INVALID_DATA,
     INVALID_FILE_ID,

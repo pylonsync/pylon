@@ -1,30 +1,26 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
-import { Boxes, Plus, ArrowLeftRight } from "lucide-react";
+import { ArrowLeftRight, Boxes, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Kbd } from "@/components/kbd";
+import { Kbd } from "@/components/ui/kbd";
+import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
 import { PageHeader } from "@/components/page-header";
-import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
-import { RecordDialog } from "@/components/record-dialog";
-import { SummaryBar } from "@/components/summary-bar";
-import { StockLevel } from "@/components/stock-level";
-import { MovementDialog } from "@/components/movement-dialog";
 import { FilterTabs } from "@/components/filter-tabs";
-import { CategoryTile } from "@/components/category-tile";
-import {
-  STOCK_TABS,
-  inStockTab,
-  money,
-  parseAmount,
-  parseCount,
-  stockState,
-  stockTabCounts,
-} from "@/lib/stock";
+import { SummaryBar } from "@/components/summary-bar";
+import { ProductsTable } from "@/components/products-table";
+import { ProductActions } from "@/components/product-actions";
+import { ArchiveProductDialog, type ArchiveTarget } from "@/components/archive-product-dialog";
+import { ProductDialog, type ProductDraft } from "@/components/product-dialog";
 import { RequireAuth } from "@/components/require-auth";
-import { Workspace, type ProductRow } from "./workspace";
+import { STOCK_TABS, inStockTab, stockState, stockTabCounts, type Product } from "@/lib/stock";
+import { Workspace, type WorkspaceData } from "./workspace";
+
+/** The tabs over the stock list: the stock levels, then the archived products. */
+const TABS = [...STOCK_TABS, { id: "archived", label: "Archived" }];
 
 export function ProductsView({
   openNew,
@@ -33,223 +29,181 @@ export function ProductsView({
   openNew?: boolean;
   initialFilter?: string;
 }) {
+  return (
+    <RequireAuth>
+      <Workspace pathname="/">
+        {(data) => <Products data={data} openNew={openNew} initialFilter={initialFilter} />}
+      </Workspace>
+    </RequireAuth>
+  );
+}
+
+function Products({
+  data,
+  openNew,
+  initialFilter,
+}: {
+  data: WorkspaceData;
+  openNew?: boolean;
+  initialFilter?: string;
+}) {
   const router = useRouter();
-  const [newOpen, setNewOpen] = useState(Boolean(openNew));
-  const [moveOpen, setMoveOpen] = useState(false);
+  // `undefined` is closed, `null` is a new product, an id is an edit.
+  const [editing, setEditing] = useState<string | null | undefined>(openNew ? null : undefined);
+  const [archiving, setArchiving] = useState<ArchiveTarget | null>(null);
+  const editingProduct = editing ? data.products.find((p) => p.id === editing) : undefined;
   const [tab, setTab] = useState(initialFilter === "reorder" ? "reorder" : "all");
 
-  // ⌘K "Needs reorder" navigates here with ?filter=reorder while the list may
+  // ⌘K "New product" and "Needs reorder" navigate here while the list may
   // already be mounted.
   useEffect(() => {
     if (initialFilter === "reorder") setTab("reorder");
   }, [initialFilter]);
+  useEffect(() => {
+    if (openNew) setEditing(null);
+  }, [openNew]);
 
-  // "m" records a movement — the thing you do twenty times a day. Ignored
-  // while typing.
+  // "c" creates a product. Ignored while typing or with a dialog open.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
       const typing =
         !!target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
-      if (typing || event.metaKey || event.ctrlKey) return;
-      if (event.key === "m") {
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (document.querySelector("[role=dialog], [role=alertdialog], [role=menu]")) return;
+      if (event.key === "c") {
         event.preventDefault();
-        setMoveOpen(true);
-      } else if (event.key === "c") {
-        event.preventDefault();
-        setNewOpen(true);
+        setEditing(null);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const level = (id: string) => data.levels.get(id) ?? 0;
+  const counts: Record<string, number> = {
+    ...stockTabCounts(data.summary),
+    archived: data.products.filter((product) => product.archived).length,
+  };
+  const rows = data.products
+    .filter((product) =>
+      tab === "archived"
+        ? product.archived
+        : !product.archived && inStockTab(tab, stockState(level(product.id), product.reorderPoint)),
+    )
+    .sort((a, b) => a.sku.localeCompare(b.sku));
+
+  async function save(draft: Partial<ProductDraft>) {
+    if (editing) {
+      if (!editingProduct) throw new Error("The product is no longer available.");
+      // Only the changed fields. Nothing changed means nothing to write.
+      if (Object.keys(draft).length === 0) return;
+      await db.update("Product", editingProduct.id, draft);
+      toast("Product saved", { description: draft.name ?? editingProduct.name });
+    } else {
+      await db.insert("Product", { ...draft, archived: false });
+      toast("Product created", { description: `${draft.sku} · ${draft.name}` });
+    }
+  }
+
+  /** Rejects when the write fails, so the archive dialog stays open. */
+  function setArchived(product: Product, archived: boolean) {
+    return reportFailure(
+      archived ? "The product was not archived" : "The product was not restored",
+      async () => {
+        await callFn("setProductArchived", { productId: product.id, archived });
+        toast(archived ? "Product archived" : "Product restored", { description: product.name });
+      },
+    );
+  }
+
   return (
-    <RequireAuth>
-      <Workspace pathname="/">
-      {(data) => {
-        const level = (id: string) => data.levels.get(id) ?? 0;
+    <>
+      <PageHeader title="Products" count={data.navCounts["/"]}>
+        <Button size="sm" variant="outline" onClick={() => data.recordMovement()}>
+          <ArrowLeftRight />
+          <span className="max-sm:sr-only">Record movement</span>
+          <Kbd className="max-md:hidden">M</Kbd>
+        </Button>
+        <Button size="sm" onClick={() => setEditing(null)}>
+          <Plus />
+          <span className="max-sm:sr-only">New product</span>
+        </Button>
+      </PageHeader>
 
-        const columns: ColumnDef<ProductRow>[] = [
-          {
-            key: "name",
-            header: "Product",
-            className: "w-[60%] md:w-[34%]",
-            cell: (row) => (
-              <span className="flex min-w-0 items-center gap-3">
-                <CategoryTile category={row.category} />
-                <span className="min-w-0">
-                  <span className="block truncate font-medium">{row.name}</span>
-                  <span className="block truncate font-mono text-[11.5px] text-muted-foreground md:hidden">
-                    {row.sku}
-                  </span>
-                </span>
-              </span>
-            ),
-          },
-          {
-            key: "sku",
-            header: "SKU",
-            hideBelow: "md",
-            className: "w-[110px]",
-            cell: (row) => <span className="font-mono text-[12px] text-muted-foreground">{row.sku}</span>,
-          },
-          {
-            key: "category",
-            header: "Category",
-            hideBelow: "lg",
-            cell: (row) => (
-              <span className="text-muted-foreground">{row.category ?? "—"}</span>
-            ),
-          },
-          {
-            key: "onhand",
-            header: "On hand",
-            numeric: true,
-            className: "w-[120px] md:w-[170px]",
-            cell: (row) => (
-              <StockLevel quantity={level(row.id)} reorderPoint={row.reorderPoint} />
-            ),
-          },
-          {
-            key: "reorder",
-            header: "Reorder at",
-            numeric: true,
-            hideBelow: "lg",
-            className: "w-[100px]",
-            cell: (row) => (
-              <span className="text-muted-foreground">{row.reorderPoint || "—"}</span>
-            ),
-          },
-          {
-            key: "value",
-            header: "Value",
-            numeric: true,
-            hideBelow: "sm",
-            className: "w-[110px]",
-            cell: (row) =>
-              money(Math.max(0, level(row.id)) * (Number(row.unitCostCents) || 0)),
-          },
-        ];
+      <SummaryBar summary={data.summary} />
 
-        const tabCounts = stockTabCounts(data.summary);
-        const rows = data.products
-          .filter((product) => !product.archived)
-          .filter((product) =>
-            inStockTab(tab, stockState(level(product.id), product.reorderPoint)),
+      <FilterTabs
+        label="Stock level"
+        value={tab}
+        onChange={setTab}
+        tabs={TABS.map((t) => ({ id: t.id, label: t.label, count: counts[t.id] }))}
+      />
+
+      <ProductsTable
+        products={rows}
+        levels={data.levels}
+        loading={data.loading}
+        onOpen={(product) => router.push(`/products/${product.id}`)}
+        actions={(product) => (
+          <ProductActions
+            name={product.name}
+            archived={Boolean(product.archived)}
+            onRecordMovement={() => data.recordMovement(product.id)}
+            onEdit={() => setEditing(product.id)}
+            onArchive={() => setArchiving({ id: product.id, name: product.name })}
+            onRestore={() => void setArchived(product, false).catch(() => {})}
+          />
+        )}
+        empty={
+          tab === "all" ? (
+            <EmptyState
+              icon={<Boxes />}
+              title="No products"
+              description="Add a product, then record what you receive. On hand is the sum of the movements."
+              action={
+                <Button size="sm" onClick={() => setEditing(null)}>
+                  <Plus />
+                  New product
+                </Button>
+              }
+            />
+          ) : tab === "archived" ? (
+            <EmptyState
+              icon={<Boxes />}
+              title="No archived products"
+              description="An archived product leaves the stock list. Its movements stay in the ledger."
+            />
+          ) : (
+            <EmptyState
+              icon={<Boxes />}
+              title={tab === "out" ? "No product is out of stock" : "No product needs a reorder"}
+              description="Every active product is above its reorder point."
+            />
           )
-          .sort((a, b) => a.sku.localeCompare(b.sku));
+        }
+      />
 
-        return (
-          <>
-            <PageHeader title="Products" count={data.navCounts["/"]}>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setMoveOpen(true)}
-                title="Record a movement (m)"
-              >
-                <ArrowLeftRight />
-                <span className="max-sm:sr-only">Movement</span>
-                <Kbd className="ml-0.5 hidden md:inline-flex">M</Kbd>
-              </Button>
-              <Button size="sm" onClick={() => setNewOpen(true)} title="New product (c)">
-                <Plus />
-                <span className="max-sm:sr-only">New product</span>
-              </Button>
-            </PageHeader>
+      <ArchiveProductDialog
+        target={archiving}
+        nameOf={(id) => data.products.find((p) => p.id === id)?.name}
+        onTargetChange={setArchiving}
+        onArchive={(id) => {
+          const product = data.products.find((p) => p.id === id);
+          return product ? setArchived(product, true) : Promise.resolve();
+        }}
+      />
 
-            <SummaryBar summary={data.summary} />
-
-            <FilterTabs
-              label="Stock level"
-              value={tab}
-              onChange={setTab}
-              tabs={STOCK_TABS.map((t) => ({ id: t.id, label: t.label, count: tabCounts[t.id] }))}
-            />
-
-            <DataTable
-              rows={rows}
-              columns={columns}
-              loading={data.loading}
-              label="Products"
-              onRowClick={(row) => router.push(`/products/${row.id}`)}
-              empty={
-                <EmptyState
-                  icon={<Boxes />}
-                  title={
-                    tab === "all"
-                      ? "No products yet"
-                      : tab === "out"
-                        ? "Nothing is out of stock"
-                        : "Nothing needs reordering"
-                  }
-                  description={
-                    tab === "all"
-                      ? "Add a product, then record what you receive. On-hand is the sum of those movements, so there is no quantity to keep in sync."
-                      : "Every active product is above its reorder point."
-                  }
-                  action={
-                    tab === "all" ? (
-                      <Button size="sm" onClick={() => setNewOpen(true)}>
-                        <Plus />
-                        New product
-                      </Button>
-                    ) : undefined
-                  }
-                />
-              }
-            />
-
-            <RecordDialog
-              open={newOpen}
-              title="New product"
-              submitLabel="Create product"
-              onOpenChange={setNewOpen}
-              fields={[
-                { name: "sku", label: "SKU", required: true, placeholder: "CFE-001" },
-                { name: "name", label: "Name", required: true, placeholder: "House Blend, 1kg" },
-                { name: "category", label: "Category", placeholder: "Coffee" },
-                { name: "unitCost", label: "Unit cost", placeholder: "9.40" },
-                { name: "unitPrice", label: "Unit price", placeholder: "18.00" },
-                { name: "reorderPoint", label: "Reorder at", placeholder: "12" },
-              ]}
-              onCreate={async (values) => {
-                // Money and counts are parsed here, at the edge — everything
-                // below this line is integers.
-                await db.insert("Product", {
-                  sku: values.sku,
-                  name: values.name,
-                  category: values.category ?? null,
-                  unitCostCents: parseAmount(values.unitCost ?? "") ?? 0,
-                  unitPriceCents: parseAmount(values.unitPrice ?? "") ?? 0,
-                  reorderPoint: parseCount(values.reorderPoint ?? "") ?? 0,
-                  archived: false,
-                });
-              }}
-            />
-
-            <MovementDialog
-              open={moveOpen}
-              products={data.products.filter((p) => !p.archived)}
-              currentLevel={level}
-              onOpenChange={setMoveOpen}
-              onRecord={(productId, delta, reason, note) =>
-                callFn("recordMovement", {
-                  productId,
-                  delta,
-                  reason,
-                  ...(note ? { note } : {}),
-                })
-              }
-            />
-          </>
-        );
-      }}
-      </Workspace>
-    </RequireAuth>
+      <ProductDialog
+        // Closes if the product being edited is gone.
+        open={editing === null || editingProduct !== undefined}
+        product={editingProduct}
+        onOpenChange={(open) => {
+          if (!open) setEditing(undefined);
+        }}
+        onSave={save}
+      />
+    </>
   );
 }

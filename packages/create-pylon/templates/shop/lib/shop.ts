@@ -1,6 +1,8 @@
 // Shared shop types. The Order row is what the owner dashboard sees (with PII);
 // the client imports only the type, never server code.
 
+import type { PageCursor } from "./key-page";
+
 export interface OrderRow {
   id: string;
   orderGroupId: string;
@@ -15,12 +17,26 @@ export interface OrderRow {
   createdAt: string;
 }
 
-// ordersForOwner returns a discriminated result rather than throwing on a
+// The owner queries return a discriminated result rather than throwing on a
 // non-owner (a query has no `ctx.error`; a bare throw becomes a stripped
 // HANDLER_ERROR). A non-owner gets `{ authorized: false }` and NO data.
-export type OwnerOrdersResult =
-  | { authorized: true; orders: OrderRow[] }
+export type OrderPageResult =
+  | { authorized: true; tab: OrderTab; rows: OrderRow[]; next: PageCursor | null }
   | { authorized: false };
+
+export type OrderResult = { authorized: true; order: OrderRow | null } | { authorized: false };
+
+export type OrderSummaryResult =
+  | {
+      authorized: true;
+      /** The number of orders in each tab. */
+      counts: Record<OrderTab, number>;
+      stats: OrderStats;
+    }
+  | { authorized: false };
+
+/** Rows in one page of the owner list. */
+export const ORDER_PAGE = 50;
 
 // One cart line on its way to checkout. The client sends slug + qty; the
 // server re-prices from the catalog so the price is never client-trusted.
@@ -69,4 +85,90 @@ export function freeShippingRemaining(subtotalCents: number, terms: ShippingTerm
 
 export function shippingCents(subtotalCents: number, terms: ShippingTerms): number {
   return freeShippingRemaining(subtotalCents, terms) === 0 ? 0 : terms.flatCents;
+}
+
+// A row of the public Product entity, as the storefront and dashboard read it.
+export interface ProductRow {
+  id: string;
+  slug: string;
+  name: string;
+  priceCents: number;
+  description?: string | null;
+  image: string;
+  stock: number;
+}
+
+// One cart line, joined to its live product.
+export type CartEntry = { product: ProductRow; qty: number };
+
+export interface CartTotals {
+  count: number;
+  subtotal: number;
+  shipping: number;
+  total: number;
+  /** Cents still needed for free shipping. 0 when the order ships free. */
+  remaining: number;
+}
+
+export function cartTotals(entries: CartEntry[], terms: ShippingTerms): CartTotals {
+  const subtotal = entries.reduce((sum, e) => sum + e.product.priceCents * e.qty, 0);
+  const shipping = shippingCents(subtotal, terms);
+  return {
+    count: entries.reduce((sum, e) => sum + e.qty, 0),
+    subtotal,
+    shipping,
+    total: subtotal + shipping,
+    remaining: freeShippingRemaining(subtotal, terms),
+  };
+}
+
+// The owner dashboard's order tabs. A sale is paid, reserved, or fulfilled;
+// "pending" is an unpaid Stripe checkout that still holds its stock.
+export const ORDER_TABS = [
+  { value: "open", label: "To fulfill", statuses: ["paid", "reserved"] },
+  { value: "pending", label: "Awaiting payment", statuses: ["pending"] },
+  { value: "fulfilled", label: "Fulfilled", statuses: ["fulfilled"] },
+  { value: "cancelled", label: "Cancelled", statuses: ["cancelled"] },
+] as const;
+
+export type OrderTab = (typeof ORDER_TABS)[number]["value"];
+
+/** The statuses of the orders in a tab. */
+export function tabStatuses(tab: OrderTab): string[] {
+  return [...(ORDER_TABS.find((t) => t.value === tab)?.statuses ?? [])];
+}
+
+export interface OrderStats {
+  toFulfill: number;
+  unitsSold: number;
+  revenueCents: number;
+}
+
+/** The statuses of a sale: these orders count toward units sold and revenue. */
+export const SALE_STATUSES = ["paid", "reserved", "fulfilled"] as const;
+
+/** A paid, reserved or fulfilled order counts toward units sold and revenue. */
+export function isSale(status: string): boolean {
+  return (SALE_STATUSES as readonly string[]).includes(status);
+}
+
+// A paid or reserved order is waiting to ship.
+export function canFulfill(status: string): boolean {
+  return status === "paid" || status === "reserved";
+}
+
+// Any order that is not cancelled can be cancelled; its units go back on the shelf.
+export function canCancel(status: string): boolean {
+  return status !== "cancelled";
+}
+
+/**
+ * Read a typed count of units: digits only, such as "12". Returns null for
+ * anything else. "1,5", "1e2" or "0x10" is refused, so a typo cannot become
+ * a different count.
+ */
+export function parseUnits(input: string): number | null {
+  const text = input.trim();
+  if (!/^\d{1,9}$/.test(text)) return null;
+  return Number(text);
 }

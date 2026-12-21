@@ -1,17 +1,10 @@
 import { mutation, v } from "@pylonsync/functions";
+import { normalizeEmail } from "../lib/email";
 import { syncWaitlistStat } from "../lib/stats";
 
-// Normalize + sanity-check an email without pulling in a dependency. This is a
-// pragmatic "looks like an email" check, not RFC 5322 — the unique index is the
-// real integrity guard. We cap the length so a hostile caller can't stuff a
-// megabyte string into the row.
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-function normalizeEmail(raw: string): string | null {
-  const email = raw.trim().toLowerCase();
-  if (email.length < 3 || email.length > 254) return null;
-  if (!EMAIL_RE.test(email)) return null;
-  return email;
-}
+// lib/email.ts holds the email rules, so the form refuses the same
+// addresses before it calls this function. The unique index on `email` is the
+// integrity guard for duplicates.
 
 // joinWaitlist — the ONLY way a Signup row is ever written. It's a `mutation`
 // (not an `action`): mutations get `ctx.db` access and run as one atomic

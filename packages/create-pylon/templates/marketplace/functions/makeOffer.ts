@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockActiveListing } from "../lib/listing-lock";
 
 /**
  * Make an offer on a listing. Denormalizes the listing title + seller id
@@ -31,23 +32,20 @@ export default mutation<MakeOfferArgs, MakeOfferResult>({
     _optimisticId: v.optional(v.string()),
   },
   async handler(ctx, args) {
-    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "sign in first");
+    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "Sign in first.");
 
-    const listing = await ctx.db.get("Listing", args.listingId) as {
-      id: string;
-      title: string;
-      sellerId: string;
-      status: string;
-    } | null;
-    if (!listing) throw ctx.error("NOT_FOUND", "listing not found");
-    if (listing.status !== "active")
-      throw ctx.error("INVALID_ARGS", "this listing is no longer available");
-    if (listing.sellerId === ctx.auth.userId)
-      throw ctx.error("INVALID_ARGS", "you can't bid on your own listing");
-    if (args.amount <= 0)
-      throw ctx.error("INVALID_ARGS", "offer must be greater than zero");
+    if (!Number.isFinite(args.amount) || args.amount <= 0) {
+      throw ctx.error("INVALID_ARGS", "Enter an offer greater than zero.");
+    }
+    // buyNow and respondToOffer take the same lock, so the offer cannot land
+    // on a listing that sells while this runs.
+    const listing = await lockActiveListing(ctx, args.listingId);
+    if (listing.sellerId === ctx.auth.userId) {
+      throw ctx.error("INVALID_ARGS", "You cannot make an offer on your own listing.");
+    }
 
-    const id = await ctx.db.insert("Offer", {
+    // Offer denies client writes. The checks above are the gate.
+    const id = await ctx.db.unsafe.insert("Offer", {
       id: args._optimisticId,
       listingId: args.listingId,
       listingTitle: listing.title,

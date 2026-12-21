@@ -567,17 +567,27 @@ pub fn generate_openapi(manifest: &AppManifest, base_url: &str) -> Value {
     })
 }
 
-/// Map an pylon field type string to an OpenAPI schema fragment.
 /// A field's property schema: its type, plus `maxLength` when the field
-/// declares one (`field.string().max(n)`).
+/// declares one (`field.string().max(n)`). A `nullable` field's type is
+/// `[T, "null"]`, the OpenAPI 3.1 form.
 fn field_schema(field: &pylon_kernel::ManifestField) -> Value {
     let mut schema = map_field_type(&field.field_type);
     if let (Some(max), Some(obj)) = (field.max_length, schema.as_object_mut()) {
         obj.insert("maxLength".into(), json!(max));
     }
+    if field.nullable {
+        if let Some(ty) = schema
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            schema["type"] = json!([ty, "null"]);
+        }
+    }
     schema
 }
 
+/// Map a Pylon field type string to an OpenAPI schema fragment.
 fn map_field_type(field_type: &str) -> Value {
     match field_type {
         "string" => json!({ "type": "string" }),
@@ -687,6 +697,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "age".into(),
@@ -702,6 +713,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "score".into(),
@@ -717,6 +729,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "active".into(),
@@ -732,6 +745,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "createdAt".into(),
@@ -747,6 +761,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "bio".into(),
@@ -762,6 +777,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                     ],
                     indexes: vec![ManifestIndex {
@@ -793,6 +809,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                         ManifestField {
                             name: "authorId".into(),
@@ -808,6 +825,7 @@ mod tests {
                             sync_omit: false,
                             max_length: None,
                             unsearchable: false,
+                            nullable: false,
                         },
                     ],
                     indexes: vec![],
@@ -837,6 +855,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "notify".into(),
@@ -852,6 +871,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 ..Default::default()
@@ -1018,6 +1038,7 @@ mod tests {
             input: vec![],
             auth: None,
             fn_type: Some("mutation".into()),
+            nullable_inputs: false,
         });
         let spec = generate_openapi(&manifest, "/");
         let summary = spec["paths"]["/api/fn/saveDraft"]["post"]["summary"]
@@ -1086,9 +1107,41 @@ mod tests {
         let plain = pylon_kernel::ManifestField {
             max_length: None,
             unsearchable: false,
+            nullable: false,
             ..field
         };
         assert_eq!(field_schema(&plain), json!({ "type": "string" }));
+    }
+
+    #[test]
+    fn a_nullable_field_also_takes_null() {
+        let id = pylon_kernel::ManifestField {
+            name: "assigneeId".into(),
+            field_type: "id(User)".into(),
+            nullable: true,
+            ..Default::default()
+        };
+        assert_eq!(field_schema(&id), json!({ "type": ["string", "null"] }));
+        let due = pylon_kernel::ManifestField {
+            name: "dueAt".into(),
+            field_type: "datetime".into(),
+            nullable: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            field_schema(&due),
+            json!({ "type": ["string", "null"], "format": "date-time" })
+        );
+        let any = pylon_kernel::ManifestField {
+            name: "payload".into(),
+            field_type: "json".into(),
+            nullable: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            field_schema(&any),
+            json!({ "description": "Arbitrary JSON value" })
+        );
     }
 
     #[test]

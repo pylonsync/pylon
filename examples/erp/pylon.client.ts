@@ -185,6 +185,10 @@ export interface DashboardPanel {
   createdAt: string;
 }
 
+export type ActionName = never;
+
+export const ACTIONS: ActionName[] = [];
+
 // ---------------------------------------------------------------------------
 // Runtime client
 // ---------------------------------------------------------------------------
@@ -232,13 +236,187 @@ export interface RoomClient {
   listRooms(): Promise<Array<{ name: string; members: number }>>;
 }
 
+export interface InsertInputs {
+  User: {
+    id?: string;
+    email: string;
+    displayName: string;
+    avatarColor: string;
+    createdAt: string;
+  };
+  Organization: {
+    id?: string;
+    name: string;
+    slug: string;
+    billingEmail?: string;
+    createdBy: string;
+    createdAt: string;
+  };
+  OrgMember: {
+    id?: string;
+    userId: string;
+    orgId: string;
+    role: string;
+    invitedBy?: string;
+    joinedAt: string;
+  };
+  OrgInvite: {
+    id?: string;
+    orgId: string;
+    email: string;
+    role: string;
+    invitedBy: string;
+    createdAt: string;
+    acceptedAt?: string;
+  };
+  Customer: {
+    id?: string;
+    orgId: string;
+    name: string;
+    email?: string;
+    phone?: string;
+    company?: string;
+    addressLine1?: string;
+    addressLine2?: string;
+    city?: string;
+    state?: string;
+    postal?: string;
+    notes?: string;
+    createdBy: string;
+    createdAt: string;
+  };
+  Product: {
+    id?: string;
+    orgId: string;
+    name: string;
+    category: string;
+    sku?: string;
+    description?: string;
+    basePrice: number;
+    unit: string;
+    active: boolean;
+    leadTimeDays?: number;
+    createdAt: string;
+  };
+  ProductOption: {
+    id?: string;
+    orgId: string;
+    productId: string;
+    name: string;
+    kind: string;
+    required: boolean;
+    priceModifier: number;
+    choicesJson?: string;
+    min?: number;
+    max?: number;
+    sortOrder: number;
+  };
+  Material: {
+    id?: string;
+    orgId: string;
+    name: string;
+    sku?: string;
+    unit: string;
+    stockQty: number;
+    reorderPoint: number;
+    costPerUnit: number;
+    supplier?: string;
+    notes?: string;
+    createdAt: string;
+  };
+  StockMovement: {
+    id?: string;
+    orgId: string;
+    materialId: string;
+    delta: number;
+    reason: string;
+    reference?: string;
+    performedBy: string;
+    createdAt: string;
+  };
+  Quote: {
+    id?: string;
+    orgId: string;
+    customerId: string;
+    number: string;
+    status: string;
+    notes?: string;
+    subtotal: number;
+    tax: number;
+    total: number;
+    validUntil?: string;
+    createdBy: string;
+    createdAt: string;
+    sentAt?: string;
+    decidedAt?: string;
+  };
+  QuoteLine: {
+    id?: string;
+    orgId: string;
+    quoteId: string;
+    productId: string;
+    description: string;
+    configJson?: string;
+    qty: number;
+    unitPrice: number;
+    lineTotal: number;
+    sortOrder: number;
+  };
+  Order: {
+    id?: string;
+    orgId: string;
+    customerId: string;
+    quoteId?: string;
+    number: string;
+    status: string;
+    subtotal: number;
+    tax: number;
+    total: number;
+    notes?: string;
+    dueDate?: string;
+    shippedAt?: string;
+    deliveredAt?: string;
+    cancelledAt?: string;
+    createdBy: string;
+    createdAt: string;
+  };
+  OrderLine: {
+    id?: string;
+    orgId: string;
+    orderId: string;
+    productId: string;
+    description: string;
+    configJson?: string;
+    qty: number;
+    unitPrice: number;
+    lineTotal: number;
+    productionStatus: string;
+    sortOrder: number;
+  };
+  DashboardPanel: {
+    id?: string;
+    orgId: string;
+    title: string;
+    entity: string;
+    chartKind: string;
+    specJson: string;
+    sortOrder: number;
+    createdBy: string;
+    createdAt: string;
+  };
+}
+
+export type InsertInput<K extends EntityName> = InsertInputs[K];
+export type UpdateInput<K extends EntityName> = Partial<Omit<Entities[K], "id">>;
+
 export interface AgentDBClient {
-  list(entity: EntityName): Promise<Record<string, unknown>[]>;
-  get(entity: EntityName, id: string): Promise<Record<string, unknown> | null>;
-  insert(entity: EntityName, data: Record<string, unknown>): Promise<{ id: string }>;
-  update(entity: EntityName, id: string, data: Record<string, unknown>): Promise<{ updated: boolean }>;
+  list<K extends EntityName>(entity: K): Promise<Entities[K][]>;
+  get<K extends EntityName>(entity: K, id: string): Promise<Entities[K] | null>;
+  insert<K extends EntityName>(entity: K, data: InsertInput<K>): Promise<{ id: string }>;
+  update<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>): Promise<{ updated: boolean }>;
   remove(entity: EntityName, id: string): Promise<{ deleted: boolean }>;
   action(name: ActionName, input: Record<string, unknown>): Promise<ActionResult>;
+  fn<K extends keyof Functions>(name: K, args: Functions[K]["input"]): Promise<Functions[K]["output"]>;
   actions: Actions;
   rooms: RoomClient;
 }
@@ -286,12 +464,13 @@ export function createClient(baseUrl: string = DEFAULT_BASE_URL, token?: string)
   };
 
   return {
-    list: (entity) => req("GET", `/api/entities/${entity}`) as Promise<Record<string, unknown>[]>,
-    get: (entity, id) => req("GET", `/api/entities/${entity}/${id}`).then(r => r as Record<string, unknown>).catch(() => null),
-    insert: (entity, data) => req("POST", `/api/entities/${entity}`, data) as Promise<{ id: string }>,
-    update: (entity, id, data) => req("PATCH", `/api/entities/${entity}/${id}`, data) as Promise<{ updated: boolean }>,
-    remove: (entity, id) => req("DELETE", `/api/entities/${entity}/${id}`) as Promise<{ deleted: boolean }>,
-    action: (name, input) => req("POST", `/api/actions/${name}`, input) as Promise<ActionResult>,
+    list: (<K extends EntityName>(entity: K) => req("GET", `/api/entities/${entity}`) as Promise<Entities[K][]>),
+    get: (<K extends EntityName>(entity: K, id: string) => req("GET", `/api/entities/${entity}/${encodeURIComponent(id)}`).then(r => r as Entities[K]).catch(() => null)),
+    insert: (<K extends EntityName>(entity: K, data: InsertInput<K>) => req("POST", `/api/entities/${entity}`, data) as Promise<{ id: string }>),
+    update: (<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>) => req("PATCH", `/api/entities/${entity}/${encodeURIComponent(id)}`, data) as Promise<{ updated: boolean }>),
+    remove: (entity, id) => req("DELETE", `/api/entities/${entity}/${encodeURIComponent(id)}`) as Promise<{ deleted: boolean }>,
+    action: (name, input) => req("POST", `/api/actions/${encodeURIComponent(name)}`, input) as Promise<ActionResult>,
+    fn: (<K extends keyof Functions>(name: K, args: Functions[K]["input"]) => req("POST", `/api/fn/${encodeURIComponent(String(name))}`, args) as Promise<Functions[K]["output"]>),
     actions,
     rooms: _createRoomClient(baseUrl, token),
   };
@@ -314,12 +493,12 @@ export function createServerClient(
 // ---------------------------------------------------------------------------
 
 /** Pre-fetch data as a promise for React 19 use() hook. */
-export function prefetch(client: AgentDBClient, entity: EntityName): Promise<Record<string, unknown>[]> {
+export function prefetch<K extends EntityName>(client: AgentDBClient, entity: K): Promise<Entities[K][]> {
   return client.list(entity);
 }
 
 /** Pre-fetch a single row for React 19 use() hook. */
-export function prefetchOne(client: AgentDBClient, entity: EntityName, id: string): Promise<Record<string, unknown> | null> {
+export function prefetchOne<K extends EntityName>(client: AgentDBClient, entity: K, id: string): Promise<Entities[K] | null> {
   return client.get(entity, id);
 }
 
@@ -376,6 +555,7 @@ export type AgentDBErrorCode =
   | "INVALID_JSON"
   | "INVALID_ARGS"
   | "INVALID_COLUMN"
+  | "INVALID_ORDER"
   | "INVALID_QUERY"
   | "INVALID_DATA"
   | "INVALID_FILE_ID"

@@ -43,6 +43,15 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
+    /// Tenant of the session the write was made in (`nil` with
+    /// `tenantKnown == true` = no tenant). Push sends it only in that
+    /// tenant, and the server checks the same rule (`PushRequest.expect`).
+    /// `tenantKnown` is nil/false when the tenant was not known when the
+    /// write was made (before this run read the session, or queued by an
+    /// older client); the first session this run reads stamps it
+    /// (`stampTenant`). Parity with TS `PendingMutation.tenant`.
+    public var tenant: String?
+    public var tenantKnown: Bool?
     /// When the entry entered the queue (ms since the epoch; distinct, and
     /// later than every time the queue gave out or read). The stored queue
     /// reads back in this order. Missing on entries queued by an older client; reading
@@ -93,6 +102,20 @@ public protocol IncrementalMutationQueuePersistence: MutationQueuePersistence {
     func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws
 }
 
+/// A backend that queues a delta write before the call returns and runs
+/// writes in call order. The queue then saves each change at once, also
+/// while an earlier save runs, so a process that ends during that save
+/// still stores the change. Parity with the TS `ordered` backend.
+public protocol OrderedMutationQueuePersistence: IncrementalMutationQueuePersistence {
+    /// Queue one `saveChanges` write and return. `done` runs once, with
+    /// nil after the write or with its error.
+    func startSaveChanges(
+        upserts: [PendingMutation],
+        removedIds: [String],
+        done: @escaping @Sendable (Error?) -> Void
+    )
+}
+
 /// Offline-safe write queue. Mutations are minted with a stable `op_id`
 /// that doubles as the server-side idempotency key — replays on retry are
 /// short-circuited server-side.
@@ -132,16 +155,35 @@ public actor MutationQueue {
     /// meanwhile returns once the read and the save after it finish.
     private var hydrationPending = false
     private var hydrationWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Counts `holdSavesForStorage` calls. A `hydrate()` finishes only the
+    /// hold it started: a later attach starts a new one, and the earlier
+    /// call must not release the writes that wait on it.
+    private var hydrationGeneration = 0
     /// The running save loop. Saves run one at a time; changes made during
     /// one go in the next.
     private var saving: Task<Void, Never>?
+    /// Saves started at once on an ordered backend (`saveAtOnce`) that
+    /// have not finished, by key.
+    private var savesAtOnce: [Int: Task<Void, Never>] = [:]
+    private var nextSaveKey = 0
+    /// Per dirty entry, the change count an unfinished save at once
+    /// writes. A later save skips an entry an earlier one writes at the
+    /// same count.
+    private var writing: [String: Int] = [:]
     private var retryTask: Task<Void, Never>?
     private var saveFailures = 0
     /// Set by `stop()`: no retries until `resume()`. Saves of changes
     /// already made still run.
     private var stopped = false
-    /// The highest change count a finished save attempt covered.
+    /// The highest change count covered by a finished save attempt that
+    /// every earlier attempt finished before.
     private var attempted = 0
+    /// Save attempts in the order they started, until each one and every
+    /// attempt before it has finished. Overlapping saves can finish out of
+    /// order: a later one must not confirm the writes of an earlier one
+    /// still running. TS `attempts`.
+    private var attempts: [(key: Int, covered: Int, done: Bool)] = []
+    private var nextAttemptKey = 0
     /// `flush` callers, each released once an attempt covers its count.
     private var saveWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     /// Counts `attachPersistence` calls: a save loop stops when it changes.
@@ -202,6 +244,7 @@ public actor MutationQueue {
     public func attachPersistence(_ p: MutationQueuePersistence) {
         self.persistence = p
         attachment += 1
+        writing.removeAll()
         holdSavesForStorage()
     }
 
@@ -211,6 +254,7 @@ public actor MutationQueue {
     public func holdSavesForStorage() {
         if storage != .reading { storage = .unread }
         hydrationPending = true
+        hydrationGeneration += 1
     }
 
     /// No storage came after `holdSavesForStorage()`: writes waiting on the
@@ -239,10 +283,11 @@ public actor MutationQueue {
     public func hydrate() async {
         guard let persistence else { return }
         holdSavesForStorage()
+        let generation = hydrationGeneration
         storage = .reading
-        defer { finishHydration() }
+        defer { finishHydration(generation) }
         // A restart reads what this queue's earlier saves wrote.
-        await saving?.value
+        await awaitSaves()
         let loaded: [PendingMutation]
         do {
             loaded = try await persistence.loadAll()
@@ -256,8 +301,8 @@ public actor MutationQueue {
             // Wiped before or during the read: nothing stored is kept.
             storage = .read
             scheduleSave()
-            finishHydration()
-            await saving?.value
+            finishHydration(generation)
+            await awaitSaves()
             return
         }
         let stored = Set(loaded.map(\.id))
@@ -345,8 +390,26 @@ public actor MutationQueue {
         storage = .read
         scheduleSave()
         // Writes waiting on the read now wait for their own save attempt.
+        finishHydration(generation)
+        await awaitSaves()
+    }
+
+    /// Wait for the save loop and the saves started at once that run now.
+    /// Saves that start while this waits are not waited for: with writes
+    /// arriving all the time, there would always be one more.
+    private func awaitSaves() async {
+        let loop = saving
+        let bound = nextSaveKey
+        await loop?.value
+        while let save = savesAtOnce.first(where: { $0.key < bound })?.value {
+            await save.value
+        }
+    }
+
+    /// Ends the hold `generation` started, unless a later hold replaced it.
+    private func finishHydration(_ generation: Int) {
+        guard generation == hydrationGeneration else { return }
         finishHydration()
-        await saving?.value
     }
 
     private func finishHydration() {
@@ -356,7 +419,7 @@ public actor MutationQueue {
         hydrationWaiters.removeAll()
         for w in waiters { w.resume() }
         // No save follows the read: release callers waiting for one.
-        if saving == nil { releaseWaiters(Int.max) }
+        if saving == nil, savesAtOnce.isEmpty { releaseWaiters(Int.max) }
     }
 
     /// Append a mutation. Returns the `op_id` for caller bookkeeping.
@@ -366,6 +429,9 @@ public actor MutationQueue {
     /// `trackOutcome: true` records the outcome until `waitForOutcome(id)`
     /// is called, so the caller can push before it waits. Every tracked id
     /// must be waited on once.
+    ///
+    /// `tenant`/`tenantKnown`: the tenant of the session the write is made
+    /// in (`PendingMutation.tenant`).
     @discardableResult
     public func add(
         _ change: ClientChange,
@@ -374,6 +440,8 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
+        tenant: String? = nil,
+        tenantKnown: Bool = false,
         onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
@@ -386,6 +454,10 @@ public actor MutationQueue {
             entry.ownerKnown = true
         } else if ownerPending {
             entry.ownerPending = true
+        }
+        if tenantKnown {
+            entry.tenant = tenant
+            entry.tenantKnown = true
         }
         queue.append(entry)
         local.insert(id)
@@ -428,7 +500,8 @@ public actor MutationQueue {
     }
 
     public func markApplied(_ id: String) async {
-        if let idx = queue.firstIndex(where: { $0.id == id }) {
+        // A repeated acknowledgment changes nothing and saves nothing.
+        if let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].status != .applied {
             queue[idx].status = .applied
             await flush(upserts: [queue[idx]])
         }
@@ -483,9 +556,15 @@ public actor MutationQueue {
     /// writes must NOT be replayed under the incoming identity's token — the
     /// "cross-identity write leak" the TS client's `wipeMutations` prevents.
     public func wipeAll() async {
-        let dropped = queue
-        queue.removeAll()
-        for m in dropped { mark(m.id, nil) }
+        await drop(queue)
+    }
+
+    private func drop(_ dropped: [PendingMutation]) async {
+        let ids = Set(dropped.map(\.id))
+        queue.removeAll { ids.contains($0.id) }
+        for m in dropped {
+            mark(m.id, nil)
+        }
         wipeRequest += 1
         changeCount += 1
         await flushAndWait()
@@ -504,14 +583,30 @@ public actor MutationQueue {
         }
     }
 
-    /// Stamp every write whose owner was pending with the user the first
-    /// resolved session names.
-    public func stampPendingOwner(_ owner: String?) async {
+    /// Stamp every write whose owner was pending with the user and tenant
+    /// the first resolved session names.
+    public func stampPendingOwner(_ owner: String?, tenant: String?) async {
         var changed: [PendingMutation] = []
         for i in queue.indices where queue[i].ownerPending == true {
             queue[i].owner = owner
             queue[i].ownerKnown = true
             queue[i].ownerPending = nil
+            queue[i].tenant = tenant
+            queue[i].tenantKnown = true
+            changed.append(queue[i])
+        }
+        if !changed.isEmpty { await flush(upserts: changed) }
+    }
+
+    /// Give `tenant` to every write of a known owner whose tenant was not
+    /// known (made before this run read the session, or queued by an
+    /// older client). Called with the first session this run reads.
+    /// Parity with TS `MutationQueue.stampTenant`.
+    public func stampTenant(_ tenant: String?) async {
+        var changed: [PendingMutation] = []
+        for i in queue.indices where queue[i].ownerKnown == true && queue[i].tenantKnown != true {
+            queue[i].tenant = tenant
+            queue[i].tenantKnown = true
             changed.append(queue[i])
         }
         if !changed.isEmpty { await flush(upserts: changed) }
@@ -560,7 +655,7 @@ public actor MutationQueue {
         let count = changeCount
         scheduleSave()
         await waitForHydration()
-        guard count > attempted, saving != nil else { return }
+        guard count > attempted, saving != nil || !savesAtOnce.isEmpty else { return }
         await withCheckedContinuation { saveWaiters.append((count, $0)) }
     }
 
@@ -590,8 +685,99 @@ public actor MutationQueue {
     }
 
     private func scheduleSave() {
-        guard saving == nil, canSave() else { return }
+        guard canSave() else { return }
+        // An ordered backend, a read queue and no wipe: a change needs no
+        // earlier save to finish. A wipe and the changes after it run one
+        // at a time in `runSaves`.
+        if saving == nil, storage == .read, !wipeWaiting,
+           let ordered = persistence as? OrderedMutationQueuePersistence {
+            saveAtOnce(ordered)
+            return
+        }
+        guard saving == nil else { return }
         saving = Task { await self.runSaves() }
+    }
+
+    /// Save the changes not on disk now, without waiting for a retry. The
+    /// engine calls it when the app goes to the background: the process
+    /// can end before the retry.
+    public func saveNow() {
+        retryTask?.cancel()
+        retryTask = nil
+        scheduleSave()
+    }
+
+    /// Start one save of the dirty entries no unfinished save writes. The
+    /// write is queued before this returns, so it runs after every earlier
+    /// save's write.
+    private func saveAtOnce(_ persistence: OrderedMutationQueuePersistence) {
+        var batch: [String: (count: Int, entry: PendingMutation?)] = [:]
+        for (id, item) in dirty where writing[id] != item.count { batch[id] = item }
+        // Every dirty entry is in an unfinished save at its current count.
+        guard !batch.isEmpty else { return }
+        for (id, item) in batch { writing[id] = item.count }
+        var upserts: [PendingMutation] = []
+        var removed: [String] = []
+        var seen = Set<String>()
+        for id in dirtyOrder where seen.insert(id).inserted {
+            guard let item = batch[id] else { continue }
+            if let entry = item.entry { upserts.append(entry) } else { removed.append(id) }
+        }
+        for m in upserts { local.remove(m.id) }
+        let covered = changeCount
+        let started = attachment
+        let attempt = startAttempt()
+        let key = nextSaveKey
+        nextSaveKey += 1
+        var finish: AsyncStream<Bool>.Continuation!
+        let result = AsyncStream<Bool> { finish = $0 }
+        persistence.startSaveChanges(upserts: upserts, removedIds: removed) { [finish] error in
+            finish!.yield(error == nil)
+            finish!.finish()
+        }
+        savesAtOnce[key] = Task { [weak self] in
+            var ok = false
+            for await value in result { ok = value }
+            await self?.finishSaveAtOnce(
+                key, attempt: attempt, batch: batch, covered: covered, attachment: started, ok: ok)
+        }
+    }
+
+    private func finishSaveAtOnce(
+        _ key: Int,
+        attempt: Int,
+        batch: [String: (count: Int, entry: PendingMutation?)],
+        covered: Int,
+        attachment started: Int,
+        ok: Bool
+    ) {
+        savesAtOnce[key] = nil
+        if attachment == started {
+            for (id, item) in batch where writing[id] == item.count { writing[id] = nil }
+        }
+        // A save for a backend that was replaced meanwhile says nothing
+        // about the current one.
+        if ok, attachment == started {
+            for (id, item) in batch where dirty[id]?.count == item.count {
+                dirty.removeValue(forKey: id)
+            }
+            var seen = Set<String>()
+            dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
+            clearRetryUnlessFailedEntriesLeft()
+        }
+        finishAttempt(attempt, covered: covered)
+        // A failed save leaves its entries dirty. A later change saves them
+        // with it; the retry covers the case with no later change.
+        if !ok, attachment == started { scheduleRetry() }
+        releaseWhenIdle()
+    }
+
+    /// No save runs: release every `flush` caller. A pending read starts
+    /// the next save, so its callers keep waiting. Otherwise nothing more
+    /// is attempted until a change or a retry.
+    private func releaseWhenIdle() {
+        guard saving == nil, savesAtOnce.isEmpty else { return }
+        if storage != .reading, !hydrationPending { releaseWaiters(Int.max) }
     }
 
     /// Save until nothing is left or the backend changes. After a failure,
@@ -601,9 +787,9 @@ public actor MutationQueue {
         let started = attachment
         while let current = persistence, attachment == started, canSave() {
             let covered = changeCount
+            let attempt = startAttempt()
             let ok = await saveOnce(current, attachment: started)
-            attempted = max(attempted, covered)
-            releaseWaiters(covered)
+            finishAttempt(attempt, covered: covered)
             // Changes made during a failed attempt are tried at once,
             // unless the engine stopped: a newer engine may own the
             // storage now.
@@ -613,9 +799,7 @@ public actor MutationQueue {
             }
         }
         saving = nil
-        // A pending read starts the next save; its callers keep waiting.
-        // Otherwise nothing more is attempted until a change or a retry.
-        if storage != .reading, !hydrationPending { releaseWaiters(Int.max) }
+        releaseWhenIdle()
     }
 
     private func releaseWaiters(_ covered: Int) {
@@ -664,10 +848,38 @@ public actor MutationQueue {
         }
         var seen = Set<String>()
         dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
+        clearRetryUnlessFailedEntriesLeft()
+        return true
+    }
+
+    /// A save succeeded. An overlapping save that failed may have left
+    /// entries that no running save writes: their retry stays.
+    private func clearRetryUnlessFailedEntriesLeft() {
+        if saveFailures > 0, dirty.contains(where: { writing[$0.key] != $0.value.count }) { return }
         saveFailures = 0
         retryTask?.cancel()
         retryTask = nil
-        return true
+    }
+
+    private func startAttempt() -> Int {
+        let key = nextAttemptKey
+        nextAttemptKey += 1
+        attempts.append((key, 0, false))
+        return key
+    }
+
+    /// An attempt finished. `attempted` moves past it once every attempt
+    /// that started before it has finished too.
+    private func finishAttempt(_ key: Int, covered: Int) {
+        if let i = attempts.firstIndex(where: { $0.key == key }) {
+            attempts[i].covered = covered
+            attempts[i].done = true
+        }
+        while let first = attempts.first, first.done {
+            attempted = max(attempted, first.covered)
+            attempts.removeFirst()
+        }
+        releaseWaiters(attempted)
     }
 
     /// Retry after 1 s, doubling to 30 s. The entries stay queued in

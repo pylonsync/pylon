@@ -20,18 +20,22 @@ fn ts_type(field_type: &str) -> &str {
     }
 }
 
-/// Map a manifest field (including enum literal unions) to a TS type.
+/// Map a manifest field (including enum literal unions) to a TS type. A
+/// `nullable` field adds `| null`.
 fn field_ts_type(field: &pylon_kernel::ManifestField) -> String {
-    if let Some(values) = &field.enum_values {
-        if !values.is_empty() {
-            let literals: Vec<String> = values
-                .iter()
-                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\"")))
-                .collect();
-            return literals.join(" | ");
-        }
+    let ty = match &field.enum_values {
+        Some(values) if !values.is_empty() => values
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\"")))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => ts_type(&field.field_type).to_string(),
+    };
+    if field.nullable && ty != "unknown" {
+        format!("{ty} | null")
+    } else {
+        ty
     }
-    ts_type(&field.field_type).to_string()
 }
 
 /// Generate a TypeScript client bindings file from a manifest.
@@ -488,6 +492,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }
         }
         AppManifest {
@@ -558,6 +563,21 @@ mod tests {
                     input: vec![f("todoId", "id(Todo)", false)],
                     ..Default::default()
                 },
+                ManifestAction {
+                    name: "assignTodo".into(),
+                    input: vec![
+                        f("todoId", "id(Todo)", false),
+                        ManifestField {
+                            nullable: true,
+                            ..f("assigneeId", "id(User)", false)
+                        },
+                        ManifestField {
+                            nullable: true,
+                            ..f("dueAt", "datetime", true)
+                        },
+                    ],
+                    ..Default::default()
+                },
             ],
             auth: Default::default(),
             llm: Default::default(),
@@ -570,6 +590,31 @@ mod tests {
             services: Vec::new(),
             offline: None,
         }
+    }
+
+    /// The error-code union is `ALL_CODES`, in order, and nothing else, so a
+    /// new code in pylon_kernel::errors reaches every generated client.
+    #[test]
+    fn the_error_code_union_is_all_codes() {
+        let ts = generate_client_ts(&todo_manifest());
+        let start = ts.find("export type AgentDBErrorCode =\n").unwrap();
+        let union = &ts[start..];
+        let union = &union[..union.find(";\n").unwrap()];
+        let codes: Vec<&str> = union
+            .lines()
+            .skip(1)
+            .map(|line| line.trim().trim_start_matches("| ").trim_matches('"'))
+            .collect();
+        assert_eq!(codes, pylon_kernel::errors::ALL_CODES);
+        assert!(codes.contains(&"INVALID_ORDER"));
+    }
+
+    #[test]
+    fn a_nullable_input_takes_null() {
+        let ts = generate_client_ts(&todo_manifest());
+        assert!(ts.contains(
+            "export interface AssignTodoInput {\n  todoId: string;\n  assigneeId: string | null;\n  dueAt?: string | null;\n}"
+        ));
     }
 
     #[test]
@@ -706,6 +751,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         manifest.entities[0].fields.push(ManifestField {
             name: "stripeCustomerId".into(),
@@ -721,6 +767,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
 
         manifest.actions.push(ManifestAction {
@@ -739,6 +786,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             ..Default::default()
         });

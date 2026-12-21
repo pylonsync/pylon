@@ -4,6 +4,7 @@ import {
   policy,
   auth,
   buildManifest,
+  cron,
   discoverAppRoutes,
   discoverFunctions,
   font,
@@ -37,7 +38,8 @@ const User = entity(
 // `/api/auth/orgs/*` routes (create/list orgs, members, invites) and
 // `/api/auth/select-org` (switch your active tenant). The framework writes
 // only the fields it manages; add your own (logo, plan, billingEmail…) freely.
-// The `@pylonsync/client` `<OrganizationSwitcher>` drives all of this for you.
+// The sidebar workspace switcher (components/dashboard/workspace-switcher.tsx)
+// calls these routes through `@pylonsync/client`.
 // ---------------------------------------------------------------------------
 const Org = entity(
   "Org",
@@ -52,8 +54,9 @@ const Org = entity(
     // First-run state. `onboardedAt` is stamped when the /onboarding wizard
     // finishes (the dashboard sends a fresh workspace back there until then);
     // `setupDismissedAt` hides the Overview's getting-started checklist.
-    onboardedAt: field.datetime().optional(),
-    setupDismissedAt: field.datetime().optional(),
+    // Only completeOnboarding and dismissSetup set them (`.readonly()`).
+    onboardedAt: field.datetime().readonly().optional(),
+    setupDismissedAt: field.datetime().readonly().optional(),
   },
   { indexes: [{ name: "by_created_by", fields: ["createdBy"], unique: false }] },
 );
@@ -102,6 +105,59 @@ const OrgInvite = entity(
   },
 );
 
+// Workspace deletion and Stripe. Both entities deny every client read and
+// write and do not sync, so only server functions use them.
+//
+// OrgStripeCustomer: each Stripe customer created for a workspace.
+// _pylonStripeSetCustomerId adds a row. Two first Checkouts at the same time
+// can create two customers, and Org.stripeCustomerId keeps only the last.
+// The rows stay after the workspace is deleted, until the cleanup job ends.
+const OrgStripeCustomer = entity(
+  "OrgStripeCustomer",
+  {
+    orgId: field.string(),
+    customerId: field.string(),
+    createdAt: field.datetime(),
+  },
+  {
+    sync: false,
+    indexes: [
+      { name: "by_org", fields: ["orgId"], unique: false },
+      { name: "by_customer", fields: ["customerId"], unique: false },
+    ],
+  },
+);
+
+// WorkspaceCleanup: one row for each deleted workspace that had a Stripe
+// customer. _deleteWorkspaceData adds it in the delete transaction. The
+// cleanupDeletedWorkspaces cron cancels the customers' subscriptions and
+// expires their Checkout pages. For the subscriptions created after the
+// delete started, it voids the unpaid invoices and refunds the paid ones.
+// When the job ends, it deletes the row and the workspace's
+// OrgStripeCustomer rows (lib/workspace-billing.ts).
+const WorkspaceCleanup = entity(
+  "WorkspaceCleanup",
+  {
+    orgId: field.string(),
+    deletedAt: field.datetime(),
+    // Subscriptions Stripe created at or after this time are refunded.
+    refundSince: field.datetime().optional(),
+    nextAttemptAt: field.datetime(),
+    attempts: field.int(),
+    lastError: field.string().optional(),
+    // The steps that ended in the current round, by "customerId:step":
+    // "done" or "waiting". A run starts at the first step that is not done.
+    progress: field.json().optional(),
+    // When the first run of the current round started. A round that started
+    // in the cleanup window cannot end the job.
+    roundStartedAt: field.datetime().optional(),
+    // The payments and refunds that have not ended. The job stays until
+    // none is left.
+    waiting: field.string().optional(),
+  },
+  { sync: false, indexes: [{ name: "by_next_attempt", fields: ["nextAttemptAt"], unique: false }] },
+);
+
 // ---------------------------------------------------------------------------
 // Your app's data — one tenant-scoped resource. `orgId` carries the tenant,
 // and the policy scopes every read AND write to your ACTIVE org
@@ -116,8 +172,11 @@ const Project = entity(
     name: field.string(),
     description: field.string().optional(),
     // "active" | "archived" — archived projects stay in the workspace but drop
-    // out of the default view. Toggled from the Projects tab.
-    status: field.string().default("active"),
+    // out of the default view. Toggled from the Projects tab. Only archived
+    // projects fall outside the free plan's project cap, so only
+    // setProjectStatus changes it: `.readonly()` refuses client writes
+    // through HTTP and sync, and leaves ctx.db free.
+    status: field.string().default("active").readonly(),
     createdAt: field.datetime().defaultNow(),
   },
   { indexes: [{ name: "by_org", fields: ["orgId"], unique: false }] },
@@ -221,6 +280,25 @@ const taskPolicy = policy({
   allowDelete: "false",
 });
 
+// Only server functions read and write these two tables (see above).
+const orgStripeCustomerPolicy = policy({
+  name: "org_stripe_customer_server_only",
+  entity: "OrgStripeCustomer",
+  allowRead: "false",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
+const workspaceCleanupPolicy = policy({
+  name: "workspace_cleanup_server_only",
+  entity: "WorkspaceCleanup",
+  allowRead: "false",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
 // Every non-internal function in functions/ becomes a manifest entry —
 // this is what makes them show up in /api/manifest, the OpenAPI spec,
 // and `pylon codegen`.
@@ -229,7 +307,17 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [User, Org, OrgMember, OrgInvite, Project, Task, ...billing.manifest.entities],
+  entities: [
+    User,
+    Org,
+    OrgMember,
+    OrgInvite,
+    OrgStripeCustomer,
+    WorkspaceCleanup,
+    Project,
+    Task,
+    ...billing.manifest.entities,
+  ],
   queries: fns.queries,
   // The billing actions (createCheckoutSession / createBillingPortalSession /
   // cancelSubscription / restoreSubscription / stripeWebhook) are re-exported
@@ -240,6 +328,11 @@ const manifest = buildManifest({
   // StripeSubscription entity directly (client-readable via the plugin's
   // policy), so those aren't wired.
   actions: fns.actions,
+  crons: [
+    cron("* * * * *", "cleanupDeletedWorkspaces", {
+      description: "Cancel the Stripe billing of deleted workspaces",
+    }),
+  ],
   policies: [
     userPolicy,
     orgPolicy,
@@ -247,6 +340,8 @@ const manifest = buildManifest({
     orgInvitePolicy,
     projectPolicy,
     taskPolicy,
+    orgStripeCustomerPolicy,
+    workspaceCleanupPolicy,
     ...billing.manifest.policies,
   ],
   // Email/password is on by default against the User entity. The org entities

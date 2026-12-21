@@ -101,3 +101,69 @@ export function listingSrcSet(imageUrl: string | undefined): string | undefined 
   if (!match) return undefined;
   return `${match[1]}-640.webp 640w, ${imageUrl} 1120w`;
 }
+
+/** True for an uploaded photo's same-origin path or an http(s) link. */
+export function isPhotoUrl(value: string): boolean {
+  if (value.startsWith("/")) return true;
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
+export interface ListingDraft {
+  title: string;
+  description: string;
+  imageUrl: string;
+  price: string;
+  category: string;
+  condition: string;
+  location: string;
+}
+
+/** Checks a sell-form draft. Returns the first problem, or null when it can be posted. */
+export function draftProblem(draft: ListingDraft): string | null {
+  if (!draft.title.trim()) return "Give your item a title.";
+  if (!isPhotoUrl(draft.imageUrl)) return "Upload a photo or add a photo link.";
+  if (!draft.price.trim()) return "Set a price.";
+  if (parsePrice(draft.price) === null) return "Enter the price in dollars, for example 45 or 1,200.50.";
+  return null;
+}
+
+export const SORTS = [
+  { id: "latest", label: "Newest" },
+  { id: "price-low", label: "Price: low" },
+  { id: "price-high", label: "Price: high" },
+] as const;
+
+/** The browse URL for a category, search, and sort. Defaults are left out. */
+export function browseHref(category: string, query: string, sort: string): string {
+  const params = new URLSearchParams();
+  if (category !== "all") params.set("category", category);
+  if (query) params.set("q", query);
+  if (sort !== "latest") params.set("sort", sort);
+  const suffix = params.toString();
+  return suffix ? `/?${suffix}` : "/";
+}
+
+export interface CategoryFilter {
+  id: string;
+  label: string;
+  count: number;
+  href: string;
+  current: boolean;
+}
+
+/**
+ * Read a typed price in dollars: "1240", "1,240", "1240.5" or "$1,240.50".
+ * Returns null for anything else. "1,5" or "12a" is refused, so a typo
+ * cannot become a different price.
+ */
+export function parsePrice(input: string): number | null {
+  let text = input.trim();
+  if (text.startsWith("$")) text = text.slice(1).trimStart();
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", ""));
+  return Number.isFinite(value) ? value : null;
+}

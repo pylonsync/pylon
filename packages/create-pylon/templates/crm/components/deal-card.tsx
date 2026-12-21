@@ -1,6 +1,6 @@
 import React from "react";
 import { cn } from "@/lib/utils";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { closeDue, money, type Deal } from "@/lib/pipeline";
 
 /**
@@ -77,7 +77,7 @@ export function DealCard({
         ) : null}
         {owner ? (
           <span className="ml-auto" title={`Owner: ${owner}`}>
-            <Avatar name={owner} size="sm" />
+            <PersonAvatar name={owner} size="sm" />
           </span>
         ) : null}
       </div>

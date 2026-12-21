@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
+import { ArrowUp, Square } from "lucide-react";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { siteConfig } from "@/lib/site.config";
-import { findModel, modelAllowedFor } from "@/lib/chat";
-import { ArrowUpIcon, CheckIcon, ChevronDownIcon, StopIcon } from "./icons";
+import { ModelPicker } from "./model-picker";
 
 const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
@@ -20,10 +21,11 @@ export interface ComposerProps {
   // Guests see the models outside `guestModels` as needing an account.
   isGuest?: boolean;
   autoFocus?: boolean;
-  textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
 }
 
 // The message box. Enter sends, Shift+Enter adds a line, Escape stops a reply.
+// Enter during IME composition confirms the composition instead of sending.
 export function Composer({
   value,
   onChange,
@@ -49,7 +51,7 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   }, [value, ref]);
 
-  function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (canSend && !tooLong) onSubmit();
@@ -61,14 +63,13 @@ export function Composer({
 
   return (
     <form
-      className="bezel composer-shell"
       onSubmit={(e) => {
         e.preventDefault();
         if (canSend && !tooLong) onSubmit();
       }}
     >
-      <div className="bezel-core flex flex-col px-3 pb-2.5 pt-3 transition-shadow duration-300">
-        <textarea
+      <InputGroup className="rounded-[1.25rem] bg-card p-1 shadow-soft transition-shadow duration-300 has-[[data-slot=input-group-control]:focus-visible]:shadow-float dark:bg-card">
+        <InputGroupTextarea
           ref={ref}
           value={value}
           onChange={(e) => onChange(e.target.value)}
@@ -77,117 +78,45 @@ export function Composer({
           autoFocus={autoFocus}
           placeholder={placeholder}
           aria-label="Message"
-          className="max-h-60 min-h-[28px] w-full resize-none bg-transparent px-1.5 text-[15.5px] leading-[1.6] text-ink outline-none placeholder:text-ink-3"
+          enterKeyHint="send"
+          className="max-h-60 min-h-[44px] px-3 pt-2.5 text-base leading-[1.6] placeholder:text-muted-foreground sm:text-[15.5px]"
         />
-        <div className="mt-2 flex items-center justify-between gap-2">
+        <InputGroupAddon align="block-end" className="justify-between gap-2 px-2 pb-1.5">
           <ModelPicker value={model} onChange={onModelChange} isGuest={isGuest} />
           <div className="flex items-center gap-3">
             {tooLong ? (
-              <span className="text-[12px] text-warn">
+              <span className="text-[12px] text-warn tabular-nums">
                 {value.length.toLocaleString()} / {siteConfig.chat.maxInputChars.toLocaleString()}
               </span>
             ) : null}
             {busy ? (
-              <button
-                type="button"
+              <InputGroupButton
+                size="icon-sm"
+                variant="default"
                 onClick={onStop}
                 aria-label="Stop"
                 title="Stop (Esc)"
-                className="press flex size-9 items-center justify-center rounded-full bg-ink text-bg transition-transform duration-200"
+                className="size-9 rounded-full"
               >
-                <StopIcon size={11} />
-              </button>
+                <Square className="size-3 fill-current" />
+              </InputGroupButton>
             ) : (
-              <button
+              <InputGroupButton
                 type="submit"
-                disabled={!canSend || tooLong}
+                size="icon-sm"
+                variant="default"
+                // aria-disabled, not disabled: InputGroup dims itself when any child is disabled.
+                aria-disabled={!canSend || tooLong}
                 aria-label="Send"
                 title="Send (Enter)"
-                className="press flex size-9 items-center justify-center rounded-full bg-brand text-white transition-[opacity,transform] duration-200 disabled:bg-ink/15 disabled:text-ink-3"
+                className="size-9 rounded-full bg-brand text-white hover:bg-brand/90 aria-disabled:cursor-default aria-disabled:bg-muted aria-disabled:text-muted-foreground"
               >
-                <ArrowUpIcon size={18} />
-              </button>
+                <ArrowUp className="size-[18px]" />
+              </InputGroupButton>
             )}
           </div>
-        </div>
-      </div>
+        </InputGroupAddon>
+      </InputGroup>
     </form>
-  );
-}
-
-function ModelPicker({
-  value,
-  onChange,
-  isGuest,
-}: {
-  value: string;
-  onChange: (id: string) => void;
-  isGuest: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const current = findModel(value) ?? siteConfig.chat.models[0];
-
-  useEffect(() => {
-    if (!open) return;
-    function onDown(e: MouseEvent) {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
-    }
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpen(false);
-    }
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  return (
-    <div ref={rootRef} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        className="press inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[13px] font-medium text-ink-2 transition-colors duration-200 hover:bg-hover hover:text-ink"
-      >
-        {current.label}
-        <ChevronDownIcon size={14} className={"transition-transform duration-300 " + (open ? "rotate-180" : "")} />
-      </button>
-      {open ? (
-        <div
-          role="listbox"
-          aria-label="Model"
-          className="menu-in absolute bottom-10 left-0 z-30 w-[17rem] rounded-2xl border border-line bg-surface p-1.5 shadow-float"
-        >
-          {siteConfig.chat.models.map((m) => {
-            const locked = !modelAllowedFor(m.id, isGuest);
-            return (
-              <button
-                key={m.id}
-                type="button"
-                role="option"
-                aria-selected={m.id === current.id}
-                aria-disabled={locked}
-                disabled={locked}
-                onClick={() => {
-                  onChange(m.id);
-                  setOpen(false);
-                }}
-                className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors duration-150 enabled:hover:bg-hover disabled:opacity-55"
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13.5px] font-medium text-ink">{m.label}</span>
-                  <span className="block text-[12.5px] text-ink-3">{locked ? "Sign in to use this model" : m.note}</span>
-                </span>
-                {m.id === current.id ? <CheckIcon size={16} className="text-brand" /> : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
   );
 }

@@ -1,16 +1,17 @@
-import React from "react";
+import type { ReactNode } from "react";
+import type { PageProps } from "@pylonsync/react";
+import { Toaster } from "@/components/ui/toast";
+import { NotesApp } from "./notes-client";
 
-// The layout for the product pages: a centered column. The page renders on
-// the server first, then hydrates into the live list. `(app)` is a route
-// group, so it does not show in the URL.
-interface AppLayoutProps {
-  children: React.ReactNode;
-}
-
-export default function AppLayout({ children }: AppLayoutProps) {
+// The layout for `/` and `/notes/[id]`. `(app)` is a route group, so it does
+// not show in the URL. The layout stays mounted when the route changes, so
+// the list keeps its search and scroll position. The open note comes from
+// the route params.
+export default function AppLayout({ children, params }: PageProps<{ id?: string }> & { children: ReactNode }) {
   return (
-    <main className="mx-auto flex min-h-screen max-w-lg flex-col px-4 py-12">
-      {children}
-    </main>
+    <>
+      <NotesApp selectedId={params?.id ?? null}>{children}</NotesApp>
+      <Toaster />
+    </>
   );
 }

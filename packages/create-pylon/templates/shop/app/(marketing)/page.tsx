@@ -1,4 +1,3 @@
-import React from "react";
 import { type Metadata } from "@pylonsync/react";
 import { ArrowRight } from "lucide-react";
 import { WRAP, BUTTON_DARK, BUTTON_LINE, SectionHeading } from "@/components/marketing";

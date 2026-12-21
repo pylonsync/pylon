@@ -1,19 +1,28 @@
-import React from "react";
+import type { KeyboardEvent, ReactNode } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 
 export interface ColumnDef<Row> {
   key: string;
   header: string;
-  /** Cell content. Return a string and it's rendered as-is. */
-  cell: (row: Row) => React.ReactNode;
-  /** Right-align and tabular-figure a numeric column. */
+  /** The cell content. */
+  cell: (row: Row) => ReactNode;
+  /** Right-align a numeric column and use tabular figures. */
   numeric?: boolean;
   /**
    * Hide the column below a breakpoint. Phones keep the first column and the
-   * one or two numbers that matter; the rest appear as the screen widens.
+   * numbers that matter most.
    */
   hideBelow?: "sm" | "md" | "lg" | "xl";
-  /** Width and other classes, applied to the header and every cell. */
+  /** Width and other classes for the header and every cell. */
   className?: string;
 }
 
@@ -25,12 +34,16 @@ const HIDE: Record<NonNullable<ColumnDef<unknown>["hideBelow"]>, string> = {
 };
 
 /**
- * A dense list view. Rows are 40px on desktop and 48px on touch screens, the
- * header sticks while the body scrolls, and the table uses a fixed layout so
- * column widths come from the column definitions, not the content.
+ * A list of records in the kit's `Table`. It fills the space it gets and
+ * scrolls inside it. The column definitions set the widths.
  *
- * Keyboard: every clickable row is a Tab stop; ↑/↓ (or j/k) move between rows
+ * Keyboard: each clickable row is a Tab stop. ↑/↓ (or j/k) move between rows
  * and Enter opens one.
+ *
+ * A click or key on a control in a cell (a button, a link, or a menu that the
+ * button opens) does not open the row. A menu can render inside the row, and
+ * React sends events from a portalled one through the row, so the row checks
+ * where each event started.
  */
 export function DataTable<Row extends { id: string }>({
   rows,
@@ -43,23 +56,23 @@ export function DataTable<Row extends { id: string }>({
   rows: Row[];
   columns: ColumnDef<Row>[];
   onRowClick?: (row: Row) => void;
-  /** Show placeholder rows while the first sync is in flight. */
+  /** Show placeholder rows while the first sync runs. */
   loading?: boolean;
-  empty?: React.ReactNode;
-  /** Accessible name for the table. */
+  empty?: ReactNode;
+  /** The accessible name of the table. */
   label?: string;
 }) {
   if (!loading && rows.length === 0 && empty) return <>{empty}</>;
 
-  function onRowKey(event: React.KeyboardEvent<HTMLTableRowElement>, row: Row) {
-    const key = event.key;
-    if (key === "Enter" && onRowClick) {
+  function onRowKey(event: KeyboardEvent<HTMLTableRowElement>, row: Row) {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === "Enter" && onRowClick) {
       event.preventDefault();
       onRowClick(row);
       return;
     }
-    const down = key === "ArrowDown" || key === "j";
-    const up = key === "ArrowUp" || key === "k";
+    const down = event.key === "ArrowDown" || event.key === "j";
+    const up = event.key === "ArrowUp" || event.key === "k";
     if (!down && !up) return;
     event.preventDefault();
     const target = (
@@ -68,84 +81,97 @@ export function DataTable<Row extends { id: string }>({
     target?.focus();
   }
 
+  const cellClass = (column: ColumnDef<Row>, index: number) =>
+    cn(
+      index === 0 && "pl-4 md:pl-5",
+      index === columns.length - 1 && "pr-4 md:pr-5",
+      column.numeric && "tabular text-right",
+      column.hideBelow && HIDE[column.hideBelow],
+      column.className,
+    );
+
   return (
     <div className="min-h-0 flex-1 overflow-auto">
-      <table aria-label={label} className="w-full table-fixed border-collapse text-[13px]">
-        <thead className="sticky top-0 z-10 bg-background/95 backdrop-blur-sm">
-          <tr className="hairline">
-            {columns.map((column, index) => (
-              <th
-                key={column.key}
-                scope="col"
+    <Table aria-label={label} className="table-fixed">
+      <TableHeader>
+        <TableRow className="hover:bg-transparent">
+          {columns.map((column, index) => (
+            <TableHead key={column.key} scope="col" className={cellClass(column, index)}>
+              {column.header}
+            </TableHead>
+          ))}
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {loading
+          ? Array.from({ length: 8 }).map((_, row) => (
+              <TableRow key={`skeleton-${row}`} aria-hidden="true">
+                {columns.map((column, index) => (
+                  <TableCell key={column.key} className={cn("h-12 md:h-10", cellClass(column, index))}>
+                    <Skeleton
+                      className={cn(
+                        "h-2.5",
+                        column.numeric ? "ml-auto w-10" : index === 0 ? "w-3/4" : "w-1/2",
+                      )}
+                    />
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))
+          : rows.map((row) => (
+              <TableRow
+                key={row.id}
+                onClick={
+                  onRowClick
+                    ? (event) => {
+                        if (!fromControl(event.currentTarget, event.target)) onRowClick(row);
+                      }
+                    : undefined
+                }
+                tabIndex={onRowClick ? 0 : undefined}
+                onKeyDown={onRowClick ? (event) => onRowKey(event, row) : undefined}
                 className={cn(
-                  "h-9 px-3 text-left text-[11px] font-medium uppercase tracking-[0.04em] text-muted-foreground",
-                  index === 0 && "pl-4 md:pl-5",
-                  index === columns.length - 1 && "pr-4 md:pr-5",
-                  column.numeric && "text-right",
-                  column.hideBelow && HIDE[column.hideBelow],
-                  column.className,
+                  onRowClick &&
+                    "cursor-pointer focus-visible:bg-muted focus-visible:outline-none",
                 )}
               >
-                {column.header}
-              </th>
+                {columns.map((column, index) => (
+                  <TableCell
+                    key={column.key}
+                    className={cn("h-12 truncate md:h-10", cellClass(column, index))}
+                  >
+                    {column.cell(row)}
+                  </TableCell>
+                ))}
+              </TableRow>
             ))}
-          </tr>
-        </thead>
-        <tbody>
-          {loading
-            ? Array.from({ length: 8 }).map((_, index) => (
-                <tr key={`skeleton-${index}`} aria-hidden="true" className="border-b border-border/60">
-                  {columns.map((column, c) => (
-                    <td
-                      key={column.key}
-                      className={cn(
-                        "h-12 px-3 md:h-10",
-                        c === 0 && "pl-4 md:pl-5",
-                        column.hideBelow && HIDE[column.hideBelow],
-                        column.className,
-                      )}
-                    >
-                      <div
-                        className={cn(
-                          "h-2.5 animate-pulse rounded-full bg-foreground/[0.07]",
-                          column.numeric ? "ml-auto w-10" : c === 0 ? "w-3/4" : "w-1/2",
-                        )}
-                      />
-                    </td>
-                  ))}
-                </tr>
-              ))
-            : rows.map((row) => (
-                <tr
-                  key={row.id}
-                  onClick={onRowClick ? () => onRowClick(row) : undefined}
-                  tabIndex={onRowClick ? 0 : undefined}
-                  onKeyDown={onRowClick ? (event) => onRowKey(event, row) : undefined}
-                  className={cn(
-                    "border-b border-border/60 transition-colors",
-                    onRowClick &&
-                      "cursor-pointer hover:bg-foreground/[0.025] focus-visible:bg-primary/[0.06] focus-visible:outline-none",
-                  )}
-                >
-                  {columns.map((column, index) => (
-                    <td
-                      key={column.key}
-                      className={cn(
-                        "h-12 truncate px-3 md:h-10",
-                        index === 0 && "pl-4 md:pl-5",
-                        index === columns.length - 1 && "pr-4 md:pr-5",
-                        column.numeric && "tabular text-right",
-                        column.hideBelow && HIDE[column.hideBelow],
-                        column.className,
-                      )}
-                    >
-                      {column.cell(row)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-        </tbody>
-      </table>
+      </TableBody>
+    </Table>
     </div>
   );
+}
+
+/** Elements in a cell that handle their own clicks, and popups opened from them. */
+const CONTROLS = [
+  "a",
+  "button",
+  "input",
+  "label",
+  "select",
+  "textarea",
+  "[role='menu']",
+  "[role='menuitem']",
+  "[role='menuitemradio']",
+  "[role='menuitemcheckbox']",
+  "[role='listbox']",
+  "[role='option']",
+  "[role='dialog']",
+  "[role='alertdialog']",
+].join(", ");
+
+/** True when an event on `row` started on a control, or outside the row's DOM. */
+function fromControl(row: HTMLElement, target: EventTarget): boolean {
+  if (!(target instanceof Element) || !row.contains(target)) return true;
+  const control = target.closest(CONTROLS);
+  return control !== null && row.contains(control);
 }

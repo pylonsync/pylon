@@ -9,6 +9,7 @@ pub mod cache_handlers;
 pub mod cache_server;
 pub mod change_log_pruner;
 pub mod change_log_store;
+pub mod cloud_access;
 pub mod compress;
 pub mod config;
 pub mod connections;
@@ -37,6 +38,7 @@ pub mod live_dispatch;
 pub mod llm;
 pub mod log;
 pub mod log_ring;
+pub mod log_targets;
 pub mod retention;
 pub mod sealing_bus;
 mod search_reconcile;
@@ -750,6 +752,10 @@ fn validate_manifest_org_roles(manifest: &AppManifest) -> Result<(), RuntimeErro
     pylon_kernel::validate_org_federation(manifest).map_err(|message| RuntimeError {
         code: "ORG_FEDERATION_FIELD_MISSING".into(),
         message,
+    })?;
+    pylon_kernel::validate_signup(manifest).map_err(|message| RuntimeError {
+        code: "BAD_SIGNUP_CONFIG".into(),
+        message,
     })
 }
 
@@ -888,6 +894,29 @@ mod sqlite_write_code_tests {
 /// Any embedded double quotes are escaped by doubling them (SQL standard).
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The ` ORDER BY ...` clause for a filter's `$order`, or an empty string
+/// when it names no field. `col_ref` renders a validated column.
+fn order_by_clause(
+    order: &serde_json::Value,
+    entity: &ManifestEntity,
+    col_ref: impl Fn(&str) -> String,
+) -> Result<String, RuntimeError> {
+    let terms = pylon_kernel::query_order::parse_order(order).map_err(|e| RuntimeError {
+        code: e.code.into(),
+        message: e.message,
+    })?;
+    let mut parts = Vec::with_capacity(terms.len());
+    for term in &terms {
+        validate_column_name(&term.field, entity)?;
+        parts.push(format!("{} {}", col_ref(&term.field), term.direction.sql()));
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", parts.join(", "))
+    })
 }
 
 /// Validate that `name` is a known column on the given entity.
@@ -5798,20 +5827,7 @@ impl Runtime {
         for (key, val) in obj {
             match key.as_str() {
                 "$order" => {
-                    if let Some(o) = val.as_object() {
-                        let mut parts: Vec<String> = Vec::new();
-                        for (col, dir) in o {
-                            validate_column_name(col, ent)?;
-                            let d = match dir.as_str().unwrap_or("asc") {
-                                "desc" | "DESC" => "DESC",
-                                _ => "ASC",
-                            };
-                            parts.push(format!("{} {d}", quote_ident(col)));
-                        }
-                        if !parts.is_empty() {
-                            order_clause = format!(" ORDER BY {}", parts.join(", "));
-                        }
-                    }
+                    order_clause = order_by_clause(val, ent, quote_ident)?;
                 }
                 "$limit" => {
                     if let Some(n) = val.as_u64() {
@@ -7315,21 +7331,10 @@ fn build_filtered_sql_with_row_filter(
 
     for (key, val) in obj {
         match key.as_str() {
+            // A count has no order, so it does not read `$order`.
+            "$order" if count => {}
             "$order" => {
-                if let Some(order_obj) = val.as_object() {
-                    let mut parts: Vec<String> = Vec::new();
-                    for (col, dir) in order_obj {
-                        validate_column_name(col, ent)?;
-                        let d = match dir.as_str().unwrap_or("asc") {
-                            "desc" | "DESC" => "DESC",
-                            _ => "ASC",
-                        };
-                        parts.push(format!("{} {d}", col_ref(col)));
-                    }
-                    if !parts.is_empty() {
-                        order_clause = format!(" ORDER BY {}", parts.join(", "));
-                    }
-                }
+                order_clause = order_by_clause(val, ent, col_ref)?;
             }
             "$limit" => {
                 if let Some(n) = val.as_u64() {
@@ -7681,6 +7686,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "displayName".into(),
@@ -7696,6 +7702,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -7746,6 +7753,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "groupKey".into(),
@@ -7761,6 +7769,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         post.indexes = vec![];
@@ -7837,6 +7846,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         ent.fields.push(ManifestField {
             name: "status".into(),
@@ -7852,6 +7862,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
 
         let row = serde_json::json!({ "email": "a@b.com", "displayName": "A" });
@@ -8157,6 +8168,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "displayName".into(),
@@ -8172,6 +8184,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "avatarColor".into(),
@@ -8187,6 +8200,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "createdAt".into(),
@@ -8202,6 +8216,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         // Important: turn off CRDT mode for this test — CRDT mode writes
@@ -8314,6 +8329,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         let rt = Runtime::open(db, manifest).unwrap();
 
@@ -8365,6 +8381,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "isWarmup".into(),
@@ -8380,6 +8397,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "isCompleted".into(),
@@ -8395,6 +8413,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "reps".into(),
@@ -8410,6 +8429,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         manifest.entities[0].crdt = false;
@@ -8696,6 +8716,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             });
         let rt = Runtime::in_memory(manifest).unwrap();
         let insert = |email: &str, seen: &str| {
@@ -10820,6 +10841,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         manifest.entities[0].crdt = false;
         let rt = Runtime::in_memory(manifest).unwrap();
@@ -10865,21 +10887,21 @@ mod tests {
     }
 
     #[test]
-    fn query_filtered_sanitizes_order_direction() {
+    fn query_filtered_rejects_an_unknown_order_direction() {
         let rt = Runtime::in_memory(test_manifest()).unwrap();
         rt.insert(
             "User",
             &serde_json::json!({"email": "a@b.com", "displayName": "A"}),
         )
         .unwrap();
-        // Even a malicious direction value should be normalized to ASC.
-        let rows = rt
+        let err = rt
             .query_filtered(
                 "User",
                 &serde_json::json!({"$order": {"email": "DROP TABLE User"}}),
             )
-            .unwrap();
-        assert_eq!(rows.len(), 1);
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ORDER");
+        assert_eq!(rt.list("User").unwrap().len(), 1);
     }
 
     #[test]
@@ -10908,6 +10930,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = AppManifest {
             required_env: Vec::new(),
@@ -11026,6 +11049,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let ent = |name: &str, fields: Vec<ManifestField>, relations: Vec<ManifestRelation>| {
             ManifestEntity {
@@ -11566,6 +11590,7 @@ mod rotation_crdt_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         AppManifest {
             manifest_version: 1,
@@ -11727,6 +11752,7 @@ mod search_secret_field_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -11896,10 +11922,12 @@ mod search_secret_field_tests {
                 fields: vec![
                     ManifestField {
                         unsearchable: subject_unsearchable,
+                        nullable: false,
                         ..field("subject", false)
                     },
                     ManifestField {
                         unsearchable: body_unsearchable,
+                        nullable: false,
                         ..field("body", false)
                     },
                 ],
@@ -12073,6 +12101,7 @@ mod write_preprocessing_tests {
             sync_omit: false,
             max_length,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -12199,6 +12228,7 @@ mod exists_matching_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = AppManifest {
             manifest_version: 1,
@@ -12312,6 +12342,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "status".into(),
@@ -12327,6 +12358,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "seq".into(),
@@ -12342,6 +12374,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 ..Default::default()

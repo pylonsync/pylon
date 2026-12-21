@@ -1,6 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { buildTurnInput, MAX_RUN_MESSAGES } from "../lib/assistant";
-import { loadSettings, toContact, toConversation, TURN_STALE_MS } from "../lib/store";
+import { ABANDONED_TURN_DETAIL, failTurnTexts, loadSettings, lockContact, toContact, toConversation, TURN_STALE_MS } from "../lib/store";
 
 const MAX_TEXTS_PER_TURN = 20;
 const CONTEXT_LINES = 12;
@@ -17,6 +17,12 @@ export default mutation({
   auth: "admin",
   args: { conversationId: v.string() },
   async handler(ctx, args) {
+    const found = await ctx.db.get("Conversation", args.conversationId);
+    if (!found) return { state: "idle" as const };
+    // The sweep and finishTurn take the same lock, so neither can change the
+    // turn between the reads and writes below. Read the conversation again
+    // under it.
+    await lockContact(ctx, String(found.contactId));
     const row = await ctx.db.get("Conversation", args.conversationId);
     if (!row) return { state: "idle" as const };
     const conversation = toConversation(row);
@@ -28,6 +34,10 @@ export default mutation({
         await ctx.db.update("Conversation", conversation.id, { needsAnotherTurn: true });
         return { state: "busy" as const };
       }
+      // A stale turn is taken over: its texts fail, as the sweep would do.
+      if (conversation.turnId) {
+        await failTurnTexts(ctx, conversation.id, conversation.turnId, ABANDONED_TURN_DETAIL);
+      }
     }
 
     const pending = await ctx.db.query("Message", {
@@ -37,7 +47,14 @@ export default mutation({
       $limit: MAX_TEXTS_PER_TURN,
     });
     if (pending.length === 0) {
-      await ctx.db.update("Conversation", conversation.id, { turnState: "idle", needsAnotherTurn: false });
+      // Clear the turn id too, so a late finishTurn of a turn taken over
+      // above cannot queue a reply.
+      await ctx.db.update("Conversation", conversation.id, {
+        turnState: "idle",
+        turnId: null,
+        turnStartedAt: null,
+        needsAnotherTurn: false,
+      });
       return { state: "idle" as const };
     }
 

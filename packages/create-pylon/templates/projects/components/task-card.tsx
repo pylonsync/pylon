@@ -1,6 +1,5 @@
-import React from "react";
 import { cn } from "@/lib/utils";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { duration, type Task } from "@/lib/work";
 
 /**
@@ -56,12 +55,12 @@ export function TaskCard({
         dragging && "opacity-40",
       )}
     >
-      <p className="line-clamp-2 text-[13px] font-medium leading-snug">{task.title}</p>
+      <p className="line-clamp-2 text-sm leading-snug font-medium">{task.title}</p>
       <div className="mt-2.5 flex items-center justify-between gap-2">
         {assignee ? (
           <span className="flex min-w-0 items-center gap-1.5">
-            <Avatar name={assignee} size="sm" />
-            <span className="truncate text-[11.5px] text-muted-foreground">{assignee}</span>
+            <PersonAvatar name={assignee} size="sm" />
+            <span className="truncate text-xs text-muted-foreground">{assignee}</span>
           </span>
         ) : (
           <span />
@@ -69,7 +68,7 @@ export function TaskCard({
         {loggedMinutes > 0 ? (
           <span
             className={cn(
-              "tabular shrink-0 text-[11px]",
+              "tabular shrink-0 text-xs",
               over ? "text-destructive" : "text-muted-foreground",
             )}
             title={estimate > 0 ? `Estimate ${duration(estimate)}` : undefined}

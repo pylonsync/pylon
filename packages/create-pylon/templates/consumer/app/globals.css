@@ -4,6 +4,7 @@
 
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "shadcn/tailwind.css";
 
 /* Tailwind v4 scans these globs for class names. Add an @source line when you
    put markup in another directory. */
@@ -41,7 +42,7 @@
   --destructive: oklch(0.577 0.245 27.325);
   --border: oklch(0.92 0.004 286.32);
   --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.705 0.015 286.067);
+  --ring: var(--brand);
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -54,7 +55,7 @@
   --sidebar-accent: oklch(0.967 0.001 286.375);
   --sidebar-accent-foreground: oklch(0.21 0.006 285.885);
   --sidebar-border: oklch(0.92 0.004 286.32);
-  --sidebar-ring: oklch(0.705 0.015 286.067);
+  --sidebar-ring: var(--brand);
 }
 
 .dark {
@@ -151,11 +152,11 @@
   }
 }
 
-/* The wordmark. Instrument Serif is declared in app.ts. */
 .bg-story-ring {
   background: var(--story-ring);
 }
 
+/* The wordmark. Instrument Serif is declared in app.ts. */
 .font-display {
   font-family: var(--font-display, "Iowan Old Style", Georgia, serif);
 }

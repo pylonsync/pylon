@@ -236,6 +236,22 @@ describe("ssr-client-bundler (Phase 1.5e)", () => {
     }
   });
 
+  test("a failed build reports what Bun found, not only 'Bundle failed'", async () => {
+    tempDir = makeFixture(
+      {
+        "page.tsx": `import missing from "./does-not-exist";\nexport default function P() { return missing; }\n`,
+      },
+      { "layout.tsx": LAYOUT_BODY },
+    );
+    const err = await _doBuildInner(fs, path, tempDir, "app").then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Bun.build failed");
+    expect((err as Error).message).toContain("does-not-exist");
+  });
+
   test("Windows separators: the build succeeds and every manifest path uses /", async () => {
     // node:path on Windows returns "\"-separated relative paths. They used to
     // reach the generated entries as `import Page from "../app\page"`, where
@@ -795,9 +811,14 @@ describe("loading.tsx is wired into the client build", () => {
     expect(runtime).toContain("buildTree(Page, Layouts, currentPageProps, data.component)");
     expect(runtime).toContain("createElement(Suspense, { fallback: createElement(Loading, props) }, tree)");
     // The metadata slot the server renders beside every page, empty in the
-    // browser, from the same module the server uses (ssr-page-tree.ts).
-    expect(runtime).toContain('import { withMetaSlot } from "./page-tree";');
+    // browser, and the server session context, from the same module the
+    // server uses (ssr-page-tree.ts).
+    expect(runtime).toContain('import { withMetaSlot, withServerSession } from "./page-tree";');
     expect(runtime).toContain("tree = withMetaSlot(createElement, Fragment, null, tree);");
+    expect(runtime).toContain(
+      "return withServerSession(createElement, createContext, serverSession, tree);",
+    );
+    expect(runtime).toContain("setServerSession(data.serverSession || null);");
     expect(fs.readFileSync(path.join(tempDir, ".pylon", "page-tree.ts"), "utf8")).toBe(
       fs.readFileSync(path.join(import.meta.dir, "ssr-page-tree.ts"), "utf8"),
     );
@@ -900,12 +921,11 @@ describe("nearestBoundaryComponent across route groups", () => {
 });
 
 describe("client router popstate", () => {
-  test("a hash-only popstate does not re-render the route", () => {
-    // Clicking a same-page anchor fires popstate. Treating it as a navigation
-    // re-rendered the page and scrolled back to the top.
+  test("the router records the rendered path after every render", () => {
+    // The popstate handler compares the new URL with renderedPath to tell a
+    // hash-only entry (no render) from a route change. The behaviour is
+    // checked in ssr-client-nav-runtime.test.ts.
     const src = fs.readFileSync(path.join(import.meta.dir, "ssr-client-bundler.ts"), "utf8");
-    const popstate = src.slice(src.indexOf('window.addEventListener("popstate"'));
-    expect(popstate).toContain("if (next === renderedPath) return;");
     expect(src.match(/renderedPath = location\.pathname \+ location\.search;/g)?.length).toBeGreaterThanOrEqual(3);
   });
 });

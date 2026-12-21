@@ -652,6 +652,12 @@ export interface InputFieldDefinition {
   name: string;
   type: FieldType;
   optional?: boolean;
+  /**
+   * The argument also accepts `null`: `v.union(T, v.null())`, or a "json"
+   * argument whose validator accepts null (`v.any()`, `v.json()`,
+   * `v.null()`, a union with one of them).
+   */
+  nullable?: boolean;
 }
 
 export interface QueryDefinition {
@@ -911,6 +917,8 @@ export interface ManifestInputField {
   type: FieldType;
   optional: boolean;
   unique: false;
+  /** The argument also accepts `null`. Left out when false. */
+  nullable?: boolean;
 }
 
 export interface ManifestQuery {
@@ -927,6 +935,9 @@ export interface ManifestAction {
   auth?: string;
   /** "mutation" or "action" — the manifest bucket holds both. */
   fn_type?: string;
+  /** Each input that accepts null has `nullable`. Without it (a manifest
+   *  from an older SDK), the router accepts null for every `json` input. */
+  nullableInputs?: boolean;
 }
 
 export interface ManifestPolicy {
@@ -2161,11 +2172,12 @@ interface RuntimeFnDefinition {
   auth?: string;
 }
 
-/** A `v.*` validator: `{type, optional?, table?, items?}`. */
+/** A `v.*` validator: `{type, optional?, table?, items?, variants?}`. */
 interface RuntimeValidator {
   type: string;
   optional?: boolean;
   table?: string;
+  variants?: RuntimeValidator[];
 }
 
 /**
@@ -2175,7 +2187,9 @@ interface RuntimeValidator {
  * `v.union(...)`, and `v.any()` all land on `json`. The element type in
  * `Validator.items` is information this boundary throws away — widening
  * `FieldType` is the fix, and it would materially improve a generated
- * OpenAPI spec.
+ * OpenAPI spec. `argsToInput` maps `v.union(T, v.null())` to T with
+ * `nullable: true` before it calls this, and marks any other validator that
+ * accepts null (see `acceptsNull`).
  */
 function validatorToFieldType(validator: RuntimeValidator): FieldType {
   switch (validator.type) {
@@ -2204,13 +2218,47 @@ function argsToInput(
   args: Record<string, RuntimeValidator> | undefined
 ): InputFieldDefinition[] {
   if (!args) return [];
-  return Object.entries(args).map(([name, validator]) => ({
-    name,
-    type: validatorToFieldType(validator),
-    // `v.optional(inner)` sets `optional: true` on the spread validator
-    // itself, so this reads correctly without unwrapping.
-    optional: validator.optional === true,
-  }));
+  return Object.entries(args).map(([name, validator]) => {
+    const inner = nullableInner(validator);
+    return {
+      name,
+      type: validatorToFieldType(inner ?? validator),
+      // `v.optional(inner)` sets `optional: true` on the spread validator
+      // itself, so this reads correctly without unwrapping.
+      optional: validator.optional === true,
+      ...(inner || acceptsNull(validator) ? { nullable: true } : {}),
+    };
+  });
+}
+
+/**
+ * True when the validator accepts `null`. The same rule as `acceptsNull` in
+ * @pylonsync/functions' validateArgs, which the router's /api/actions check
+ * follows through the manifest's `nullable` flag.
+ */
+function acceptsNull(validator: RuntimeValidator): boolean {
+  switch (validator.type) {
+    case "null":
+    case "any":
+    case "json":
+      return true;
+    case "union":
+      return (validator.variants ?? []).some(acceptsNull);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The T in `v.union(T, v.null())`: a union with one or more `v.null()`
+ * variants and exactly one other variant. Any other validator returns
+ * `undefined`.
+ */
+function nullableInner(validator: RuntimeValidator): RuntimeValidator | undefined {
+  if (validator.type !== "union" || !validator.variants) return undefined;
+  const values = validator.variants.filter((variant) => variant.type !== "null");
+  if (values.length !== 1 || values.length === validator.variants.length) return undefined;
+  return values[0];
 }
 
 export interface DiscoveredFunctions {
@@ -2339,16 +2387,21 @@ export async function discoverFunctions(opts?: {
   return { queries, actions, hasAgents };
 }
 
+function inputFieldToManifest(f: InputFieldDefinition): ManifestInputField {
+  return {
+    name: f.name,
+    type: f.type,
+    optional: f.optional ?? false,
+    unique: false as const,
+    ...(f.nullable ? { nullable: true } : {}),
+  };
+}
+
 export function queriesToManifest(queries: QueryDefinition[]): ManifestQuery[] {
   return queries.map((q) => {
     const result: ManifestQuery = { name: q.name };
     if (q.input && q.input.length > 0) {
-      result.input = q.input.map((f) => ({
-        name: f.name,
-        type: f.type,
-        optional: f.optional ?? false,
-        unique: false as const,
-      }));
+      result.input = q.input.map(inputFieldToManifest);
     }
     if (q.auth) result.auth = q.auth;
     return result;
@@ -2361,12 +2414,8 @@ export function actionsToManifest(
   return actions.map((a) => {
     const result: ManifestAction = { name: a.name };
     if (a.input && a.input.length > 0) {
-      result.input = a.input.map((f) => ({
-        name: f.name,
-        type: f.type,
-        optional: f.optional ?? false,
-        unique: false as const,
-      }));
+      result.input = a.input.map(inputFieldToManifest);
+      result.nullableInputs = true;
     }
     if (a.auth) result.auth = a.auth;
     if (a.fnType) result.fn_type = a.fnType;
@@ -2547,6 +2596,40 @@ export type AuthConfig = {
    * deletion rule whenever an app stores user content.
    */
   onDeleteAccount?: string;
+  /**
+   * Limit who may create an account, for an app that only a team uses.
+   * Omit it to let anyone sign up.
+   *
+   * When it is set, a new account is created only for an email that:
+   *
+   * - matches an `allow` entry (`"ada@example.com"`, or `"@example.com"`
+   *   for every address at that domain),
+   * - has a row in the `invites` entity whose `email` is that address in
+   *   lowercase, or
+   * - has a pending org invite.
+   *
+   * The person must also prove they own the email: an email code or link,
+   * an OAuth or SSO provider that marks the email verified, or the code
+   * that a password sign-up sends (the client repeats
+   * `/api/auth/password/register` with `code`). Phone and wallet sign-ups
+   * cannot create accounts. Guest sessions are refused, so
+   * `auth.userId != null` means a signed-in member. Existing accounts sign
+   * in as before.
+   *
+   * ```ts
+   * auth({ signup: { allow: ["@acme.com"], invites: "Invite" } })
+   * ```
+   */
+  signup?: {
+    /** Emails and `@domain` entries that may create an account. */
+    allow?: string[];
+    /**
+     * Entity whose rows invite an email to sign up. It must declare
+     * `email: field.string()`; store the email in lowercase. Your
+     * policies decide who may write it.
+     */
+    invites?: string;
+  };
 };
 
 // ---------------------------------------------------------------------------
@@ -2802,6 +2885,10 @@ export type ManifestAuthConfig = {
   org_roles: string[];
   trusted_origins: string[];
   on_delete_account?: string;
+  signup?: {
+    allow?: string[];
+    invite_entity?: string;
+  };
 };
 
 const BUILTIN_ORG_ROLES = new Set(["owner", "admin", "member"]);
@@ -2876,6 +2963,31 @@ export function auth(cfg: AuthConfig = {}): ManifestAuthConfig {
     org_roles: validateOrgRoles(cfg.orgRoles ?? []),
     trusted_origins: cfg.trustedOrigins ?? [],
     ...(cfg.onDeleteAccount ? { on_delete_account: cfg.onDeleteAccount } : {}),
+    ...(cfg.signup ? { signup: signupConfig(cfg.signup) } : {}),
+  };
+}
+
+const SIGNUP_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SIGNUP_DOMAIN = /^@[^\s@.][^\s@]*\.[^\s@]*[^\s@.]$/;
+
+/** `auth({ signup })` in the manifest's shape. Throws on an `allow`
+ *  entry that is not an email or an `@domain`, the same rule the runtime
+ *  applies at startup. */
+function signupConfig(
+  signup: NonNullable<AuthConfig["signup"]>,
+): NonNullable<ManifestAuthConfig["signup"]> {
+  const allow = (signup.allow ?? []).map((entry) => {
+    const value = entry.trim().toLowerCase();
+    if (!SIGNUP_EMAIL.test(value) && !SIGNUP_DOMAIN.test(value)) {
+      throw new Error(
+        `auth.signup.allow entry "${entry}" is not an email or an @domain, for example "ada@example.com" or "@example.com"`,
+      );
+    }
+    return value;
+  });
+  return {
+    ...(allow.length > 0 ? { allow } : {}),
+    ...(signup.invites ? { invite_entity: signup.invites } : {}),
   };
 }
 

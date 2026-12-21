@@ -31,8 +31,19 @@ const COLORS = [
   { token: "bubble-out-text", swatch: "bg-bubble-out-text" },
   { token: "bubble-in", swatch: "bg-bubble-in" },
   { token: "bubble-in-text", swatch: "bg-bubble-in-text" },
+  { token: "owner", swatch: "bg-owner" },
   { token: "warn", swatch: "bg-warn" },
   { token: "ok", swatch: "bg-ok" },
+  { token: "chart-1", swatch: "bg-chart-1" },
+  { token: "chart-2", swatch: "bg-chart-2" },
+  { token: "chart-3", swatch: "bg-chart-3" },
+  { token: "chart-4", swatch: "bg-chart-4" },
+  { token: "chart-5", swatch: "bg-chart-5" },
+  { token: "sidebar", swatch: "bg-sidebar" },
+  { token: "sidebar-primary", swatch: "bg-sidebar-primary" },
+  { token: "sidebar-accent", swatch: "bg-sidebar-accent" },
+  { token: "sidebar-border", swatch: "bg-sidebar-border" },
+  { token: "sidebar-ring", swatch: "bg-sidebar-ring" },
 ];
 
 const TYPE_SCALE = [

@@ -1,4 +1,3 @@
-import React from "react";
 import { Link } from "@pylonsync/react";
 import type { ProjectView } from "@/lib/agency";
 
@@ -16,12 +15,12 @@ export const WRAP_NARROW = "mx-auto w-full max-w-2xl px-6";
 
 // A text link: black, underlined, brand color on hover.
 export const TEXT_LINK =
-  "underline decoration-zinc-300 underline-offset-[5px] transition-colors hover:text-brand hover:decoration-brand";
+  "underline decoration-muted-foreground/40 underline-offset-[5px] transition-colors hover:text-brand hover:decoration-brand";
 
 export function Divider() {
   return (
     <div className={WRAP}>
-      <div className="border-t border-zinc-200" />
+      <div className="border-t border-border" />
     </div>
   );
 }
@@ -33,7 +32,7 @@ export function SectionTitle({ title, body }: { title: string; body?: string }) 
       <h2 className="font-display text-balance text-[2.25rem] leading-[1.05] tracking-[-0.01em] text-ink sm:text-[2.75rem]">
         {title}
       </h2>
-      {body ? <p className="mt-4 max-w-xl text-[16px] leading-relaxed text-zinc-600">{body}</p> : null}
+      {body ? <p className="mt-4 max-w-xl text-[16px] leading-relaxed text-muted-foreground">{body}</p> : null}
     </div>
   );
 }
@@ -55,12 +54,12 @@ export function ProjectCard({ p, wide = false }: { p: ProjectView; wide?: boolea
         <h3 className="font-display text-[1.5rem] leading-none text-ink transition-colors group-hover:text-brand">
           {p.title}
         </h3>
-        <span className="shrink-0 text-[13px] text-zinc-500">
+        <span className="shrink-0 text-[13px] text-muted-foreground">
           {p.client}
           {p.year ? `, ${p.year}` : ""}
         </span>
       </div>
-      <p className="mt-2 text-[14px] leading-relaxed text-zinc-600">{p.summary}</p>
+      <p className="mt-2 text-[14px] leading-relaxed text-muted-foreground">{p.summary}</p>
     </Link>
   );
 }
@@ -96,18 +95,18 @@ export function ImagePlaceholder({
   const radius = shape === "circle" ? "rounded-full" : "rounded-sm";
   if (src) {
     return (
-      <div className={`relative overflow-hidden bg-zinc-100 ${aspect} ${radius} ${className}`}>
+      <div className={`relative overflow-hidden bg-muted ${aspect} ${radius} ${className}`}>
         <img src={src} alt={title} className="absolute inset-0 size-full object-cover" loading="lazy" />
       </div>
     );
   }
   return (
     <div
-      className={`relative grid place-items-center overflow-hidden border border-dashed border-zinc-300 bg-zinc-50 ${aspect} ${radius} ${className}`}
+      className={`relative grid place-items-center overflow-hidden border border-dashed border-input bg-muted/50 ${aspect} ${radius} ${className}`}
     >
       <div className="px-4 text-center">
         <svg
-          className="mx-auto size-7 text-zinc-300"
+          className="mx-auto size-7 text-muted-foreground/50"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -120,8 +119,8 @@ export function ImagePlaceholder({
           <circle cx="9" cy="9" r="1.6" />
           <path d="m21 15-4.5-4.5L7 20" />
         </svg>
-        <p className="mt-2 text-[12.5px] font-medium text-zinc-500">{title}</p>
-        {hint ? <p className="mt-1 text-[11px] leading-snug text-zinc-400">{hint}</p> : null}
+        <p className="mt-2 text-[12.5px] font-medium text-muted-foreground">{title}</p>
+        {hint ? <p className="mt-1 text-[11px] leading-snug text-muted-foreground">{hint}</p> : null}
       </div>
     </div>
   );

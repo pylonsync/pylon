@@ -15,20 +15,24 @@ import { spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	existsSync,
 	readFileSync,
 	readdirSync,
+	realpathSync,
+	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fromMarkdown } from "mdast-util-from-markdown";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(HERE, "..", "bin", "create-pylon.js");
 
-function runScaffold({ name, template, cwd, templatesDir, platforms }) {
+function runScaffold({ name, template, cwd, templatesDir, platforms, ownerEmail }) {
 	// Pass EVERY flag the scaffolder would otherwise prompt for (name positional,
 	// --template, --bun for the package manager) so the run is fully
 	// non-interactive; --skip-install keeps it offline. input:"" is a belt-and-
@@ -45,6 +49,7 @@ function runScaffold({ name, template, cwd, templatesDir, platforms }) {
 			"--bun",
 			"--skip-install",
 			...(platforms ? ["--platforms", platforms] : []),
+			...(ownerEmail ? ["--owner-email", ownerEmail] : []),
 		],
 		{ cwd, env, encoding: "utf8", input: "" },
 	);
@@ -321,7 +326,7 @@ test("the imessage template is listed in --help", () => {
 function runUnderNpm(args, npmConfig, cwd) {
 	const env = { ...process.env, npm_config_user_agent: "npm/10.9.3 node/v22.0.0" };
 	for (const key of Object.keys(env)) {
-		if (/^npm_config_(template|platforms|skip_install|skill|bun|pnpm|yarn|npm|help)$/.test(key)) {
+		if (/^npm_config_(template|platforms|owner_email|skip_install|skill|bun|pnpm|yarn|npm|help)$/.test(key)) {
 			delete env[key];
 		}
 	}
@@ -367,6 +372,23 @@ test("`--template=saas` consumed by npm scaffolds saas", () => {
 	);
 	assert.equal(res.status, 0, res.stderr);
 	assert.match(res.stdout, /Creating myapp \(saas\)/);
+});
+
+test("an npm-consumed --owner-email is written to lib/team.ts", () => {
+	for (const [label, env, positionals] of [
+		["--owner-email=x", { npm_config_owner_email: "Sam@Acme.test" }, ["myapp"]],
+		["--owner-email x", { npm_config_owner_email: "true" }, ["myapp", "Sam@Acme.test"]],
+	]) {
+		const dir = mkdtempSync(join(tmpdir(), "cp-npm-owner-"));
+		const res = runUnderNpm(
+			positionals,
+			{ npm_config_template: "crm", npm_config_skip_install: "true", npm_config_skill: "", ...env },
+			dir,
+		);
+		assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+		const team = readFileSync(join(dir, "myapp", "lib", "team.ts"), "utf8");
+		assert.match(team, /"sam@acme\.test"/, label);
+	}
 });
 
 test("npm-consumed --template and --platforms are both recovered", () => {
@@ -835,50 +857,131 @@ test("the tinted-chip check catches the patterns it is for", () => {
 	}
 });
 
-// Every template with a frontend ships the same UI base: primitives built on
-// ui-sdk, the `/internal/design` and `/internal/components` reference pages,
-// and the agent rules that tell an agent to reuse and compose components.
+// Every template with a frontend ships the same UI base: the shadcn kit on
+// ui-sdk from `templates/_ui`, copied in at scaffold time, the
+// `/internal/design` and `/internal/components` reference pages, and screens
+// built from kit components. These tests check the scaffolded tree.
 const TEMPLATES_DIR = resolve(HERE, "..", "templates");
-const UNIFIED_FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR)
-	.filter(
-		(name) =>
-			existsSync(join(TEMPLATES_DIR, name, "app.ts")) &&
-			existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
-	)
-	.map((name) => ({ name, root: join(TEMPLATES_DIR, name) }));
-const BACKEND_DIR = join(TEMPLATES_DIR, "backend");
-const MONOREPO_FRONTEND_TEMPLATES = existsSync(BACKEND_DIR)
-	? readdirSync(BACKEND_DIR)
-			.map((name) => ({
-				name: `backend/${name}`,
-				root: join(BACKEND_DIR, name, "apps", "api"),
-			}))
-			.filter(
-				({ root }) =>
-					existsSync(join(root, "app.ts")) &&
-					existsSync(join(root, "app", "layout.tsx")),
-			)
-	: [];
-const FRONTEND_TEMPLATES = [...UNIFIED_FRONTEND_TEMPLATES, ...MONOREPO_FRONTEND_TEMPLATES];
+const KIT_DIR = join(TEMPLATES_DIR, "_ui");
+const FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR).filter(
+	(name) =>
+		existsSync(join(TEMPLATES_DIR, name, "app.ts")) &&
+		existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
+);
+
+/** Every file under `dir`, as `/`-separated paths relative to it (also on
+ *  Windows, so they compare with paths written in docs and code). Symlinks
+ *  are skipped: `.claude/skills/*` link to `.agents/skills/*`, which is
+ *  walked on its own. */
+function filesUnder(dir, base = dir) {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const path = join(dir, entry.name);
+		if (entry.isSymbolicLink()) return [];
+		if (entry.isDirectory()) return entry.name === "node_modules" ? [] : filesUnder(path, base);
+		return [relative(base, path).split(sep).join("/")];
+	});
+}
+
+const KIT_UI = filesUnder(join(KIT_DIR, "components", "ui"));
 
 test("there are frontend templates to check", () => {
-	assert.ok(FRONTEND_TEMPLATES.length >= 22, `found ${FRONTEND_TEMPLATES.length}`);
+	assert.ok(FRONTEND_TEMPLATES.length >= 20, `found ${FRONTEND_TEMPLATES.length}`);
+	assert.ok(KIT_UI.length >= 50, `the kit has ${KIT_UI.length} components`);
 });
 
-for (const { name, root } of FRONTEND_TEMPLATES) {
-	const read = (...parts) => readFileSync(join(root, ...parts), "utf8");
+test("templates do not keep their own copy of the kit", () => {
+	const own = FRONTEND_TEMPLATES.filter(
+		(name) =>
+			existsSync(join(TEMPLATES_DIR, name, "components", "ui")) ||
+			existsSync(join(TEMPLATES_DIR, name, "components.json")),
+	);
+	assert.deepEqual(own, [], "edit templates/_ui instead");
+});
 
-	test(`${name}: depends on ui-sdk and on no other component library`, () => {
+test("the kit is not copied into a template with no web frontend", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "create-pylon-kit-"));
+	const res = runScaffold({ name: "app", template: "mobile", cwd });
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(!existsSync(join(cwd, "app", "components.json")));
+});
+
+const SCAFFOLD_ROOT = mkdtempSync(join(tmpdir(), "create-pylon-ui-"));
+
+for (const name of FRONTEND_TEMPLATES) {
+	const root = join(SCAFFOLD_ROOT, name);
+	const read = (...parts) => readFileSync(join(root, ...parts), "utf8");
+	const sources = () => {
+		assert.ok(existsSync(join(root, "package.json")), "the scaffold step did not run");
+		return filesUnder(root).filter((file) => /\.(tsx?|css)$/.test(file) && !file.startsWith("components/ui/"));
+	};
+
+	test(`${name}: scaffolds`, () => {
+		const res = runScaffold({
+			name,
+			template: name,
+			cwd: SCAFFOLD_ROOT,
+			ownerEmail: "owner@team.test",
+		});
+		assert.equal(res.status, 0, res.stderr);
+	});
+
+	test(`${name}: has the kit, unchanged, and its dependencies`, () => {
+		for (const file of KIT_UI) {
+			assert.equal(
+				read("components", "ui", file),
+				readFileSync(join(KIT_DIR, "components", "ui", file), "utf8"),
+				`components/ui/${file} differs from the kit`,
+			);
+		}
+		const config = JSON.parse(read("components.json"));
+		assert.equal(config.style, "ui-sdk-nova");
 		const pkg = JSON.parse(read("package.json"));
 		const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-		assert.ok(deps["@ui-sdk/react"], "missing @ui-sdk/react");
-		assert.ok(deps["@ui-sdk/core"], "missing @ui-sdk/core");
+		for (const dep of ["@ui-sdk/react", "@ui-sdk/core", "cn", "class-variance-authority", "lucide-react", "recharts", "tw-animate-css", "shadcn"]) {
+			assert.ok(deps[dep], `missing ${dep}`);
+		}
 		const other = Object.keys(deps).filter(
-			(dep) => dep === "radix-ui" || dep.startsWith("@radix-ui/"),
+			(dep) =>
+				dep === "radix-ui" ||
+				dep.startsWith("@radix-ui/") ||
+				dep.startsWith("@base-ui") ||
+				dep === "clsx" ||
+				dep === "tailwind-merge",
 		);
-		assert.deepEqual(other, []);
-		assert.ok(!existsSync(join(root, "components.json")), "components.json is shadcn config");
-		assert.match(read("app", "globals.css"), /@layer ui-sdk;[\s\S]*@import "tailwindcss"/);
+		assert.deepEqual(other, [], "the kit covers these");
+		assert.equal(JSON.parse(read("tsconfig.json")).compilerOptions.jsx, "react-jsx");
+		const css = read("app", "globals.css");
+		assert.match(
+			css,
+			/@layer ui-sdk;[\s\S]*@import "tailwindcss";[\s\S]*@import "tw-animate-css";[\s\S]*@import "shadcn\/tailwind.css";/,
+		);
+		for (const token of ["sidebar", "sidebar-accent", "chart-1", "chart-5"]) {
+			assert.match(css, new RegExp(`--color-${token}:`), `globals.css maps no --color-${token}`);
+		}
+	});
+
+	test(`${name}: screens use the kit, not ui-sdk or native controls`, () => {
+		const problems = [];
+		for (const file of sources()) {
+			const src = read(file);
+			if (/from "@ui-sdk\//.test(src)) problems.push(`${file}: imports ui-sdk; use components/ui`);
+			if (/\bwindow\.confirm\(|\bconfirm\(/.test(src)) problems.push(`${file}: confirm(); use AlertDialog`);
+			if (/\b(alert|prompt)\(["'`]/.test(src)) problems.push(`${file}: alert()/prompt()`);
+			if (/<select[\s>]/.test(src)) problems.push(`${file}: <select>; use Select or NativeSelect`);
+			if (/<(button|input|textarea)[\s>]/.test(src) && !file.startsWith("app/internal/"))
+				problems.push(`${file}: raw <button>/<input>/<textarea>; use Button, Input, Textarea`);
+		}
+		assert.deepEqual(problems, []);
+	});
+
+	test(`${name}: no placeholder is left`, () => {
+		assert.ok(existsSync(join(root, "package.json")), "the scaffold step did not run");
+		// The keys of `SUBS` in bin/create-pylon.js. A wider pattern matches
+		// real names in shipped docs, such as `__PYLON_DATA__` in the skill.
+		const placeholder = /__(APP_NAME(_KEBAB|_SNAKE|_PASCAL)?|PYLON_VERSION|WORKSPACE_DEP|RUN_DEV|OWNER_EMAIL)__/;
+		const left = filesUnder(root).filter((file) => placeholder.test(read(file)));
+		assert.deepEqual(left, []);
 	});
 
 	test(`${name}: ships the internal design and components pages`, () => {
@@ -886,27 +989,28 @@ for (const { name, root } of FRONTEND_TEMPLATES) {
 			["app", "internal", "layout.tsx"],
 			["app", "internal", "sections.ts"],
 			["app", "internal", "design", "page.tsx"],
+			["app", "internal", "design", "sections.ts"],
 			["app", "internal", "components", "page.tsx"],
 		]) {
 			assert.ok(existsSync(join(root, ...file)), `missing ${file.join("/")}`);
 		}
-		// The layout is a sidebar with a link to each page.
 		const layout = read("app", "internal", "layout.tsx");
-		assert.match(layout, /<aside/);
-		assert.match(layout, /href="\/internal\/design"/);
-		assert.match(layout, /href="\/internal\/components"/);
+		assert.match(layout, /<Sidebar\b/);
+		assert.match(layout, /\/internal\/design/);
+		assert.match(layout, /\/internal\/components/);
 		assert.match(read("app", "robots.ts"), /"\/internal\/"|disallow: "\/"/);
 	});
 
 	test(`${name}: the gallery shows every component in components/ui`, () => {
-		const gallery = read("app", "internal", "components", "page.tsx");
+		const galleryDir = join(root, "app", "internal", "components");
+		const gallery = filesUnder(galleryDir)
+			.map((file) => readFileSync(join(galleryDir, file), "utf8"))
+			.join("\n");
 		const sections = read("app", "internal", "sections.ts");
-		const missing = readdirSync(join(root, "components", "ui"))
-			.filter((file) => file.endsWith(".tsx"))
+		const missing = KIT_UI.filter((file) => file.endsWith(".tsx"))
 			.map((file) => file.replace(/\.tsx$/, ""))
 			.filter((component) => !gallery.includes(`"@/components/ui/${component}"`));
 		assert.deepEqual(missing, [], "components with no Showcase");
-		// Each Showcase id has a sidebar entry.
 		for (const [, id] of gallery.matchAll(/<Showcase\s+id="([^"]+)"/g)) {
 			assert.ok(sections.includes(`id: "${id}"`), `sections.ts has no entry for "${id}"`);
 		}
@@ -921,8 +1025,6 @@ for (const { name, root } of FRONTEND_TEMPLATES) {
 			.filter((token) => !page.includes(`"bg-${token}"`));
 		assert.deepEqual([...new Set(missing)], []);
 	});
-
-
 }
 
 test("generated iOS consumer sends upload credentials only to the API origin", { skip: process.platform !== "darwin" }, () => {
@@ -935,4 +1037,193 @@ test("generated iOS consumer sends upload credentials only to the API origin", {
 	assert.equal(build.status, 0, build.stderr);
 	const run = spawnSync(binary, [], { encoding: "utf8" });
 	assert.equal(run.status, 0, run.stderr);
+});
+
+/**
+ * The waitlist files that hold demo code: the demo modules (a file in `lib/`
+ * or `functions/` with "demo" in its name, and any file that re-exports from
+ * one), every file that imports one, and every file that calls the
+ * `seedDemo` function by name. Read with the TypeScript parser, so comments
+ * do not count and any quote style does. Imports resolve with TypeScript's
+ * module resolver and the template's tsconfig, so `lib` and `lib/index.ts`
+ * stay two modules and `.js` names its `.ts` source. A module re-exports a
+ * demo module with `export … from`, or by exporting a name it imported from
+ * one.
+ */
+function waitlistDemoFiles(rootDir) {
+	const root = realpathSync(rootDir);
+	const sources = filesUnder(root).filter((file) => /\.tsx?$/.test(file));
+	const configPath = join(root, "tsconfig.json");
+	const options = existsSync(configPath)
+		? ts.parseJsonConfigFileContent(ts.readConfigFile(configPath, ts.sys.readFile).config, ts.sys, root).options
+		: {
+				module: ts.ModuleKind.ESNext,
+				moduleResolution: ts.ModuleResolutionKind.Bundler,
+				baseUrl: root,
+				paths: { "@/*": ["./*"] },
+			};
+	const resolveImport = (from, spec) => {
+		const resolved = ts.resolveModuleName(spec, join(root, from), options, ts.sys).resolvedModule;
+		if (!resolved || resolved.isExternalLibraryImport) return null;
+		const file = relative(root, realpathSync(resolved.resolvedFileName)).split(sep).join("/");
+		return file.startsWith("../") ? null : file;
+	};
+	const literalOf = (node) =>
+		(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+		node.moduleSpecifier &&
+		ts.isStringLiteral(node.moduleSpecifier)
+			? node.moduleSpecifier.text
+			: ts.isCallExpression(node) &&
+				  node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+				  node.arguments[0] &&
+				  ts.isStringLiteralLike(node.arguments[0])
+				? node.arguments[0].text
+				: null;
+	const parsed = sources.map((file) => {
+		const src = readFileSync(join(root, file), "utf8");
+		const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+		const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, kind);
+		const imports = [];
+		const reexports = [];
+		// Local name -> the module it was imported from.
+		const importedFrom = new Map();
+		// Local names this module exports without `from`.
+		const exportedLocals = [];
+		let callsSeedDemo = false;
+		const visit = (node) => {
+			const literal = literalOf(node);
+			const target = literal === null ? null : resolveImport(file, literal);
+			if (target !== null) {
+				imports.push(target);
+				if (ts.isExportDeclaration(node)) reexports.push(target);
+				const clause = ts.isImportDeclaration(node) ? node.importClause : undefined;
+				if (clause) {
+					if (clause.name) importedFrom.set(clause.name.text, target);
+					const bindings = clause.namedBindings;
+					if (bindings && ts.isNamespaceImport(bindings)) importedFrom.set(bindings.name.text, target);
+					if (bindings && ts.isNamedImports(bindings)) {
+						for (const element of bindings.elements) importedFrom.set(element.name.text, target);
+					}
+				}
+			}
+			if (ts.isExportDeclaration(node) && !node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
+				for (const element of node.exportClause.elements) exportedLocals.push((element.propertyName ?? element.name).text);
+			}
+			if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) exportedLocals.push(node.expression.text);
+			// callFn("seedDemo", ...) and the like.
+			if (ts.isCallExpression(node) && node.arguments.some((a) => ts.isStringLiteralLike(a) && a.text === "seedDemo")) {
+				callsSeedDemo = true;
+			}
+			ts.forEachChild(node, visit);
+		};
+		visit(sf);
+		for (const local of exportedLocals) {
+			if (importedFrom.has(local)) reexports.push(importedFrom.get(local));
+		}
+		return { file, imports, reexports, callsSeedDemo };
+	});
+	// A demo module is a file under lib/ or functions/ with "demo" in its
+	// name, or the index file of a directory there with "demo" in its name.
+	const demoModules = new Set(
+		sources.filter((file) => /^(lib|functions)\/(?:[^/]*demo[^/]*\.tsx?|[^/]*demo[^/]*\/index\.tsx?)$/i.test(file)),
+	);
+	// A barrel that re-exports a demo module is a demo module too, to any depth.
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const p of parsed) {
+			if (!demoModules.has(p.file) && p.reexports.some((t) => demoModules.has(t))) {
+				demoModules.add(p.file);
+				grew = true;
+			}
+		}
+	}
+	return parsed
+		.filter((p) => demoModules.has(p.file) || p.callsSeedDemo || p.imports.some((t) => demoModules.has(t)))
+		.map((p) => p.file);
+}
+
+/** The inline-code file paths in the ordered-list steps of the README's
+ *  "Demo data" section, read with a Markdown parser. Text outside the steps
+ *  and HTML comments do not count; a step may wrap across lines. */
+function waitlistCleanupSteps(readme) {
+	const tree = fromMarkdown(readme);
+	const named = new Set();
+	const collect = (node) => {
+		if (node.type === "inlineCode" && /^[^\s]+\.tsx?$/.test(node.value)) named.add(node.value);
+		for (const child of node.children ?? []) collect(child);
+	};
+	let inSection = false;
+	for (const node of tree.children) {
+		if (node.type === "heading" && node.depth <= 2) {
+			inSection = node.depth === 2 && node.children.map((c) => c.value ?? "").join("") === "Demo data";
+		} else if (inSection && node.type === "list" && node.ordered) {
+			collect(node);
+		}
+	}
+	return named;
+}
+
+test("waitlist: the README's demo cleanup steps name every file with demo code", () => {
+	const root = join(TEMPLATES_DIR, "waitlist");
+	const named = waitlistCleanupSteps(readFileSync(join(root, "README.md"), "utf8"));
+	const files = waitlistDemoFiles(root);
+	assert.ok(files.length >= 4, `found ${files.join(", ")}`);
+	const missing = files.filter((file) => !named.has(file));
+	assert.deepEqual(missing, [], "the README cleanup leaves these files sending or testing the seed request");
+});
+
+test("waitlist demo checks: only the numbered steps count, and any import style is found", () => {
+	const readme = [
+		"## Demo data",
+		"Demo rows come from `functions/seedDemo.ts` and `lib/demo.ts`.",
+		"",
+		"1. Delete `lib/seed-demo.ts` and",
+		"   `tests/demo.test.ts`.",
+		"2. In `app/page.tsx`, delete the call.",
+		"<!--",
+		"3. In `app/hidden.tsx`, delete the call.",
+		"-->",
+		"",
+		"## Next",
+		"1. `lib/other.ts`",
+	].join("\n");
+	assert.deepEqual([...waitlistCleanupSteps(readme)].sort(), ["app/page.tsx", "lib/seed-demo.ts", "tests/demo.test.ts"]);
+
+	const root = mkdtempSync(join(tmpdir(), "waitlist-demo-"));
+	const write = (file, text) => {
+		mkdirSync(dirname(join(root, file)), { recursive: true });
+		writeFileSync(join(root, file), text);
+	};
+	write("lib/demo.ts", "export const demoSignups = [];\n");
+	write("lib/seed-demo.ts", "export function requestDemoSignups() {}\n");
+	write("lib/index.ts", 'export { requestDemoSignups } from "./seed-demo";\n');
+	write("app/single.tsx", "import { demoSignups } from '../lib/demo';\nexport const n = demoSignups.length;\n");
+	write("app/alias.tsx", 'import { demoSignups } from "@/lib/demo";\nexport const n = demoSignups;\n');
+	write("app/js-ext.tsx", 'import { demoSignups } from "../lib/demo.js";\nexport const n = demoSignups;\n');
+	write("app/barrel.tsx", 'import { requestDemoSignups } from "../lib";\nrequestDemoSignups();\n');
+	write("lib/helpers/index.ts", 'import { requestDemoSignups } from "../seed-demo";\nexport { requestDemoSignups };\n');
+	write("app/barrel2.tsx", 'import { requestDemoSignups } from "../lib/helpers";\nrequestDemoSignups();\n');
+	// `../shared` is shared.ts, not shared/index.ts, which re-exports the demo.
+	write("shared.ts", "export const other = 1;\n");
+	write("shared/index.ts", 'export * from "../lib/demo";\n');
+	write("app/shared-user.tsx", 'import { other } from "../shared";\nexport const n = other;\n');
+	write("lib/sample-demo/index.ts", "export const sampleRows = [];\n");
+	write("app/dir.tsx", 'import { sampleRows } from "../lib/sample-demo";\nexport const n = sampleRows;\n');
+	write("app/call.ts", 'declare const callFn: (n: string) => void;\ncallFn("seedDemo");\n');
+	write("app/comment.ts", "// seedDemo lib/demo\nexport const x = 1;\n");
+	assert.deepEqual(waitlistDemoFiles(root).sort(), [
+		"app/alias.tsx",
+		"app/barrel.tsx",
+		"app/barrel2.tsx",
+		"app/call.ts",
+		"app/dir.tsx",
+		"app/js-ext.tsx",
+		"app/single.tsx",
+		"lib/demo.ts",
+		"lib/helpers/index.ts",
+		"lib/index.ts",
+		"lib/sample-demo/index.ts",
+		"lib/seed-demo.ts",
+		"shared/index.ts",
+	]);
 });

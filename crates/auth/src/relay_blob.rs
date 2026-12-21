@@ -76,6 +76,24 @@ pub fn derive_app_secret(root_secret: &str, app: &str) -> String {
 /// within minutes.
 pub const DEFAULT_TTL_SECS: u64 = 15 * 60;
 
+static MAX_TTL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cap the lifetime of the blobs this process mints; 0 removes the cap. A
+/// server whose access can end while a relay socket is open (the org-only
+/// access gate) sets it, so the socket outlives a revocation by at most the
+/// cap.
+pub fn set_max_ttl_secs(secs: u64) {
+    MAX_TTL_SECS.store(secs, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The cap set by [`set_max_ttl_secs`], if any.
+pub fn max_ttl_secs() -> Option<u64> {
+    match MAX_TTL_SECS.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
 /// The signed claims — a mirror of the policy-relevant [`AuthContext`]
 /// fields. API-key fields are deliberately absent: the relay is a
 /// read-side fan-out and key scopes gate routes, not policies.

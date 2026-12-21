@@ -36,6 +36,7 @@ fn field(name: &str) -> ManifestField {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     }
 }
 
@@ -338,6 +339,7 @@ impl pylon_router::FnOps for FeedFns {
             internal: false,
             auth: pylon_functions::registry::FnAuthMode::Guest,
             timeout_secs: None,
+            webhook: false,
         })
     }
     fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef> {

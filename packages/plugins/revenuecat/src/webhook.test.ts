@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import { validateArgs } from "@pylonsync/functions";
+
+import { upsertEntitlementHandler } from "./handlers/internal";
 import { entitlementsFromSubscriber, syncEntitlementsHandler } from "./handlers/sync";
 import { hasEntitlement as hasEntitlementClient } from "./client";
 import { entitlementIdsOf, revenuecatWebhookHandler, statusForEvent, webhookAuthorized } from "./handlers/webhook";
@@ -64,6 +67,10 @@ describe("event mapping", () => {
 	});
 });
 
+const UPSERT_ARGS = (upsertEntitlementHandler({ entitlements: ["pro"] }) as unknown as {
+	args: Parameters<typeof validateArgs>[1];
+}).args;
+
 function ctxWith(headers: Record<string, string>, body: unknown, env: Record<string, string>) {
 	const mutations: Array<Record<string, unknown>> = [];
 	const ctx = {
@@ -72,7 +79,10 @@ function ctxWith(headers: Record<string, string>, body: unknown, env: Record<str
 		request: { headers, rawBody: JSON.stringify(body) },
 		error: (code: string, message: string) => Object.assign(new Error(message), { code }),
 		runQuery: async () => [] as never,
+		// The server checks these args against the upsert's validator.
 		runMutation: async (_name: string, args: Record<string, unknown>) => {
+			const { errors } = validateArgs(args, UPSERT_ARGS);
+			if (errors.length > 0) throw new Error(`INVALID_ARGS: ${errors.join("; ")}`);
 			mutations.push(args);
 			return { changed: true } as never;
 		},
@@ -120,6 +130,16 @@ describe("webhook handler", () => {
 			environment: "SANDBOX",
 			expiresAt: "2026-10-05T00:00:00.000Z",
 		});
+	});
+
+	test("a purchase with no expiry and no environment writes null for both", async () => {
+		const { ctx, mutations } = ctxWith(
+			{ authorization: "s3cret" },
+			{ event: { type: "NON_RENEWING_PURCHASE", app_user_id: "user_1", product_id: "lifetime", entitlement_ids: ["pro"], store: "APP_STORE" } },
+			{ REVENUECAT_WEBHOOK_AUTH: "s3cret" },
+		);
+		expect((await handler.handler(ctx, {})).applied).toBe(1);
+		expect(mutations[0]).toMatchObject({ environment: null, expiresAt: null });
 	});
 
 	test("anonymous subscribers are acknowledged and ignored", async () => {

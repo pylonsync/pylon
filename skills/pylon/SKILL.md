@@ -7,7 +7,7 @@ description: Build real full-stack apps with Pylon — schema, policies, server 
 
 You are helping build a real application on **Pylon** (pylonsync.com), an agent-native full-stack framework written in Rust with a TypeScript SDK. **Pylon renders your React frontend AND runs your backend** — schema, live queries, auth, server functions, jobs, search, and native server-side rendering, all on one port. It's a Rust server that runs your TypeScript and SSR on Bun. SQLite by default or Postgres. It's production infrastructure, not a sandbox: real auth, row-level policies, and one-command deploy — build like it ships. This skill gives you the shape, conventions, and gotchas to build Pylon apps correctly.
 
-**Scaffold a new app with `npm create @pylonsync/pylon@latest my-app`** — the default template (`barebones`) is the smallest full-stack SSR app that runs: one entity, a live list, optimistic create. To pass options through npm, put `--` before them: `npm create @pylonsync/pylon@latest my-app -- --template saas`. **Building an actual product? `--template saas`** — marketing landing, multi-tenant dashboard (orgs, members, tenant-scoped data), first-run onboarding wizard, pricing page, auth (password, email code, Google, reset) and Stripe billing with a trial already wired. **Shipping a mobile app? `--template mobile`** — an Expo Router app with guest-first onboarding, Sign in with Apple / Google / email code, a RevenueCat paywall (`@pylonsync/revenuecat`), offline sync, EAS build profiles, and `STORE.md`, the App Store submission checklist; the backend lives in `apps/api` and also serves the app's public website (landing page, `/support`, `/privacy`, `/terms`, copy in `lib/site.ts`), so the privacy-policy URL both stores demand is live on the same host as the API from the first deploy. `npm create @pylonsync/pylon@latest --help` lists the rest (crm, helpdesk, shop, chat, …). Needs **no global install**: `@pylonsync/cli` ships as a devDependency, so `npm run dev` runs the server. Prefer this. `pylon init` (needs the global CLI) scaffolds a **backend-only** app by default — add `--frontend nextjs|react|tanstack` to pair a separate frontend host. Global CLI install: `curl -fsSL https://www.pylonsync.com/install.sh | bash` (Windows: `powershell -c "irm https://www.pylonsync.com/install.ps1 | iex"`). **Bun ≥ 1.0 must be on PATH** — the Rust server spawns Bun to run your TypeScript + SSR.
+**Scaffold a new app with `npm create @pylonsync/pylon@latest my-app`** — the default template (`barebones`) is a small full-stack SSR notes app: one entity, a list and an editor with autosave, live sync between tabs, and one server function. To pass options through npm, put `--` before them: `npm create @pylonsync/pylon@latest my-app -- --template saas`. **Building an actual product? `--template saas`** — marketing landing, multi-tenant dashboard (orgs, members, tenant-scoped data), first-run onboarding wizard, pricing page, auth (password, email code, Google, reset) and Stripe billing with a trial already wired. **Shipping a mobile app? `--template mobile`** — an Expo Router app with guest-first onboarding, Sign in with Apple / Google / email code, a RevenueCat paywall (`@pylonsync/revenuecat`), offline sync, EAS build profiles, and `STORE.md`, the App Store submission checklist; the backend lives in `apps/api` and also serves the app's public website (landing page, `/support`, `/privacy`, `/terms`, copy in `lib/site.ts`), so the privacy-policy URL both stores demand is live on the same host as the API from the first deploy. `npm create @pylonsync/pylon@latest --help` lists the rest (crm, helpdesk, shop, chat, …). Needs **no global install**: `@pylonsync/cli` ships as a devDependency, so `npm run dev` runs the server. Prefer this. `pylon init` (needs the global CLI) scaffolds a **backend-only** app by default — add `--frontend nextjs|react|tanstack` to pair a separate frontend host. Global CLI install: `curl -fsSL https://www.pylonsync.com/install.sh | bash` (Windows: `powershell -c "irm https://www.pylonsync.com/install.ps1 | iex"`). **Bun ≥ 1.0 must be on PATH** — the Rust server spawns Bun to run your TypeScript + SSR.
 
 ## Authoritative references
 
@@ -403,6 +403,17 @@ more than it looks:
 - Pair an expensive policy with `sync: false` or a `sync` scope, so the
   expression isn't run across a whole growing table on every connect.
 
+**Gotcha: `auth.userId != null` lets guests in.** A guest session
+(`/api/auth/guest`, `<EnsureGuest>`) has an `auth.userId`, and any browser can
+open one. For signed-in users write `auth.userId != null && !auth.isGuest`. For
+an app only a team uses (CRM, helpdesk, admin tool), set
+`auth({ signup: { allow: ["@acme.com"], invites: "Invite" } })`: it limits who
+can create an account and turns guest sessions off, so `auth.userId != null`
+then means a member. `pylon lint` flags the open case as PYL011. It does not
+flag `allowInsert: "auth.userId != null"` on an entity whose only tenant-shaped
+field is a `field.owner()` field: the server stamps the caller's id, so a guest
+can only create rows of their own.
+
 **Gotcha: a policy that names a field the entity doesn't have denies
 everything, silently.** An unresolvable reference is null, and null fails
 closed — `exists(OrgMember where orgId == data.orgId ...)` on an entity keyed
@@ -463,6 +474,15 @@ v.any()
 ```
 
 `v.float()` and `v.number()` are aliases for the same 64-bit float validator. Use whichever matches your `field.*` choice.
+
+`v.optional(x)` means the caller may omit the field. It does not allow `null`. A `null` arg is valid only when the validator accepts null: `v.null()`, `v.any()`, `v.json()`, or a union that contains `v.null()`. The rule is the same at the top level and inside `v.object`. Any other `null` fails with `INVALID_ARGS`, for example `title: expected string, got null (use v.union(v.string(), v.null()) to allow null)`.
+
+```ts
+args: {
+  title: v.optional(v.string()),                       // omit to keep; null is rejected
+  dueAt: v.optional(v.union(v.datetime(), v.null())),  // omit to keep; null clears
+}
+```
 
 ### Mutation pattern
 
@@ -558,7 +578,9 @@ ctx.requireMember(orgId, { role })     // assert org membership/role — throws 
 // ---- query ctx — ctx.db is a READ-ONLY reader (no scheduler, no writes) ----
 ctx.db.get(entity, id)                 // => row | null
 ctx.db.list(entity)                    // => row[]
-ctx.db.query(entity, filter)           // => row[]   filter: { field: value, $gt, $lt, $in, $like, $order, $limit }
+ctx.db.query(entity, filter)           // => row[]   filter: { field: value, $gt, $lt, $in, $like, $order, $limit, $offset }
+                                       //   $order: { createdAt: "desc" } for one field; [{ startsAt: "asc" }, { id: "asc" }] for two or more.
+                                       //   A multi-field OBJECT ({ a: "asc", b: "asc" }) fails with INVALID_ORDER: object key order is not kept. Same rule for useQuery's orderBy.
 ctx.db.count(entity, filter?)          // => number  counted in SQL, no rows loaded, no 10,000 cap ($order/$limit ignored). Use this, never `(await query(...)).length`. Not on serverData. (≥0.22.74)
 ctx.db.lookup(entity, field, value)    // => row | null
 ctx.db.search(entity, spec)            // => { hits, facetCounts, total }  (needs `.search({...})` on the entity)
@@ -831,7 +853,7 @@ function PostList({ promise }: { promise: Promise<Post[]> }) {
 
 ### Navigation, images, metadata
 
-- `import { Link, Image } from "@pylonsync/react"` — `<Link href>` = client-side nav; `<Image src width height>` = a built-in optimizer (emits `srcset`; pass `priority` for LCP).
+- `import { Link, Image } from "@pylonsync/react"` — `<Link href>` = client-side nav (a new path scrolls to the top; a change of only the query or hash, such as `?task=` opening a sheet, keeps the position; Back and Forward restore it, also after a reload or a full page load; `scroll={true|false}` or `router.push(href, { scroll })` overrides); `<Image src width height>` = a built-in optimizer (emits `srcset`; pass `priority` for LCP).
 - **`<Image>` `quality` and `w` are allowlists, not ranges.** An off-list value snaps to the nearest allowed one and the server logs it (`pylon dev` prints to the console) — the image renders, but NOT at the value you asked for. Bounding the set is what stops anyone minting unlimited cache entries.
   - `quality`: **50, 75, 90** (default 75). `quality={80}` is the usual mistake — it silently becomes 75.
   - `w`: `16,32,48,64,96,128,256,384` + `640,750,828,1080,1200,1920,2048,3840`.
@@ -1033,6 +1055,8 @@ Once logged in (`pylon login`, or via the dashboard's "Hand off to your coding a
 
 ```bash
 pylon whoami                             # account + cloud + active project
+pylon orgs list                          # your orgs and your role in each
+pylon orgs create "Acme Inc"             # create an org (needed before the first project)
 pylon projects list                     # all projects you can see
 pylon projects create my-app            # create + provision a project, set it as context
 pylon projects use my-app               # set current project for this dir
@@ -1064,7 +1088,7 @@ Every command accepts `--json` for piping to `jq`. Project context resolves from
 
 **`pylon restart`** (pylon ≥ 0.4.5) cycles the running process on the code already deployed. Reach for it when the app is wedged or crash-looping — `pylon deploy` rebuilds for no reason and `deployments rollback` ships older code. A stopped machine is started rather than restarted, and multi-region projects cycle one region at a time. Exits non-zero if any region failed to come back, so a script won't move on from a half-recovered app. Requires org owner or admin.
 
-**Project creation** (pylon ≥ 0.3.317): `pylon projects create <slug> [--name <name>] [--org <org-slug>] [--region iad] [--db sqlite|postgres] [--no-wait]`. Creates the project, waits for the Fly machine to provision (~30–60s; Postgres adds a managed-DB provision), pins it as the local context, and prints the live `https://<slug>.stack0.app` URL — so login → create → deploy runs end-to-end without the dashboard. `--org` is only needed when the account belongs to multiple orgs. On older CLI versions (or if the account has no org yet), create the project in the dashboard and run `pylon projects use <slug>` instead.
+**Project creation** (pylon ≥ 0.3.317): `pylon projects create <slug> [--name <name>] [--org <org-slug>] [--region iad] [--db sqlite|postgres] [--no-wait]`. Creates the project, waits for the Fly machine to provision (~30–60s; Postgres adds a managed-DB provision), pins it as the local context, and prints the live `https://<slug>.stack0.app` URL — so login → create → deploy runs end-to-end without the dashboard. `--org` is only needed when the account belongs to multiple orgs. An account with no org needs one first: `pylon orgs create <name>`. In a terminal, `pylon projects create` and `pylon deploy` ask for the name and create it; in CI or with `--json` they stop and print that command.
 
 ### Multi-machine (horizontal scaling)
 
@@ -1121,7 +1145,7 @@ Keeping a project current: `pylon update` bumps every @pylonsync/* dependency (w
 | Agent output fanned to every CONNECTED watcher (second device, no HTTP caller) | `ctx.rooms.broadcast(room, topic, data)` from the mutation/action; live-only, no replay — persist the stream id for gap-proof delivery |
 | Multiplayer game / tick sim | `useShard(shardId, { subscriberId })` |
 | A form submission / write | A `mutation()` in `functions/X.ts` + `await callFn("X", args)` in the component (or `db.useMutation` for optimistic UI) |
-| Auth-gated functions | `auth: "user"` is the default on every `query` / `mutation` / `action`. Anon AND guest callers get `401 AUTH_REQUIRED` before the handler runs. `auth: "guest"` for pre-login callers (carts, public demos), `auth: "public"` for webhooks/healthchecks, `auth: "admin"` for ops. CRITICAL on actions — policies don't gate them. The same gate applies on `/api/webhooks/<name>` and to `db.useReactiveQuery` subscriptions (which also accept only `query` functions), so a webhook receiver must declare `auth: "public"` and verify the provider's signature itself. |
+| Auth-gated functions | `auth: "user"` is the default on every `query` / `mutation` / `action`. Anon AND guest callers get `401 AUTH_REQUIRED` before the handler runs. `auth: "guest"` for pre-login callers (carts, public demos), `auth: "public"` for webhooks/healthchecks, `auth: "admin"` for ops. CRITICAL on actions — policies don't gate them. The same gate applies on `/api/webhooks/<name>` and to `db.useReactiveQuery` subscriptions (which also accept only `query` functions), so a webhook receiver must declare `auth: "public"` and verify the provider's signature itself. On a Cloud app with org-only access, the receiver also needs `webhook: true`, or the gate returns `401 CLOUD_ACCESS_REQUIRED`. |
 | Access rules | `policy({ allowRead: "...", allowInsert: "..." })` — not middleware, not function guards |
 | Email / external API | `action()` (not `mutation()`) |
 | A one-shot deferred job | `ctx.scheduler.runAfter(delayMs, "fnName", args)` (or `runAt(unixMs, ...)` — Unix ms, not an ISO string) inside a mutation/action |
@@ -1205,6 +1229,7 @@ This skill focused on the React/TS happy path. Pylon has more — fetch the docs
 - **RBAC** — roles on the session; `auth.hasRole('x')` in policies. An admin session (`auth.isAdmin`, see Policies) bypasses policies except reads while a tenant is selected. An org role named `admin` is a role, not `auth.isAdmin`.
 - **Multi-tenant** — `auth.tenantId` from `/api/auth/select-org`; row-scoped policies via `data.orgId == auth.tenantId`.
 - **API keys** — built in (`ctx.apiKeys` and `/api/auth/api-keys`), scoped, rotatable, Argon2-hashed.
+- **Limit sign-up (team-only apps)** — `auth({ signup: { allow: ["ada@x.com", "@acme.com"], invites: "Invite" } })`. A new account needs an allowed email, a row in the `Invite` entity (field `email`, lowercase; your policies decide who writes it), or a pending org invite, AND proof of the email (code, link, verified OAuth/SSO). Password sign-up becomes two requests: the first answers `202 {code_required}` and emails a code (`passwordRegister` throws `SignupCodeSentError`; `<SignIn>` asks for the code), the second sends `code`. Phone and wallet can't create accounts. Guests are refused (`403 GUESTS_DISABLED`) and old guest tokens resolve signed out. Refusals: `403 SIGNUP_RESTRICTED` / `SIGNUP_NEEDS_EMAIL_CODE`. Docs: `/auth/overview#limit-who-can-sign-up`.
 
 ### Plugins (`/plugins/*` in the docs)
 There is no `manifest.plugins` field. The runtime registers its built-in plugins
@@ -1230,7 +1255,7 @@ For MCP, use the CLI's `pylon mcp` (see above).
 
 ### Stack0 Cloud
 Managed Pylon at `cloud.stack0.dev`. Same binary, same APIs.
-- `pylon login` → `pylon projects create <slug>` → `pylon deploy`
+- `pylon login` → `pylon orgs create <name>` (only when the account has no org) → `pylon projects create <slug>` → `pylon deploy`
 - Custom domains via `pylon domains add`
 - Environment vars via `pylon secrets` (`pylon env` only prints the reference list)
 - Includes: managed Postgres, TLS, magic-link email, OAuth (your creds), file storage, Studio, logs/metrics

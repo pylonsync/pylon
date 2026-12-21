@@ -172,6 +172,29 @@ export interface VerifiedOidcToken {
 // Database — read operations
 // ---------------------------------------------------------------------------
 
+/** The direction of one sort field. */
+export type OrderDirection = "asc" | "desc";
+
+/**
+ * A query's `$order`: one field, `{ createdAt: "desc" }`, or several fields
+ * in priority order, `[{ startsAt: "asc" }, { id: "asc" }]`. An object with
+ * more than one field is rejected with `INVALID_ORDER`, because the server
+ * does not keep an object's key order. Use the array form for two or more
+ * fields.
+ */
+export type OrderSpec = Record<string, OrderDirection> | Array<Record<string, OrderDirection>>;
+
+/**
+ * A `ctx.db.query` filter. A field takes a value (equality) or operators
+ * (`$gt`, `$gte`, `$lt`, `$lte`, `$not`, `$in`, `$like`).
+ */
+export type QueryFilter = Record<string, unknown> & {
+  $order?: OrderSpec;
+  $limit?: number;
+  $offset?: number;
+  $search?: string;
+};
+
 export interface DbReader {
   /**
    * Escape hatch: same surface as `ctx.db` but operations bypass
@@ -210,7 +233,7 @@ export interface DbReader {
   /** Query with filters ($gt, $lt, $in, $like, $order, $limit, etc.). */
   query(
     entity: string,
-    filter: Record<string, unknown>
+    filter: QueryFilter
   ): Promise<Record<string, unknown>[]>;
 
   /**
@@ -227,7 +250,7 @@ export interface DbReader {
    * every row of the entity, because a count cannot be checked row by row.
    * Not available on a page's `serverData`; call it from a function.
    */
-  count(entity: string, filter?: Record<string, unknown>): Promise<number>;
+  count(entity: string, filter?: QueryFilter): Promise<number>;
 
   /** Execute a graph query with nested relation includes. */
   queryGraph(
@@ -449,8 +472,9 @@ export interface Stream {
    * the caller connected over SSE (`streamFn`). Persist it — e.g. on a
    * run row — and any device can attach to the live stream (or fetch
    * the buffered replay + final result) via `resumeStream(id)` /
-   * `GET /api/fn-streams/<id>`. Absent for non-streaming invocations
-   * (plain JSON calls, scheduled jobs).
+   * `GET /api/fn-streams/<id>`. The id resumes to the outcome even when
+   * the handler returns or throws before its first `write`. Absent for
+   * non-streaming invocations (plain JSON calls, scheduled jobs).
    */
   readonly id?: string;
 
@@ -2017,6 +2041,11 @@ export interface FnDefinition<TArgs = unknown, TReturn = unknown> {
    * for execution.
    */
   internal?: boolean;
+  /**
+   * Actions only: keep `/api/webhooks/<name>` open on a Stack0 Cloud app
+   * with org-only access on. See `webhook` on `action()`.
+   */
+  webhook?: boolean;
   /**
    * Auth requirement enforced by the runtime before the handler is
    * invoked. Defaults to `"user"` — every function is signed-in only

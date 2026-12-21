@@ -57,6 +57,9 @@ export interface SettingsRow {
 /** A running turn older than this is treated as dead and may be taken over. */
 export const TURN_STALE_MS = 10 * 60 * 1000;
 
+/** The detail on a text whose turn was abandoned. */
+export const ABANDONED_TURN_DETAIL = "The reply took too long and was abandoned";
+
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
 
 export function toContact(row: Row): ContactRow {
@@ -124,13 +127,57 @@ export async function ensureSettings(ctx: WriteCtx): Promise<SettingsRow> {
   return { ...s, id };
 }
 
+/**
+ * Serialize every write to one contact and to its conversation, messages,
+ * notes and reminders. clearDemo deletes a contact with all of these, and a
+ * send checks the contact's status before it writes. Take the lock before
+ * the contact is read, and read the contact again after it.
+ */
+export async function lockContact(ctx: WriteCtx, contactId: string): Promise<void> {
+  await ctx.db.advisoryLock(`contact:${contactId}`);
+}
+
+/**
+ * Mark the texts of an abandoned turn "failed", in batches. Only that turn's
+ * texts: a newer turn in the same conversation keeps its own. The caller
+ * holds the contact's lock (lockContact). Returns the number of texts.
+ */
+export async function failTurnTexts(
+  ctx: WriteCtx,
+  conversationId: string,
+  turnId: string,
+  detail: string,
+): Promise<number> {
+  let failed = 0;
+  // Each update moves the row out of "processing", so the next batch starts
+  // after it. The server can return fewer rows than $limit (it caps it at
+  // PYLON_QUERY_MAX_LIMIT), so only an empty batch ends the loop.
+  for (;;) {
+    const stuck = await ctx.db.query("Message", {
+      conversationId,
+      turnId,
+      status: "processing",
+      $limit: 200,
+    });
+    if (stuck.length === 0) return failed;
+    for (const m of stuck) await ctx.db.update("Message", String(m.id), { status: "failed", detail });
+    failed += stuck.length;
+  }
+}
+
+/** Lock the contact with this handle and return it, or create it. */
 export async function getOrCreateContact(
   ctx: WriteCtx,
   handle: string,
   defaults: { status?: ContactStatus; displayName?: string | null; demo?: boolean } = {},
 ): Promise<ContactRow> {
-  const existing = await ctx.db.lookup("Contact", "handle", handle);
-  if (existing) return toContact(existing);
+  const found = await ctx.db.lookup("Contact", "handle", handle);
+  if (found) {
+    await lockContact(ctx, String(found.id));
+    // clearDemo can delete the contact before the lock is free.
+    const existing = await ctx.db.get("Contact", String(found.id));
+    if (existing) return toContact(existing);
+  }
   const kind = normalizeHandle(handle)?.kind ?? "phone";
   const now = new Date().toISOString();
   const row = {
@@ -239,6 +286,8 @@ export interface QueueOutboundInput {
  *   relay    → status "queued"; the relay collects it on its next sync.
  *   dry run  → status "dry_run"; nothing is sent.
  *   none     → status "failed" with the reason.
+ * The caller holds the contact's lock (lockContact) and has checked the
+ * contact after taking it.
  */
 export async function queueOutbound(ctx: WriteCtx, input: QueueOutboundInput): Promise<string> {
   const transport = selectedTransport(ctx.env);
@@ -311,7 +360,7 @@ export async function ingestInbound(
       return { status: "dropped" };
     }
   }
-  const contact = existingContact ? toContact(existingContact) : await getOrCreateContact(ctx, handle);
+  const contact = await getOrCreateContact(ctx, handle);
   const counts = await answeredInLastHour(ctx, contact.id);
   // A sender who is not on the allowlist cannot fill the database: past the
   // hourly cap their texts are not stored at all.

@@ -1,5 +1,5 @@
-import type { Project } from "@/app/dashboard/projects-client";
-import type { ShellProject } from "@/components/dashboard-shell";
+import type { ShellProject } from "@/components/dashboard/nav";
+import type { Project } from "./projects";
 import { planSampleWorkspace } from "./sample-workspace";
 import { isoDay, type TaskRow } from "./tasks";
 

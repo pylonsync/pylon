@@ -35,12 +35,20 @@ export default mutation<
     const task = await ctx.db.get("Task", args.taskId);
     if (!task) throw ctx.error("NOT_FOUND", "Task not found.");
 
-    const id = await ctx.db.insert("TimeEntry", {
+    // The name is stored with the entry, so a timesheet still says who did
+    // the work after that person leaves the team.
+    const author = await ctx.db.get("User", ctx.auth.userId);
+    const authorName = String(author?.displayName || author?.email || "") || null;
+
+    // The TimeEntry policy denies client inserts, so this uses the
+    // server-trust surface. The checks above are the gate.
+    const id = await ctx.db.unsafe.insert("TimeEntry", {
       taskId: args.taskId,
       projectId: task.projectId,
       minutes,
       note: args.note?.trim() || null,
       userId: ctx.auth.userId,
+      authorName,
       spentOn: new Date().toISOString(),
     });
 

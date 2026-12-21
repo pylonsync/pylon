@@ -247,6 +247,15 @@ describe("parsing", () => {
     expect(parseAmount("")).toBeNull();
   });
 
+  test("a stray character makes an amount invalid, not a different number", () => {
+    expect(parseAmount("1,5")).toBeNull();
+    expect(parseAmount("12a")).toBeNull();
+    expect(parseAmount("1 2")).toBeNull();
+    expect(parseAmount("1.2.3")).toBeNull();
+    expect(parseAmount("$")).toBeNull();
+    expect(parseAmount("1,240.50")).toBe(124_050);
+  });
+
   test("counts are whole units only", () => {
     // Half a physical thing is a unit-of-measure mistake, not a quantity.
     expect(parseCount("12")).toBe(12);
@@ -254,6 +263,10 @@ describe("parsing", () => {
     expect(parseCount("1.5")).toBeNull();
     expect(parseCount("abc")).toBeNull();
     expect(parseCount("")).toBeNull();
+    expect(parseCount("1,200")).toBe(1200);
+    expect(parseCount("1,2")).toBeNull();
+    expect(parseCount("1 2")).toBeNull();
+    expect(parseCount("8%5")).toBeNull();
   });
 });
 

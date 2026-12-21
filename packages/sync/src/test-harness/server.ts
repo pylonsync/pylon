@@ -114,12 +114,43 @@ export class TestServer {
    *  must drain once leader-elected), independent of the no-op push
    *  response the harness returns. */
   pushRequestCount = 0;
+  /** `${entity}/${row_id}` of every op in a push the session check
+   *  refused (`409 SESSION_CHANGED`): its `expect` named another user or
+   *  tenant than the token's session. Not in `receivedPushKeys`. */
+  readonly refusedPushKeys: string[] = [];
+  /** Uploads `/api/files/init` refused with `409 SESSION_CHANGED`. */
+  refusedUploads = 0;
+
+  /** The server's session check (`expect` on a push or an upload): null
+   *  when the request may go on, else the 409 answer. */
+  sessionCheck(
+    token: string | undefined,
+    expect: unknown,
+  ): { status: number; body: unknown } | null {
+    if (expect === undefined || expect === null || typeof expect !== "object") return null;
+    const e = expect as { user_id?: string | null; tenant_id?: string | null };
+    const ctx = this.authContextFor(token);
+    if ((e.user_id ?? null) === ctx.userId && (e.tenant_id ?? null) === ctx.tenantId) return null;
+    return {
+      status: 409,
+      body: { error: { code: "SESSION_CHANGED", message: "The session changed." } },
+    };
+  }
+
   /** `${entity}/${row_id}` of every op the engine pushed, across all
    *  push requests. Lets a test assert a SPECIFIC mutation reached the
    *  server — robust against a stray retry from an unrelated engine
    *  whose pending timer fires against the globally-installed fetch
    *  mock (that pushes ITS ops, never this test's row). */
   readonly receivedPushKeys: string[] = [];
+  /** Every op the engine pushed, with its fields and the user whose token
+   *  sent it. */
+  readonly receivedPushes: Array<{
+    entity: string;
+    rowId: string;
+    data: Record<string, unknown> | undefined;
+    userId: string | null;
+  }> = [];
   /** Captured outbound WS messages from clients — tests assert against
    *  this to verify `reactive-subscribe`, `crdt-subscribe`, etc., were
    *  actually sent over the wire. */
@@ -692,8 +723,14 @@ export class TestServer {
  */
 export class TestFileServer {
   private nextId = 1;
-  private slots = new Map<string, { owner: string | null; filename: string; size: number; bytes?: number }>();
-  readonly stored = new Map<string, { filename: string; size: number; owner: string | null }>();
+  private slots = new Map<
+    string,
+    { owner: string | null; tenant: string | null; filename: string; size: number; bytes?: number }
+  >();
+  readonly stored = new Map<
+    string,
+    { filename: string; size: number; owner: string | null; tenant: string | null }
+  >();
   initCount = 0;
   putCount = 0;
   private rejection: { status: number; code: string; message: string } | null = null;
@@ -722,8 +759,8 @@ export class TestFileServer {
       return { status: r.status, body: { error: { code: r.code, message: r.message } } };
     }
     const id = `f_${this.nextId++}`;
-    const owner = this.server.authContextFor(token).userId;
-    this.slots.set(id, { owner, filename: body.filename ?? "upload", size: body.size ?? 0 });
+    const { userId: owner, tenantId: tenant } = this.server.authContextFor(token);
+    this.slots.set(id, { owner, tenant, filename: body.filename ?? "upload", size: body.size ?? 0 });
     return { status: 200, body: { uploadUrl: `/api/files/local-put/${id}`, assetId: id } };
   }
 
@@ -747,7 +784,7 @@ export class TestFileServer {
     if (slot.owner !== this.server.authContextFor(token).userId) {
       return { status: 403, body: { error: { code: "FORBIDDEN" } } };
     }
-    this.stored.set(id, { filename: slot.filename, size: slot.bytes, owner: slot.owner });
+    this.stored.set(id, { filename: slot.filename, size: slot.bytes, owner: slot.owner, tenant: slot.tenant });
     return { status: 200, body: { id, url: `/api/files/${id}`, size: slot.bytes } };
   }
 }

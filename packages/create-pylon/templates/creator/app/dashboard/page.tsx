@@ -1,11 +1,14 @@
-import React, { use } from "react";
+import { use, type ReactNode } from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
 import { ArrowUpRight } from "lucide-react";
 import { siteConfig } from "@/lib/site.config";
-import { UserMenu, SubscriberDashboard } from "./dashboard-client";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
+import { initials } from "@/components/marketing";
+import { DashboardAccount, SubscriberDashboard } from "./dashboard-client";
 
 export const metadata: Metadata = {
-  title: `Dashboard — ${siteConfig.brand.name}`,
+  title: `Dashboard, ${siteConfig.brand.name}`,
   robots: "noindex",
 };
 
@@ -39,26 +42,26 @@ export default function DashboardPage({ auth, response, serverData }: PageProps)
 // Dashboard chrome in the site's own look: the cream page, the serif face,
 // the headshot and name from the site header, a link back to the public site,
 // and the account menu (a client island for sign-out).
-function Shell({ email, children }: { email: string; children: React.ReactNode }) {
+function Shell({ email, children }: { email: string; children: ReactNode }) {
   const { brand, newsletter } = siteConfig;
   return (
     <div className="font-display flex min-h-screen flex-col bg-paper text-ink">
       <header className="border-b border-rule">
         <div className="mx-auto flex h-16 w-full max-w-4xl items-center justify-between px-6">
-          <Link href="/" className="flex items-center gap-3">
-            <img src="/images/headshot.jpg" alt="" className="size-8 rounded-full object-cover" />
-            <span className="text-[17px] font-medium text-ink">{brand.name}</span>
+          <Link href="/" className="flex min-w-0 items-center gap-3">
+            <Avatar aria-hidden="true">
+              <AvatarImage src="/images/headshot.jpg" alt="" className="object-cover" />
+              <AvatarFallback>{initials(brand.name)}</AvatarFallback>
+            </Avatar>
+            <span className="truncate text-[17px] font-medium text-ink">{brand.name}</span>
             <span className="hidden text-[15px] italic text-ink-2 sm:inline">{newsletter.name}</span>
           </Link>
-          <div className="flex items-center gap-5">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1 text-[15px] text-ink-2 transition-colors hover:text-ink"
-            >
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" className="font-sans" render={<Link href="/" />}>
               View site
-              <ArrowUpRight aria-hidden className="size-4" />
-            </Link>
-            <UserMenu email={email} />
+              <ArrowUpRight data-icon="inline-end" />
+            </Button>
+            <DashboardAccount email={email} />
           </div>
         </div>
       </header>

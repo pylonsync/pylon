@@ -8,6 +8,7 @@ import {
   discoverFunctions,
   font,
 } from "@pylonsync/sdk";
+import { OWNERS, TEAM_DOMAINS } from "./lib/team";
 
 // ---------------------------------------------------------------------------
 // Stockroom (the inventory template) — stock control for a small business: products, an append-only
@@ -23,6 +24,7 @@ import {
 //   • Product  — sku, name, cost, price, reorder point.
 //   • Movement — a signed delta with a reason. Append-only; never edited.
 //   • User     — a team member (email/password).
+//   • Invite   — an email a member invited. It may then create an account.
 //
 // Money is INTEGER CENTS; quantities are whole units. You cannot hold half a
 // physical thing, and allowing it hides unit-of-measure mistakes.
@@ -30,10 +32,14 @@ import {
 // The realtime hook: a movement recorded at the back door updates the level on
 // the shop floor's screen immediately — nobody sells what was just damaged.
 //
-// TRUST MODEL: an internal tool for ONE business. Every entity is readable and
-// writable by any SIGNED-IN user and by nobody else.
+// TRUST MODEL: an internal tool for ONE business. Sign-up is invite-only (see
+// `signup` below and lib/team.ts), and guest sessions are off, so every
+// signed-in user is a member. Every entity is readable and writable by a
+// member and by nobody else.
 // ---------------------------------------------------------------------------
 
+// Signed-in members. With sign-up limited, the runtime refuses guest sessions,
+// so a session with a userId belongs to someone who was invited.
 const TEAM = "auth.userId != null";
 
 const Product = entity(
@@ -51,8 +57,9 @@ const Product = entity(
     reorderPoint: field.number().default(0),
     // Discontinued lines stay for their movement history rather than being
     // deleted — removing the product would orphan the ledger that explains
-    // last quarter's numbers.
-    archived: field.boolean().default(false),
+    // last quarter's numbers. Readonly: only `setProductArchived` changes it,
+    // under the lock that `recordMovement` also takes.
+    archived: field.boolean().default(false).readonly(),
     createdAt: field.datetime().defaultNow(),
   },
   {
@@ -76,6 +83,9 @@ const Movement = entity(
     reason: field.string(),
     note: field.string().optional(),
     actorId: field.id("User").readonly().optional(),
+    // The recorder's name when the movement was recorded, set by
+    // recordMovement. It names the movement after the person is removed.
+    actorName: field.string().readonly().optional(),
     createdAt: field.datetime().defaultNow(),
   },
   {
@@ -99,23 +109,42 @@ const User = entity(
   { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
 );
 
+// The Team page writes invites through `inviteTeammate`, which lowercases the
+// email and skips people who already have an account. Sign-up compares the
+// lowercase email with this table.
+const Invite = entity(
+  "Invite",
+  {
+    email: field.string().max(320),
+    invitedBy: field.id("User").owner(),
+    createdAt: field.datetime().defaultNow(),
+  },
+  { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
+);
+
+// A product is never deleted: its movements explain past stock levels.
+// Archive it instead.
 const productPolicy = policy({
   name: "product_team",
   entity: "Product",
   allowRead: TEAM,
   allowInsert: TEAM,
   allowUpdate: TEAM,
-  allowDelete: TEAM,
+  allowDelete: "false",
 });
 
-// The ledger is INSERT-ONLY at the policy level. Editing a movement would
-// silently rewrite history and change a past valuation; deleting one would make
-// the current level unexplainable. Corrections are new rows.
+// The ledger is append-only. Editing a movement would silently rewrite history
+// and change a past valuation; deleting one would make the current level
+// unexplainable. Corrections are new rows.
+//
+// Clients cannot insert a movement either: `recordMovement` checks the reason
+// against the direction and refuses negative stock, under a per-product lock.
+// A direct insert would skip both checks.
 const movementPolicy = policy({
   name: "movement_append_only",
   entity: "Movement",
   allowRead: TEAM,
-  allowInsert: TEAM,
+  allowInsert: "false",
   allowUpdate: "false",
   allowDelete: "false",
 });
@@ -129,6 +158,24 @@ const userPolicy = policy({
   allowDelete: "false",
 });
 
+// Members see pending invites. Invites are created and withdrawn through
+// `inviteTeammate` and `withdrawInvite`, so the client cannot write a
+// mixed-case email that sign-up would never match.
+const invitePolicy = policy({
+  name: "invite_team",
+  entity: "Invite",
+  allowRead: TEAM,
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
+if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {
+  throw new Error(
+    "Nobody can sign up: add your email to OWNERS in lib/team.ts, then invite your team from the Team page.",
+  );
+}
+
 // Every non-internal function in functions/ becomes a manifest entry —
 // this is what makes them show up in /api/manifest, the OpenAPI spec,
 // and `pylon codegen`.
@@ -137,11 +184,15 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [Product, Movement, User],
+  entities: [Product, Movement, User, Invite],
   queries: fns.queries,
   actions: fns.actions,
-  policies: [productPolicy, movementPolicy, userPolicy],
-  auth: auth(),
+  policies: [productPolicy, movementPolicy, userPolicy, invitePolicy],
+  // Invite-only: an account is created only for OWNERS, TEAM_DOMAINS, or an
+  // email with an Invite row, and only once the person proves the email.
+  auth: auth({
+    signup: { allow: [...OWNERS, ...TEAM_DOMAINS], invites: "Invite" },
+  }),
   fonts: [
     font({
       family: "IBM Plex Sans",

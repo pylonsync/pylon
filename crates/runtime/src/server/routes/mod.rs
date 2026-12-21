@@ -31,6 +31,16 @@ pub(in crate::server) fn handle_request(
         shard_forwarded_ip,
     );
 
+    // The canonical-host redirect comes first, so the access gate below
+    // starts a sign-in only on the canonical host.
+    let Some(request) = ws_and_health::canonical_redirect(&ctx, &meta, request) else {
+        return;
+    };
+    // Then the org-only access gate. Nothing below it runs for a request
+    // the gate answered.
+    let Some(request) = crate::server::cloud_gate::apply(&ctx, &meta, request) else {
+        return;
+    };
     let Some(request) = ws_and_health::try_handle(&ctx, &meta, request) else {
         return;
     };
@@ -177,6 +187,7 @@ fn build_request_meta(
         || url.starts_with("/admin/logs/tail");
     if !is_noisy {
         tracing::info!(
+            target: crate::log_targets::REQUEST_START,
             "→ {} {} from {}",
             method.as_str(),
             crate::metrics::request_log_path(&url),

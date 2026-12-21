@@ -1,8 +1,8 @@
-import React from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { siteConfig } from "@/lib/site.config";
 
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
 }
 
 // The root layout is only the document shell: <html>, <head>, <body>, and the
@@ -14,15 +14,15 @@ export default function RootLayout({ children }: LayoutProps) {
   return (
     <html
       lang="en"
-      // Marketing theme colors come from the single site config (lib/site.config.ts).
-      // Set as inline CSS vars on <html> so they override globals.css defaults and
-      // the whole site re-themes from one place — no CSS edit needed.
+      // The brand colors come from lib/site.config.ts. They are inline CSS
+      // variables on <html>, so they override the globals.css defaults and a
+      // change to the config re-themes the site with no CSS edit.
       style={
         {
           "--brand": siteConfig.colors.brand,
           "--brand-soft": siteConfig.colors.brandSoft,
           "--paper": siteConfig.colors.paper,
-        } as React.CSSProperties
+        } as CSSProperties
       }
     >
       <head>
@@ -38,16 +38,12 @@ export default function RootLayout({ children }: LayoutProps) {
             matches the white top bars in both. */}
         <meta name="color-scheme" content="light" />
         <meta name="theme-color" content="#ffffff" />
-        {/* No <title> here on purpose — each page's exported `metadata` /
-            `generateMetadata` sets it. A hardcoded title in the layout would
-            render first and win over the page's, so every tab would read
-            "Acme". */}
-        {/* Inter is declared in app.ts (`fonts: [font({ family: "Inter", … })]`)
-            and self-hosted by the build — the runtime injects the @font-face,
-            <link rel=preload>, and a size-adjusted fallback here automatically.
-            No third-party Google Fonts request, no layout shift. Swap the family
-            in app.ts to change it. Tailwind's compiled stylesheet is injected
-            here too. */}
+        {/* No <title> here: each page's `metadata` or `generateMetadata` sets
+            it. A title in the layout renders first and wins over the page's. */}
+        {/* Inter is declared in app.ts (`fonts: [font({ family: "Inter" })]`)
+            and self-hosted by the build. The runtime injects the @font-face,
+            the preload link, a size-adjusted fallback, and the Tailwind
+            stylesheet here. */}
       </head>
       <body className="flex min-h-svh flex-col bg-background text-foreground antialiased">
         {children}

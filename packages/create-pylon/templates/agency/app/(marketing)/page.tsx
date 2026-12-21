@@ -1,10 +1,11 @@
-import React, { Suspense, use } from "react";
+import { Suspense, use } from "react";
 import { Link, type Metadata, type PageProps, type ServerData } from "@pylonsync/react";
 import { WRAP, TEXT_LINK, Divider, SectionTitle, ImagePlaceholder, ProjectCard } from "@/components/marketing";
-import { LiveSlots, ContactForm } from "./contact-form";
+import { LiveSlots, ContactSection } from "./contact-form";
 import { SeedProjects } from "./seeder";
 import { siteConfig } from "@/lib/site.config";
 import { isWideCard, slugify, viewFromRow, type ProjectRow, type ProjectView } from "@/lib/agency";
+import { Skeleton } from "@/components/ui/skeleton";
 
 export const metadata: Metadata = {
   title: siteConfig.seo.title,
@@ -53,9 +54,9 @@ function WorkSkeleton({ count }: { count: number }) {
     <div className={WORK_GRID}>
       {Array.from({ length: count }, (_, i) => (
         <div key={i}>
-          <div className="aspect-[4/3] animate-pulse rounded-sm bg-zinc-100" />
-          <div className="mt-4 h-5 w-1/3 animate-pulse rounded bg-zinc-100" />
-          <div className="mt-2 h-3 w-3/4 animate-pulse rounded bg-zinc-100" />
+          <Skeleton className="aspect-[4/3] rounded-sm" />
+          <Skeleton className="mt-4 h-5 w-1/3 rounded" />
+          <Skeleton className="mt-2 h-3 w-3/4 rounded" />
         </div>
       ))}
     </div>
@@ -79,7 +80,7 @@ export default function LandingPage({ serverData }: PageProps) {
         </h1>
         <div className="mt-8 grid gap-6 sm:mt-10 sm:grid-cols-[1fr_auto] sm:items-end">
           <div className="max-w-xl">
-            <p className="text-[17px] leading-relaxed text-zinc-700">{hero.subcopy}</p>
+            <p className="text-[17px] leading-relaxed text-foreground/80">{hero.subcopy}</p>
             <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2 text-[15px]">
               <a href="#contact" className={TEXT_LINK}>
                 {hero.ctaLabel}
@@ -110,13 +111,13 @@ export default function LandingPage({ serverData }: PageProps) {
       <section id="services" className={`${WRAP} py-16 sm:py-20`}>
         <div className="grid gap-10 lg:grid-cols-[1fr_2fr]">
           <SectionTitle title={services.headline} />
-          <ol className="divide-y divide-zinc-200 border-y border-zinc-200">
+          <ol className="divide-y divide-border border-y border-border">
             {services.items.map((s, i) => (
               <li key={s.title} className="grid gap-2 py-6 sm:grid-cols-[3rem_1fr] sm:gap-6">
-                <span className="text-[13px] tabular-nums text-zinc-500">{String(i + 1).padStart(2, "0")}</span>
+                <span className="text-[13px] tabular-nums text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
                 <div>
                   <h3 className="font-display text-[1.5rem] leading-tight">{s.title}</h3>
-                  <p className="mt-2 max-w-lg text-[15px] leading-relaxed text-zinc-600">{s.body}</p>
+                  <p className="mt-2 max-w-lg text-[15px] leading-relaxed text-muted-foreground">{s.body}</p>
                 </div>
               </li>
             ))}
@@ -128,12 +129,12 @@ export default function LandingPage({ serverData }: PageProps) {
       <Divider />
       <section className={`${WRAP} py-16 sm:py-20`}>
         <SectionTitle title={process.headline} />
-        <ol className="mt-10 grid gap-8 border-t border-zinc-200 pt-8 sm:grid-cols-2 lg:grid-cols-4">
+        <ol className="mt-10 grid gap-8 border-t border-border pt-8 sm:grid-cols-2 lg:grid-cols-4">
           {process.steps.map((step, i) => (
             <li key={step.title}>
-              <span className="text-[13px] tabular-nums text-zinc-500">{String(i + 1).padStart(2, "0")}</span>
+              <span className="text-[13px] tabular-nums text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
               <h3 className="font-display mt-2 text-[1.5rem] leading-tight">{step.title}</h3>
-              <p className="mt-2 text-[15px] leading-relaxed text-zinc-600">{step.body}</p>
+              <p className="mt-2 text-[15px] leading-relaxed text-muted-foreground">{step.body}</p>
             </li>
           ))}
         </ol>
@@ -149,7 +150,7 @@ export default function LandingPage({ serverData }: PageProps) {
               {/* Team headshot: public/images/team/<name>.jpg. */}
               <ImagePlaceholder shape="square" title={m.name} src={`/images/team/${slugify(m.name)}.jpg`} />
               <h3 className="mt-4 text-[15px] font-medium">{m.name}</h3>
-              <p className="text-[14px] text-zinc-500">{m.role}</p>
+              <p className="text-[14px] text-muted-foreground">{m.role}</p>
             </div>
           ))}
         </div>
@@ -161,13 +162,13 @@ export default function LandingPage({ serverData }: PageProps) {
           <Divider />
           <section className={`${WRAP} py-16 sm:py-20`}>
             <SectionTitle title={testimonials.headline} />
-            <div className="mt-10 grid gap-10 border-t border-zinc-200 pt-8 sm:grid-cols-3 sm:gap-8">
+            <div className="mt-10 grid gap-10 border-t border-border pt-8 sm:grid-cols-3 sm:gap-8">
               {testimonials.items.map((t) => (
                 <figure key={t.name}>
                   <blockquote className="font-display text-[1.375rem] leading-snug">“{t.quote}”</blockquote>
                   <figcaption className="mt-4 text-[14px] leading-tight">
                     <span className="block font-medium">{t.name}</span>
-                    <span className="text-zinc-500">{t.role}</span>
+                    <span className="text-muted-foreground">{t.role}</span>
                   </figcaption>
                 </figure>
               ))}
@@ -186,7 +187,7 @@ export default function LandingPage({ serverData }: PageProps) {
                 <LiveSlots />
               </div>
             </div>
-            <ContactForm />
+            <ContactSection />
           </div>
         </div>
       </section>

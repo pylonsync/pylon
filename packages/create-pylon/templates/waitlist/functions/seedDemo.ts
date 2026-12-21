@@ -20,8 +20,7 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     if (!demoDataEnabled(ctx.env)) return { seeded: false };
 
     await ctx.db.advisoryLock("waitlist_seed_demo");
-    const existing = await ctx.db.unsafe.list("Signup");
-    if (existing.length > 0) return { seeded: false };
+    if ((await ctx.db.unsafe.count("Signup")) > 0) return { seeded: false };
 
     for (const row of demoSignups(Date.now())) {
       await ctx.db.unsafe.insert("Signup", { email: row.email, createdAt: row.createdAt });

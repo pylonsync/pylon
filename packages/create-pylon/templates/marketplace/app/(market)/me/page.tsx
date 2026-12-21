@@ -1,4 +1,3 @@
-import React from "react";
 import { type Metadata } from "@pylonsync/react";
 import { MyMarket } from "../../../client/MyMarket";
 

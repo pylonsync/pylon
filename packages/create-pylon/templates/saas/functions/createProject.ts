@@ -1,6 +1,7 @@
 import { mutation, v } from "@pylonsync/functions";
 import { MAX_DESCRIPTION, normalizeProjectDescription, normalizeProjectName } from "../lib/projects";
 import { canCreateProject, planFromSubscriptions } from "../lib/plans";
+import { activeProjectCount, lockProjectCount } from "../lib/project-lock";
 
 // createProject — the free-tier cap lives here, on the server. The Project
 // policy denies client inserts, so a browser cannot skip the paywall by
@@ -27,22 +28,21 @@ export default mutation<
     // Any member of the workspace may create a project. Fails closed.
     await ctx.requireMember(args.orgId);
 
+    await lockProjectCount(ctx, args.orgId);
     const subs = (await ctx.db.unsafe.query("StripeSubscription", {
       referenceId: args.orgId,
     })) as Array<{ plan?: string; status?: string }>;
     const plan = planFromSubscriptions(subs);
 
-    const projects = (await ctx.db.unsafe.query("Project", { orgId: args.orgId })) as Array<{
-      status?: string;
-    }>;
-    const active = projects.filter((p) => (p.status ?? "active") !== "archived").length;
-    if (!canCreateProject(plan, active)) {
+    if (!canCreateProject(plan, await activeProjectCount(ctx, args.orgId))) {
       throw ctx.error(
         "LIMIT_REACHED",
         "This workspace is at the free plan's project limit. Upgrade to Pro for unlimited projects.",
       );
     }
 
+    // The Project policy denies client writes; the membership check and the
+    // limit check above are the gate.
     const id = (await ctx.db.unsafe.insert("Project", {
       orgId: args.orgId,
       name,

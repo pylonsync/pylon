@@ -13,9 +13,14 @@ export default mutation({
     if (!ctx.auth.isGuest || !guestId) return { code: null };
 
     const code = newClaimCode();
-    // GuestClaim is denied to clients in every direction by policy.
-    const stale = (await ctx.db.unsafe.query("GuestClaim", { guestId })) as { id: string }[];
-    for (const row of stale) await ctx.db.unsafe.delete("GuestClaim", row.id);
+    // GuestClaim is denied to clients in every direction by policy. Each
+    // pass deletes what it read; the server can return fewer rows than
+    // $limit, so only an empty batch ends the loop.
+    for (;;) {
+      const stale = (await ctx.db.unsafe.query("GuestClaim", { guestId, $limit: 50 })) as { id: string }[];
+      if (stale.length === 0) break;
+      for (const row of stale) await ctx.db.unsafe.delete("GuestClaim", row.id);
+    }
     // Claims from guests who never signed in expire; clear a batch of them.
     const expired = (await ctx.db.unsafe.query("GuestClaim", {
       expiresAt: { $lt: new Date().toISOString() },
