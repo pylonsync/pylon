@@ -13,7 +13,6 @@ import setCustomerId from "../functions/_pylonStripeSetCustomerId";
 import dueWorkspaceCleanups from "../functions/_dueWorkspaceCleanups";
 import recordWorkspaceCleanup from "../functions/_recordWorkspaceCleanup";
 import recordWorkspaceCleanupStep from "../functions/_recordWorkspaceCleanupStep";
-import recordWorkspaceCleanupInvoice from "../functions/_recordWorkspaceCleanupInvoice";
 import cleanupDeletedWorkspaces, { RUN_BUDGET_MS } from "../functions/cleanupDeletedWorkspaces";
 import findByCustomerId from "../functions/_pylonStripeFindByCustomerId";
 import {
@@ -103,7 +102,6 @@ function fakeCtx() {
     _dueWorkspaceCleanups: dueWorkspaceCleanups,
     _recordWorkspaceCleanup: recordWorkspaceCleanup,
     _recordWorkspaceCleanupStep: recordWorkspaceCleanupStep,
-    _recordWorkspaceCleanupInvoice: recordWorkspaceCleanupInvoice,
     _pylonStripeGetCustomerHolder: {
       handler: async (_ctx: unknown, args: { entity: string; id: string }) => db.get(args.entity, args.id),
     },
@@ -1221,169 +1219,6 @@ test("the cleanup job gives back the customer credit that a finalized draft used
     ["cus_1", -2000, "in_draft"],
   ]);
   expect(table("WorkspaceCleanup")).toHaveLength(0);
-});
-
-test("a slow read of the customer's balance does not keep the refund of a paid invoice from starting", async () => {
-  const { ctx, db } = stripeWorkspace();
-  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  // The invoice was paid partly with 500 of customer credit.
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
-  ]);
-  // Each read of the customer's balance transactions takes the rest of the run's time budget.
-  stripe.state.onCall = (path) => {
-    if (path.endsWith("/balance_transactions")) setSystemTime(new Date(Date.now() + RUN_BUDGET_MS));
-  };
-  const quiet = console.error;
-  console.error = () => {};
-  try {
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
-  } finally {
-    console.error = quiet;
-    setSystemTime();
-  }
-  expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid"]);
-});
-
-test("a credit given back is saved with the job, so a later run does not read the balance again", async () => {
-  const { ctx, db, table } = stripeWorkspace();
-  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
-  ]);
-  // The refund stays pending, so the job checks the invoice again.
-  stripe.state.refundStatus = "pending";
-  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-  expect(stripe.balanceTransactions.map((t) => [t.amount, t.metadata.invoice])).toEqual([[-500, "in_paid"]]);
-  expect(table("WorkspaceCleanup")[0].settledInvoices).toEqual(["credit:in_paid"]);
-
-  stripe.calls.length = 0;
-  stripe.refundRows[0].status = "succeeded";
-  table("WorkspaceCleanup")[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString();
-  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-  expect(stripe.calls.filter((c) => c.includes("/balance_transactions"))).toEqual([]);
-  expect(stripe.balanceTransactions).toHaveLength(1);
-  expect(table("WorkspaceCleanup")).toHaveLength(0);
-});
-
-test("a finished refund is saved with the job, so a later run uses its time for the credit restore", async () => {
-  const { ctx, db, table } = stripeWorkspace();
-  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
-  ]);
-  // The first read of the customer's balance takes the rest of the run's time budget.
-  stripe.state.onCall = (path) => {
-    if (path.endsWith("/balance_transactions")) {
-      stripe.state.onCall = null;
-      setSystemTime(new Date(Date.now() + RUN_BUDGET_MS));
-    }
-  };
-  const quiet = console.error;
-  console.error = () => {};
-  try {
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
-  } finally {
-    console.error = quiet;
-    setSystemTime();
-  }
-  expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid"]);
-  expect(stripe.balanceTransactions).toHaveLength(0);
-  expect(table("WorkspaceCleanup")[0].settledInvoices).toEqual(["refund:in_paid"]);
-
-  stripe.calls.length = 0;
-  table("WorkspaceCleanup")[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString();
-  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-  expect(stripe.calls.filter((c) => c.includes("/refunds"))).toEqual([]);
-  expect(stripe.balanceTransactions.map((t) => [t.amount, t.metadata.invoice])).toEqual([[-500, "in_paid"]]);
-  expect(table("WorkspaceCleanup")).toHaveLength(0);
-});
-
-test("a refund that fails does not keep the credit of its invoice from coming back", async () => {
-  const { ctx, db, table } = stripeWorkspace();
-  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
-  ]);
-  stripe.state.refundStatus = "failed";
-  const quiet = console.error;
-  console.error = () => {};
-  try {
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
-  } finally {
-    console.error = quiet;
-  }
-  expect(stripe.balanceTransactions.map((t) => [t.amount, t.metadata.invoice])).toEqual([[-500, "in_paid"]]);
-  expect(table("WorkspaceCleanup")[0].settledInvoices).toEqual(["credit:in_paid"]);
-
-  // The job tries the refund again; the credit is not given back twice.
-  stripe.state.refundStatus = "succeeded";
-  table("WorkspaceCleanup")[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString();
-  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-  expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid", "pi_paid"]);
-  expect(stripe.balanceTransactions).toHaveLength(1);
-  expect(table("WorkspaceCleanup")).toHaveLength(0);
-});
-
-test("a refund that Stripe changes to failed after its round is made again in the next round", async () => {
-  const { ctx, db, table } = stripeWorkspace();
-  const now = Date.now();
-  // The window ends in a minute, so the first round cannot end the job.
-  const deletedAt = now - CLEANUP_WINDOW_MS + 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid" },
-  ]);
-  try {
-    setSystemTime(new Date(now));
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-    expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid"]);
-    expect(table("WorkspaceCleanup")[0].settledInvoices).toEqual([]);
-
-    // Stripe changes the refund to failed after the round.
-    stripe.refundRows[0].status = "failed";
-    const after = deletedAt + CLEANUP_WINDOW_MS + 1000;
-    setSystemTime(new Date(after));
-    table("WorkspaceCleanup")[0].nextAttemptAt = new Date(after - 1000).toISOString();
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
-    expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid", "pi_paid"]);
-    expect(table("WorkspaceCleanup")).toHaveLength(0);
-  } finally {
-    setSystemTime();
-  }
-});
-
-test("a run whose refund and credit restore both fail saves both errors", async () => {
-  const { ctx, db, table } = stripeWorkspace();
-  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
-  await dueCleanup(db, ["cus_1"], deletedAt);
-  const created = Math.floor(deletedAt / 1000) + 10;
-  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
-    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
-  ]);
-  stripe.state.refundStatus = "failed";
-  stripe.state.onCall = (path) => {
-    if (path.endsWith("/balance_transactions")) stripe.state.down = true;
-  };
-  const quiet = console.error;
-  console.error = () => {};
-  try {
-    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
-  } finally {
-    console.error = quiet;
-  }
-  const lastError = String(table("WorkspaceCleanup")[0].lastError);
-  expect(lastError).toContain("The refund of invoice in_paid failed");
-  expect(lastError).toContain("its credit restore failed");
 });
 
 test("a cleanup job saved without a round start clears its old states in one mutation", async () => {
