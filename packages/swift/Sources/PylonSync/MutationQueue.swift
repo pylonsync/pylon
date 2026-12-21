@@ -46,10 +46,10 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Tenant of the session the write was made in (`nil` with
     /// `tenantKnown == true` = no tenant). Push sends it only in that
     /// tenant, and the server checks the same rule (`PushRequest.expect`).
-    /// `tenantKnown` is nil/false when the tenant was not known when the
-    /// write was made (before this run read the session, or queued by an
-    /// older client); the first session this run reads stamps it
-    /// (`stampTenant`). Parity with TS `PendingMutation.tenant`.
+    /// `tenantKnown` is nil/false when the write was queued by an older
+    /// client, or made under a stored identity saved without a tenant;
+    /// it is then sent in any tenant of its owner. Parity with TS
+    /// `PendingMutation.tenant`.
     public var tenant: String?
     public var tenantKnown: Bool?
     /// When the entry entered the queue (ms since the epoch; distinct, and
@@ -591,20 +591,6 @@ public actor MutationQueue {
             queue[i].owner = owner
             queue[i].ownerKnown = true
             queue[i].ownerPending = nil
-            queue[i].tenant = tenant
-            queue[i].tenantKnown = true
-            changed.append(queue[i])
-        }
-        if !changed.isEmpty { await flush(upserts: changed) }
-    }
-
-    /// Give `tenant` to every write of a known owner whose tenant was not
-    /// known (made before this run read the session, or queued by an
-    /// older client). Called with the first session this run reads.
-    /// Parity with TS `MutationQueue.stampTenant`.
-    public func stampTenant(_ tenant: String?) async {
-        var changed: [PendingMutation] = []
-        for i in queue.indices where queue[i].ownerKnown == true && queue[i].tenantKnown != true {
             queue[i].tenant = tenant
             queue[i].tenantKnown = true
             changed.append(queue[i])
