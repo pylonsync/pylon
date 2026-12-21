@@ -399,8 +399,22 @@ test("a second event in the same second stores the state read from Stripe", asyn
 		],
 		"active",
 	);
-	expect(rows.map((r) => [r.status, r.stripeEventId])).toEqual([["active", "evt_a"]]);
+	expect(rows.map((r) => [r.status, r.stripeEventId])).toEqual([["active", null]]);
 	expect(fetched).toHaveLength(1);
 	expect(fetched[0]).toContain("/subscriptions/");
 	expect(fired).toEqual(["update", "activate"]);
+});
+
+test("a repeat delivery of the event whose state was read from Stripe keeps that state", async () => {
+	const { rows, fetched } = await deliverInOrder(
+		[
+			{ type: "customer.subscription.updated", created: 100, status: "active", id: "evt_b" },
+			{ type: "customer.subscription.created", created: 100, status: "incomplete", id: "evt_a" },
+			{ type: "customer.subscription.created", created: 100, status: "incomplete", id: "evt_a" },
+		],
+		"active",
+	);
+	expect(rows.map((r) => r.status)).toEqual(["active"]);
+	// The repeat delivery reads the state from Stripe again.
+	expect(fetched).toHaveLength(2);
 });

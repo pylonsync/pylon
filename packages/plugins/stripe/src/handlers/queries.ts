@@ -21,6 +21,18 @@ import { subscriptionEntity } from "./internal";
 /** Rows per read when a query reads every subscription of a reference. */
 const LIST_PAGE = 100;
 
+/** The event id stored with a subscription row. A state read from Stripe
+ *  (`current`) stores null: it belongs to no single event, so every later
+ *  event of the same second, a repeat delivery of the event that caused
+ *  the read included, conflicts and reads the state from Stripe again. */
+function eventIdToStore(
+	args: { eventId?: string; current?: boolean },
+	stored: string | null,
+): string | null {
+	if (args.current) return null;
+	return args.eventId ?? stored;
+}
+
 export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 	const subEnt = subscriptionEntity(cfg);
 
@@ -231,7 +243,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						seats: args.seats ?? 1,
 						annual: args.annual ?? null,
 						stripeEventCreated: args.eventCreated ?? row.stripeEventCreated ?? null,
-						stripeEventId: args.eventId ?? row.stripeEventId ?? null,
+						stripeEventId: eventIdToStore(args, row.stripeEventId ?? null),
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,
@@ -249,7 +261,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						seats: args.seats ?? 1,
 						annual: args.annual ?? null,
 						stripeEventCreated: args.eventCreated ?? null,
-						stripeEventId: args.eventId ?? null,
+						stripeEventId: eventIdToStore(args, null),
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,
