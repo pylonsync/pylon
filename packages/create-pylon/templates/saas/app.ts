@@ -154,9 +154,10 @@ const WorkspaceCleanup = entity(
     // The payments and refunds that have not ended. The job stays until
     // none is left.
     waiting: field.string().optional(),
-    // The invoices whose customer credit the job gave back. A run does not
-    // read the customer's balance again for them.
-    restoredCredits: field.json().optional(),
+    // The invoice refunds and credit restores the job finished, as
+    // "refund:<invoice id>" and "credit:<invoice id>". A run does not read
+    // Stripe again for them.
+    settledInvoices: field.json().optional(),
   },
   { sync: false, indexes: [{ name: "by_next_attempt", fields: ["nextAttemptAt"], unique: false }] },
 );

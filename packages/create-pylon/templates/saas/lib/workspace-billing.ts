@@ -156,40 +156,49 @@ async function refundInvoice(call: StripeCall, invoice: Invoice, paymentIntent: 
   throw new Error(`Stripe did not refund invoice ${invoice.id}: the refund ${refund.id} is ${refund.status}.`);
 }
 
+/** A part of a paid invoice that the cleanup job finishes: the payment refund, or the credit restore. */
+export type InvoiceSettlement = "refund" | "credit";
+
 /**
- * The invoices whose customer credit the cleanup job gave back, saved on
- * WorkspaceCleanup.restoredCredits. A saved invoice is not read again.
+ * The invoice refunds and credit restores that the cleanup job finished,
+ * saved on WorkspaceCleanup.settledInvoices as "refund:<invoice id>" and
+ * "credit:<invoice id>". A later run does not read Stripe again for them.
  */
-export interface RestoredCredits {
-  has(invoiceId: string): boolean;
-  /** Saves that the credit of the invoice is given back. */
-  record(invoiceId: string): Promise<void>;
+export interface SettledInvoices {
+  has(part: InvoiceSettlement, invoiceId: string): boolean;
+  /** Saves that the part of the invoice is finished. */
+  record(part: InvoiceSettlement, invoiceId: string): Promise<void>;
 }
 
-/** No saved credits, and saving does nothing. */
-const NO_SAVED_CREDITS: RestoredCredits = { has: () => false, record: async () => {} };
+/** The key of a finished part in WorkspaceCleanup.settledInvoices. */
+export function settlementKey(part: InvoiceSettlement, invoiceId: string): string {
+  return `${part}:${invoiceId}`;
+}
+
+/** Nothing saved, and saving does nothing. */
+const NO_SETTLED_INVOICES: SettledInvoices = { has: () => false, record: async () => {} };
 
 /**
  * Gives back the customer credit that a paid invoice used. Stripe applies
  * the customer's credit balance when it finalizes an invoice, and can mark
  * the invoice paid with no payment. Each restore is a balance transaction
  * with the invoice id in its metadata, so a later check finds it and does
- * not restore the credit twice. When the credit is given back, the invoice
- * is saved in `credits`, so a later run does not read the balance again.
+ * not restore the credit twice. When the credit is given back, it is saved
+ * in `settled`, so a later run does not read the balance again.
  */
 async function restoreInvoiceCredit(
   call: StripeCall,
   customerId: string,
   invoice: Invoice,
-  credits: RestoredCredits,
+  settled: SettledInvoices,
 ): Promise<void> {
   if (typeof invoice.starting_balance !== "number" || typeof invoice.ending_balance !== "number") return;
   const used = invoice.ending_balance - invoice.starting_balance;
-  if (used <= 0 || credits.has(invoice.id)) return;
+  if (used <= 0 || settled.has("credit", invoice.id)) return;
   const path = `/customers/${encodeURIComponent(customerId)}/balance_transactions`;
   const restored = await listAll<BalanceTransaction>(call, path);
   if (restored.some((t) => t.metadata?.reason === "workspace_deleted" && t.metadata?.invoice === invoice.id)) {
-    await credits.record(invoice.id);
+    await settled.record("credit", invoice.id);
     return;
   }
   await call(
@@ -204,7 +213,7 @@ async function restoreInvoiceCredit(
     },
     { idempotencyKey: `workspace-cleanup-credit-${invoice.id}` },
   );
-  await credits.record(invoice.id);
+  await settled.record("credit", invoice.id);
 }
 
 /**
@@ -221,9 +230,11 @@ async function restoreInvoiceCredit(
  *   payment is processing (for example a bank debit), the invoice cannot be
  *   voided; it is "waiting" until the payment ends.
  * - paid: the payment is refunded (refundInvoice), then the customer credit
- *   that the invoice used is given back (restoreInvoiceCredit). The refund
- *   comes first, so a slow read of the customer's balance does not keep it
- *   from starting.
+ *   that the invoice used is given back (restoreInvoiceCredit). Each part is
+ *   saved in `settled` when it is finished, so a later run skips its Stripe
+ *   reads and has its time for the other part. A refund that fails does not
+ *   stop the credit restore; its error is thrown after the restore, so the
+ *   job tries the refund again.
  *
  * Returns the invoices that are waiting for a payment or a refund to end.
  * The cleanup job checks them again until none is left.
@@ -233,7 +244,7 @@ export async function settleNewSubscriptionPayments(
   customerId: string,
   subs: StripeSub[],
   sinceMs: number,
-  credits: RestoredCredits = NO_SAVED_CREDITS,
+  settled: SettledInvoices = NO_SETTLED_INVOICES,
 ): Promise<string[]> {
   const waiting: string[] = [];
   for (const sub of subs) {
@@ -264,10 +275,20 @@ export async function settleNewSubscriptionPayments(
           await call("POST", `/invoices/${encodeURIComponent(invoice.id)}/void`);
         }
       } else if (invoice.status === "paid") {
-        if (paymentId && invoice.amount_paid && (await refundInvoice(call, invoice, paymentId)) === "waiting") {
-          waiting.push(`invoice ${invoice.id}: the refund is not complete`);
+        let refundError: unknown = null;
+        if (paymentId && invoice.amount_paid && !settled.has("refund", invoice.id)) {
+          try {
+            if ((await refundInvoice(call, invoice, paymentId)) === "waiting") {
+              waiting.push(`invoice ${invoice.id}: the refund is not complete`);
+            } else {
+              await settled.record("refund", invoice.id);
+            }
+          } catch (err) {
+            refundError = err;
+          }
         }
-        await restoreInvoiceCredit(call, customerId, invoice, credits);
+        await restoreInvoiceCredit(call, customerId, invoice, settled);
+        if (refundError) throw refundError;
       }
     }
   }
@@ -294,7 +315,7 @@ export async function runCleanupStep(
   customerId: string,
   step: CleanupStepName,
   refundSinceMs: number,
-  credits: RestoredCredits = NO_SAVED_CREDITS,
+  settled: SettledInvoices = NO_SETTLED_INVOICES,
 ): Promise<string[]> {
   if (step === "expire") {
     await expireOpenCheckouts(call, customerId);
@@ -305,7 +326,7 @@ export async function runCleanupStep(
     await endSubscriptions(call, subs);
     return [];
   }
-  return settleNewSubscriptionPayments(call, customerId, subs, refundSinceMs, credits);
+  return settleNewSubscriptionPayments(call, customerId, subs, refundSinceMs, settled);
 }
 
 /**
@@ -444,12 +465,12 @@ export interface CleanupJob {
   progress: CleanupProgress;
   /** When the first run of the current round started, if a step of it has a state. */
   roundStartedAt?: string;
-  /** The invoices whose customer credit the job gave back. */
-  restoredCredits: string[];
+  /** The invoice refunds and credit restores the job finished (settlementKey). */
+  settledInvoices: string[];
 }
 
-/** Reads WorkspaceCleanup.restoredCredits. A value of another shape counts as none. */
-export function parseRestoredCredits(value: unknown): string[] {
+/** Reads WorkspaceCleanup.settledInvoices. A value of another shape counts as none. */
+export function parseSettledInvoices(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((id): id is string => typeof id === "string");
 }
@@ -503,7 +524,7 @@ export async function runCleanup(
     CleanupJob,
     "id" | "customerIds" | "refundSince" | "progress" | "deletedAt" | "roundStartedAt" | "attempts"
   > &
-    Partial<Pick<CleanupJob, "restoredCredits">>,
+    Partial<Pick<CleanupJob, "settledInvoices">>,
 ): Promise<boolean> {
   let error: string | null = null;
   const runStartedAt = Date.now();
@@ -517,13 +538,14 @@ export async function runCleanup(
       state,
       roundStartedAt: new Date(runStartedAt).toISOString(),
     });
-  const restored = new Set(job.restoredCredits ?? []);
-  const credits: RestoredCredits = {
-    has: (invoiceId) => restored.has(invoiceId),
-    async record(invoiceId) {
-      if (restored.has(invoiceId)) return;
-      await ctx.runMutation("_recordWorkspaceCleanupCredit", { id: job.id, invoiceId });
-      restored.add(invoiceId);
+  const finished = new Set(job.settledInvoices ?? []);
+  const settledInvoices: SettledInvoices = {
+    has: (part, invoiceId) => finished.has(settlementKey(part, invoiceId)),
+    async record(part, invoiceId) {
+      const key = settlementKey(part, invoiceId);
+      if (finished.has(key)) return;
+      await ctx.runMutation("_recordWorkspaceCleanupInvoice", { id: job.id, key });
+      finished.add(key);
     },
   };
   const windowEnd = Date.parse(job.deletedAt) + CLEANUP_WINDOW_MS;
@@ -542,7 +564,7 @@ export async function runCleanup(
   const recheckWaiting = async (customerId: string, key: string) => {
     const step = key.slice(customerId.length + 1) as CleanupStepName;
     try {
-      const reasons = await runCleanupStep(call, customerId, step, refundSinceMs, credits);
+      const reasons = await runCleanupStep(call, customerId, step, refundSinceMs, settledInvoices);
       if (reasons.length === 0) {
         progress[key] = "done";
         await save(key, "done");
@@ -584,7 +606,7 @@ export async function runCleanup(
       }
       unchanged = false;
       try {
-        const reasons = await runCleanupStep(call, customerId, step, refundSinceMs, credits);
+        const reasons = await runCleanupStep(call, customerId, step, refundSinceMs, settledInvoices);
         if (chain) {
           progress[key] = reasons.length > 0 ? "waiting" : "done";
           waiting.push(...reasons.map((reason) => `${customerId}: ${reason}`));
