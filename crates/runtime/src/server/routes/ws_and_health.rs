@@ -74,7 +74,7 @@ pub(super) fn canonical_redirect(
     let response = with_security_headers(
         Response::from_string("")
             .with_status_code(308u16)
-            .with_header(Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap()),
+            .with_header(Header::from_bytes("Location", target.as_bytes()).unwrap()),
     );
     let _ = request.respond(response);
     ctx.metrics.record_request(meta.method.as_str(), 308);

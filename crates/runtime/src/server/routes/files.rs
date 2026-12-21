@@ -132,7 +132,7 @@ pub(super) fn try_handle(
                             .with_header(
                                 Header::from_bytes(
                                     "Access-Control-Allow-Origin",
-                                    cors_origin.as_bytes().to_vec(),
+                                    cors_origin.as_bytes(),
                                 )
                                 .unwrap(),
                             ),
@@ -158,7 +158,7 @@ pub(super) fn try_handle(
                         .with_header(
                             Header::from_bytes(
                                 "Access-Control-Allow-Origin",
-                                cors_origin.as_bytes().to_vec(),
+                                cors_origin.as_bytes(),
                             )
                             .unwrap(),
                         ),
@@ -440,7 +440,7 @@ pub(super) fn try_handle(
         };
         // Storage could not say who owns the file: the client tries again.
         if check == FileConfirmCheck::StorageBusy {
-            let _ = request.respond(storage_busy(&cors_origin));
+            let _ = request.respond(storage_busy(cors_origin));
             mt.record_request("POST", 503);
             return None;
         }

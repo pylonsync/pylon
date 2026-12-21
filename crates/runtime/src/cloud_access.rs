@@ -893,7 +893,7 @@ pub fn state_cookies_to_clear<'a>(
             None => clear.push(name.to_string()),
         }
     }
-    valid.sort_by(|a, b| b.0.cmp(&a.0));
+    valid.sort_by_key(|v| std::cmp::Reverse(v.0));
     clear.extend(
         valid
             .into_iter()
