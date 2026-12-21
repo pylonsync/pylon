@@ -1,11 +1,11 @@
 import { mutation, v } from "@pylonsync/functions";
 import { BATCH } from "../lib/project-lock";
-import { nextCleanupStep } from "../lib/workspace-billing";
+import { nextCleanupStep, parseSettledInvoices, roundSettlements } from "../lib/workspace-billing";
 
 // Internal: saves the result of one round of checks of a deleted workspace's
 // Stripe customers (lib/workspace-billing.ts, runCleanup). After a round that
-// succeeded, the next round starts with no progress. A failed round keeps its
-// progress. When the job ends, it deletes the job, the workspace's
+// succeeded, the next round starts with no progress and no saved refunds. A
+// failed round keeps both. When the job ends, it deletes the job, the workspace's
 // OrgStripeCustomer rows, and the subscription rows that webhooks added after
 // the delete.
 export default mutation<
@@ -40,7 +40,14 @@ export default mutation<
         attempts: step.attempts,
         nextAttemptAt: step.nextAttemptAt,
         lastError: args.error ?? null,
-        ...(args.error === undefined ? { progress: {}, roundStartedAt: null, waiting: args.waiting ?? null } : {}),
+        ...(args.error === undefined
+          ? {
+              progress: {},
+              roundStartedAt: null,
+              waiting: args.waiting ?? null,
+              settledInvoices: roundSettlements(parseSettledInvoices(job.settledInvoices)),
+            }
+          : {}),
       });
       return { done: false };
     }

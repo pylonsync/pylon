@@ -1333,6 +1333,59 @@ test("a refund that fails does not keep the credit of its invoice from coming ba
   expect(table("WorkspaceCleanup")).toHaveLength(0);
 });
 
+test("a refund that Stripe changes to failed after its round is made again in the next round", async () => {
+  const { ctx, db, table } = stripeWorkspace();
+  const now = Date.now();
+  // The window ends in a minute, so the first round cannot end the job.
+  const deletedAt = now - CLEANUP_WINDOW_MS + 60_000;
+  await dueCleanup(db, ["cus_1"], deletedAt);
+  const created = Math.floor(deletedAt / 1000) + 10;
+  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
+    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid" },
+  ]);
+  try {
+    setSystemTime(new Date(now));
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
+    expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid"]);
+    expect(table("WorkspaceCleanup")[0].settledInvoices).toEqual([]);
+
+    // Stripe changes the refund to failed after the round.
+    stripe.refundRows[0].status = "failed";
+    const after = deletedAt + CLEANUP_WINDOW_MS + 1000;
+    setSystemTime(new Date(after));
+    table("WorkspaceCleanup")[0].nextAttemptAt = new Date(after - 1000).toISOString();
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
+    expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_paid", "pi_paid"]);
+    expect(table("WorkspaceCleanup")).toHaveLength(0);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("a run whose refund and credit restore both fail saves both errors", async () => {
+  const { ctx, db, table } = stripeWorkspace();
+  const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
+  await dueCleanup(db, ["cus_1"], deletedAt);
+  const created = Math.floor(deletedAt / 1000) + 10;
+  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_new", status: "active", created }] } }, [
+    { id: "in_paid", subscription: "sub_new", amount_paid: 1500, payment_intent: "pi_paid", starting_balance: -500, ending_balance: 0 },
+  ]);
+  stripe.state.refundStatus = "failed";
+  stripe.state.onCall = (path) => {
+    if (path.endsWith("/balance_transactions")) stripe.state.down = true;
+  };
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
+  } finally {
+    console.error = quiet;
+  }
+  const lastError = String(table("WorkspaceCleanup")[0].lastError);
+  expect(lastError).toContain("The refund of invoice in_paid failed");
+  expect(lastError).toContain("its credit restore failed");
+});
+
 test("a cleanup job saved without a round start clears its old states in one mutation", async () => {
   // Progress saved by an older version, which saved no round start. The run
   // after the window stops after its first mutation.

@@ -156,6 +156,10 @@ async function refundInvoice(call: StripeCall, invoice: Invoice, paymentIntent: 
   throw new Error(`Stripe did not refund invoice ${invoice.id}: the refund ${refund.id} is ${refund.status}.`);
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** A part of a paid invoice that the cleanup job finishes: the payment refund, or the credit restore. */
 export type InvoiceSettlement = "refund" | "credit";
 
@@ -163,6 +167,10 @@ export type InvoiceSettlement = "refund" | "credit";
  * The invoice refunds and credit restores that the cleanup job finished,
  * saved on WorkspaceCleanup.settledInvoices as "refund:<invoice id>" and
  * "credit:<invoice id>". A later run does not read Stripe again for them.
+ * A refund key counts only in the round that saved it (roundSettlements):
+ * Stripe can change a succeeded refund to failed later, so each round reads
+ * the refunds again. A credit restore cannot be undone, so its key stays
+ * until the job ends.
  */
 export interface SettledInvoices {
   has(part: InvoiceSettlement, invoiceId: string): boolean;
@@ -173,6 +181,11 @@ export interface SettledInvoices {
 /** The key of a finished part in WorkspaceCleanup.settledInvoices. */
 export function settlementKey(part: InvoiceSettlement, invoiceId: string): string {
   return `${part}:${invoiceId}`;
+}
+
+/** The keys of `settled` that stay when a round ends or starts again: the credit restores. */
+export function roundSettlements(settled: string[]): string[] {
+  return settled.filter((key) => !key.startsWith("refund:"));
 }
 
 /** Nothing saved, and saving does nothing. */
@@ -287,7 +300,14 @@ export async function settleNewSubscriptionPayments(
             refundError = err;
           }
         }
-        await restoreInvoiceCredit(call, customerId, invoice, settled);
+        try {
+          await restoreInvoiceCredit(call, customerId, invoice, settled);
+        } catch (err) {
+          if (refundError === null) throw err;
+          throw new Error(
+            `The refund of invoice ${invoice.id} failed (${errorText(refundError)}), and its credit restore failed (${errorText(err)}).`,
+          );
+        }
         if (refundError) throw refundError;
       }
     }
