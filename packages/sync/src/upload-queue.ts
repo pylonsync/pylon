@@ -795,7 +795,10 @@ export class UploadManager {
     if (!record || record.status !== "failed") {
       throw new Error(`retryWrite: no failed upload with id ${localId}`);
     }
-    const current = this.host.currentSession();
+    // The session this tab knows: a follower has no token record. The
+    // leader checks the session read with the current token before it
+    // sends the upload.
+    const current = this.host.stamp();
     if (current === undefined || record.ownerPending) {
       throw new UploadRejectedError(
         "This upload cannot be sent again: it is not known who is signed in.",

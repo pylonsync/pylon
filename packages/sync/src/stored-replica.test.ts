@@ -403,3 +403,72 @@ test("a stored replica of another user reconnects a socket opened with an earlie
   expect(titles(engine)).toEqual([]);
   expect(cycles.length).toBeGreaterThan(0);
 });
+
+test("batch row writes also wait for a confirmed tag", async () => {
+  const mem = stored({ userId: "u1", tenantId: null }) as MemoryPersistence & {
+    saveBatch: (rows: { entity: string; row_id: string; kind: string; data?: Row }[], cursor: SyncCursor | null) => Promise<boolean>;
+  };
+  mem.saveBatch = async (rows, cursor) => {
+    for (const r of rows) if (r.data) await mem.saveRow(r.entity, r.row_id, r.data);
+    if (cursor) mem.cursor = cursor;
+    return true;
+  };
+  const save = mem.saveIdentity.bind(mem);
+  mem.saveIdentity = async (userId, tenantId) => (userId === "u2" ? false : save(userId, tenantId));
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const serve = server.fetch;
+  server.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull") && server.session?.userId === "u2") {
+      return new Response(
+        JSON.stringify({
+          changes: [{ seq: 50, entity: "Note", row_id: "b1", kind: "insert", data: { id: "b1", title: "u2's" } }],
+          cursor: { last_seq: 50 },
+          has_more: false,
+        }),
+        { status: 200 },
+      );
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  const engine = makeEngine(mem, server);
+  await engine.start();
+  server.session = { userId: "u2", tenantId: null };
+  await engine.notifySessionChanged();
+  await tick(50);
+  expect(titles(engine)).toEqual(["u2's"]);
+  expect(mem.entities.get("Note")?.has("b1") ?? false).toBe(false);
+  expect(mem.cursor?.last_seq ?? 0).not.toBe(50);
+});
+
+test("a stop and start while storage loads do not leave a session answer waiting", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  let loaded!: () => void;
+  const slow = new Promise<void>((r) => (loaded = r));
+  const load = mem.loadSnapshot.bind(mem);
+  let first = true;
+  mem.loadSnapshot = async () => {
+    if (first) {
+      first = false;
+      await slow;
+    }
+    return load();
+  };
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const engine = makeEngine(mem, server);
+  const firstStart = engine.start().catch(() => {});
+  await tick(5);
+  const read = engine.refreshSessionIfStale();
+  await tick(5);
+  engine.stop();
+  const second = engine.start();
+  loaded();
+  const state = { a: false, b: false, r: false };
+  void firstStart.then(() => (state.a = true));
+  void second.then(() => (state.b = true));
+  void read.then(() => (state.r = true));
+  await tick(1500);
+  expect(state).toEqual({ a: true, b: true, r: true });
+  expect(await Promise.race([engine.notifySessionChanged().then(() => "done"), tick(2000).then(() => "stalled")])).toBe(
+    "done",
+  );
+});

@@ -163,7 +163,7 @@ describe("mutation owner", () => {
     reopened.connection?.close();
   });
 
-  test("a follower applies the leader's rows that arrive while its own reset runs", async () => {
+  test("a follower's reset leaves the shared storage to the leader and applies the leader's rows", async () => {
     const persistence = new IndexedDBPersistence(`fence-${Math.random().toString(36).slice(2)}`);
     await persistence.open();
     const engine = new SyncEngine({ baseUrl: "http://test.invalid", persistence, multiTab: false });
@@ -180,23 +180,21 @@ describe("mutation owner", () => {
     internals.isMultiTabLeader = false;
     internals.broadcastToTabs = () => {};
     const hooks = internals.multiTabHooks();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    let started = false;
+    let clears = 0;
     const realClear = persistence.clear.bind(persistence);
     persistence.clear = async () => {
-      started = true;
-      await gate;
+      clears += 1;
       return realClear();
     };
     hooks.onResetReceived(false);
-    while (!started) await new Promise((r) => setTimeout(r, 1));
     hooks.onAppliedReceived(
       [{ seq: 3, entity: "Deal", row_id: "d1", kind: "insert", data: { id: "d1" }, timestamp: "" }],
       { last_seq: 3 },
     );
-    release();
     await new Promise((r) => setTimeout(r, 50));
+    // The leader clears and re-tags the shared replica; a follower that
+    // cleared it too could remove the tag the leader saved.
+    expect(clears).toBe(0);
     expect(engine.store.list("Deal")).toHaveLength(1);
     expect(engine.getCursor().last_seq).toBe(3);
     engine.stop();

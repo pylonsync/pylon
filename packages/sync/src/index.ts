@@ -718,6 +718,9 @@ export class SyncEngine {
    *  rows. A session answer waits for it before it checks them. */
   private storedLoaded: Promise<void> = Promise.resolve();
   private markStoredLoaded: () => void = () => {};
+  /** Numbers the `start` runs; `stop` ends the current one. A run whose
+   *  number changed during its storage read applies nothing it read. */
+  private startRun = 0;
 
   /**
    * Rows and cursor read from storage that are not shown yet: they wait
@@ -1544,7 +1547,10 @@ export class SyncEngine {
   private async startInner(): Promise<void> {
     this.running = true;
     this.storedAnswerPending = true;
-    this.storedLoaded = new Promise<void>((resolve) => (this.markStoredLoaded = resolve));
+    const run = ++this.startRun;
+    let markLoaded!: () => void;
+    this.storedLoaded = new Promise<void>((resolve) => (markLoaded = resolve));
+    this.markStoredLoaded = markLoaded;
     this.setConnectionStatus("connecting");
     warnIfMisconfigured(this.config.baseUrl);
     // Arm the loading-settle safety net before any async work, so a multi-tab
@@ -1608,7 +1614,13 @@ export class SyncEngine {
         // when it names one, else the first `/api/auth/me` answer
         // (`releaseStoredReplica`). Until then the store shows none of
         // them, so a shared browser never shows one user's rows to another.
-        this._replicaIdentity = storedIdentityOf(await this.persistence.loadIdentity());
+        const loadedIdentity = storedIdentityOf(await this.persistence.loadIdentity());
+        // Stopped during the read: a later start reads storage again.
+        if (run !== this.startRun) {
+          markLoaded();
+          return;
+        }
+        this._replicaIdentity = loadedIdentity;
         this.savedIdentity = this._replicaIdentity;
         this.identityCleared = false;
         this.pageSession = this.usesPageSession() ? pageSessionHint() : undefined;
@@ -2835,6 +2847,15 @@ export class SyncEngine {
   ): Promise<boolean> {
     if (epoch !== this.replicaEpoch) return false;
     try {
+      // The stored tag is not these rows' session: they are not saved,
+      // and the cursor stays back (`identityConfirmed`).
+      if (this.persistence) {
+        await this.identitySaves;
+        if (!this.identityConfirmed()) {
+          if (epoch === this.replicaEpoch) this.persistDegraded = true;
+          return false;
+        }
+      }
       if (this.persistence?.saveBatch) {
         const cursor = this.persistDegraded ? null : advance;
         const durable = await this.persistence.saveBatch(rows, cursor);
@@ -3237,8 +3258,11 @@ export class SyncEngine {
     this.mutations.stop();
     this.closeConnection();
     this.cancelPendingReconcile();
-    // A later start reads the stored replica again.
+    // A later start reads the stored replica again. A session answer that
+    // waits for this run's storage read goes on.
+    this.startRun += 1;
     this.releaseStoredReplica(false);
+    this.markStoredLoaded();
     this.storedIdentityAssumed = false;
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
@@ -3456,6 +3480,9 @@ export class SyncEngine {
    *  tags existed has none until the first session answer tags it; after
    *  a reset the tag must be saved again first. */
   private identityConfirmed(): boolean {
+    // The leader owns the stored replica; a follower does not know which
+    // tag the leader saved, so it saves no rows.
+    if (!this.isMultiTabLeader) return false;
     const tag = this._replicaIdentity;
     const saved = this.savedIdentity;
     if (tag === undefined) return saved === undefined && !this.identityCleared;
@@ -3556,7 +3583,9 @@ export class SyncEngine {
     // `_hadCachedReplica` was set to true at start() time and never
     // cleared.
     this._hadCachedReplica = false;
-    if (this.persistence) {
+    // The leader owns the stored replica (rows, cursor and tag), which the
+    // tabs share: a follower resets its memory only.
+    if (this.persistence && this.isMultiTabLeader) {
       try {
         await this.persistence.clear();
         await this.persistence.saveCursor({ last_seq: 0 });
@@ -4995,8 +5024,13 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
-      // The stored rows and identity are checked against this answer.
-      await this.storedLoaded;
+      // The stored rows and identity are checked against this answer: wait
+      // for the storage read of the current start (a stop and start can
+      // replace the one this answer first waited for).
+      for (let loaded = this.storedLoaded; ; loaded = this.storedLoaded) {
+        await loaded;
+        if (loaded === this.storedLoaded) break;
+      }
       // A tab promoted to leader reads its own session; the read it made
       // as a follower is older.
       if (opts.onlyIfUnobserved && (this.session.hasObserved() || this.isMultiTabLeader)) {
@@ -5068,7 +5102,7 @@ export class SyncEngine {
         // the stored identity offline, or the previous one). Show the ones
         // this session sees, and take off the ones of another user or
         // tenant.
-        if (reshowWrites || firstResolution || verdict.tenantChanged) {
+        if (reshowWrites || firstResolution || verdict.tenantChanged || prevUserId !== next.userId) {
           this.reapplyPendingWrites();
         }
         // The stored replica now holds this session's rows.

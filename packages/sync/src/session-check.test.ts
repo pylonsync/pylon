@@ -332,6 +332,58 @@ describe("uploads and the session check", () => {
     expect(updates).toEqual([{ userId: "u1", tenantId: "org-b" }]);
     expect(manager.get(localId)).toMatchObject({ owner: "u1", tenant: "org-b" });
   });
+  test("a write made during a token change that signs the user out comes off the screen", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uA", tenantId: null });
+    await env.start();
+    let answer: () => void = () => {};
+    const held = new Promise<void>((r) => (answer = r));
+    let reads = 0;
+    const serve = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/auth/me")) {
+        reads += 1;
+        await held;
+      }
+      return serve(input, init);
+    }) as typeof fetch;
+    try {
+      env.signOut();
+      void env.engine.pull();
+      const e = env;
+      await until(() => reads > 0);
+      e.engine.insert("Note", { title: "draft" }).catch(() => {});
+      expect(e.engine.store.list("Note").map((r) => r.title)).toContain("draft");
+      answer();
+      await until(() => e.engine.resolvedSession().userId === null && e.engine.sessionResolved());
+      await e.flush(100);
+      expect(e.engine.store.list("Note").map((r) => r.title)).not.toContain("draft");
+      expect(e.server.receivedPushes.filter((p) => p.data?.title === "draft")).toEqual([]);
+    } finally {
+      globalThis.fetch = serve;
+    }
+  });
+
+  test("a follower retries a failed upload with the session it knows", async () => {
+    const store = new MemoryUploadStore();
+    const manager = new UploadManager({
+      transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
+      // A follower has no session read with its own token.
+      currentSession: () => undefined,
+      stamp: () => ({ userId: "u1", tenantId: "org-a" }),
+      sessionChanged: () => {},
+      isLeader: () => false,
+      isRunning: () => true,
+      update: async () => {},
+      changed: () => {},
+      broadcast: () => {},
+      later: () => {},
+    });
+    await store.put({ ...pendingPhoto(), owner: "u1", ownerPending: undefined, tenant: "org-a", status: "failed", error: "x" });
+    await manager.attachStore(store);
+    await manager.retry("up1");
+    expect(manager.get("up1")?.status).toBe("pending");
+  });
 });
 
 describe("the stamp of a write made during a token change", () => {
