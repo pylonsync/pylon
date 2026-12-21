@@ -347,7 +347,9 @@ describe("server session hydration", () => {
   };
 
   async function gateTree() {
-    const { useSession } = await import("../../react/src/useSession");
+    // Imported by URL, so the typecheck of this package does not follow it
+    // into @pylonsync/sync, which this package does not depend on.
+    const { useSession } = await import(new URL("../../react/src/useSession.ts", import.meta.url).href);
     function Gate() {
       const s = useSession(engine);
       const id = React.useId();
