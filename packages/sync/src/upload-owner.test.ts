@@ -50,8 +50,8 @@ class OwnerLog {
       return put(record);
     };
     const claim = store.claimOwner.bind(store);
-    store.claimOwner = async (localId, owner, tenant) => {
-      const stored = await claim(localId, owner, tenant);
+    store.claimOwner = async (localId, stamp) => {
+      const stored = await claim(localId, stamp);
       if (stored) this.record(stored);
       return stored;
     };

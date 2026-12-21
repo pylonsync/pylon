@@ -248,16 +248,16 @@ describe("queued uploads survive a reload", () => {
 });
 
 // The first session can resolve while a new upload is being saved:
-// `stampPendingOwner` runs before the upload is in the queue's records.
+// `sessionLearned` stamps it before it is in the queue's records.
 describe("an upload saved while the first session resolves", () => {
   test("gets the session's user once its save finishes", async () => {
     const { MemoryUploadStore, UploadManager } = await import("./upload-queue");
     let owner: string | null | undefined = undefined;
     const manager = new UploadManager({
       transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
-      currentOwner: () => owner,
-      ownerForNewUpload: () => owner,
-      ownerForPendingUpload: () => undefined,
+      currentSession: () => (owner === undefined ? undefined : { userId: owner, tenantId: null }),
+      stamp: () => (owner === undefined ? undefined : { userId: owner, tenantId: null }),
+      sessionChanged: () => {},
       isLeader: () => false,
       isRunning: () => true,
       update: async () => {},
@@ -281,7 +281,7 @@ describe("an upload saved while the first session resolves", () => {
     await new Promise((r) => setTimeout(r, 0));
     // The session resolves during the save.
     owner = "rep1";
-    manager.stampSaving("rep1");
+    manager.sessionLearned({ userId: "rep1", tenantId: null });
     release();
     const { localId } = await queued;
     expect(manager.get(localId)).toMatchObject({ owner: "rep1" });
@@ -298,13 +298,13 @@ describe("an upload saved while the first session resolves", () => {
     const updates: { patch: Record<string, unknown>; owner: string | null | undefined }[] = [];
     const manager = new UploadManager({
       transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
-      currentOwner: () => owner.current,
-      ownerForNewUpload: () => owner.current,
-      ownerForPendingUpload: () => undefined,
+      currentSession: () => (owner.current === undefined ? undefined : { userId: owner.current, tenantId: null }),
+      stamp: () => (owner.current === undefined ? undefined : { userId: owner.current, tenantId: null }),
+      sessionChanged: () => {},
       isLeader: () => false,
       isRunning: () => true,
-      update: async (_entity, _id, patch, writeOwner) => {
-        updates.push({ patch, owner: writeOwner });
+      update: async (_entity, _id, patch, stamp) => {
+        updates.push({ patch, owner: stamp?.userId });
       },
       changed: () => {},
       broadcast: () => {},
@@ -343,7 +343,7 @@ describe("an upload saved while the first session resolves", () => {
     const first = await nextPut();
     // The first session is rep1; then rep2 signs in, before the save ends.
     owner.current = "rep1";
-    manager.stampSaving("rep1");
+    manager.sessionLearned({ userId: "rep1", tenantId: null });
     owner.current = "rep2";
     first.release();
     (await nextPut()).release();
@@ -364,7 +364,7 @@ describe("an upload saved while the first session resolves", () => {
     const queued = manager.enqueue(photo(), { attach: target });
     const first = await nextPut();
     owner.current = "rep1";
-    manager.stampSaving("rep1");
+    manager.sessionLearned({ userId: "rep1", tenantId: null });
     first.release();
     (await nextPut()).release(new Error("quota"));
     await expect(queued).rejects.toThrow("quota");
