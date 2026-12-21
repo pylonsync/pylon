@@ -17,10 +17,10 @@
 #   4. No generated file's line begins with the literal two-char
 #      sequence `\t` (backslash + lower t) — that's the secondary
 #      "tabs got escaped to text" failure mode.
-#   5. Generated TS/TSX files parse as valid TypeScript (Node 22+
-#      `--experimental-strip-types --check`). Caught a missing comma
-#      / mismatched brace / unterminated template literal in the
-#      template tree before users hit it.
+#   5. Generated TS/TSX files parse as valid TypeScript, checked with
+#      the TypeScript compiler (tools/check-ts-parse.mjs). Needs the
+#      root `bun install`. Catches a missing comma, a mismatched brace
+#      or an unterminated template literal in the template tree.
 #   6. Generated Swift files don't have stray `__APP_NAME` placeholders
 #      and have real-tab indentation. (We don't `swift build` in CI
 #      because it's slow and Linux runners lack the toolchain we want
@@ -62,9 +62,6 @@ COMBOS=(
 	# by tools/smoke-mobile-bundle.sh; this gate covers the scaffold.
 	"mobile|expo"
 )
-
-NODE_VERSION="$(node -p 'process.versions.node')"
-NODE_MAJOR="${NODE_VERSION%%.*}"
 
 for combo in "${COMBOS[@]}"; do
 	template="${combo%%|*}"
@@ -158,19 +155,9 @@ if (tabTextHits.length) {
 if (failed) process.exit(1);
 NODE
 
-	# Gate 5: TS/TSX files parse. Skip on Node <22 (no strip-types).
-	if (( NODE_MAJOR >= 22 )); then
-		while IFS= read -r -d '' f; do
-			[[ -s "$f" ]] || continue
-			if ! node --experimental-strip-types --check "$f" 2>/tmp/parse.err; then
-				if grep -q 'SyntaxError' /tmp/parse.err; then
-					echo "::error::TS parse failed in $combo: $f" >&2
-					cat /tmp/parse.err >&2
-					exit 1
-				fi
-			fi
-		done < <(find "$project" -type f \( -name '*.ts' -o -name '*.tsx' \) ! -path '*/node_modules/*' -print0)
-	fi
+	# Gate 5: TS/TSX files parse, checked with the TypeScript compiler from
+	# the root install.
+	node tools/check-ts-parse.mjs "$project" "$combo"
 done
 
 echo

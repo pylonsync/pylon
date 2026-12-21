@@ -421,14 +421,14 @@ jobs:
         with:
           package-manager-cache: false
           node-version: 22
-      - run: bash tools/smoke-create-pylon.sh
-      # The template color check parses templates with the TypeScript
-      # compiler from the root install.
+      # The smoke parse gate and the template color check use the
+      # TypeScript compiler from the root install.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version: "1.4.4"
       - name: Install root dependencies
         run: bun install --frozen-lockfile
+      - run: bash tools/smoke-create-pylon.sh
       # Template conventions: ui-sdk only, /internal pages, gallery and token
       # coverage, the generated AGENTS.md and CLAUDE.md.
       - name: Template convention tests
