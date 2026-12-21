@@ -327,13 +327,12 @@ const routeCache = Object.create(null);
 // navigation whose page carries one; the sync engine's own answer replaces it
 // once it arrives.
 let serverSession = null;
-// The sync engine checks the rows stored on the device against this session
-// before the server answers it (see \`pageSessionHint\` in @pylonsync/sync).
+// The sync engine reads the user id before it shows rows stored on the device,
+// and hides rows stored for another user (see \`serverUserIdHint\` in
+// @pylonsync/sync).
 function setServerSession(next) {
   serverSession = next;
-  globalThis[Symbol.for("@pylonsync/sync.serverSession")] = next
-    ? { userId: next.userId, tenantId: next.tenantId ?? null }
-    : null;
+  globalThis[Symbol.for("@pylonsync/sync.serverUserId")] = next ? next.userId : null;
 }
 let activeRoot = null;
 // Component path of the route currently mounted (the manifest key). Its cached

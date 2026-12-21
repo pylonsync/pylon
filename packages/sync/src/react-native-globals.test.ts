@@ -2,10 +2,32 @@
 // `document`. The engine and the multi-tab broker must start and stop there
 // without touching listener methods, and still attach them in a browser.
 import { afterEach, expect, test } from "bun:test";
-import { SyncEngine } from "./index";
-import { MemoryReplica } from "./test-harness/memory-replica";
+import { SyncEngine, type ReplicaPersistence } from "./index";
 
-const Mem = MemoryReplica;
+class Mem implements ReplicaPersistence {
+  async open() {}
+  async loadSnapshot() {
+    return { entities: {}, cursor: null, hadCache: false };
+  }
+  async loadIdentity() {
+    return null;
+  }
+  async saveIdentity() {
+    return true;
+  }
+  async saveCursor() {
+    return true;
+  }
+  async saveRow() {
+    return true;
+  }
+  async deleteRow() {
+    return true;
+  }
+  async clear() {
+    return true;
+  }
+}
 
 const g = globalThis as any;
 const saved = {

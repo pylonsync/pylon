@@ -5,17 +5,33 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { SyncEngine, type Row, type SyncCursor } from "./index";
-import { MemoryReplica } from "./test-harness/memory-replica";
+import { SyncEngine, type ReplicaPersistence, type Row, type SyncCursor } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
 
-/** A stored replica of the signed-out user. */
-function warmCache(rows: Record<string, Row[]>, cursor: SyncCursor): MemoryReplica {
-  const mem = new MemoryReplica();
-  mem.identity = { userId: null, tenantId: null };
-  for (const [entity, list] of Object.entries(rows)) mem.entities.set(entity, new Map(list.map((r) => [String(r.id), r])));
-  mem.cursor = cursor;
-  return mem;
+class WarmCache implements ReplicaPersistence {
+  constructor(private rows: Record<string, Row[]>, private cursor: SyncCursor) {}
+  async open() {}
+  async loadSnapshot() {
+    return { entities: this.rows, cursor: this.cursor, hadCache: true };
+  }
+  async loadIdentity() {
+    return undefined;
+  }
+  async saveIdentity() {
+    return true;
+  }
+  async saveCursor() {
+    return true;
+  }
+  async saveRow() {
+    return true;
+  }
+  async deleteRow() {
+    return true;
+  }
+  async clear() {
+    return true;
+  }
 }
 
 describe("isSynced", () => {
@@ -48,7 +64,7 @@ describe("isSynced", () => {
       multiTab: false,
       transport: "poll",
       pollInterval: 60_000,
-      persistence: warmCache({ Todo: [{ id: "t1", title: "cached" }] }, { last_seq: 3 }),
+      persistence: new WarmCache({ Todo: [{ id: "t1", title: "cached" }] }, { last_seq: 3 }),
     });
     const started = engine.start();
     for (let i = 0; i < 20 && engine.store.list("Todo").length === 0; i++) {

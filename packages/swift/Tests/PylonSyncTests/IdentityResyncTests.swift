@@ -447,9 +447,7 @@ final class IdentityResyncTests: XCTestCase {
         await engine.start()
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        // An org C answer stops while it saves the replica's owner (an
-        // answer for the session already saved saves nothing).
-        await server.setTenant(token: "tok", tenantId: "org-c")
+        // The org A answer stops while it saves the replica's owner.
         persistence.arm()
         let older = Task { await engine.refreshResolvedSession() }
         while !persistence.isHolding { try await Task.sleep(nanoseconds: 1_000_000) }

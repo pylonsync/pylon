@@ -50,8 +50,8 @@ class OwnerLog {
       return put(record);
     };
     const claim = store.claimOwner.bind(store);
-    store.claimOwner = async (localId, stamp) => {
-      const stored = await claim(localId, stamp);
+    store.claimOwner = async (localId, owner, tenant) => {
+      const stored = await claim(localId, owner, tenant);
       if (stored) this.record(stored);
       return stored;
     };
@@ -251,6 +251,7 @@ describe("upload owners across a restart", () => {
     }) as unknown as typeof fetch;
     const disk = new IndexedDBPersistence(name);
     await disk.open();
+    await disk.saveRow("Photo", "p1", { id: "p1", fileId: null, url: null });
     disk.connection?.close();
     const first = new SyncEngine({
       baseUrl: "http://test.invalid",

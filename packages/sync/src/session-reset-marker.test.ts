@@ -4,7 +4,7 @@
 // identity's rows never stay in another identity's replica.
 
 import { afterEach, expect, test } from "bun:test";
-import { MemoryReplica } from "./test-harness/memory-replica";
+import type { ReplicaPersistence } from "./persistence";
 import { createTestEnv, type TestEnv } from "./test-harness";
 
 type Row = Record<string, unknown>;
@@ -97,14 +97,44 @@ test("a sign-out after a later sign-in still resets the replica", async () => {
 });
 
 /** A replica on disk that belongs to `identity`. */
-class CachedReplica extends MemoryReplica {
-  constructor(identity: string | null, rows: Record<string, Row[]>) {
-    super();
-    this.identity = identity;
-    this.cursor = { last_seq: 1 };
+class CachedReplica implements ReplicaPersistence {
+  entities = new Map<string, Map<string, Row>>();
+  constructor(
+    public identity: string | null,
+    rows: Record<string, Row[]>,
+  ) {
     for (const [entity, list] of Object.entries(rows)) {
       this.entities.set(entity, new Map(list.map((r) => [String(r.id), r])));
     }
+  }
+  async open(): Promise<void> {}
+  async loadSnapshot() {
+    const entities: Record<string, Row[]> = {};
+    for (const [e, rows] of this.entities) entities[e] = [...rows.values()];
+    return { entities, cursor: { last_seq: 1 }, hadCache: true };
+  }
+  async loadIdentity() {
+    return this.identity;
+  }
+  async saveIdentity(userId: string | null) {
+    this.identity = userId;
+    return true;
+  }
+  async saveCursor() {
+    return true;
+  }
+  async saveRow(entity: string, id: string, data: Row) {
+    if (!this.entities.has(entity)) this.entities.set(entity, new Map());
+    this.entities.get(entity)!.set(id, data);
+    return true;
+  }
+  async deleteRow(entity: string, id: string) {
+    this.entities.get(entity)?.delete(id);
+    return true;
+  }
+  async clear() {
+    this.entities.clear();
+    return true;
   }
 }
 

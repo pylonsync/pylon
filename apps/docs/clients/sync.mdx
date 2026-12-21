@@ -151,9 +151,7 @@ The engine pulls from its saved cursor:
 
 The session resolves as soon as `/api/auth/me` answers, before the replica has filled. After a sign-in, the old user's rows are removed first, then `useSession()` reports the new user while the new rows arrive. Read `useSyncProgress()` (`pulling`, `snapshot`, `rows`, `pages`, `synced`) to show progress. `useSyncStatus()` reports the connection.
 
-Rows, the cursor and queued writes stored on the device are shown only for the user and tenant they were stored for. On start the engine keeps them off the screen until it can check them against a session: the session of a server-rendered page, when the page has one, else the first `/api/auth/me` answer. If the session names another user or tenant, the stored rows are dropped and the replica is pulled again. If `/api/auth/me` gets no answer (offline), the engine shows the stored rows as the identity they were stored for, and the first answer checks them again. With `resetOnTenantFlip: false` only the user is checked.
-
-On a page that the server rendered for a signed-in user, `useSession()` reports that user before `/api/auth/me` answers, and a write or upload made before the answer belongs to that session. A client navigation to a page rendered for another signed-in user is a full page load. This applies only to an engine that uses the page's session: the default `db`, or `init()` and `createSyncEngine()` without a `baseUrl` and a `token`. An engine with its own `baseUrl` waits for its own answer. Set `pageSession: true` on it when its `baseUrl` is the page's own server.
+On a page that the server rendered for a signed-in user, `useSession()` reports that user before `/api/auth/me` answers. Rows and queued writes stored on the device for another user stay hidden, and a write or upload made before the answer belongs to the page's user. This is also true on a new install, and when the stored replica belongs to the page's user but the queue holds another user's writes. A client navigation to a page rendered for another signed-in user is a full page load. This applies only to an engine that uses the page's session: the default `db`, or `init()` and `createSyncEngine()` without a `baseUrl` and a `token`. An engine with its own `baseUrl` waits for its own answer. Set `pageSession: true` on it when its `baseUrl` is the page's own server.
 
 The automatic reconcile downloads every replicated row to catch rows that the change log does not carry. It runs on a connect or when the tab becomes visible, but only in these cases:
 
@@ -314,23 +312,12 @@ Both ride the same WebSocket. Subscribers see updates via the store notifier (pr
 The engine writes through to IndexedDB by default in browsers. The schema:
 
 - `entities` store — keyed `entity:row_id`, value `{ entity, id, data }`
-- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's tag (`identity`: `{ userId, tenantId, replica }`) and the `queueWriter` record (see below)
+- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's `identity` and the `queueWriter` record (see below)
 - `pendingMutations` store — keyed `id`, value `{ id, change, status, error? }`
 
 On startup, the engine loads every entity row and the cursor, then catches up via pull. The leader tab reads the writes queued offline and pushes them before its first pull.
 
 For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
-
-The stored rows carry a tag: the user and tenant they were read for, and a replica id. On start the engine shows the stored rows only after it checks the tag against the session. Rows with no tag are shown to no session. The leader tab writes the tag once it knows the session, with a new replica id each time. A tag for the same session keeps the rows when they are the rows this engine read. A tag for another session deletes the rows and the cursor in the same transaction. A reset deletes the stored rows before it returns, also offline. Each row and cursor write names the replica id, and storage applies it only while the stored tag has that id. A write made for a replica that was replaced is refused, so rows are never stored under another session's tag.
-
-A custom `ReplicaPersistence` implements:
-
-- `loadSnapshot()`: the rows, the cursor, and the tag, read in one transaction. It rejects when storage cannot be read. The engine then shows no stored rows and stores nothing for that run. The write queue (`mutationPersistence()`) is stored apart and still works.
-- `loadIdentity()`: the stored tag. It rejects when the tag cannot be read.
-- `saveTag(tag, expected, clearRows)`: in one transaction, when the stored tag's replica id is `expected` (`replicaOf(storedTag)`; `null` with no tag), store `tag`, and with `clearRows` also delete every row and the cursor. It resolves `false` and changes nothing otherwise.
-- `commit(replica, changes, cursor)`: in one transaction, when the stored tag's replica id is `replica`, write the changes in order and the cursor. It resolves `false` and changes nothing otherwise.
-
-An adapter without `saveTag` and `commit` is not used: the engine keeps the replica in memory and logs a warning.
 
 A custom `ReplicaPersistence` stores queued writes when it implements `mutationPersistence()`, which returns a `MutationQueuePersistence` (`saveAll` and `loadAll`). Without it, queued writes stay in memory and an app kill loses them. `AsyncStorageReplicaPersistence` implements it.
 

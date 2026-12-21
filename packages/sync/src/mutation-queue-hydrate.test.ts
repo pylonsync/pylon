@@ -990,7 +990,7 @@ test("a replica clear keeps the stored queue's writer", async () => {
   await db.open();
   const queue = new MutationQueue(new IndexedDBMutationPersistence(db));
   await queue.hydrate();
-  expect(await db.saveTag({ userId: null, tenantId: null, replica: "r" }, null, true)).toBe(true);
+  await db.clear();
   let lost = 0;
   queue.setStorageLostListener(() => {
     lost += 1;

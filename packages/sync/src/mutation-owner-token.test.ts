@@ -8,7 +8,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { IndexedDBPersistence, SyncEngine } from "./index";
 import { IndexedDBMutationPersistence } from "./persistence";
 import { createTestEnv, type TestEnv } from "./test-harness";
-import { seedReplica } from "./test-harness/memory-replica";
 
 describe("mutation owner and the bearer token", () => {
   let env: TestEnv | null = null;
@@ -108,7 +107,8 @@ describe("mutation owner and the bearer token", () => {
     const name = `expired-${Math.random().toString(36).slice(2)}`;
     const disk = new IndexedDBPersistence(name);
     await disk.open();
-    await seedReplica(disk, { userId: "u1", cursor: { last_seq: 1 } });
+    await disk.saveIdentity("u1");
+    await disk.saveCursor({ last_seq: 1 });
     const seed = new IndexedDBMutationPersistence(disk);
     await seed.claim();
     await seed.saveAll([

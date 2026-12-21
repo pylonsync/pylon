@@ -31,7 +31,9 @@ import {
 import { MultiTabOrchestrator } from "./multi-tab-orchestrator";
 import {
   IndexedDBUploadStore,
+  LOCAL_FILE_PREFIX as UPLOAD_REF_PREFIX,
   UploadManager,
+  localUploadId as uploadIdOfRef,
   uploadOutboxItem,
   isSessionChanged,
   ownerVerdict,
@@ -70,12 +72,12 @@ export {
   type RoomMessageSubscriber,
   type RoomSubscriber,
 } from "./room-subscriptions";
-export { IndexedDBPersistence, replicaOf } from "./persistence";
+export { IndexedDBPersistence, persistChange } from "./persistence";
 // Static, not `import()`: every browser start opens the replica before it
 // can show cached rows, so a dynamic import put one more round trip (a
 // separate chunk the page could not modulepreload) in front of first render.
-import { IndexedDBPersistence, randomId, replicaOf, type ReplicaPersistence, type StoredIdentity } from "./persistence";
-export type { ReplicaPersistence, ReplicaSnapshot, ReplicaTag, StoredIdentity } from "./persistence";
+import { IndexedDBPersistence, persistChange } from "./persistence";
+export type { ReplicaPersistence } from "./persistence";
 export {
   BEARER_REJECTED_HEADER,
   bearerRejected,
@@ -472,33 +474,29 @@ function monotonicMs(): number {
 }
 
 /**
- * The signed-in session a server-rendered page was rendered for, as the SSR
+ * The signed-in user a server-rendered page was rendered for, as the SSR
  * client runtime records it (`setServerSession` in @pylonsync/functions), or
  * undefined. Undefined also for an anonymous or guest page: those name no
  * user to check the stored rows against.
  */
-function pageSessionHint(): SessionStamp | undefined {
-  const value = (globalThis as Record<symbol, unknown>)[Symbol.for("@pylonsync/sync.serverSession")] as
-    | { userId?: unknown; tenantId?: unknown }
-    | null
-    | undefined;
-  if (!value || typeof value.userId !== "string" || value.userId === "") return undefined;
-  return { userId: value.userId, tenantId: typeof value.tenantId === "string" ? value.tenantId : null };
+function serverUserIdHint(): string | undefined {
+  const value = (globalThis as Record<symbol, unknown>)[Symbol.for("@pylonsync/sync.serverUserId")];
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
-/** Whether `viewer` sees a queued write: a write whose owner waits for the
- *  session, or one push would send in `viewer`'s session (the outbox's
- *  rule). With no viewer (no session known yet) only the writes waiting
- *  for the session are shown: the others were stored for a user this run
- *  has not checked. */
+/** Whether `viewer` sees a queued write: a write of unknown owner, one whose
+ *  owner waits for the session, or one push would send in `viewer`'s
+ *  session (the outbox's rule). `viewer` as a user id: the tenant is not
+ *  known, and only the owner is checked. */
 function writeShownTo(
   m: { owner?: string | null; ownerPending?: boolean; tenant?: string | null },
-  viewer: SessionStamp | undefined,
+  viewer: string | null | SessionStamp,
 ): boolean {
-  if (m.ownerPending === true) return true;
-  if (viewer === undefined) return false;
-  if (m.owner === undefined) return true;
-  return sessionVerdict(m.owner, m.tenant, viewer) === "send";
+  if (m.owner === undefined || m.ownerPending === true) return true;
+  if (viewer !== null && typeof viewer === "object") {
+    return sessionVerdict(m.owner, m.tenant, viewer) === "send";
+  }
+  return ownerVerdict(m.owner, viewer) === "send";
 }
 
 export class SyncEngine {
@@ -523,6 +521,9 @@ export class SyncEngine {
    *  later `retryWrite` does not attach a NEW epoch to a stale `serverSeq`
    *  from an older lifetime. */
   private conflictEpochByOp = new Map<string, string | null>();
+  /** The push that claims again the uploads whose tenant could not be
+   *  saved (`claimUploadsBeforePush`). One at a time. */
+  private uploadClaimRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
@@ -680,68 +681,24 @@ export class SyncEngine {
   private _hadCachedReplica = false;
 
   /**
-   * The tag of the stored replica this run read at start: the user and
-   * tenant its rows were read for. `undefined` when there was none, and
-   * after a reset. See `storedIdentityDiffers`.
+   * Which identity (resolved `userId`, or `null` when logged out) the
+   * currently-hydrated replica belongs to. Loaded from disk on cold start
+   * and re-tagged after every (re)sync. `undefined` means "unknown" — a
+   * pre-tag replica or a fresh engine; the guard must NOT treat that as a
+   * mismatch. Used to wipe the replica when a different user signs in on
+   * the same browser across a page reload — the leak `observeToken` can't
+   * see, because a fresh engine has no prior token to compare against.
    */
-  private _replicaIdentity: StoredIdentity | undefined = undefined;
-  /**
-   * The replica id that row and cursor writes name (`commit`), or `null`:
-   * nothing is saved. The leader sets it once the stored tag names the
-   * committed session (`settleReplica`). `null` in a follower, and after a
-   * reset until the next settle. Settles run one after another.
-   */
-  private writeTarget: Promise<string | null> = Promise.resolve(null);
-  /** The session the last settle was for. */
-  private settledFor: SessionStamp | undefined = undefined;
-  /** Numbers the settles; a demotion or reset ends the current one. */
-  private settleRun = 0;
-  /** A reset emptied the replica in memory since the last settle: the next
-   *  settle deletes the stored rows too. */
-  private clearOwed = false;
-  /** The replica id of the stored rows that the rows in memory came from:
-   *  the snapshot this run read, then each replica a settle wrote. `null`:
-   *  the snapshot had no tag. A settle keeps stored rows only under this id;
-   *  another engine may have replaced them since. */
-  private ownReplica: string | null | undefined = undefined;
+  private _replicaIdentity: string | null | undefined = undefined;
 
   /**
-   * The session of the server-rendered page, for an engine that uses the
-   * page's session (`usesPageSession`). Read once at start. Until the
-   * first `/api/auth/me` answer it is the session this tab knows
-   * (`knownSession`).
+   * The signed-in user a server-rendered page names (see `startInner`). Set
+   * until the session resolves. While it is set, a new write or upload
+   * belongs to this user, and the stored writes of another user are kept in
+   * the queue but not shown. The stored replica's identity does not change
+   * this: a queue can hold writes of a user other than the replica's.
    */
-  private pageSession: SessionStamp | undefined = undefined;
-
-  /**
-   * The first session read of this run got no answer (offline). Until an
-   * answer comes, this tab shows the stored replica and stamps new writes
-   * with the identity it was stored for (`assumeStoredIdentity`).
-   */
-  private storedIdentityAssumed = false;
-
-  /** No session answer has been applied since `start()`: the first one
-   *  checks the stored replica (`applySessionTransition`). */
-  private storedAnswerPending = false;
-  /** Resolves once `start` read the stored identity and held the stored
-   *  rows. A session answer waits for it before it checks them. */
-  private storedLoaded: Promise<void> = Promise.resolve();
-  private markStoredLoaded: () => void = () => {};
-  /** Numbers the `start` runs; `stop` ends the current one. A run whose
-   *  number changed during its storage read applies nothing it read. */
-  private startRun = 0;
-
-  /**
-   * Rows and cursor read from storage that are not shown yet: they wait
-   * until the identity they were stored for is checked against a session
-   * (`releaseStoredReplica`). Apply steps queued meanwhile wait for that
-   * too, so a change that arrives first is applied after the stored rows.
-   */
-  private heldReplica: {
-    entities: Record<string, Row[]>;
-    cursor: SyncCursor | null;
-    release: () => void;
-  } | null = null;
+  private pageOwner: string | undefined = undefined;
 
   /**
    * Sticky flag: a persisted row/cursor write degraded (IDB quota /
@@ -1091,9 +1048,8 @@ export class SyncEngine {
   outbox(): Outbox {
     const version = this.mutations.version();
     const uploadVersion = this.uploads.version();
-    const viewer = this.knownSession();
-    const owner = viewer?.userId;
-    const tenant = viewer?.tenantId;
+    const owner = this.currentOwner();
+    const tenant = this.currentTenant();
     if (
       this.outboxCache &&
       this.outboxCache.version === version &&
@@ -1107,8 +1063,12 @@ export class SyncEngine {
     const byTime = (a: OutboxItem, b: OutboxItem) => a.createdAt - b.createdAt;
     // Another user's queued writes, and writes made in another tenant,
     // stay queued (push drops or holds them) but are not shown.
-    const visible = (m: { owner?: string | null; ownerPending?: boolean; tenant?: string | null }) =>
-      writeShownTo(m, viewer);
+    let viewer: string | null | SessionStamp | undefined = owner;
+    if (owner !== undefined && tenant !== undefined) viewer = { userId: owner, tenantId: tenant };
+    const visible = (m: { owner?: string | null; ownerPending?: boolean; tenant?: string | null }) => {
+      if (viewer === undefined) return m.owner === undefined || m.ownerPending === true;
+      return writeShownTo(m, viewer);
+    };
     const value: Outbox = {
       pending: [
         ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
@@ -1159,7 +1119,7 @@ export class SyncEngine {
         rowId: m.change.row_id,
         kind: m.change.kind,
       });
-    const current = this.writeStamp();
+    const current = this.currentOwner();
     if (current === undefined || m.owner === undefined || m.ownerPending) {
       throw reject(
         "OWNER_UNKNOWN",
@@ -1167,14 +1127,19 @@ export class SyncEngine {
       );
     }
     // The push's rule: the owner, or a guest who has since signed in.
-    if (ownerVerdict(m.owner, current.userId) !== "send") {
+    if (ownerVerdict(m.owner, current) !== "send") {
       throw reject(
         "OWNER_MISMATCH",
         "This write was made by another user and cannot be sent as the signed-in user.",
       );
     }
     // And in the tenant it was made in.
-    if (sessionVerdict(m.owner, m.tenant, current) !== "send") {
+    const tenant = this.currentTenant();
+    if (
+      m.owner === current &&
+      m.tenant !== undefined &&
+      (tenant === undefined || m.tenant !== tenant)
+    ) {
       throw reject(
         "TENANT_MISMATCH",
         "This write was made in another organization. Switch back to it to send the write again.",
@@ -1279,10 +1244,10 @@ export class SyncEngine {
         refreshedBaseSeq,
         refreshedBaseEpoch,
         isAutoBase,
-        current.userId,
+        current,
         // A guest's write retried after sign-in is made in the account's
-        // session.
-        current.tenantId,
+        // session (`undefined`: not known, the write keeps its own).
+        tenant,
       ),
     );
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
@@ -1373,7 +1338,10 @@ export class SyncEngine {
       const m = this.mutations.get(opId)!;
       // A write made for another tenant (an upload's write whose save
       // spanned a switch) is queued and not shown in this one.
-      if (writeShownTo(m, this.knownSession())) this.showQueued(m);
+      const session = this.session.hasObserved() ? this.session.resolved() : null;
+      if (session === null || writeShownTo(m, { userId: session.userId, tenantId: session.tenantId })) {
+        this.showQueued(m);
+      }
       return opId;
     } finally {
       this.outboxHeld -= 1;
@@ -1391,14 +1359,19 @@ export class SyncEngine {
     if (owners.length > 0) this.broadcastToTabs({ type: "mutations-owned", owners });
   }
 
-  /** Apply the writes the known session sees in one batch (see
+  /** Apply the writes the session sees in one batch (see
    *  `LocalStore.applyPendingWrites`), each from where it comes from
-   *  (`writeSource`), and take the others off the screen (`writeShownTo`). */
+   *  (`writeSource`), and take the others off the screen (`writeShownTo`).
+   *  Before the session is known, the page's user is the viewer. */
   private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
-    const viewer = this.knownSession();
+    let viewer: string | null | SessionStamp | undefined = this.pageOwner;
+    if (this.session.hasObserved()) {
+      const { userId, tenantId } = this.session.resolved();
+      viewer = { userId, tenantId };
+    }
     const shown: PendingMutation[] = [];
     for (const m of pending) {
-      if (writeShownTo(m, viewer)) {
+      if (viewer === undefined || writeShownTo(m, viewer)) {
         shown.push(m);
       } else {
         this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
@@ -1447,17 +1420,22 @@ export class SyncEngine {
           baseUrl: this.config.baseUrl,
           getToken: () => this.currentToken() ?? undefined,
         }),
-        currentSession: () => this.tokenSession(),
-        stamp: () => this.writeStamp(),
+        currentOwner: () => this.uploadSessionOwner(),
+        currentTenant: () => this.uploadSessionTenant(),
+        ownerForNewUpload: () => this.currentOwner(),
+        tenantForNewUpload: () => this.currentTenant(),
+        tenantOfUploadWrite: (record) => this.tenantOfUploadWrite(record),
         sessionChanged: () => {
           void this.notifySessionChanged();
         },
+        ownerForPendingUpload: (record, fromEarlierRun) =>
+          this.ownerForPendingUpload(record, fromEarlierRun),
         isLeader: () => this.isMultiTabLeader,
         isRunning: () => this.running,
-        update: (entity, id, patch, stamp) =>
+        update: (entity, id, patch, owner, tenant) =>
           new Promise<void>((queued) => {
             // An ordinary queued write: its outcome shows in the outbox.
-            this.updateAs(stamp, entity, id, patch, undefined, queued)
+            this.updateAs(owner, entity, id, patch, undefined, queued, tenant)
               .catch(() => {})
               .finally(queued);
             // The leader pushes from its own queue, in order.
@@ -1555,15 +1533,6 @@ export class SyncEngine {
 
   private async startInner(): Promise<void> {
     this.running = true;
-    this.storedAnswerPending = true;
-    const run = ++this.startRun;
-    let markLoaded!: () => void;
-    this.storedLoaded = new Promise<void>((resolve) => (markLoaded = resolve));
-    this.markStoredLoaded = markLoaded;
-    this.writeTarget = Promise.resolve(null);
-    this.settledFor = undefined;
-    this.clearOwed = false;
-    this.ownReplica = undefined;
     this.setConnectionStatus("connecting");
     warnIfMisconfigured(this.config.baseUrl);
     // Arm the loading-settle safety net before any async work, so a multi-tab
@@ -1583,118 +1552,141 @@ export class SyncEngine {
     this.mutations.resume();
     this.queueStorage = null;
     if (shouldPersist) {
-      let adapter: ReplicaPersistence | null = null;
       try {
-        adapter = this.config.persistence ?? new IndexedDBPersistence(this.config.appName);
-        this.persistence = adapter;
-        if (typeof adapter.commit !== "function" || typeof adapter.saveTag !== "function") {
-          // eslint-disable-next-line no-console
-          console.warn("[pylon-sync] the persistence adapter has no commit() or saveTag(); the replica is not stored");
-          throw new Error("persistence adapter is out of date");
+        if (this.config.persistence) {
+          this.persistence = this.config.persistence;
+        } else {
+          this.persistence = new IndexedDBPersistence(this.config.appName);
         }
-        await adapter.open();
-      } catch {
-        // Storage did not open: this run stores nothing.
-        adapter = null;
-        if (run === this.startRun) this.persistence = null;
-      }
-      if (adapter) {
-        try {
-          // Warm-load entities, cursor and tag in ONE read, so the rows,
-          // the cursor we advance from and the tag are one snapshot. The
-          // timing log surfaces cold-IDB pages so a regression (50MB
-          // cache, slow disk) is observable.
-          const idbLoadStart =
-            typeof performance !== "undefined" ? performance.now() : Date.now();
-          const {
-            entities: cached,
-            cursor: cachedCursor,
-            hadCache,
-            identity: loadedIdentity,
-          } = await adapter.loadSnapshot();
-          const idbLoadMs =
-            (typeof performance !== "undefined" ? performance.now() : Date.now()) -
-            idbLoadStart;
-          if (idbLoadMs > 100) {
-            console.warn(
-              `[persistence] cold IDB load took ${idbLoadMs.toFixed(0)}ms (${
-                Object.keys(cached).length
-              } entities)`,
-            );
+        await this.persistence.open();
+
+        // Warm-load entities + cursor in ONE readonly transaction so
+        // the hydrated rows and the cursor we'll advance from are a
+        // consistent snapshot. Separate reads could (in a multi-tab
+        // race) interleave a mid-load save and read (rows@C, cursor@C+1)
+        // — the pull would then skip seqs we never applied. The
+        // post-load timing log surfaces cold-IDB pages so a regression
+        // (50MB cache, slow disk) is observable.
+        const idbLoadStart =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        const { entities: cached, cursor: cachedCursor, hadCache } =
+          await this.persistence.loadSnapshot();
+        const idbLoadMs =
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) -
+          idbLoadStart;
+        if (idbLoadMs > 100) {
+          console.warn(
+            `[persistence] cold IDB load took ${idbLoadMs.toFixed(0)}ms (${
+              Object.keys(cached).length
+            } entities)`,
+          );
+        }
+        // Record whether IDB had a prior session's state. The cold-load
+        // fast-path in onConnected (skip post-pull reconcile when the
+        // pull was a full snapshot from cursor=0) is only safe when
+        // there was no cached replica to begin with — a returning user
+        // whose pull-from-cursor misses an offline server-side delete
+        // depends on that reconcile pass to catch the ghost row.
+        this._hadCachedReplica = hadCache;
+        // Rows from an earlier run: the server may have changed them while
+        // this app was closed, which counts as offline.
+        if (hadCache) this.offlineSinceMatch = true;
+        // Which identity the hydrated rows belong to. Compared against the
+        // resolved session in `guardReplicaIdentity` before the first pull
+        // so a reload-time account switch drops the prior user's rows.
+        this._replicaIdentity = await this.persistence.loadIdentity();
+        // A server-rendered page names the signed-in user, for an engine
+        // that uses the page's session. Rows stored for another user stay
+        // out of the store: the page may already render
+        // signed in, before `guardReplicaIdentity` drops them from disk.
+        // Their cursor stays out too, so the first pull starts from 0.
+        const serverUserId = this.usesPageSession() ? serverUserIdHint() : undefined;
+        const foreign =
+          serverUserId !== undefined &&
+          this._replicaIdentity !== undefined &&
+          this._replicaIdentity !== serverUserId;
+        this.pageOwner = serverUserId;
+        let hydrated = false;
+        for (const [entity, rows] of foreign ? [] : Object.entries(cached)) {
+          for (const row of rows) {
+            const id = (row as Record<string, unknown>).id as string;
+            if (id) {
+              this.store.applyChange({ seq: 0, entity, row_id: id, kind: "insert", data: row, timestamp: "" });
+              hydrated = true;
+            }
           }
-          // Stopped during the read: a later start reads storage again,
-          // and this read changes nothing.
-          if (run !== this.startRun) {
-            markLoaded();
-            return;
-          }
-          // Record whether storage had a prior session's state. The
-          // cold-load fast-path in onConnected (skip post-pull reconcile
-          // when the pull was a full snapshot from cursor=0) is only safe
-          // when there was no cached replica to begin with: a returning
-          // user whose pull-from-cursor misses an offline server-side
-          // delete depends on that reconcile pass to catch the ghost row.
-          this._hadCachedReplica = hadCache;
-          // Rows from an earlier run: the server may have changed them while
-          // this app was closed, which counts as offline.
-          if (hadCache) this.offlineSinceMatch = true;
-          // The stored rows and cursor are shown once the user and tenant
-          // they were stored for are checked against a session: the page's,
-          // when it names one, else the first `/api/auth/me` answer
-          // (`releaseStoredReplica`). Until then the store shows none of
-          // them, so a shared browser never shows one user's rows to another.
-          this._replicaIdentity = loadedIdentity;
-          this.ownReplica = replicaOf(loadedIdentity);
-          this.pageSession = this.usesPageSession() ? pageSessionHint() : undefined;
-          if (hadCache) this.holdStoredReplica(cached, cachedCursor);
-          this._hydrated = true;
+        }
+        // applyChange() doesn't notify — it's the low-level primitive.
+        // Fire one notify after the hydration loop so useSyncExternalStore
+        // subscribers re-read. Without this, if the subsequent pull returns
+        // no changes (replica already at cursor), subscribers stay stuck on
+        // their initial empty snapshot until the first WS event arrives.
+        this._hydrated = true;
+        if (hydrated) {
           this.store.notify();
-          if (this.pageSession) this.releaseStoredReplica(!this.storedIdentityDiffers(this.pageSession));
-          markLoaded();
-        } catch {
-          // The stored replica could not be read: this run shows and
-          // stores no rows. The queue is stored apart and still works.
-          if (run === this.startRun) this.persistence = null;
+          // Cache already held rows: we have a usable view now, so settle the
+          // initial-sync signal immediately — a returning user sees data on
+          // frame one; the pull below just refreshes it. (An EMPTY cache does
+          // NOT settle here — loading stays true until the pull confirms,
+          // which is the whole point: no empty-state flash before first sync.)
+          this.markInitialSyncSettled();
+        } else {
+          this.store.notify();
         }
-        if (run !== this.startRun) {
-          markLoaded();
-          return;
+
+        // Apply the cached cursor BEFORE pull so the first pull is a
+        // delta against where we left off, not a full re-snapshot.
+        // Already part of the single loadAll() tx above — assigning
+        // here can't race a concurrent save because pull/push haven't
+        // started yet (initMultiTab is still ahead).
+        if (cachedCursor && !foreign) {
+          this.cursor = cachedCursor;
         }
+
+        // Auto-save changes to IndexedDB. Returns a Promise<boolean>
+        // (true = durable) so the async apply path (applyChangesAsync)
+        // can both await the write before the cursor advances AND hold
+        // the persisted cursor back when a write degraded — the fix for
+        // "cursor ahead of replica" on crash AND on quota/abort.
+        const persistence = this.persistence;
+        this.store._persistFn = async (change: ChangeEvent) => {
+          if (!persistence) return true;
+          return persistChange(persistence, change);
+        };
+
         // The mutation queue's backend. The leader reads it after the
         // election (`takeQueueStorage`): offline writes queued before the
         // tab was closed come back as pending, and are pushed before the
         // first pull, so reconcile cannot sweep their optimistic rows.
         try {
-          const { IndexedDBMutationPersistence } = await import("./persistence");
+          const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import(
+            "./persistence"
+          );
           // The queue is stored with the IndexedDB replica, or by the
           // adapter's own `mutationPersistence()`. An adapter without one
           // keeps queued writes in memory only.
           const mqPersistence =
-            adapter instanceof IndexedDBPersistence
-              ? new IndexedDBMutationPersistence(adapter)
-              : (adapter.mutationPersistence?.() ?? null);
+            persistence instanceof IndexedDBPersistence
+              ? new IndexedDBMutationPersistence(persistence)
+              : (persistence.mutationPersistence?.() ?? null);
           // Read and written after the election, by the leader only.
           this.queueStorage = mqPersistence;
-          if (adapter instanceof IndexedDBPersistence) {
+          if (persistence instanceof IndexedDBPersistence) {
             // Queued files live in their own database (see upload-queue.ts).
             await this.uploads.attachStore(new IndexedDBUploadStore(this.config.appName));
           }
         } catch {
           // Queue persistence optional — memory-only still works.
         }
+      } catch {
+        // IndexedDB not available — continue without persistence.
       }
-    }
-    // Stopped meanwhile: a later start does the rest.
-    if (run !== this.startRun) {
-      markLoaded();
-      return;
     }
     // Always flip `_hydrated` true by this point — even when persist
     // was off or IndexedDB threw. useQuery's loading semantics depend
     // on it; leaving false would pin every app with persist:false
     // into a permanent "Loading…" state.
     this._hydrated = true;
-    markLoaded();
 
     // Multi-tab coordination: elect a leader before deciding whether
     // to open the WS / pull / poll. Followers stay passive and mirror
@@ -1744,7 +1736,6 @@ export class SyncEngine {
       void sessionPromise.then(
         (bootstrapSession) => {
           if (bootstrapSession !== null) void this.applyFollowerFallbackSession(bootstrapSession);
-          else this.assumeStoredIdentity();
         },
         () => {},
       );
@@ -1814,6 +1805,15 @@ export class SyncEngine {
       await this.refreshResolvedSession();
     }
 
+    // Identity-tag guard. If the hydrated replica belongs to a DIFFERENT
+    // user than the one we just resolved — a shared browser / account
+    // switch across a page reload — wipe it before the pull below layers
+    // the new identity's deltas on top of the old user's rows. The live
+    // `observeToken` reset can't catch this: a fresh engine's
+    // `lastSeenToken` starts undefined, so its first observation reports
+    // no change and it would otherwise adopt the prior user's replica.
+    await this.guardReplicaIdentity();
+
     // Drain hydrated offline writes now that we ARE the leader. The
     // startup hydrate (in the persist block above) ran pre-election,
     // when a push() would have taken the follower branch and broadcast
@@ -1835,6 +1835,21 @@ export class SyncEngine {
 
     // Files queued in an earlier run (or by a tab that closed).
     void this.uploads.process();
+
+    // Save cursor after pull. Fire-and-forget on bootstrap — the
+    // enqueueApply path already persists per-batch as pull lands rows,
+    // so this final save is belt-and-braces. Awaiting it adds 5-30ms
+    // of IDB tail latency to the critical path before transport.start
+    // runs; the apply path's idempotent op_id-keyed merge handles the
+    // worst case (one re-applied batch on next cold pull if the tab
+    // crashes between this line and the saveCursor task completing).
+    if (this.persistence && !this.persistDegraded) {
+      void this.persistence.saveCursor(this.cursor);
+    }
+
+    // Tag the freshly-synced replica with the identity that owns it, so the
+    // next cold start can detect an account switch (see guardReplicaIdentity).
+    this.persistReplicaIdentity();
 
     // First-load reconciliation pass — closes the "phantom row" gap when
     // the local IndexedDB has rows the server doesn't (deletes made by
@@ -1981,39 +1996,63 @@ export class SyncEngine {
         const settled = this.answerSettledForwards(ops);
         ops = ops.filter((op) => !settled.has(op.id));
         // A follower made these before it knew who is signed in. The tabs
-        // share the token, so the session this tab read with the current
-        // token is the one they were made in. Without one they wait for
-        // the session read, which stamps them (`stampPendingOwner`).
-        const known = this.tokenSession();
-        // The token changed since the session was read: they wait for the
-        // read that says whose it is.
-        if (known === undefined && this.session.hasObserved() && !this.identityPending) {
-          this.identityPending = true;
-          this.refreshSessionIfStale().catch(() => {});
-        }
+        // share the token, so when this tab's session was read with the
+        // current token, the writes belong to its user and tenant.
+        // Otherwise they wait for the session refresh, which stamps them
+        // (`stampPendingOwner`, `stampTenant`).
+        const known =
+          this.session.hasObserved() &&
+          !this.identityPending &&
+          this.sessionToken === this.currentToken()
+            ? { owner: this.session.resolved().userId, tenant: this.session.resolved().tenantId }
+            : null;
         const owners: WriteOwner[] = [];
         for (const op of ops) {
-          const adopted = op.ownerPending === true ? known : undefined;
-          if (adopted) owners.push([op.id, adopted.userId, adopted.tenantId]);
+          const adopted = op.ownerPending === true && known !== null ? known : null;
+          if (adopted) owners.push([op.id, adopted.owner, adopted.tenant]);
           // Track that this op originated on a follower tab so the leader
           // delegates `onConflict` firing to the originating tab instead of
           // firing `onConflict` on both tabs (which would double-retry).
           this.forwardedOpIds.add(op.id);
+          // A write of a known owner whose tenant the follower did not
+          // know is stamped like the leader's own (`stampTenant`).
+          let tenant = op.tenant;
+          if (adopted) {
+            tenant = adopted.tenant;
+          } else if (tenant === undefined && op.owner !== undefined && !op.ownerPending && known !== null) {
+            tenant = known.tenant;
+          }
           // The follower's `prevRow` goes to its `onConflict`.
           this.mutations.add(
             op.change,
             op.prevRow,
-            adopted ? adopted.userId : op.owner,
+            adopted ? adopted.owner : op.owner,
             adopted ? false : op.ownerPending,
             op.createdAt,
             op.autoBaseSeq,
             op.queuedAt,
-            adopted ? adopted.tenantId : op.tenant,
+            tenant,
           );
         }
         // The tab that made them takes the owner before it gets their result.
         this.sendForwardedOwners(owners);
         const opIds = ops.map((op) => op.id);
+        // Saved with the upload before the write can be pushed and leave
+        // the queue: the upload then has no write to take its tenant from.
+        // This covers writes the follower stamped itself, since only the
+        // leader claims uploads.
+        this.claimUploadsOf(opIds);
+        // The token changed since the session was read: owned writes wait
+        // for a refresh that says whose it is, as in `pushable`.
+        if (
+          known === null &&
+          this.session.hasObserved() &&
+          !this.identityPending &&
+          ops.some((op) => op.ownerPending === true)
+        ) {
+          this.identityPending = true;
+          this.refreshSessionIfStale().catch(() => {});
+        }
         // The tab that made these writes confirms them once they are
         // saved. A tab that lost the stored queue meanwhile confirms
         // them when it claims the queue back (`takeQueueStorage`).
@@ -2449,8 +2488,6 @@ export class SyncEngine {
       this.broadcastToTabs({ type: "request-sub-replay" });
 
       await this.refreshResolvedSession();
-      // The stored replica is this tab's to write now: check its tag.
-      this.settleIfChanged();
       await this.pull();
       // Drain the queue — replay every pending op that was either
       // forwarded to a now-dead leader or queued locally while we
@@ -2481,13 +2518,9 @@ export class SyncEngine {
       this.transport.stop();
       this.transport = null;
     }
-    // The new leader writes the stored queue and replica. This tab's
-    // pending writes go to it below.
+    // The new leader writes the stored queue. This tab's pending writes
+    // go to it below.
     this.queueWriter = false;
-    this.settleRun += 1;
-    this.writeTarget = this.writeTarget.then(() => null);
-    this.settledFor = undefined;
-    this.clearOwed = false;
     void this.mutations.detachPersistence();
     // Re-forward everything this tab wanted while it still believed it
     // was the leader. Before the election settles every tab defaults to
@@ -2798,7 +2831,9 @@ export class SyncEngine {
     let cursorOnDisk = false;
     if (filtered.length > 0) {
       const rows = this.store.applyInMemory(filtered);
-      cursorOnDisk = await this.persistRows(rows, advance, epoch);
+      if (this.store._persistFn) {
+        cursorOnDisk = await this.persistRows(rows, advance, epoch);
+      }
     }
     // A reset ran while this batch was writing: it wiped memory and
     // disk, so the cursor and logEpoch must not move back up to this batch's seqs.
@@ -2815,8 +2850,8 @@ export class SyncEngine {
       // The on-disk cursor only advances while persistence is healthy.
       // Once degraded, freezing it keeps disk self-consistent (cursor
       // never exceeds the rows actually written) so restart re-pulls.
-      if (!this.persistDegraded && !cursorOnDisk) {
-        await this.persistRows([], this.cursor, epoch);
+      if (this.persistence && !this.persistDegraded && !cursorOnDisk) {
+        await this.persistence.saveCursor(this.cursor);
       }
     }
     if (opts.completeSnapshot && epoch === this.replicaEpoch) {
@@ -2843,24 +2878,30 @@ export class SyncEngine {
     }
   }
 
-  /** Save rows and (unless degraded) the cursor under the stored tag of
-   *  this replica, in one transaction. `true` only when the cursor was
-   *  saved. Rows that are not saved freeze the stored cursor for this
-   *  replica (`persistDegraded`), so a later run pulls them again. */
+  /** Return true only if the batch also saved the cursor. A failed write
+   * freezes the disk cursor for this replica, including on adapter errors. */
   private async persistRows(
     rows: ChangeEvent[],
     advance: SyncCursor | null,
     epoch: number,
   ): Promise<boolean> {
-    const persistence = this.persistence;
-    if (!persistence || epoch !== this.replicaEpoch) return false;
-    const replica = await this.writeTarget;
     if (epoch !== this.replicaEpoch) return false;
-    const cursor = this.persistDegraded ? null : advance;
-    if (rows.length === 0 && cursor === null) return false;
-    const saved = replica !== null && (await persistence.commit(replica, rows, cursor).catch(() => false));
-    if (!saved && rows.length > 0 && epoch === this.replicaEpoch) this.persistDegraded = true;
-    return saved && cursor !== null;
+    try {
+      if (this.persistence?.saveBatch) {
+        const cursor = this.persistDegraded ? null : advance;
+        const durable = await this.persistence.saveBatch(rows, cursor);
+        if (!durable && epoch === this.replicaEpoch) this.persistDegraded = true;
+        return durable && cursor !== null;
+      }
+      for (const row of rows) {
+        if (epoch !== this.replicaEpoch) break;
+        const durable = await this.store._persistFn?.(row);
+        if (durable === false && epoch === this.replicaEpoch) this.persistDegraded = true;
+      }
+    } catch {
+      if (epoch === this.replicaEpoch) this.persistDegraded = true;
+    }
+    return false;
   }
 
   /**
@@ -2901,7 +2942,9 @@ export class SyncEngine {
         entity, upserts, removalIds, tombstoneSeq,
       );
       if (epoch !== this.replicaEpoch) return;
-      if (changes.length > 0) await this.persistRows(changes, null, epoch);
+      if (changes.length > 0 && this.store._persistFn) {
+        await this.persistRows(changes, null, epoch);
+      }
       if (epoch !== this.replicaEpoch) return;
       // Leader fans the reconcile batch out so each follower can
       // converge without its own fetch. Suppress when we ourselves
@@ -3246,16 +3289,6 @@ export class SyncEngine {
     this.mutations.stop();
     this.closeConnection();
     this.cancelPendingReconcile();
-    // A later start reads the stored replica again. A session answer that
-    // waits for this run's storage read goes on.
-    this.startRun += 1;
-    // A settle still running stores nothing: a later run may own storage.
-    this.settleRun += 1;
-    this.writeTarget = this.writeTarget.then(() => null);
-    this.settledFor = undefined;
-    this.releaseStoredReplica(false);
-    this.markStoredLoaded();
-    this.storedIdentityAssumed = false;
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
       this.identityRetryTimer = null;
@@ -3263,6 +3296,7 @@ export class SyncEngine {
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
     this.pushRetryTimer = null;
+    this.uploadClaimRetryTimer = null;
     this.pullRetryTimer = null;
     this.pullFailureCount = 0;
     for (const controller of this.activeFetches) {
@@ -3356,172 +3390,58 @@ export class SyncEngine {
     });
   }
 
-  /** Keep the rows and cursor read from storage off the screen until the
-   *  identity they were stored for is checked (`releaseStoredReplica`).
-   *  Apply steps queued meanwhile wait behind them. */
-  private holdStoredReplica(entities: Record<string, Row[]>, cursor: SyncCursor | null): void {
-    this.releaseStoredReplica(false);
-    let release!: () => void;
-    const checked = new Promise<void>((resolve) => (release = resolve));
-    this.applyQueue = this.applyQueue.then(() => checked);
-    this.heldReplica = { entities, cursor, release };
-  }
-
-  /** Show the held stored rows and take their cursor (`show`), or drop
-   *  them; then let the waiting apply steps run. */
-  private releaseStoredReplica(show: boolean): void {
-    const held = this.heldReplica;
-    if (!held) return;
-    this.heldReplica = null;
-    if (show) {
-      let any = false;
-      for (const [entity, rows] of Object.entries(held.entities)) {
-        for (const row of rows) {
-          const id = (row as Record<string, unknown>).id as string;
-          if (!id) continue;
-          this.store.applyChange({ seq: 0, entity, row_id: id, kind: "insert", data: row, timestamp: "" });
-          any = true;
-        }
-      }
-      // The pull that follows is a delta from where the stored rows end.
-      if (held.cursor) this.cursor = held.cursor;
-      this.store.notify();
-      // A returning user sees data now; the pull refreshes it. An empty
-      // replica keeps loading until the pull confirms it is empty.
-      if (any) this.markInitialSyncSettled();
-    }
-    held.release();
-  }
-
-  /** Whether the stored replica's rows are not valid for `session`
-   *  (`identityDiffers`). Untagged rows are valid for no session. */
-  private storedIdentityDiffers(session: SessionStamp): boolean {
-    const stored = this._replicaIdentity;
-    if (stored === undefined) return this._hadCachedReplica;
-    return this.identityDiffers(stored, session);
-  }
-
-  /** Whether rows read for `stored` are not valid for `session`: another
-   *  user, or another tenant as the session's tenant changing would count
-   *  it (`SessionResolver.inspectSession`), so not with
-   *  `resetOnTenantFlip: false` and not from no tenant to one. A tag with
-   *  no tenant (an older client) is checked by its user only. */
-  private identityDiffers(stored: StoredIdentity, session: SessionStamp): boolean {
-    if (stored.userId !== session.userId) return true;
-    if (stored.tenantId === undefined || this.config.resetOnTenantFlip === false) return false;
-    return stored.tenantId !== session.tenantId && stored.tenantId !== null;
-  }
-
-  /** A session read got no answer (offline). Stored rows still held are
-   *  checked against the session this tab knows (an earlier answer in this
-   *  engine, or the page's). With none, show the stored replica as the
-   *  identity it was stored for, and stamp new writes with that identity.
-   *  The first answer checks both again (`applySessionTransition`). */
-  private assumeStoredIdentity(): void {
-    const known = this.knownSession();
-    if (known !== undefined || this.storedIdentityAssumed) {
-      if (known !== undefined) this.releaseStoredReplica(!this.storedIdentityDiffers(known));
-      return;
-    }
-    this.storedIdentityAssumed = true;
-    this.releaseStoredReplica(this._replicaIdentity !== undefined);
-    // Writes made before this were made in the identity shown now. The
-    // leader stamps its queue, forwarded writes included.
-    const stored = this._replicaIdentity;
-    if (this.isMultiTabLeader && stored !== undefined) {
-      this.sendForwardedOwners(
-        this.mutations
-          .stampPendingOwner(stored.userId, stored.tenantId)
-          .filter((id) => this.forwardedOpIds.has(id))
-          .map((id): WriteOwner => [id, stored.userId, stored.tenantId]),
-      );
-    }
+  /**
+   * Wipe the hydrated replica when it belongs to a different identity than
+   * the currently-resolved session — the shared-browser / account-switch
+   * leak that surfaces only across a page reload (a live token flip is
+   * already caught by `observeToken` in pull()). No-op when nothing was
+   * hydrated, when the persisted identity is unknown (a pre-tag replica —
+   * we tag it on this run instead of wiping, so the protection kicks in
+   * from the next reload), or when it already matches.
+   */
+  private async guardReplicaIdentity(): Promise<void> {
+    if (!this._hadCachedReplica) return;
+    const prev = this._replicaIdentity;
+    if (prev === undefined) return;
+    // OFFLINE start: /api/auth/me never resolved, so the session is the
+    // EMPTY placeholder (userId null) — that's "unknown", not "anonymous".
+    // Wiping here destroyed the cached replica on every airplane-mode
+    // reload (the offline cold start persistence exists FOR). Keep the
+    // cache; if the session later resolves as a different identity, the
+    // observeSession/observeToken verdicts reset the replica then.
+    if (!this.session.hasObserved()) return;
+    const now = this.session.resolved().userId;
+    if (prev === now) return;
+    // Identity flipped across the reload. Drop the prior identity's rows.
+    // Keep pending offline writes ONLY for guest→user (the anonymous-merge
+    // login: the server reassigns the guest's rows to the new user, and the
+    // queued writes should re-push under the user). For any other flip
+    // (user A → user B, user → guest) discard them so one identity's
+    // unsynced writes never push under another.
+    // Queued writes stay: each carries its owner, and push holds the ones
+    // of a signed-out user and discards the ones of another user.
+    await this.resetReplica({ wipeMutations: false });
+    this.persistReplicaIdentity();
+    // The reset cleared the writes on screen. The new session's queued
+    // writes show again over the rows the next pull brings.
     this.reapplyPendingWrites();
-    this.store.notify(OUTBOX_CHANNEL);
-  }
-
-  /** The session this tab knows: the `/api/auth/me` answer, else the
-   *  server-rendered page's session, else (offline, see
-   *  `assumeStoredIdentity`) the identity the replica was stored for.
-   *  `undefined` before any of these. The store and the outbox show what
-   *  this session sees. */
-  private knownSession(): SessionStamp | undefined {
-    if (this.session.hasObserved()) {
-      const { userId, tenantId } = this.session.resolved();
-      return { userId, tenantId };
-    }
-    if (this.pageSession) return this.pageSession;
-    if (this.storedIdentityAssumed) return this._replicaIdentity;
-    return undefined;
   }
 
   /**
-   * Leader: make the stored tag name the committed session, then point row
-   * writes at it (`writeTarget`). Each tag write names a new replica id, so
-   * a write made for the previous tag fails. The stored rows are kept when
-   * they are valid for the session, are the rows this engine holds
-   * (`ownReplica`), and no reset ran since (`clearOwed`); otherwise the
-   * same transaction deletes them. With no committed session, a reset
-   * still deletes the stored rows, and nothing is saved until a session
-   * commits. When storage cannot be read or written, nothing is saved
-   * (`null`).
+   * Record the identity that owns the current replica (in memory + on disk)
+   * so a later cold start can detect an account switch. Fire-and-forget —
+   * the tag is a hint; a missed write just degrades to "tag unknown" which
+   * the guard treats conservatively (no wipe, re-tag next run).
    */
-  private settleReplica(): void {
-    const persistence = this.persistence;
-    if (!persistence || !this.isMultiTabLeader) return;
-    let session: { userId: string | null; tenantId: string | null } | undefined;
-    if (this.session.hasObserved()) {
-      const { userId, tenantId } = this.session.resolved();
-      session = { userId, tenantId };
+  private persistReplicaIdentity(): void {
+    // Before /api/auth/me answered, the session is a placeholder: it
+    // says nothing about who owns the replica. Keep the old tag.
+    if (!this.session.hasObserved()) return;
+    const id = this.session.resolved().userId;
+    this._replicaIdentity = id;
+    if (this.persistence && !this.persistDegraded) {
+      void this.persistence.saveIdentity(id);
     }
-    const clear = this.clearOwed;
-    if (session === undefined && !clear) return;
-    this.clearOwed = false;
-    this.settledFor = session;
-    const run = ++this.settleRun;
-    // A stop, a demotion, a reset, or a later settle ends this one.
-    const current = () => this.settleRun === run && this.isMultiTabLeader;
-    this.writeTarget = this.writeTarget.then(async () => {
-      // Another engine can write the tag meanwhile: read it again.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const stored = await persistence.loadIdentity();
-        if (!current()) return null;
-        const storedReplica = replicaOf(stored);
-        if (session === undefined) {
-          // The tag keeps naming the identity the deleted rows were for.
-          const tag = { userId: stored?.userId ?? null, tenantId: stored?.tenantId ?? null, replica: randomId() };
-          if (await persistence.saveTag(tag, storedReplica, true)) {
-            if (current()) this.ownReplica = tag.replica;
-            return null;
-          }
-          continue;
-        }
-        const keep =
-          !clear &&
-          stored !== undefined &&
-          storedReplica === this.ownReplica &&
-          !this.identityDiffers(stored, session);
-        if (keep && stored.userId === session.userId && stored.tenantId === session.tenantId) return storedReplica;
-        const replica = randomId();
-        if (await persistence.saveTag({ ...session, replica }, storedReplica, !keep)) {
-          if (!current()) return null;
-          this.ownReplica = replica;
-          // Rows already in memory are not in storage any more.
-          if (!keep && !clear && this.cursor.last_seq > 0) this.persistDegraded = true;
-          return replica;
-        }
-      }
-      return null;
-    }).catch(() => null);
-  }
-
-  /** Settle when the committed session is not the one storage is tagged
-   *  for, or a reset ran since. */
-  private settleIfChanged(): void {
-    if (!this.isMultiTabLeader || !this.session.hasObserved()) return;
-    const { userId, tenantId } = this.session.resolved();
-    const settled = this.settledFor;
-    if (this.clearOwed || settled?.userId !== userId || settled.tenantId !== tenantId) this.settleReplica();
   }
 
   /**
@@ -3535,7 +3455,7 @@ export class SyncEngine {
    *   replayed as the incoming one (cross-identity write leak).
    */
   private async resetReplicaInner(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean; forSession?: boolean } = {},
+    opts: { wipeMutations?: boolean; fromLeader?: boolean } = {},
   ): Promise<void> {
     this.replicaEpoch += 1;
     this.liveBatch = null;
@@ -3548,11 +3468,9 @@ export class SyncEngine {
   }
 
   private async resetReplicaSteps(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean; forSession?: boolean },
+    opts: { wipeMutations?: boolean; fromLeader?: boolean },
   ): Promise<void> {
     const wipeMutations = opts.wipeMutations === true;
-    // Stored rows not shown yet belong to the replica being wiped.
-    this.releaseStoredReplica(false);
     this.cursor = { last_seq: 0 };
     this.logEpoch = null;
     // The replica is about to be wiped and will re-pull from 0 (org switch,
@@ -3583,7 +3501,7 @@ export class SyncEngine {
       this.newPushIds.clear();
       // Identity flip: discard the outgoing identity's pending offline
       // writes (and persist the empty queue to disk via the mutation
-      // backend). Deleting the stored rows (`saveTag`) leaves the queue
+      // backend). persistence.clear() deliberately leaves MUTATIONS_STORE
       // alone for the 410 path, so this is the only site that drops them.
       this.mutations.clearAll();
       // A follower's queue is memory-only. Its identity changed, so the
@@ -3602,23 +3520,23 @@ export class SyncEngine {
     // `_hadCachedReplica` was set to true at start() time and never
     // cleared.
     this._hadCachedReplica = false;
-    // The stored rows are no longer the replica shown. Nothing is saved
-    // until a settle deletes them and tags storage with the session the
-    // new rows are pulled for. The settle runs here, before the reset
-    // returns, unless the reset is for a session that has not committed
-    // yet (a session change resets before its commit, and a token-change
-    // pull before its answer): that commit settles. With no session known
-    // (offline), the settle here deletes the rows and saves nothing more.
-    // The leader owns the stored replica, which the tabs share: a follower
-    // resets its memory.
-    this._replicaIdentity = undefined;
-    if (this.persistence && this.isMultiTabLeader) {
-      this.settleRun += 1;
-      this.writeTarget = this.writeTarget.then(() => null);
-      this.clearOwed = true;
-      if (!opts.forSession && !this.identityPending) {
-        this.settleReplica();
-        await this.writeTarget;
+    if (this.persistence) {
+      try {
+        await this.persistence.clear();
+        await this.persistence.saveCursor({ last_seq: 0 });
+        // clear() wiped the cursor store (identity tag included). The
+        // replica is about to be re-pulled for the CURRENT identity, so
+        // re-tag it to match — otherwise the on-disk tag reads "unknown"
+        // until the next cold-start pull re-records it.
+        if (this.session.hasObserved()) {
+          const id = this.session.resolved().userId;
+          this._replicaIdentity = id;
+          await this.persistence.saveIdentity(id);
+        } else if (this._replicaIdentity !== undefined) {
+          await this.persistence.saveIdentity(this._replicaIdentity);
+        }
+      } catch {
+        /* best-effort */
       }
     }
     // Leader broadcasts the reset so follower replicas wipe their
@@ -4857,8 +4775,6 @@ export class SyncEngine {
     }
     const next = await this.fetchSessionBootstrap();
     if (next === null) {
-      // No answer yet this run: work offline as the stored identity.
-      this.assumeStoredIdentity();
       // The token's owner is unknown, or a reported change still waits for
       // an answer: retry with backoff. Otherwise the next pull or
       // reconnect reads again.
@@ -5041,13 +4957,6 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
-      // The stored rows and identity are checked against this answer: wait
-      // for the storage read of the current start (a stop and start can
-      // replace the one this answer first waited for).
-      for (let loaded = this.storedLoaded; ; loaded = this.storedLoaded) {
-        await loaded;
-        if (loaded === this.storedLoaded) break;
-      }
       // A tab promoted to leader reads its own session; the read it made
       // as a follower is older.
       if (opts.onlyIfUnobserved && (this.session.hasObserved() || this.isMultiTabLeader)) {
@@ -5112,27 +5021,36 @@ export class SyncEngine {
         committed = true;
         const firstResolution = !this.session.hasObserved();
         this.session.commitObservation(next);
-        // Uploads this tab made before it knew the session and is still
-        // saving were made in this one.
-        if (firstResolution) this.uploads.sessionLearned(next);
-        // The writes on screen were shown for another session (the page's,
-        // the stored identity offline, or the previous one). Show the ones
-        // this session sees, and take off the ones of another user or
-        // tenant.
-        if (reshowWrites || firstResolution || verdict.tenantChanged || prevUserId !== next.userId) {
+        // Uploads this tab is saving for the first time belong to the first
+        // session's user, in every tab (see `UploadManager.stampSaving`).
+        if (firstResolution) {
+          this.uploads.stampSaving(next.userId, next.tenantId);
+          this.uploads.stampFirstTenant(next.tenantId);
+          // Writes made before this run knew its session were made in the
+          // first one it reads. The leader stamps the forwarded copies and
+          // claims the uploads they name (`onMutationsForwarded`).
+          if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
+        }
+        // The writes on screen were shown for the page's user, or for the
+        // previous session. Show the ones this session sees, and take off
+        // the ones of another user or tenant (a reload in another org shows
+        // the stored queue first).
+        const pageOwnerShown = this.pageOwner !== undefined;
+        this.pageOwner = undefined;
+        if (reshowWrites || firstResolution || pageOwnerShown || verdict.tenantChanged) {
           this.reapplyPendingWrites();
         }
-        // The stored replica now holds this session's rows.
-        this.settleIfChanged();
+        // The reset above tagged the replica with the outgoing user (the
+        // session was not committed yet). Re-tag it with the new owner.
+        if (userFlipped && this.isMultiTabLeader) this.persistReplicaIdentity();
         // The session now says who the token belongs to: push writes
         // that were waiting for it (their owner may be this user).
         if (this.isMultiTabLeader) {
           const wasPending = this.identityPending || firstResolution;
           if (opts.token !== undefined) this.sessionToken = opts.token;
-          // Writes made while no session was known for the current token
+          // Writes made before a session was known for the current token
           // (before the first one, or forwarded by a tab during a token
-          // change) belong to this one: it was read with the token the
-          // tabs share.
+          // change) belong to this one.
           if (wasPending) {
             const stamped = this.mutations.stampPendingOwner(next.userId, next.tenantId);
             this.sendForwardedOwners(
@@ -5140,6 +5058,10 @@ export class SyncEngine {
                 .filter((id) => this.forwardedOpIds.has(id))
                 .map((id): WriteOwner => [id, next.userId, next.tenantId]),
             );
+            this.claimUploadsOf(stamped);
+            // Writes made before this run knew its tenant were made in the
+            // session read now.
+            this.claimUploadsOf(this.mutations.stampTenant(next.tenantId));
           }
           this.identityPending = false;
           this.identityRetryAttempts = 0;
@@ -5178,27 +5100,7 @@ export class SyncEngine {
       // the IndexedDB the tabs share.
       const userFlipped =
         this.session.hasObserved() && prevUserId !== next.userId;
-      // The first answer since start() checks the stored replica: its rows
-      // are shown when they were stored for this session, and dropped
-      // otherwise. Released before any wait below, so no apply step waits
-      // for them.
-      const storedForOther = this.storedAnswerPending && this.storedIdentityDiffers(next);
-      if (this.storedAnswerPending) {
-        this.storedAnswerPending = false;
-        this.releaseStoredReplica(!storedForOther);
-      }
-      // Stored for another user or tenant (a shared browser, or the stored
-      // identity assumed offline): the leader wipes the stored replica and
-      // pulls again before the session commits. A fresh engine has no
-      // earlier token or tenant to compare, so the checks below do not see
-      // this.
-      if (storedForOther && this._hadCachedReplica && this.isMultiTabLeader) {
-        // A socket opened with an earlier token carries that identity's
-        // frames: reconnect it before the wipe.
-        if (this.session.observeToken(this.currentToken()).tokenChanged) this.cycleTransport();
-        reshowWrites = true;
-        await this.resetAndPull({ wipeMutations: false }, commit);
-      } else if (userFlipped && this.isMultiTabLeader) {
+      if (userFlipped && this.isMultiTabLeader) {
         // Owned writes wait until the new identity is committed below.
         this.identityPending = true;
         if (!replicaAlreadyReset) {
@@ -5220,7 +5122,7 @@ export class SyncEngine {
         // for every org the user belongs to and the wipe would be pure
         // waste (the "switch orgs → blank dashboard for seconds" cost).
         // Only the TENANT verdict honors the flag; user flips (token
-        // change, the stored-replica check) always wipe.
+        // change, guardReplicaIdentity) always wipe.
         const skipReset = this.config.resetOnTenantFlip === false;
         // Leader only, like the user flip above: a follower's replica is
         // wiped by the leader's `reset` message.
@@ -5277,7 +5179,7 @@ export class SyncEngine {
     afterReset?: () => void,
   ): Promise<void> {
     return this.opQueue.enqueue("reset-pull", async () => {
-      await this.resetReplicaInner({ ...opts, forSession: true });
+      await this.resetReplicaInner(opts);
       // The replica is empty: the caller commits the new session here, so
       // the app does not wait for the whole re-pull to learn who is signed in.
       afterReset?.();
@@ -5287,28 +5189,163 @@ export class SyncEngine {
     });
   }
 
-  /** The session read with the current token, or `undefined` while it
-   *  is not known (no answer yet this run, or a token change whose read
-   *  has not answered). Leader only: a follower has no token record. */
-  private tokenSession(): SessionStamp | undefined {
+  /** The signed-in user for uploads: the session read with the current
+   *  token, or `undefined` while that is not known. */
+  private uploadSessionOwner(): string | null | undefined {
     if (this.identityPending || !this.session.hasObserved()) return undefined;
-    // A session another tab sent (a promoted follower) was not read with
-    // this tab's token.
-    if (this.sessionToken === undefined || this.currentToken() !== this.sessionToken) return undefined;
-    return this.session.resolved();
+    if (this.sessionToken !== undefined && this.currentToken() !== this.sessionToken) return undefined;
+    return this.session.resolved().userId;
   }
 
-  /** The stamp a write or upload made now gets: the session this tab
-   *  knows (`knownSession`). During a token change that is the session
-   *  committed before it: a read that finds another user discards the
-   *  write, and one that finds another tenant holds it. `undefined` = no
-   *  session known; the write waits (`ownerPending`) and the first answer
-   *  stamps it. The stamp is stored with the write, and the push sends it
-   *  only in that session. */
-  private writeStamp(): SessionStamp | undefined {
-    // Before the first answer, the rows this tab loaded are the stored
-    // identity's (shown or not): a write made now is made as it.
-    return this.knownSession() ?? this._replicaIdentity;
+  /** See `UploadManagerHost.ownerForPendingUpload`. Leader only, once the
+   *  stored queue is read: before that a write of the upload may be
+   *  missing from the queue. */
+  private ownerForPendingUpload(
+    record: QueuedUpload,
+    fromEarlierRun: boolean,
+  ): { owner: string | null; tenant: string | null | undefined } | undefined {
+    const write = this.uploadWriteOf(record);
+    if (write === undefined) return undefined;
+    if (write?.ownerPending) return undefined;
+    // A write of an older client has no owner; then the rule below applies.
+    if (write && write.owner !== undefined) return { owner: write.owner, tenant: write.tenant };
+    // An upload made in this run whose write is not here yet: the write
+    // is on its way from the tab that made it.
+    if (!fromEarlierRun) return undefined;
+    const owner = this.uploadSessionOwner();
+    return owner === undefined ? undefined : { owner, tenant: this.uploadSessionTenant() };
+  }
+
+  /** The queued `local:` write that attaches `record`, or null when there
+   *  is none. `undefined` when this tab cannot read the whole queue (a
+   *  follower, or the stored queue is not read yet). */
+  private uploadWriteOf(record: QueuedUpload): PendingMutation | null | undefined {
+    if (!this.isMultiTabLeader || !this.queueWriter) return undefined;
+    if (this.queueStorage && !this.mutations.storageRead()) return undefined;
+    const ref = UPLOAD_REF_PREFIX + record.localId;
+    const write = [...this.mutations.pending(), ...this.mutations.failed()].find(
+      (m) =>
+        m.change.entity === record.attach.entity &&
+        m.change.row_id === record.attach.id &&
+        (m.change.data as Record<string, unknown> | undefined)?.[record.attach.field] === ref,
+    );
+    return write ?? null;
+  }
+
+  /** The tenant of the `local:` write of an upload whose tenant is not
+   *  known (see `UploadManagerHost.tenantOfUploadWrite`). */
+  private tenantOfUploadWrite(record: QueuedUpload): string | null | undefined | false {
+    const write = this.uploadWriteOf(record);
+    if (write === undefined) return undefined;
+    // No write, or an older client's write with no owner.
+    if (write === null || (write.owner === undefined && !write.ownerPending)) return false;
+    return write.ownerPending ? undefined : write.tenant;
+  }
+
+  /** Claim the uploads that the writes in `queued` name, with each
+   *  write's owner and tenant, and wait until the store saved them. A
+   *  write stamped during the wait is claimed again with its new tenant.
+   *  Null when no write names an upload; otherwise the op ids whose
+   *  claim could not be saved. */
+  private async claimUploadsBeforePush(
+    queued: readonly PendingMutation[],
+  ): Promise<Set<string> | null> {
+    // The tenant each write was claimed with in this call.
+    const claimedWith = new Map<string, string | null | undefined>();
+    const unclaimed = new Set<string>();
+    for (;;) {
+      const toClaim = queued.flatMap((m) => {
+        const current = this.mutations.get(m.id);
+        if (!current || current.status !== "pending" || !this.namesUpload(current)) return [];
+        if (claimedWith.has(current.id) && claimedWith.get(current.id) === current.tenant) return [];
+        return [current];
+      });
+      if (toClaim.length === 0) return claimedWith.size > 0 ? unclaimed : null;
+      // The tenant is read before the wait: a session read can stamp the
+      // write in place meanwhile, and then it is claimed again.
+      const results = await Promise.all(
+        toClaim.map(async (m) => {
+          const tenant = m.tenant;
+          return [m.id, tenant, await this.claimUploadsOfWrite(m)] as const;
+        }),
+      );
+      for (const [id, tenant, saved] of results) {
+        claimedWith.set(id, tenant);
+        if (saved) unclaimed.delete(id);
+        else unclaimed.add(id);
+      }
+    }
+  }
+
+  /** Whether `m` has an owner and names a queued upload (`local:<id>`). */
+  private namesUpload(m: PendingMutation): boolean {
+    if (m.ownerPending || m.owner === undefined || !m.change.data) return false;
+    return Object.values(m.change.data).some((value) => uploadIdOfRef(value) !== null);
+  }
+
+  /** Give each upload that `m` names the owner (if pending) and tenant
+   *  (if not known) of `m`, in the store. False when a save failed. */
+  private async claimUploadsOfWrite(m: PendingMutation): Promise<boolean> {
+    if (m.ownerPending || m.owner === undefined || !m.change.data) return true;
+    const claims: Promise<boolean>[] = [];
+    for (const [field, value] of Object.entries(m.change.data)) {
+      const localId = uploadIdOfRef(value);
+      if (localId === null) continue;
+      // Only the upload's own attachment write claims it: another write
+      // that copied the reference is not the upload's.
+      const attach = { entity: m.change.entity, id: m.change.row_id, field };
+      claims.push(this.uploads.claim(localId, m.owner, m.tenant, attach));
+    }
+    return (await Promise.all(claims)).every(Boolean);
+  }
+
+  /** The writes `opIds` just got their owner or tenant. Each upload a
+   *  write names with `local:<id>` gets the same owner (if pending) and
+   *  tenant (if not known), in the store. A push claims again and waits
+   *  before it sends the write (`claimUploadsBeforePush`). */
+  private claimUploadsOf(opIds: readonly string[]): void {
+    for (const id of opIds) {
+      const m = this.mutations.get(id);
+      if (m) void this.claimUploadsOfWrite(m);
+    }
+  }
+
+  /** Push again later to claim the uploads whose tenant could not be
+   *  saved. One timer at a time; a push backoff already pushes again. */
+  private scheduleUploadClaimRetry(): void {
+    if (this.uploadClaimRetryTimer !== null || this.pushRetryTimer !== null) return;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      this.uploadClaimRetryTimer = null;
+      // A push backoff that started meanwhile pushes again itself.
+      if (this.running && !this.suspended && this.pushRetryTimer === null) void this.push();
+    }, UPLOAD_CLAIM_RETRY_MS);
+    this.uploadClaimRetryTimer = timer;
+    this.retryTimers.add(timer);
+  }
+
+  /** The user a write made now belongs to: the resolved session, or,
+   *  before `/api/auth/me` answered this run, the user the page was
+   *  rendered for, else the identity the replica was tagged with on disk. `undefined` =
+   *  unknown. The owner is stored with the write, so a later run, or the
+   *  leader tab, pushes it only as that user. */
+  private currentOwner(): string | null | undefined {
+    if (this.session.hasObserved()) return this.session.resolved().userId;
+    if (this.pageOwner !== undefined) return this.pageOwner;
+    return this._replicaIdentity;
+  }
+
+  /** The tenant a write made now is made in: the resolved session's, or
+   *  `undefined` before `/api/auth/me` answered this run (the first answer
+   *  stamps it, see `MutationQueue.stampTenant`). Stored with the write. */
+  private currentTenant(): string | null | undefined {
+    return this.session.hasObserved() ? this.session.resolved().tenantId : undefined;
+  }
+
+  /** The tenant of the session read with the current token, for uploads
+   *  (see `uploadSessionOwner`). */
+  private uploadSessionTenant(): string | null | undefined {
+    return this.uploadSessionOwner() === undefined ? undefined : this.session.resolved().tenantId;
   }
 
   /**
@@ -5479,11 +5516,11 @@ export class SyncEngine {
     this.noteReconcileTouched(entity, rowId);
     const removed = this.store.revokeRow(entity, rowId, tombstoneSeq);
     if (removed) {
-      void this.persistRows(
-        [{ seq: 0, entity, row_id: rowId, kind: "delete", timestamp: "" }],
-        null,
-        this.replicaEpoch,
-      );
+      if (this.persistence) {
+        void this.persistence.deleteRow(entity, rowId).catch(() => {
+          /* best-effort */
+        });
+      }
       this.store.notify();
     }
     for (const listener of this.rowEvictionListeners) {
@@ -5684,7 +5721,7 @@ export class SyncEngine {
     // Followers forward new writes only. During backoff, new writes settle
     // locally without copying or sending the existing queue again.
     const delta = newIds !== null && (!this.isMultiTabLeader || this.pushRetryTimer !== null);
-    const queued: PendingMutation[] = delta ? [] : this.mutations.pending();
+    let queued: PendingMutation[] = delta ? [] : this.mutations.pending();
     if (delta) {
       for (const id of newIds) {
         const mutation = this.mutations.get(id);
@@ -5706,6 +5743,23 @@ export class SyncEngine {
       return;
     }
 
+    // A write leaves the queue once it is pushed. The uploads it names
+    // save its tenant first, or a later run has no write to take it from.
+    // The checks below read the writes after the wait.
+    // A leader's delta push runs during a push backoff and sends nothing
+    // (see the `pushRetryTimer` check below): it claims nothing either.
+    const unclaimed = delta ? null : await this.claimUploadsBeforePush(queued);
+    if (unclaimed !== null) {
+      // A demoted tab forwarded its writes to the new leader; a stopped
+      // engine sends nothing.
+      if (!this.running || !this.isMultiTabLeader) return;
+      queued = queued.flatMap((m) => {
+        const current = this.mutations.get(m.id);
+        return current?.status === "pending" ? [current] : [];
+      });
+      if (queued.length === 0) return;
+    }
+
     // Owner check (see `pushable`). Discarded writes leave the queue with
     // code DISCARDED, here and in the tab that made them; their rows were
     // wiped with the old identity's replica, so nothing is rolled back.
@@ -5714,9 +5768,29 @@ export class SyncEngine {
     const pending: PendingMutation[] = [];
     const discarded: { opId: string; error: string; code: string }[] = [];
     const held: string[] = [];
+    // Rows with a write whose upload tenant could not be saved. Later
+    // writes to the row wait with it, so the server gets them in order.
+    const blockedRows = new Set<string>();
+    let claimHeld = false;
     for (const m of queued) {
       const verdict = this.pushable(m, token);
-      if (verdict === "send") {
+      const row = `${m.change.entity}\u0000${m.change.row_id}`;
+      // A write about to be discarded is held too: it is the record of
+      // its upload's owner until the upload saves that owner. A delta
+      // push claims nothing, so it leaves those writes to a full push.
+      // Only a write that will be sent keeps later writes to its row back.
+      const claimPending =
+        unclaimed?.has(m.id) === true || (delta && verdict === "discard" && this.namesUpload(m));
+      if (verdict === "send" && (claimPending || blockedRows.has(row))) {
+        blockedRows.add(row);
+        claimHeld ||= !delta;
+        this.mutations.settleQueued(m.id);
+        held.push(m.id);
+      } else if (verdict === "discard" && claimPending) {
+        claimHeld ||= !delta;
+        this.mutations.settleQueued(m.id);
+        held.push(m.id);
+      } else if (verdict === "send") {
         pending.push(m);
       } else if (verdict === "discard") {
         this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
@@ -5734,6 +5808,7 @@ export class SyncEngine {
         this.scheduleIdentityRetry();
       }
     }
+    if (claimHeld) this.scheduleUploadClaimRetry();
     if (pending.length === 0) return;
 
     if (this.pushRetryTimer !== null) {
@@ -6341,7 +6416,6 @@ export class SyncEngine {
   async insert(entity: string, data: Row): Promise<string> {
     const id = generateId();
     const dataWithId = { ...data, id };
-    const stamp = this.writeStamp();
     const opId = this.queueAndShow(() =>
       this.mutations.add(
         {
@@ -6351,12 +6425,12 @@ export class SyncEngine {
           data: dataWithId,
         },
         undefined,
-        stamp?.userId,
-        stamp === undefined,
+        this.currentOwner(),
+        this.currentOwner() === undefined,
         undefined,
         undefined,
         undefined,
-        stamp?.tenantId,
+        this.currentTenant(),
       ),
     );
     await this.sendAndAwait(opId);
@@ -6405,19 +6479,20 @@ export class SyncEngine {
     data: Partial<Row>,
     opts?: { baseSeq?: number },
   ): Promise<void> {
-    return this.updateAs(this.writeStamp(), entity, id, data, opts);
+    return this.updateAs(this.currentOwner(), entity, id, data, opts, undefined, this.currentTenant());
   }
 
-  /** `update` with the stamp `stamp` (`undefined` = not known: the write
-   *  waits for the session). `forwarded` runs once a follower sent the
-   *  write to the leader. */
+  /** `update` as the owner `owner` (`undefined` = pending) in the tenant
+   *  `tenant` (`undefined` = not known). `forwarded` runs once a follower
+   *  sent the write to the leader. */
   private async updateAs(
-    stamp: SessionStamp | undefined,
+    owner: string | null | undefined,
     entity: string,
     id: string,
     data: Partial<Row>,
     opts?: { baseSeq?: number },
     forwarded?: () => void,
+    tenant?: string | null,
   ): Promise<void> {
     // The row before the write, for `onConflict` (`prevRow`).
     const before = this.store.get(entity, id);
@@ -6437,12 +6512,12 @@ export class SyncEngine {
           ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
         },
         prev,
-        stamp?.userId,
-        stamp === undefined,
+        owner,
+        owner === undefined,
         undefined,
         autoStamped,
         undefined,
-        stamp?.tenantId,
+        owner === undefined ? undefined : tenant,
       ),
     );
     await this.sendAndAwait(opId, forwarded);
@@ -6463,7 +6538,6 @@ export class SyncEngine {
       opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
     const baseSeq =
       opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
-    const stamp = this.writeStamp();
     const opId = this.queueAndShow(() =>
       this.mutations.add(
         {
@@ -6474,12 +6548,12 @@ export class SyncEngine {
           ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
         },
         prev,
-        stamp?.userId,
-        stamp === undefined,
+        this.currentOwner(),
+        this.currentOwner() === undefined,
         undefined,
         autoStamped,
         undefined,
-        stamp?.tenantId,
+        this.currentTenant(),
       ),
     );
     await this.sendAndAwait(opId);
@@ -7226,6 +7300,8 @@ type WriteFailure = {
 /** ms a leader waits before it claims back a stored queue another tab
  *  claimed. */
 const QUEUE_RECLAIM_MS = 1_000;
+/** Wait before a held write claims its upload again after a store error. */
+const UPLOAD_CLAIM_RETRY_MS = 2_000;
 
 /** Live change frames queued for one apply step (see `enqueueApply`). */
 interface LiveBatch {

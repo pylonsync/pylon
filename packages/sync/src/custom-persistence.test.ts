@@ -7,7 +7,7 @@
 //
 //   1. A cached replica hydrates the store on start() with the network
 //      DOWN — the offline-gym cold start.
-//   2. Applied changes flow through the adapter (commit), so the next
+//   2. Applied changes flow through the adapter (saveRow), so the next
 //      cold start has them.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -22,9 +22,54 @@ import {
   type SyncCursor,
   type SyncEngineConfig,
 } from "./index";
-import { MemoryReplica } from "./test-harness/memory-replica";
 
-class MemoryPersistence extends MemoryReplica {}
+class MemoryPersistence implements ReplicaPersistence {
+  entities = new Map<string, Map<string, Row>>();
+  cursor: SyncCursor | null = null;
+  identity: string | null | undefined = undefined;
+  savedRows: Array<[string, string]> = [];
+
+  async open(): Promise<void> {}
+  async loadSnapshot() {
+    const entities: Record<string, Row[]> = {};
+    for (const [e, rows] of this.entities) entities[e] = [...rows.values()];
+    return {
+      entities,
+      cursor: this.cursor,
+      hadCache: this.entities.size > 0 || this.cursor != null,
+    };
+  }
+  async loadIdentity() {
+    return this.identity;
+  }
+  async saveIdentity(userId: string | null) {
+    this.identity = userId;
+    return true;
+  }
+  async saveCursor(cursor: SyncCursor) {
+    this.cursor = cursor;
+    return true;
+  }
+  async saveRow(entity: string, id: string, data: Row) {
+    let m = this.entities.get(entity);
+    if (!m) {
+      m = new Map();
+      this.entities.set(entity, m);
+    }
+    m.set(id, data);
+    this.savedRows.push([entity, id]);
+    return true;
+  }
+  async deleteRow(entity: string, id: string) {
+    this.entities.get(entity)?.delete(id);
+    return true;
+  }
+  async clear() {
+    this.entities.clear();
+    this.cursor = null;
+    return true;
+  }
+}
 
 /** An adapter that also stores queued writes. */
 class MemoryPersistenceWithQueue extends MemoryPersistence {
@@ -92,12 +137,11 @@ test("cold OFFLINE start hydrates the store from a custom adapter", async () => 
   ]);
 });
 
-// A server-rendered page records the signed-in session it was rendered for
+// A server-rendered page records the signed-in user it was rendered for
 // (setServerSession in the SSR client runtime). The page can render signed in
 // before the engine asks the server, so the stored rows of another user must
 // not reach the store.
-const SERVER_SESSION = Symbol.for("@pylonsync/sync.serverSession");
-const pageUser = (userId: string) => ({ userId, tenantId: null });
+const SERVER_USER = Symbol.for("@pylonsync/sync.serverUserId");
 
 function cachedWorkouts(identity: string): MemoryPersistence {
   const mem = new MemoryPersistence();
@@ -108,7 +152,7 @@ function cachedWorkouts(identity: string): MemoryPersistence {
 }
 
 test("rows stored for another user stay hidden on a page rendered for a signed-in user", async () => {
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-2");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
   try {
     globalThis.fetch = offlineFetch();
     engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
@@ -117,19 +161,19 @@ test("rows stored for another user stay hidden on a page rendered for a signed-i
     // The first pull starts from 0, not from the other user's cursor.
     expect(engine.getCursor()).toEqual({ last_seq: 0 });
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
 test("rows stored for the page's user hydrate as before", async () => {
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-1");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-1";
   try {
     globalThis.fetch = offlineFetch();
     engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
     await engine.start();
     expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
@@ -165,7 +209,7 @@ const titles = (e: SyncEngine) => e.store.list("Workout").map((r) => r.title);
 
 test("another user's queued writes stay stored but hidden on a page rendered for a signed-in user", async () => {
   const mem = await storedWriteOfUser1();
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-2");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
   try {
     globalThis.fetch = offlineFetch();
     engine = makeEngine(mem, { pageSession: true });
@@ -176,13 +220,13 @@ test("another user's queued writes stay stored but hidden on a page rendered for
     expect(engine.pendingCount()).toBe(1);
     expect(mem.queued.map((m) => m.owner)).toEqual(["user-1"]);
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
 /** Run an offline engine on a page rendered for `pageUser`. */
-async function offlineRunOnPage(mem: MemoryPersistenceWithQueue, user: string, write?: string) {
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser(user);
+async function offlineRunOnPage(mem: MemoryPersistenceWithQueue, pageUser: string, write?: string) {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = pageUser;
   try {
     globalThis.fetch = offlineFetch();
     const run = makeEngine(mem, { pageSession: true });
@@ -190,7 +234,7 @@ async function offlineRunOnPage(mem: MemoryPersistenceWithQueue, user: string, w
     if (write) await run.insert("Workout", { title: write });
     return run;
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 }
 
@@ -228,7 +272,7 @@ test("a page for the replica's user does not show another user's queued write", 
 test("when the session confirms the page's user, that user's queued writes stay on screen after the replica reset", async () => {
   const mem = await storedWriteOfUser1();
   await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-2");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
   try {
     globalThis.fetch = sessionOnlyFetch("user-2");
     engine = makeEngine(mem, { pageSession: true });
@@ -239,13 +283,13 @@ test("when the session confirms the page's user, that user's queued writes stay 
     // user 1's stored row and write are gone; user 2's write still shows.
     expect(titles(engine)).toEqual(["User 2 offline"]);
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
 test("when the session names the stored replica's user, that user's queued writes show again", async () => {
   const mem = await storedWriteOfUser1();
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-2");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
   try {
     globalThis.fetch = sessionOnlyFetch("user-1");
     engine = makeEngine(mem, { pageSession: true });
@@ -255,14 +299,14 @@ test("when the session names the stored replica's user, that user's queued write
     expect(titles(engine)).toContain("User 1 offline");
     expect(engine.outbox().pending.length).toBe(1);
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
 // An engine for another server (its own baseUrl) or with its own token
 // has its own user. The page's user says nothing about its rows.
 test("an engine that does not use the page's session ignores the page's user", async () => {
-  (globalThis as Record<symbol, unknown>)[SERVER_SESSION] = pageUser("user-2");
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
   try {
     globalThis.fetch = offlineFetch();
     engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true, token: "other-token" });
@@ -271,7 +315,7 @@ test("an engine that does not use the page's session ignores the page's user", a
     expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
     expect(engine.getCursor()).toEqual({ last_seq: 42 });
   } finally {
-    delete (globalThis as Record<symbol, unknown>)[SERVER_SESSION];
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }
 });
 
@@ -282,29 +326,28 @@ test("createSyncEngine uses the page's session only without a baseUrl and a toke
   expect(createSyncEngine(undefined, { token: "t" }).usesPageSession()).toBe(false);
 });
 
-test("pulled rows are stored through the adapter for the next offline start", async () => {
+test("applied changes persist through the adapter", async () => {
   const mem = new MemoryPersistence();
-  const session = sessionOnlyFetch("user-1");
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).includes("/api/sync/pull")) {
-      return Response.json({
-        changes: [
-          { seq: 1, entity: "Workout", row_id: "w9", kind: "insert", data: { id: "w9", title: "New Session" }, timestamp: "" },
-        ],
-        cursor: { last_seq: 1 },
-        has_more: false,
-      });
-    }
-    return session(input, init);
-  }) as typeof fetch;
+  globalThis.fetch = offlineFetch();
   engine = makeEngine(mem);
   await engine.start();
-  expect(mem.savedRows).toContainEqual(["Workout", "w9"]);
-  expect(mem.tag).toMatchObject({ userId: "user-1", tenantId: null });
 
-  // The next engine (fresh memory) shows it on a cold offline start.
-  engine.stop();
-  globalThis.fetch = offlineFetch();
+  await engine.store.applyChangesAsync([
+    {
+      kind: "insert",
+      entity: "Workout",
+      row_id: "w9",
+      seq: 1,
+      data: { id: "w9", title: "New Session" },
+      timestamp: "",
+    },
+  ]);
+  // Adapter writes settle on the applyChanges await (the engine passes
+  // each change through persistChange → saveRow).
+  expect(mem.savedRows.some(([e, id]) => e === "Workout" && id === "w9")).toBe(true);
+
+  // ...and the NEXT engine (fresh memory) sees it on a cold offline start.
+  await engine.stop();
   engine = makeEngine(mem);
   await engine.start();
   expect(engine.store.list("Workout").some((r) => r.id === "w9")).toBe(true);

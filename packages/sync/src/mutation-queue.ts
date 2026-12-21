@@ -94,9 +94,9 @@ export interface PendingMutation {
    *  none selected). Persisted with the queue. A push sends the write only
    *  while the session has this tenant, and names it in the request's
    *  `expect`, so the server refuses it after a switch the client has not
-   *  read yet. `undefined` = queued by an older client, or made offline
-   *  under a stored identity saved without a tenant; the write is sent in
-   *  any tenant of its owner. */
+   *  read yet. `undefined` = not known when the write was made (before
+   *  this run read the session, or queued by an older client); the first
+   *  session this run reads stamps it (`stampTenant`). */
   tenant?: string | null;
   /** The write was made before this run knew who is signed in (no
    *  resolved session and no saved identity). It is held until the first
@@ -1051,6 +1051,22 @@ export class MutationQueue {
       // The outbox shows a write by its owner.
       this.changed();
     }
+    return changed.map((m) => m.id);
+  }
+
+  /** Stamp `tenant` on every write of a known owner whose tenant is not
+   *  known (made before this run read the session, or queued by an older
+   *  client). Copies shown from a stored queue this tab could not read are
+   *  left as stored. Returns the ids of the writes it stamped. */
+  stampTenant(tenant: string | null): string[] {
+    const changed: PendingMutation[] = [];
+    for (const m of this.queue.values()) {
+      if (m.tenant !== undefined || m.ownerPending || m.owner === undefined) continue;
+      if (this.mirrored.has(m.id)) continue;
+      m.tenant = tenant;
+      changed.push(m);
+    }
+    if (changed.length > 0) this.flush(changed);
     return changed.map((m) => m.id);
   }
 

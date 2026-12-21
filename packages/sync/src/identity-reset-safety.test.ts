@@ -81,14 +81,12 @@ describe("identity reset safety", () => {
     // it runs.
     let releaseClear!: () => void;
     const clearGate = new Promise<void>((r) => (releaseClear = r));
-    const saveTag = persistence.saveTag.bind(persistence);
+    const realClear = persistence.clear.bind(persistence);
     let clearStarted = false;
-    persistence.saveTag = async (tag, expected, clearRows) => {
-      if (clearRows) {
-        clearStarted = true;
-        await clearGate;
-      }
-      return saveTag(tag, expected, clearRows);
+    persistence.clear = async () => {
+      clearStarted = true;
+      await clearGate;
+      return realClear();
     };
     const reset = engine.resetReplica({ wipeMutations: true });
     while (!clearStarted) await new Promise((r) => setTimeout(r, 1));

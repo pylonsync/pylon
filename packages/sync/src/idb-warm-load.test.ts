@@ -20,7 +20,6 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { IndexedDBPersistence, SyncEngine, type Row } from "./index";
-import { seedReplica } from "./test-harness/memory-replica";
 
 // ---------------------------------------------------------------------------
 // Test fetch stub — drives /api/sync/pull + /api/auth/me + entity reconcile.
@@ -168,8 +167,12 @@ async function seedIDB(
 ): Promise<void> {
   const p = new IndexedDBPersistence(appName);
   await p.open();
-  // Stored for the signed-out session the stub's /api/auth/me returns.
-  await seedReplica(p, { userId: null, rows: entities, cursor });
+  for (const [entity, rows] of Object.entries(entities)) {
+    for (const row of rows) {
+      await p.saveRow(entity, row.id as string, row);
+    }
+  }
+  if (cursor) await p.saveCursor(cursor);
 }
 
 // ---------------------------------------------------------------------------
@@ -433,9 +436,6 @@ describe("IDB warm-load hydration", () => {
     try {
       const p = new IndexedDBPersistence("idb-abort-degrade");
       await p.open();
-      await p.saveTag({ userId: null, tenantId: null, replica: "r" }, null, true);
-      const note = (id: string, title: string) =>
-        ({ seq: 1, entity: "Note", row_id: id, kind: "insert", data: { id, title }, timestamp: "" }) as const;
       const db = p.connection!;
       const realTx = db.transaction.bind(db);
       // Abort the NEXT readwrite tx right after handing it back.
@@ -459,17 +459,17 @@ describe("IDB warm-load hydration", () => {
 
       // Pre-fix: this promise never settles → the race rejects.
       await Promise.race([
-        p.commit("r", [note("n1", "x")], null),
+        p.saveRow("Note", "n1", { id: "n1", title: "x" } as Row),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("commit hung on abort")), 1000),
+          setTimeout(() => reject(new Error("saveRow hung on abort")), 1000),
         ),
       ]);
 
       // A subsequent (un-armed) write still commits — the engine degrades,
       // it isn't permanently broken.
-      expect(await p.commit("r", [note("n2", "y")], null)).toBe(true);
-      const rows = (await p.loadSnapshot()).entities.Note ?? [];
-      expect(rows.some((r) => r.id === "n2")).toBe(true);
+      await p.saveRow("Note", "n2", { id: "n2", title: "y" } as Row);
+      const rows = await p.loadAll("Note");
+      expect(rows.some((r) => (r as { id?: string }).id === "n2")).toBe(true);
     } finally {
       console.warn = origWarn;
     }
@@ -502,7 +502,7 @@ describe("IDB warm-load hydration", () => {
       const persistence = internal.persistence;
       // Cursor on disk after start() (server.serverSeq seed) — capture it
       // so we assert it does NOT advance to 50 below.
-      const onDiskBefore = (await persistence.loadSnapshot()).cursor?.last_seq ?? 0;
+      const onDiskBefore = (await persistence.loadCursor())?.last_seq ?? 0;
 
       // Abort the next readwrite that writes rows — mirrors a quota abort
       // on a row write. The batch path writes rows and cursor in one
@@ -552,7 +552,7 @@ describe("IDB warm-load hydration", () => {
       expect(internal.cursor.last_seq).toBe(50);
       expect(internal.persistDegraded).toBe(true);
       // The on-disk cursor did NOT advance past the un-persisted row.
-      const onDiskAfter = (await persistence.loadSnapshot()).cursor?.last_seq ?? 0;
+      const onDiskAfter = (await persistence.loadCursor())?.last_seq ?? 0;
       expect(onDiskAfter).toBe(onDiskBefore);
       expect(onDiskAfter).toBeLessThan(50);
 

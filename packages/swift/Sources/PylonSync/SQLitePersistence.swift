@@ -182,74 +182,17 @@ public final class SQLitePersistence: SyncPersistence, OrderedMutationQueuePersi
         }
     }
 
-    /// Save which user the replica belongs to (`nil` = anonymous), with no
-    /// tenant recorded.
+    /// Save which user the replica belongs to (`nil` = anonymous).
     public func saveIdentity(_ userId: String?) async throws {
         try await withQueue {
-            try self.inTransaction {
-                try self.saveMeta("identity", userId)
-                try self.execStatement("DELETE FROM meta WHERE key = 'identity_tenant'") { _ in }
-            }
-        }
-    }
-
-    /// Save the user and tenant the replica belongs to, in one transaction.
-    public func saveStoredIdentity(_ identity: StoredIdentity) async throws {
-        try await withQueue {
-            try self.inTransaction {
-                try self.saveMeta("identity", identity.userId)
-                if identity.tenantKnown {
-                    try self.saveMeta("identity_tenant", identity.tenantId)
+            try self.execStatement("INSERT OR REPLACE INTO meta (key, value) VALUES ('identity', ?)") { stmt in
+                if let userId {
+                    sqlite3_bind_text(stmt, 1, userId, -1, Self.SQLITE_TRANSIENT)
                 } else {
-                    try self.execStatement("DELETE FROM meta WHERE key = 'identity_tenant'") { _ in }
+                    sqlite3_bind_null(stmt, 1)
                 }
             }
         }
-    }
-
-    /// The saved user and tenant, or `nil` when none was saved.
-    public func loadStoredIdentity() async throws -> StoredIdentity? {
-        try await withQueue {
-            guard let user = try self.loadMeta("identity") else { return nil }
-            let tenant = try self.loadMeta("identity_tenant")
-            return StoredIdentity(userId: user.value, tenantId: tenant?.value, tenantKnown: tenant != nil)
-        }
-    }
-
-    /// Run `body` in one transaction. Runs on the serial queue.
-    private func inTransaction(_ body: () throws -> Void) throws {
-        try execStatement("BEGIN") { _ in }
-        do {
-            try body()
-            try execStatement("COMMIT") { _ in }
-        } catch {
-            try? execStatement("ROLLBACK") { _ in }
-            throw error
-        }
-    }
-
-    private func saveMeta(_ key: String, _ value: String?) throws {
-        try execStatement("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)") { stmt in
-            sqlite3_bind_text(stmt, 1, key, -1, Self.SQLITE_TRANSIENT)
-            if let value {
-                sqlite3_bind_text(stmt, 2, value, -1, Self.SQLITE_TRANSIENT)
-            } else {
-                sqlite3_bind_null(stmt, 2)
-            }
-        }
-    }
-
-    /// The row for `key`: nil when absent, `.value == nil` for a NULL value.
-    private func loadMeta(_ key: String) throws -> (value: String?, Void)? {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key = ?", -1, &stmt, nil) == SQLITE_OK else {
-            throw lastError()
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, key, -1, Self.SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        guard let c = sqlite3_column_text(stmt, 0) else { return (nil, ()) }
-        return (String(cString: c), ())
     }
 
     /// The saved identity tag. `known == false` when none was saved.

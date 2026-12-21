@@ -14,70 +14,37 @@ import { QueueWriterChangedError } from "./mutation-queue";
 /**
  * The engine's durable-replica backend. IndexedDBPersistence is the browser
  * implementation; non-browser hosts (React Native, Tauri) implement this
- * and pass it via `SyncEngineConfig.persistence`.
- *
- * The stored rows and cursor carry a tag: the user and tenant they were
- * read for, and a replica id. Every write names the replica id it is for,
- * and storage applies it only while the stored tag has that id, in the same
- * transaction. So rows are never stored under another session's tag, also
- * when two engines share the storage.
+ * and pass it via `SyncEngineConfig.persistence` — the exact call surface
+ * the engine + `persistChange` use, nothing more.
  */
 export interface ReplicaPersistence {
   open(): Promise<void>;
-  /** Rows, cursor and tag, read in ONE transaction. Rejects when storage
-   *  cannot be read; the engine then runs without storage. */
-  loadSnapshot(): Promise<ReplicaSnapshot>;
-  /** The stored tag (`undefined` = none). Rejects when it cannot be read. */
-  loadIdentity(): Promise<StoredIdentity | undefined>;
+  /** Rows + cursor read as ONE consistent snapshot (see warm-load notes). */
+  loadSnapshot(): Promise<{
+    entities: Record<string, Row[]>;
+    cursor: SyncCursor | null;
+    hadCache: boolean;
+  }>;
+  /** `undefined` = never recorded (fresh install); `null` = anonymous. */
+  loadIdentity(): Promise<string | null | undefined>;
+  saveIdentity(userId: string | null): Promise<boolean>;
+  saveCursor(cursor: SyncCursor): Promise<boolean>;
+  saveRow(entity: string, id: string, data: Row): Promise<boolean>;
+  deleteRow(entity: string, id: string): Promise<boolean>;
+  clear(): Promise<boolean>;
   /**
-   * In one transaction: when the stored tag's replica (`replicaOf`) is
-   * `expected`, store `tag`, and with `clearRows` also delete every row and
-   * the cursor. Resolves `false`, with nothing changed, when the stored
-   * replica is another or the transaction fails.
+   * Optional: write a batch of row changes, in order, and (when given) the
+   * cursor in ONE atomic transaction. Resolves `true` when the whole batch
+   * committed, `false` when it did not (nothing, cursor included, may be
+   * assumed on disk). The engine uses it to commit many live change frames
+   * at once; without it the engine writes row by row, then the cursor.
    */
-  saveTag(tag: ReplicaTag, expected: string | null, clearRows: boolean): Promise<boolean>;
-  /**
-   * In one transaction: when the stored tag's replica is `replica`, write
-   * the changes in order and, when given, the cursor. Resolves `false`,
-   * with nothing changed, when the stored replica is another or the
-   * transaction fails.
-   */
-  commit(replica: string, changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean>;
+  saveBatch?(changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean>;
   /**
    * Optional: where to store queued writes, so they survive a restart.
    * `IndexedDBPersistence` stores them in its own database instead.
    */
   mutationPersistence?(): MutationQueuePersistence;
-}
-
-export interface ReplicaSnapshot {
-  entities: Record<string, Row[]>;
-  cursor: SyncCursor | null;
-  hadCache: boolean;
-  identity: StoredIdentity | undefined;
-}
-
-/** The session the stored replica was read for. `tenantId` is `undefined`
- *  when it was not recorded, and `replica` when the tag was written by an
- *  older client. */
-export interface StoredIdentity {
-  userId: string | null;
-  tenantId?: string | null;
-  replica?: string;
-}
-
-/** A tag the engine writes. */
-export interface ReplicaTag {
-  userId: string | null;
-  tenantId: string | null;
-  replica: string;
-}
-
-/** The replica id writes compare with: `null` with no tag stored, `""`
- *  for a tag written by an older client. */
-export function replicaOf(tag: StoredIdentity | undefined): string | null {
-  if (tag === undefined) return null;
-  return tag.replica ?? "";
 }
 
 // ---------------------------------------------------------------------------
@@ -162,120 +129,298 @@ export class IndexedDBPersistence implements ReplicaPersistence {
     });
   }
 
-  /** Rows, cursor and tag in one readonly transaction, so the three are a
-   *  consistent snapshot even while another tab writes. Rejects when the
-   *  transaction fails. */
-  async loadSnapshot(): Promise<ReplicaSnapshot> {
-    const db = this.db;
-    if (!db) throw new Error("IndexedDB is not open");
-    const tx = db.transaction([STORE_NAME, CURSOR_STORE], "readonly");
-    const entitiesReq = tx.objectStore(STORE_NAME).getAll();
-    const cursorReq = tx.objectStore(CURSOR_STORE).get("cursor");
-    const identityReq = tx.objectStore(CURSOR_STORE).get("identity");
-    await settled(tx);
-    const entities: Record<string, Row[]> = {};
-    for (const item of (entitiesReq.result ?? []) as { entity: string; id: string; data: Row }[]) {
-      (entities[item.entity] ??= []).push({ id: item.id, ...item.data });
-    }
-    const cursorRec = cursorReq.result as { last_seq?: number } | undefined;
-    const cursor: SyncCursor | null = cursorRec ? { last_seq: cursorRec.last_seq ?? 0 } : null;
-    return {
-      entities,
-      cursor,
-      hadCache: Object.keys(entities).length > 0 || cursor !== null,
-      identity: identityOf(identityReq.result),
-    };
-  }
-
-  async loadIdentity(): Promise<StoredIdentity | undefined> {
-    const db = this.db;
-    if (!db) throw new Error("IndexedDB is not open");
-    const tx = db.transaction(CURSOR_STORE, "readonly");
-    const request = tx.objectStore(CURSOR_STORE).get("identity");
-    await settled(tx);
-    return identityOf(request.result);
-  }
-
-  async saveTag(tag: ReplicaTag, expected: string | null, clearRows: boolean): Promise<boolean> {
-    return this.ifReplica(expected, "saveTag", (tx) => {
-      const cursors = tx.objectStore(CURSOR_STORE);
-      if (clearRows) {
-        tx.objectStore(STORE_NAME).clear();
-        cursors.delete("cursor");
-      }
-      cursors.put({ key: "identity", ...tag });
-    });
-  }
-
-  async commit(replica: string, changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean> {
-    return this.ifReplica(replica, "commit", (tx) => {
-      const rows = tx.objectStore(STORE_NAME);
-      for (const change of changes) {
-        const key = `${change.entity}:${change.row_id}`;
-        if (change.kind === "delete") rows.delete(key);
-        else if (change.data) rows.put({ _key: key, entity: change.entity, id: change.row_id, data: change.data });
-      }
-      if (cursor) tx.objectStore(CURSOR_STORE).put({ key: "cursor", ...cursor });
-    });
-  }
-
-  /** Run `write` in a readwrite transaction when the stored tag's replica
-   *  is `replica`; abort it otherwise. `true` once it committed. */
-  private ifReplica(
-    replica: string | null,
-    op: string,
-    write: (tx: IDBTransaction) => void,
-  ): Promise<boolean> {
-    const db = this.db;
-    if (!db) return Promise.resolve(false);
-    let tx: IDBTransaction;
-    try {
-      tx = db.transaction([STORE_NAME, CURSOR_STORE], "readwrite");
-    } catch {
-      return Promise.resolve(false);
-    }
-    let otherReplica = false;
-    const done = new Promise<boolean>((resolve) => {
+  /** Resolve when a write transaction settles, reporting durability:
+   *  `true` on COMMIT, `false` if it aborts/errors — e.g.
+   *  QuotaExceededError on a storage-pressured device. NEVER rejects or
+   *  hangs: registering only `oncomplete` (the original shape) meant an
+   *  aborted tx never settled, and the engine awaits the persist before
+   *  advancing the cursor in `enqueueApply` — so ONE hung write wedged
+   *  the whole applyQueue and live sync silently died for the session.
+   *
+   *  But "resolve unconditionally" (the first fix) was also wrong: on an
+   *  abort the row never reached disk, yet `enqueueApply` still advanced
+   *  the PERSISTED cursor past it — so on restart the warm-load skipped
+   *  those rows forever (cursor ahead of replica). The boolean lets the
+   *  caller hold the on-disk cursor back when a row write fails, so the
+   *  next cold start re-pulls the gap. Best-effort: log once, keep the
+   *  in-memory replica authoritative, but never persist a cursor ahead of
+   *  what's actually durable. Mirrors the read paths (`getRow`/
+   *  `loadCursor`) which already degrade via `onerror`. */
+  private commit(tx: IDBTransaction, op: string): Promise<boolean> {
+    return new Promise((resolve) => {
       tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+      tx.onerror = () => {
+        // eslint-disable-next-line no-console
+        console.warn(`[pylon-sync] IndexedDB ${op} failed; degrading to memory`, tx.error);
+        resolve(false);
+      };
       tx.onabort = () => {
-        if (!otherReplica) {
-          // eslint-disable-next-line no-console
-          console.warn(`[pylon-sync] IndexedDB ${op} failed; the replica is not saved`, tx.error);
-        }
+        // eslint-disable-next-line no-console
+        console.warn(`[pylon-sync] IndexedDB ${op} aborted; degrading to memory`, tx.error);
         resolve(false);
       };
     });
-    const stored = tx.objectStore(CURSOR_STORE).get("identity");
-    stored.onsuccess = () => {
-      if (replicaOf(identityOf(stored.result)) !== replica) {
-        otherReplica = true;
-        tx.abort();
-        return;
+  }
+
+  /** Save a row to IndexedDB. Resolves `true` when the write is durable,
+   *  `false` if it degraded (no DB / aborted) — see `commit`. */
+  async saveRow(entity: string, id: string, data: Row): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    store.put({ _key: `${entity}:${id}`, entity, id, data });
+    return this.commit(tx, "saveRow");
+  }
+
+  /** Write row puts/deletes in order plus the cursor in ONE readwrite
+   *  transaction. Rows and cursor commit or abort together, so the
+   *  on-disk cursor can never get ahead of the on-disk rows. */
+  async saveBatch(changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction([STORE_NAME, CURSOR_STORE], "readwrite");
+    const rows = tx.objectStore(STORE_NAME);
+    for (const change of changes) {
+      if (change.kind === "delete") {
+        rows.delete(`${change.entity}:${change.row_id}`);
+      } else if (change.data) {
+        rows.put({
+          _key: `${change.entity}:${change.row_id}`,
+          entity: change.entity,
+          id: change.row_id,
+          data: change.data,
+        });
       }
-      write(tx);
+    }
+    if (cursor) tx.objectStore(CURSOR_STORE).put({ key: "cursor", ...cursor });
+    return this.commit(tx, "saveBatch");
+  }
+
+  /** Fetch a row from IndexedDB by key. Used by `persistChange` on update
+   *  events to merge the patch against what's already on disk. */
+  async getRow(entity: string, id: string): Promise<Row | null> {
+    if (!this.db) return null;
+    const tx = this.db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.get(`${entity}:${id}`);
+    return new Promise((resolve) => {
+      request.onsuccess = () => {
+        const rec = request.result as { data?: Row } | undefined;
+        resolve(rec?.data ?? null);
+      };
+      request.onerror = () => resolve(null);
+    });
+  }
+
+  /** Delete a row from IndexedDB. Resolves `true` when durable, `false`
+   *  if it degraded — see `commit`. */
+  async deleteRow(entity: string, id: string): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    store.delete(`${entity}:${id}`);
+    return this.commit(tx, "deleteRow");
+  }
+
+  /** Load all rows for an entity from IndexedDB. */
+  async loadAll(entity: string): Promise<Row[]> {
+    if (!this.db) return [];
+    const tx = this.db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.getAll();
+
+    return new Promise((resolve) => {
+      request.onsuccess = () => {
+        const rows = (request.result as { entity: string; id: string; data: Row }[])
+          .filter((r) => r.entity === entity)
+          .map((r) => ({ id: r.id, ...r.data }));
+        resolve(rows);
+      };
+      request.onerror = () => resolve([]);
+    });
+  }
+
+  /** Load all entities and their rows from IndexedDB. */
+  async loadAllEntities(): Promise<Record<string, Row[]>> {
+    if (!this.db) return {};
+    const tx = this.db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.getAll();
+
+    return new Promise((resolve) => {
+      request.onsuccess = () => {
+        const result: Record<string, Row[]> = {};
+        for (const item of request.result as { entity: string; id: string; data: Row }[]) {
+          if (!result[item.entity]) result[item.entity] = [];
+          result[item.entity].push({ id: item.id, ...item.data });
+        }
+        resolve(result);
+      };
+      request.onerror = () => resolve({});
+    });
+  }
+
+  /**
+   * Atomic warm-load: returns entities + cursor in a single IDB
+   * read transaction. Used by `SyncEngine.start()` to hydrate the
+   * in-memory replica BEFORE the network pull resolves so React
+   * hooks see real data on first render (no empty-then-populated
+   * flash on returning visits).
+   *
+   * `hadCache` is true when at least one row OR a saved cursor
+   * was found. The engine uses it to distinguish "true cold start
+   * — pull-from-0 IS a full snapshot, skip the post-snapshot
+   * reconcile" from "returning user with cached state — pull-from-
+   * cursor may miss server-side deletes that happened offline, the
+   * onConnected reconcile MUST run". Without that distinction, a
+   * returning user whose cursor somehow rolled back to 0 (rare:
+   * IDB partial corruption, cleared-by-mistake) would end up with
+   * ghost rows that survive forever.
+   *
+   * Single readonly tx is intentional — two separate reads could
+   * race a mid-load saveCursor/saveRow from another tab's apply
+   * pipeline and read an inconsistent (cursor C', rows for cursor C)
+   * pair. One tx guarantees a consistent snapshot.
+   */
+  async loadSnapshot(): Promise<{
+    entities: Record<string, Row[]>;
+    cursor: SyncCursor | null;
+    hadCache: boolean;
+  }> {
+    if (!this.db) return { entities: {}, cursor: null, hadCache: false };
+    const tx = this.db.transaction([STORE_NAME, CURSOR_STORE], "readonly");
+    const entitiesReq = tx.objectStore(STORE_NAME).getAll();
+    const cursorReq = tx.objectStore(CURSOR_STORE).get("cursor");
+    return new Promise((resolve) => {
+      tx.oncomplete = () => {
+        const entities: Record<string, Row[]> = {};
+        for (const item of (entitiesReq.result ?? []) as {
+          entity: string;
+          id: string;
+          data: Row;
+        }[]) {
+          if (!entities[item.entity]) entities[item.entity] = [];
+          entities[item.entity].push({ id: item.id, ...item.data });
+        }
+        const cursorRec = cursorReq.result as { last_seq?: number } | undefined;
+        const cursor: SyncCursor | null = cursorRec
+          ? { last_seq: cursorRec.last_seq ?? 0 }
+          : null;
+        const hadCache =
+          Object.keys(entities).length > 0 || cursor !== null;
+        resolve({ entities, cursor, hadCache });
+      };
+      tx.onerror = () => resolve({ entities: {}, cursor: null, hadCache: false });
+      tx.onabort = () => resolve({ entities: {}, cursor: null, hadCache: false });
+    });
+  }
+
+  /** Save the sync cursor. Resolves `true` when durable, `false` if it
+   *  degraded — see `commit`. */
+  async saveCursor(cursor: SyncCursor): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction(CURSOR_STORE, "readwrite");
+    const store = tx.objectStore(CURSOR_STORE);
+    store.put({ key: "cursor", ...cursor });
+    return this.commit(tx, "saveCursor");
+  }
+
+  /** Load the sync cursor. */
+  async loadCursor(): Promise<SyncCursor | null> {
+    if (!this.db) return null;
+    const tx = this.db.transaction(CURSOR_STORE, "readonly");
+    const store = tx.objectStore(CURSOR_STORE);
+    const request = store.get("cursor");
+
+    return new Promise((resolve) => {
+      request.onsuccess = () => {
+        if (request.result) {
+          resolve({ last_seq: request.result.last_seq ?? 0 });
+        } else {
+          resolve(null);
+        }
+      };
+      request.onerror = () => resolve(null);
+    });
+  }
+
+  /** Record which identity (resolved `userId`, or `null` when logged out)
+   *  the persisted replica belongs to. Read back on the next cold start to
+   *  detect an account switch across a page reload — the one case the live
+   *  `observeToken` path can't see (a fresh engine has no prior token to
+   *  compare against). Stored in the cursor store so it rides the same DB. */
+  async saveIdentity(userId: string | null): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction(CURSOR_STORE, "readwrite");
+    tx.objectStore(CURSOR_STORE).put({ key: "identity", userId });
+    return this.commit(tx, "saveIdentity");
+  }
+
+  /** Load the persisted replica identity. Returns `undefined` when no tag
+   *  was ever written (a pre-tag replica — the caller must not treat that
+   *  as a mismatch), or `string | null` for a recorded identity. */
+  async loadIdentity(): Promise<string | null | undefined> {
+    if (!this.db) return undefined;
+    const tx = this.db.transaction(CURSOR_STORE, "readonly");
+    const store = tx.objectStore(CURSOR_STORE);
+    const request = store.get("identity");
+    return new Promise((resolve) => {
+      request.onsuccess = () => {
+        resolve(request.result ? (request.result.userId ?? null) : undefined);
+      };
+      request.onerror = () => resolve(undefined);
+    });
+  }
+
+  /** Clear stored rows + cursor. Deliberately does NOT touch the
+   *  durable mutation queue: `resetReplica` calls this on a 410 RESYNC
+   *  (same user, needs a fresh snapshot) where pending offline writes
+   *  MUST survive. On an IDENTITY flip the old identity's pending
+   *  mutations must instead be discarded — that wipe runs through
+   *  `MutationQueue.clearAll()` (which persists an empty `MUTATIONS_STORE`
+   *  via its own backend), gated on `resetReplica({ wipeMutations })` at
+   *  the token/tenant-flip call sites. Splitting the two stores keeps each
+   *  reset path honest: 410 keeps writes, identity flip drops them.
+   *  The queue's writer claim stays too (see `IndexedDBMutationPersistence`). */
+  async clear(): Promise<boolean> {
+    if (!this.db) return false;
+    const tx = this.db.transaction([STORE_NAME, CURSOR_STORE], "readwrite");
+    tx.objectStore(STORE_NAME).clear();
+    const cursors = tx.objectStore(CURSOR_STORE);
+    const writer = cursors.get(QUEUE_WRITER_KEY);
+    cursors.clear();
+    // Runs after the clear: requests in a transaction run in order.
+    writer.onsuccess = () => {
+      if (writer.result !== undefined) cursors.put(writer.result);
     };
-    return done;
+    return this.commit(tx, "clear");
   }
 }
 
-/** Resolve when a transaction commits; reject when it fails. */
-function settled(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB read failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB read aborted"));
-  });
-}
-
-/** The stored `identity` record as a `StoredIdentity`. */
-function identityOf(record: unknown): StoredIdentity | undefined {
-  if (record === undefined || record === null) return undefined;
-  const tag = record as { userId?: string | null; tenantId?: string | null; replica?: string };
-  const identity: StoredIdentity = { userId: tag.userId ?? null };
-  if ("tenantId" in tag) identity.tenantId = tag.tenantId ?? null;
-  if (typeof tag.replica === "string") identity.replica = tag.replica;
-  return identity;
+/**
+ * Apply a change event to IndexedDB persistence. Returns `true` when the
+ * write reached disk durably, `false` when it degraded (so `enqueueApply`
+ * can hold the persisted cursor back rather than skip the row on restart).
+ * A change with no `data` is a no-op and counts as durable.
+ */
+export async function persistChange(
+  persistence: ReplicaPersistence,
+  change: ChangeEvent
+): Promise<boolean> {
+  switch (change.kind) {
+    case "insert":
+    case "update":
+      if (change.data) {
+        // Callers upstream (LocalStore.applyChanges/Async) hydrate the
+        // change's `data` with the post-merge row from memory — so even
+        // on update the full row lands here. Overwriting is correct;
+        // pre-merge patches would have dropped unpatched columns.
+        return persistence.saveRow(change.entity, change.row_id, change.data);
+      }
+      return true;
+    case "delete":
+      return persistence.deleteRow(change.entity, change.row_id);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +437,7 @@ function identityOf(record: unknown): StoredIdentity | undefined {
  */
 export class IndexedDBMutationPersistence implements MutationQueuePersistence {
   /** This backend's writer id, recorded by `claim`. Unique across tabs. */
-  private readonly writer = randomId();
+  private readonly writer = writerId();
   /** `saveChanges` opens its transaction before it returns, and IndexedDB
    *  runs readwrite transactions on a store in creation order. */
   readonly ordered = true;
@@ -403,18 +548,11 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
   }
 }
 
-/** A random id that names a replica or a writer. It is not a secret.
- *  `crypto.randomUUID` is missing outside secure contexts, and React Native
- *  has no `crypto` without a polyfill: there the id comes from
- *  `Math.random` and the time. */
-export function randomId(): string {
+/** A random id. `crypto.randomUUID` is missing outside secure contexts. */
+function writerId(): string {
   const crypto = globalThis.crypto;
   if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
-  if (typeof crypto?.getRandomValues === "function") {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  }
-  const part = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
-  return `${Date.now().toString(36)}-${part()}${part()}${part()}`;
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }

@@ -255,24 +255,9 @@ public actor SyncEngine {
     /// token differs holds owned writes (TS `sessionToken`).
     private var sessionToken: String? = nil
     private var sessionTokenKnown = false
-    /// The user and tenant the replica holds rows for (`SyncPersistence`):
-    /// read at start, then the session each answer names.
-    private var storedIdentity: StoredIdentity? = nil
-    /// The tag storage confirmed it holds. Rows are saved only while it is
-    /// `storedIdentity` (`identityConfirmed`), so no run stores one user's
-    /// rows under another's tag.
-    private var savedIdentityOnDisk: StoredIdentity? = nil
-    /// A token-change pull rebuilt the replica: the tag on disk is the
-    /// previous session's until the answer saves the new one.
-    private var tagStale = false
-    /// Rows and cursor read from storage. They are shown once the stored
-    /// identity is checked against the first session answer, or offline
-    /// (`assumeStoredIdentity`). Parity with TS `heldReplica`.
-    private var heldRows: [String: [Row]]? = nil
-    private var heldCursor: SyncCursor? = nil
-    /// No session answer yet this run: the stored replica shows as the
-    /// stored identity's.
-    private var storedIdentityAssumed = false
+    /// Identity the replica was tagged with on disk (`SyncPersistence`).
+    private var savedIdentity: String? = nil
+    private var savedIdentityKnown = false
     private var lastSeenToken: String? = nil
     private var lastSeenTokenObserved = false
     /// Number of the last `/api/auth/me` request sent. TS `sessionReadSeq`.
@@ -455,26 +440,47 @@ public actor SyncEngine {
         await mutations.resume()
         if let persistence {
             do {
-                // The stored rows and cursor are held until the user and
-                // tenant they were stored for are checked against the first
-                // session answer (`releaseStoredRows`). Until then the store
-                // shows none of them, so a shared device never shows one
-                // user's rows to another.
-                heldRows = try await persistence.loadAllRows()
-                heldCursor = try await persistence.loadCursor()
-                storedIdentity = (try? await persistence.loadStoredIdentity()) ?? nil
-                savedIdentityOnDisk = storedIdentity
-                tagStale = false
+                let cached = try await persistence.loadAllRows()
+                var hydrated = false
+                for (entity, rows) in cached {
+                    for row in rows {
+                        if let id = row["id"]?.stringValue {
+                            store.applyChange(ChangeEvent(
+                                seq: 0,
+                                entity: entity,
+                                row_id: id,
+                                kind: .insert,
+                                data: row,
+                                timestamp: ""
+                            ))
+                            hydrated = true
+                        }
+                    }
+                }
+                if hydrated { store.notify() }
+                if let saved = try await persistence.loadCursor() {
+                    cursor = saved
+                }
+                if let tag = try? await persistence.loadIdentity(), tag.known {
+                    savedIdentity = tag.userId
+                    savedIdentityKnown = true
+                }
                 let local = persistence
-                store.persistFn = { [weak self] change in
-                    guard let self, await self.identityConfirmed() else { return }
+                store.persistFn = { change in
                     try? await local.persist(change)
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
-                // The stored queued writes show with the stored rows, once
-                // a session (or, offline, the stored identity) says which
-                // of them it sees (`showWritesOfSession`).
+                // Disk holds server rows only: show the queued writes over
+                // them, in queue order. The stored ones were made before
+                // this run's writes; writes made during the read are not
+                // restored ones.
+                // Once a session resolved, only the writes it sees show
+                // (`showWritesOfSession`); before, the first answer sorts them.
+                let storedIds = await mutations.storedIds()
+                let queued = await mutations.pending()
+                let shown = lastSeenTenantObserved ? queued.filter { sessionVerdict($0) == .send } : queued
+                store.applyPendingWrites(shown, source: { storedIds.contains($0.id) ? .stored : .local })
                 queueStored = true
                 persistenceLoaded = true
             } catch {
@@ -484,8 +490,6 @@ public actor SyncEngine {
         if !queueStored { await mutations.releaseSaves() }
 
         await refreshResolvedSession()
-        // No answer: work offline as the stored identity.
-        if heldRows != nil { await assumeStoredIdentity() }
         // Re-enter loading until the FIRST pull lands rows (or the fallback
         // fires). pull()'s success path flips the signal; this arms the safety
         // net so an offline launch (pull errors) still settles within 12s.
@@ -502,10 +506,6 @@ public actor SyncEngine {
     public func stop() {
         running = false
         stopped = true
-        // A later start reads the stored replica again.
-        heldRows = nil
-        heldCursor = nil
-        storedIdentityAssumed = false
         suspended = false
         lifecycle?.cancel()
         lifecycle = nil
@@ -693,8 +693,6 @@ public actor SyncEngine {
     }
 
     private func runPull() async -> PullOutcome {
-        // The stored rows wait for the session check; start pulls after it.
-        if heldRows != nil { return PullOutcome(ok: false) }
         let tokenNow = await client.currentToken()
         if lastSeenTokenObserved && lastSeenToken != tokenNow {
             lastSeenToken = tokenNow
@@ -707,9 +705,6 @@ public actor SyncEngine {
             // owned writes wait (see `pushable`). Queued writes stay: each
             // carries its owner, and push drops the ones of another user.
             identityPending = true
-            // The rows pulled from here are the new token's: they are not
-            // saved under the previous session's tag (`identityConfirmed`).
-            tagStale = true
             await resetReplica(wipeMutations: false)
             // This pull already reset the replica and cycled the socket, so
             // the session refresh must not do either a second time: its
@@ -2316,10 +2311,7 @@ public actor SyncEngine {
             pendingWrites = []
             pendingCursor = nil
             writeWaiters = []
-            // The tag on disk is not these rows' session: they stay in
-            // memory, and the cursor stays back so a restart pulls them.
-            if persistence != nil, !identityConfirmed() { persistDegraded = true }
-            if let persistence, identityConfirmed() {
+            if let persistence {
                 do {
                     try await persistence.persistBatch(batch, cursor: persistDegraded ? nil : batchCursor)
                 } catch {
@@ -2489,25 +2481,15 @@ public actor SyncEngine {
             if prevUserId != next.userId { identityPending = true }
             sessionToken = tokenUsed
             sessionTokenKnown = true
-            // The first answer checks the stored replica: rows stored for
-            // another user or tenant are dropped (from disk too), and the
-            // ones of this session show. A replica already shown offline as
-            // the stored identity is wiped and pulled again.
-            let storedForOther = firstResolution && storedIdentityDiffers(next)
-            let wasAssumed = storedIdentityAssumed
-            if firstResolution {
-                storedIdentityAssumed = false
-                releaseStoredRows(show: !storedForOther)
-            }
-            // Writes made before any session resolved belong to this one.
+            // Writes made before any session resolved belong to this one,
+            // and so do the writes of a known owner whose tenant was not
+            // known (made before the read with the saved user, or queued by
+            // an older client).
             if firstResolution {
                 await mutations.stampPendingOwner(next.userId, tenant: next.tenantId)
+                await mutations.stampTenant(next.tenantId)
             }
-            await tagReplicaIdentity(next)
-            if storedForOther {
-                await resetReplica(wipeMutations: false)
-                if wasAssumed { Task { await self.pullUnlessStopped() } }
-            }
+            await tagReplicaIdentity(next.userId)
             // USER flip (sign-in, sign-out, account switch). The rows, the
             // cursor, and the live socket belong to the previous identity,
             // and the tenant verdict below misses the common case where
@@ -2563,10 +2545,11 @@ public actor SyncEngine {
                 resolvedSession = next
                 store.notify()
             }
-            // Writes made during the awaits above (the identity save) with
-            // no session known were made in this one.
+            // Writes made during the awaits above (the identity save) got
+            // the saved owner and no tenant: they were made in this session.
             if firstResolution {
                 await mutations.stampPendingOwner(next.userId, tenant: next.tenantId)
+                await mutations.stampTenant(next.tenantId)
             }
             // The writes on screen were shown for the previous session (or,
             // on the first answer, read from the stored queue): show the ones
@@ -2639,89 +2622,21 @@ public actor SyncEngine {
         await pull()
     }
 
-    /// The user a write made now belongs to: the resolved session (during
-    /// a token change, the one committed before it), else the stored
-    /// replica's identity. `known == false` when neither. The tenant comes
-    /// from the same session (`currentTenant`). Parity with TS `writeStamp`.
+    /// The user a write made now belongs to. `known == false` before the
+    /// session resolved this run.
+    /// The user a write made now belongs to: the resolved session, else
+    /// the replica's saved identity tag. `known == false` when neither.
     private func currentOwner() -> (user: String?, known: Bool) {
         if replicaUserKnown { return (replicaUserId, true) }
         if lastSeenTenantObserved { return (resolvedSession.userId, true) }
-        if let stored = storedIdentity { return (stored.userId, true) }
+        if savedIdentityKnown { return (savedIdentity, true) }
         return (nil, false)
     }
 
-    /// The tenant a write made now is made in, from the same session as
-    /// `currentOwner`. `known == false` with no session, or a stored
-    /// identity saved without a tenant (such a write is sent in any tenant
-    /// of its owner).
-    private func currentTenant() -> (tenant: String?, known: Bool) {
-        if lastSeenTenantObserved { return (lastSeenTenant, true) }
-        if let stored = storedIdentity, stored.tenantKnown { return (stored.tenantId, true) }
-        return (nil, false)
-    }
-
-    /// Record `next` as the replica's identity, in memory and on disk. A
-    /// failed save leaves the disk tag unconfirmed: rows wait (see
-    /// `identityConfirmed`) and the next answer saves again.
-    private func tagReplicaIdentity(_ next: ResolvedSession) async {
-        let tag = StoredIdentity(userId: next.userId, tenantId: next.tenantId)
-        storedIdentity = tag
-        guard let persistence else { return }
-        if savedIdentityOnDisk == tag {
-            tagStale = false
-            return
-        }
-        do {
-            try await persistence.saveStoredIdentity(tag)
-            savedIdentityOnDisk = tag
-            if storedIdentity == tag { tagStale = false }
-        } catch {
-            // Unconfirmed: rows are not saved until a save succeeds.
-        }
-    }
-
-    /// Whether storage holds the tag of the rows in memory. A replica
-    /// stored before tags existed has none until the first answer tags it.
-    func identityConfirmed() -> Bool {
-        persistence == nil || (!tagStale && savedIdentityOnDisk == storedIdentity)
-    }
-
-    /// Whether the stored replica was stored for another user, or (unless
-    /// reads are membership-scoped) another tenant, than `session`. A
-    /// replica with no tag, or a tag with no tenant, is checked as far as it
-    /// says. Parity with TS `storedIdentityDiffers`.
-    private func storedIdentityDiffers(_ session: ResolvedSession) -> Bool {
-        guard let stored = storedIdentity else { return false }
-        if stored.userId != session.userId { return true }
-        guard stored.tenantKnown, config.resetOnTenantFlip else { return false }
-        return stored.tenantId != session.tenantId
-    }
-
-    /// Show (or drop) the rows and cursor held since start.
-    private func releaseStoredRows(show: Bool) {
-        guard let rows = heldRows else { return }
-        let held = heldCursor
-        heldRows = nil
-        heldCursor = nil
-        guard show else { return }
-        var any = false
-        for (entity, entityRows) in rows {
-            for row in entityRows {
-                guard let id = row["id"]?.stringValue else { continue }
-                store.applyChange(ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: ""))
-                any = true
-            }
-        }
-        if let held { cursor = held }
-        if any { store.notify() }
-    }
-
-    /// No session answer at start: show the stored replica and the queued
-    /// writes of the stored identity. The first answer checks them.
-    private func assumeStoredIdentity() async {
-        storedIdentityAssumed = true
-        releaseStoredRows(show: true)
-        await showWritesOfSession()
+    private func tagReplicaIdentity(_ userId: String?) async {
+        savedIdentity = userId
+        savedIdentityKnown = true
+        try? await persistence?.saveIdentity(userId)
     }
 
     private enum PushVerdict { case send, hold, discard }
@@ -2752,13 +2667,6 @@ public actor SyncEngine {
     /// token check. Parity with TS `sessionVerdict`.
     private func sessionVerdict(_ m: PendingMutation) -> PushVerdict {
         if m.ownerPending == true || m.ownerKnown != true { return .send }
-        // Offline before any answer, the stored identity's writes show.
-        if !lastSeenTenantObserved, !replicaUserKnown {
-            guard storedIdentityAssumed, let stored = storedIdentity else { return .hold }
-            guard m.owner == stored.userId else { return .hold }
-            guard m.tenantKnown == true, stored.tenantKnown else { return .send }
-            return m.tenant == stored.tenantId ? .send : .hold
-        }
         let nowUser = replicaUserKnown ? replicaUserId : resolvedSession.userId
         if m.owner == nowUser {
             guard m.tenantKnown == true, lastSeenTenantObserved else { return .send }
@@ -2777,6 +2685,12 @@ public actor SyncEngine {
         return SessionExpect(user_id: user, tenant_id: lastSeenTenant)
     }
 
+    /// The tenant a write made now is made in: the session resolved this
+    /// run. `known == false` before one resolved (the first answer stamps
+    /// it, see `MutationQueue.stampTenant`).
+    private func currentTenant() -> (tenant: String?, known: Bool) {
+        lastSeenTenantObserved ? (lastSeenTenant, true) : (nil, false)
+    }
 
     /// Show the queued writes the resolved session sees (`sessionVerdict`
     /// sends them) and take the others off the screen: a write held for
@@ -2868,9 +2782,6 @@ public actor SyncEngine {
         if pullHold != nil { pullHold = [] }
         resetDepth += 1
         defer { resetDepth -= 1 }
-        // Stored rows not shown yet belong to the replica being wiped.
-        heldRows = nil
-        heldCursor = nil
         cursor = SyncCursor()
         store.clearAll()
         cancelReconcileRetry()
@@ -3090,38 +3001,11 @@ public protocol SyncPersistence: MutationQueuePersistence {
     /// the session resolves are tagged with it. The defaults store nothing.
     func saveIdentity(_ userId: String?) async throws
     func loadIdentity() async throws -> (known: Bool, userId: String?)
-    /// Save / load the user and tenant the replica belongs to. The stored
-    /// rows are shown only once these match a session. The defaults use
-    /// `saveIdentity` / `loadIdentity`, which record the user only.
-    func saveStoredIdentity(_ identity: StoredIdentity) async throws
-    func loadStoredIdentity() async throws -> StoredIdentity?
-}
-
-/// The user and tenant a stored replica was synced for. `tenantKnown ==
-/// false`: saved by an adapter or a version that records the user only.
-/// Parity with TS `StoredIdentity`.
-public struct StoredIdentity: Equatable, Sendable {
-    public var userId: String?
-    public var tenantId: String?
-    public var tenantKnown: Bool
-
-    public init(userId: String?, tenantId: String?, tenantKnown: Bool = true) {
-        self.userId = userId
-        self.tenantId = tenantKnown ? tenantId : nil
-        self.tenantKnown = tenantKnown
-    }
 }
 
 extension SyncPersistence {
     public func saveIdentity(_ userId: String?) async throws {}
     public func loadIdentity() async throws -> (known: Bool, userId: String?) { (false, nil) }
-    public func saveStoredIdentity(_ identity: StoredIdentity) async throws {
-        try await saveIdentity(identity.userId)
-    }
-    public func loadStoredIdentity() async throws -> StoredIdentity? {
-        let tag = try await loadIdentity()
-        return tag.known ? StoredIdentity(userId: tag.userId, tenantId: nil, tenantKnown: false) : nil
-    }
 
     public func persistBatch(_ changes: [ChangeEvent], cursor: SyncCursor?) async throws {
         for change in changes { try await persist(change) }
