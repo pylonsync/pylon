@@ -17,47 +17,10 @@ import {
   type SyncCursor,
   type SyncEngineConfig,
 } from "./index";
+import { MemoryReplica } from "./test-harness/memory-replica";
 
-class MemoryPersistence implements ReplicaPersistence {
-  entities = new Map<string, Map<string, Row>>();
-  cursor: SyncCursor | null = null;
-  identity: StoredIdentity | undefined = undefined;
+class MemoryPersistence extends MemoryReplica {
   queued: PendingMutation[] = [];
-  clears = 0;
-
-  async open(): Promise<void> {}
-  async loadSnapshot() {
-    const entities: Record<string, Row[]> = {};
-    for (const [e, rows] of this.entities) entities[e] = [...rows.values()];
-    return { entities, cursor: this.cursor, hadCache: this.entities.size > 0 || this.cursor != null };
-  }
-  async loadIdentity() {
-    return this.identity;
-  }
-  async saveIdentity(userId: string | null, tenantId?: string | null) {
-    this.identity = tenantId === undefined ? { userId } : { userId, tenantId };
-    return true;
-  }
-  async saveCursor(cursor: SyncCursor) {
-    this.cursor = cursor;
-    return true;
-  }
-  async saveRow(entity: string, id: string, data: Row) {
-    let m = this.entities.get(entity);
-    if (!m) this.entities.set(entity, (m = new Map()));
-    m.set(id, data);
-    return true;
-  }
-  async deleteRow(entity: string, id: string) {
-    this.entities.get(entity)?.delete(id);
-    return true;
-  }
-  async clear() {
-    this.clears += 1;
-    this.entities.clear();
-    this.cursor = null;
-    return true;
-  }
   mutationPersistence(): MutationQueuePersistence {
     return {
       saveAll: async (mutations) => {
@@ -66,6 +29,12 @@ class MemoryPersistence implements ReplicaPersistence {
       loadAll: async () => this.queued.map((m) => ({ ...m })),
     };
   }
+}
+
+/** The stored tag's user and tenant. */
+function owner(mem: MemoryReplica): StoredIdentity | undefined {
+  const tag = mem.tag;
+  return tag && { userId: tag.userId, tenantId: tag.tenantId };
 }
 
 /** A replica of `identity` with one stored note, `n1`, at cursor 42. */
@@ -170,7 +139,7 @@ test("rows stored for one user are not shown before the session answers, and ano
   // The stored replica was wiped and tagged with the new user.
   expect(mem.clears).toBeGreaterThan(0);
   expect(mem.entities.get("Note")?.size ?? 0).toBe(0);
-  expect(mem.identity).toEqual({ userId: "u2", tenantId: null });
+  expect(owner(mem)).toEqual({ userId: "u2", tenantId: null });
 });
 
 test("rows stored for the session's user and tenant show once it answers", async () => {
@@ -192,7 +161,7 @@ test("rows stored in another tenant of the same user are dropped", async () => {
   const engine = makeEngine(mem, new Server({ userId: "u1", tenantId: "org-b" }, true));
   await engine.start();
   expect(titles(engine)).toEqual([]);
-  expect(mem.identity).toEqual({ userId: "u1", tenantId: "org-b" });
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-b" });
 });
 
 test("with membership-scoped reads, rows stored in another tenant of the same user are kept", async () => {
@@ -209,15 +178,23 @@ test("a tag with no tenant (an older client) is checked by its user only", async
   const engine = makeEngine(mem, new Server({ userId: "u1", tenantId: "org-a" }, true));
   await engine.start();
   expect(titles(engine)).toEqual(["stored"]);
-  expect(mem.identity).toEqual({ userId: "u1", tenantId: "org-a" });
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-a" });
 });
 
-test("an untagged replica is kept and tagged", async () => {
+test("an untagged replica is shown to no session and deleted", async () => {
   const mem = stored(undefined);
   const engine = makeEngine(mem, new Server({ userId: "u2", tenantId: null }, true));
   await engine.start();
-  expect(titles(engine)).toEqual(["stored"]);
-  expect(mem.identity).toEqual({ userId: "u2", tenantId: null });
+  expect(titles(engine)).toEqual([]);
+  expect(mem.rows("Note")).toEqual([]);
+  expect(owner(mem)).toEqual({ userId: "u2", tenantId: null });
+});
+
+test("offline, an untagged replica is not shown", async () => {
+  const mem = stored(undefined);
+  const engine = makeEngine(mem, new Server(null, true));
+  await engine.start();
+  expect(titles(engine)).toEqual([]);
 });
 
 test("offline, the stored rows show; the first answer for another user then removes them", async () => {
@@ -230,7 +207,7 @@ test("offline, the stored rows show; the first answer for another user then remo
   await engine.notifySessionChanged();
   await tick(20);
   expect(titles(engine)).toEqual([]);
-  expect(mem.identity).toEqual({ userId: "u2", tenantId: null });
+  expect(owner(mem)).toEqual({ userId: "u2", tenantId: null });
 });
 
 test("a queued write of the stored user is not shown to another user, and is not sent as that user", async () => {
@@ -281,11 +258,11 @@ test("an org switch tags the stored replica with the new tenant", async () => {
   const server = new Server({ userId: "u1", tenantId: "org-a" }, true);
   const engine = makeEngine(mem, server);
   await engine.start();
-  expect(mem.identity).toEqual({ userId: "u1", tenantId: "org-a" });
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-a" });
   server.session = { userId: "u1", tenantId: "org-b" };
   await engine.notifySessionChanged();
   await tick(20);
-  expect(mem.identity).toEqual({ userId: "u1", tenantId: "org-b" });
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-b" });
 });
 
 test("a follower tab shows the stored rows only once the leader's session confirms them", async () => {
@@ -329,7 +306,7 @@ test("a session answer that arrives while storage loads waits for the stored row
   loaded();
   await Promise.race([Promise.all([started, read]), tick(2000).then(() => Promise.reject(new Error("start stalled")))]);
   expect(titles(engine)).toEqual(["stored"]);
-  expect(mem.identity).toEqual({ userId: "u1", tenantId: null });
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: null });
 });
 
 test("a write made before the first answer takes the stored identity, and is not sent as another user", async () => {
@@ -354,8 +331,8 @@ test("a write made before the first answer takes the stored identity, and is not
 test("rows are not saved under a tag the storage did not confirm", async () => {
   const mem = stored({ userId: "u1", tenantId: null });
   // The tag save for u2 fails.
-  const save = mem.saveIdentity.bind(mem);
-  mem.saveIdentity = async (userId, tenantId) => (userId === "u2" ? false : save(userId, tenantId));
+  const save = mem.saveTag.bind(mem);
+  mem.saveTag = async (tag, expected, clear) => (tag.userId === "u2" ? false : save(tag, expected, clear));
   const server = new Server({ userId: "u1", tenantId: null }, true);
   const pull = server.fetch;
   server.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -379,7 +356,7 @@ test("rows are not saved under a tag the storage did not confirm", async () => {
   expect(titles(engine)).toEqual(["u2's"]);
   // Storage holds no u2 row, so no later run shows it under another tag.
   expect(mem.entities.get("Note")?.has("b1") ?? false).toBe(false);
-  expect(mem.identity?.userId).not.toBe("u2");
+  expect(mem.tag?.userId).not.toBe("u2");
 });
 
 test("a stored replica of another user reconnects a socket opened with an earlier token", async () => {
@@ -402,42 +379,6 @@ test("a stored replica of another user reconnects a socket opened with an earlie
   await tick(20);
   expect(titles(engine)).toEqual([]);
   expect(cycles.length).toBeGreaterThan(0);
-});
-
-test("batch row writes also wait for a confirmed tag", async () => {
-  const mem = stored({ userId: "u1", tenantId: null }) as MemoryPersistence & {
-    saveBatch: (rows: { entity: string; row_id: string; kind: string; data?: Row }[], cursor: SyncCursor | null) => Promise<boolean>;
-  };
-  mem.saveBatch = async (rows, cursor) => {
-    for (const r of rows) if (r.data) await mem.saveRow(r.entity, r.row_id, r.data);
-    if (cursor) mem.cursor = cursor;
-    return true;
-  };
-  const save = mem.saveIdentity.bind(mem);
-  mem.saveIdentity = async (userId, tenantId) => (userId === "u2" ? false : save(userId, tenantId));
-  const server = new Server({ userId: "u1", tenantId: null }, true);
-  const serve = server.fetch;
-  server.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).includes("/api/sync/pull") && server.session?.userId === "u2") {
-      return new Response(
-        JSON.stringify({
-          changes: [{ seq: 50, entity: "Note", row_id: "b1", kind: "insert", data: { id: "b1", title: "u2's" } }],
-          cursor: { last_seq: 50 },
-          has_more: false,
-        }),
-        { status: 200 },
-      );
-    }
-    return serve(input, init);
-  }) as typeof fetch;
-  const engine = makeEngine(mem, server);
-  await engine.start();
-  server.session = { userId: "u2", tenantId: null };
-  await engine.notifySessionChanged();
-  await tick(50);
-  expect(titles(engine)).toEqual(["u2's"]);
-  expect(mem.entities.get("Note")?.has("b1") ?? false).toBe(false);
-  expect(mem.cursor?.last_seq ?? 0).not.toBe(50);
 });
 
 test("a stop and start while storage loads do not leave a session answer waiting", async () => {
@@ -471,4 +412,236 @@ test("a stop and start while storage loads do not leave a session answer waiting
   expect(await Promise.race([engine.notifySessionChanged().then(() => "done"), tick(2000).then(() => "stalled")])).toBe(
     "done",
   );
+});
+
+// ---------------------------------------------------------------------------
+// The tag rule: rows and the cursor are stored only under the tag of the
+// session they were read for, and a tag write that names another session
+// deletes the stored rows in the same transaction.
+// ---------------------------------------------------------------------------
+
+/** Rows of another user are never stored under `userId`'s tag. */
+function rowsMatchTag(mem: MemoryPersistence): boolean {
+  const tag = mem.tag;
+  if (mem.entities.size === 0 || [...mem.entities.values()].every((m) => m.size === 0)) return true;
+  if (tag === undefined) return false;
+  return mem.rows("Note").every((r) => r.owner === undefined || r.owner === tag.userId);
+}
+
+/** A replica of u1 whose row says who it belongs to. */
+function storedForU1(): MemoryPersistence {
+  const mem = new MemoryPersistence();
+  mem.identity = { userId: "u1", tenantId: null };
+  mem.cursor = { last_seq: 42 };
+  mem.entities.set("Note", new Map([["n1", { id: "n1", title: "stored", owner: "u1" }]]));
+  return mem;
+}
+
+type Hooks = { onDemote(): void; onLatePromote(): void; onResetReceived(wipe: boolean): void };
+const hooksOf = (e: SyncEngine) => (e as unknown as { multiTabHooks(): Hooks }).multiTabHooks();
+
+test("a stop while storage loads does not store another user's tag over the stored rows", async () => {
+  const mem = storedForU1();
+  let release!: () => void;
+  const slow = new Promise<void>((r) => (release = r));
+  const load = mem.loadSnapshot.bind(mem);
+  mem.loadSnapshot = async () => {
+    await slow;
+    return load();
+  };
+  // u2's answer arrives while the stored replica is still being read.
+  const server = new Server({ userId: "u2", tenantId: null }, true);
+  const engine = makeEngine(mem, server);
+  const started = engine.start().catch(() => {});
+  await tick(5);
+  // A session read made meanwhile waits for the stored replica.
+  const read = engine.notifySessionChanged();
+  await tick(10);
+  engine.stop();
+  await read;
+  await tick(20);
+  release();
+  await started;
+  await tick(50);
+  expect(rowsMatchTag(mem)).toBe(true);
+  // A later run as u2 does not show u1's rows.
+  const next = makeEngine(mem, new Server({ userId: "u2", tenantId: null }, true));
+  await next.start();
+  expect(titles(next)).toEqual([]);
+});
+
+test("a batch queued right before a reset is not stored after the reset deletes the rows", async () => {
+  const mem = storedForU1();
+  const engine = makeEngine(mem, new Server({ userId: "u1", tenantId: null }, true));
+  await engine.start();
+  await tick(20);
+  const internals = engine as unknown as {
+    enqueueApply(changes: unknown[], cursor: { last_seq: number }): Promise<void>;
+  };
+  const applied = internals.enqueueApply(
+    [{ seq: 50, entity: "Note", row_id: "late", kind: "insert", data: { id: "late", title: "late", owner: "u1" }, timestamp: "" }],
+    { last_seq: 50 },
+  );
+  const reset = engine.resetReplica();
+  await applied;
+  await reset;
+  await tick(20);
+  expect(engine.store.get("Note", "late")).toBeNull();
+  expect(mem.entities.get("Note")?.has("late") ?? false).toBe(false);
+  expect(mem.cursor?.last_seq ?? 0).not.toBe(50);
+});
+
+test("a demoted leader's tag write does not replace the new leader's tag", async () => {
+  const mem = storedForU1();
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const first = makeEngine(mem, server);
+  await first.start();
+  await tick(20);
+  // The first engine's next tag write waits inside storage.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let reached = false;
+  const saveTag = mem.saveTag.bind(mem);
+  mem.saveTag = async (tag, expected, clear) => {
+    if (!reached && tag.userId === "u1" && tag.tenantId === "org-x") {
+      reached = true;
+      await gate;
+    }
+    return saveTag(tag, expected, clear);
+  };
+  server.session = { userId: "u1", tenantId: "org-x" };
+  const changed = first.notifySessionChanged();
+  for (let i = 0; i < 100 && !reached; i++) await tick(2);
+  expect(reached).toBe(true);
+  // Another tab leads now, for u2.
+  hooksOf(first).onDemote();
+  const second = makeEngine(mem, new Server({ userId: "u2", tenantId: null }, true));
+  await second.start();
+  await tick(20);
+  expect(mem.tag?.userId).toBe("u2");
+  release();
+  await changed;
+  await tick(20);
+  expect(mem.tag?.userId).toBe("u2");
+  expect(rowsMatchTag(mem)).toBe(true);
+});
+
+test("a promoted follower checks the stored tag before it stores rows", async () => {
+  const mem = storedForU1();
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const engine = makeEngine(mem, server);
+  await engine.start();
+  await tick(20);
+  hooksOf(engine).onDemote();
+  // The leader resets: storage is emptied and its tag removed.
+  mem.entities.clear();
+  mem.cursor = null;
+  mem.identity = undefined;
+  hooksOf(engine).onResetReceived(false);
+  // This tab leads again and pulls a row.
+  const serve = server.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull")) {
+      return Response.json({
+        changes: [{ seq: 60, entity: "Note", row_id: "p1", kind: "insert", data: { id: "p1", title: "pulled", owner: "u1" }, timestamp: "" }],
+        cursor: { last_seq: 60 },
+        has_more: false,
+      });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  hooksOf(engine).onLatePromote();
+  await tick(100);
+  // Rows are never stored without a tag.
+  expect(mem.rows("Note").length === 0 || mem.tag !== undefined).toBe(true);
+  expect(rowsMatchTag(mem)).toBe(true);
+});
+
+test("a failed storage read of a stopped run does not let the next run's session answer skip its stored rows", async () => {
+  const mem = storedForU1();
+  let failFirst!: () => void;
+  const firstRead = new Promise<void>((r) => (failFirst = r));
+  let releaseSecond!: () => void;
+  const secondRead = new Promise<void>((r) => (releaseSecond = r));
+  const load = mem.loadSnapshot.bind(mem);
+  let reads = 0;
+  mem.loadSnapshot = async () => {
+    reads += 1;
+    if (reads === 1) {
+      await firstRead;
+      throw new Error("read failed");
+    }
+    await secondRead;
+    return load();
+  };
+  const server = new Server({ userId: "u2", tenantId: null }, true);
+  const engine = makeEngine(mem, server);
+  const firstStart = engine.start().catch(() => {});
+  await tick(5);
+  engine.stop();
+  const secondStart = engine.start();
+  await tick(5);
+  failFirst();
+  await firstStart;
+  await tick(20);
+  releaseSecond();
+  const result = await Promise.race([secondStart.then(() => "started"), tick(2000).then(() => "stalled")]);
+  expect(result).toBe("started");
+  await tick(20);
+  expect(titles(engine)).toEqual([]);
+  expect(rowsMatchTag(mem)).toBe(true);
+});
+
+test("a snapshot that cannot be read shows nothing and stores nothing this run", async () => {
+  const mem = storedForU1();
+  mem.loadSnapshot = async () => {
+    throw new Error("read failed");
+  };
+  const engine = makeEngine(mem, new Server({ userId: "u2", tenantId: null }, true));
+  await engine.start();
+  await tick(20);
+  expect(titles(engine)).toEqual([]);
+  expect(mem.tag?.userId).toBe("u1");
+  expect(mem.rows("Note").map((r) => r.id)).toEqual(["n1"]);
+});
+
+test("offline with the stored identity assumed, pulled rows are not stored until a session answer", async () => {
+  const mem = storedForU1();
+  const server = new Server({ userId: "u2", tenantId: null }, true);
+  // The session read fails; the pull works and returns u2's row.
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/auth/me")) throw new TypeError("network down");
+    if (url.includes("/api/sync/pull")) {
+      return Response.json({
+        changes: [{ seq: 50, entity: "Note", row_id: "b1", kind: "insert", data: { id: "b1", title: "u2's", owner: "u2" }, timestamp: "" }],
+        cursor: { last_seq: 50 },
+        has_more: false,
+      });
+    }
+    return server.fetch(input, init);
+  }) as typeof fetch;
+  const engine = new SyncEngine({
+    baseUrl: "http://stored-replica.invalid",
+    transport: "poll",
+    pollInterval: 1e9,
+    persistence: mem,
+    multiTab: false,
+    reconcileOnVisibility: false,
+  });
+  engines.push(engine);
+  await engine.start();
+  await tick(50);
+  expect(mem.entities.get("Note")?.has("b1") ?? false).toBe(false);
+  expect(mem.cursor?.last_seq).toBe(42);
+});
+
+test("the first tenant of the same user keeps the stored rows", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  const engine = makeEngine(mem, new Server({ userId: "u1", tenantId: "org-a" }, true));
+  await engine.start();
+  await tick(20);
+  expect(titles(engine)).toEqual(["stored"]);
+  expect(mem.clears).toBe(0);
+  expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-a" });
 });

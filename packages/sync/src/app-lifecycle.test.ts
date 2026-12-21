@@ -4,7 +4,7 @@
 // engine's AppLifecycleTests.
 
 import { afterEach, expect, test } from "bun:test";
-import type { ReplicaPersistence } from "./persistence";
+import { MemoryReplica } from "./test-harness/memory-replica";
 import { createTestEnv, type TestEnv } from "./test-harness";
 
 let env: TestEnv | null = null;
@@ -101,16 +101,8 @@ test("syncNow reports whether it caught up", async () => {
 
 test("syncNow on a cold start waits for startup and pulls", async () => {
   // Opening the on-disk replica takes a moment, as AsyncStorage does.
-  const persistence: ReplicaPersistence = {
-    open: () => new Promise((r) => setTimeout(r, 50)),
-    loadSnapshot: async () => ({ entities: {}, cursor: null, hadCache: false }),
-    loadIdentity: async () => undefined,
-    saveIdentity: async () => true,
-    saveCursor: async () => true,
-    saveRow: async () => true,
-    deleteRow: async () => true,
-    clear: async () => true,
-  };
+  const persistence = new MemoryReplica();
+  persistence.open = () => new Promise((r) => setTimeout(r, 50));
   // With the election on, as in an app: the engine pulls only after it
   // has won.
   env = await createTestEnv({

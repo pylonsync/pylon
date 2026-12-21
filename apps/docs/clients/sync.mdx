@@ -314,12 +314,23 @@ Both ride the same WebSocket. Subscribers see updates via the store notifier (pr
 The engine writes through to IndexedDB by default in browsers. The schema:
 
 - `entities` store — keyed `entity:row_id`, value `{ entity, id, data }`
-- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's `identity` (`{ userId, tenantId }`) and the `queueWriter` record (see below)
+- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's tag (`identity`: `{ userId, tenantId, replica }`) and the `queueWriter` record (see below)
 - `pendingMutations` store — keyed `id`, value `{ id, change, status, error? }`
 
 On startup, the engine loads every entity row and the cursor, then catches up via pull. The leader tab reads the writes queued offline and pushes them before its first pull.
 
 For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
+
+The stored rows carry a tag: the user and tenant they were read for, and a replica id. On start the engine shows the stored rows only after it checks the tag against the session. Rows with no tag are shown to no session. The leader tab writes the tag once it knows the session. A tag for the same session keeps the rows. A tag for another session deletes the rows and the cursor in the same transaction. Each row and cursor write names the replica id, and storage applies it only while the stored tag has that id. A write made for a replica that was replaced is refused, so rows are never stored under another session's tag.
+
+A custom `ReplicaPersistence` implements:
+
+- `loadSnapshot()`: the rows, the cursor, and the tag, read in one transaction. It rejects when storage cannot be read. The engine then shows no stored rows and stores nothing for that run.
+- `loadIdentity()`: the stored tag. It rejects when the tag cannot be read.
+- `saveTag(tag, expected, clearRows)`: in one transaction, when the stored tag's replica id is `expected` (`replicaOf(storedTag)`; `null` with no tag), store `tag`, and with `clearRows` also delete every row and the cursor. It resolves `false` and changes nothing otherwise.
+- `commit(replica, changes, cursor)`: in one transaction, when the stored tag's replica id is `replica`, write the changes in order and the cursor. It resolves `false` and changes nothing otherwise.
+
+An adapter without `saveTag` and `commit` is not used: the engine keeps the replica in memory and logs a warning.
 
 A custom `ReplicaPersistence` stores queued writes when it implements `mutationPersistence()`, which returns a `MutationQueuePersistence` (`saveAll` and `loadAll`). Without it, queued writes stay in memory and an app kill loses them. `AsyncStorageReplicaPersistence` implements it.
 

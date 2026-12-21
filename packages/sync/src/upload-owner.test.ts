@@ -251,7 +251,6 @@ describe("upload owners across a restart", () => {
     }) as unknown as typeof fetch;
     const disk = new IndexedDBPersistence(name);
     await disk.open();
-    await disk.saveRow("Photo", "p1", { id: "p1", fileId: null, url: null });
     disk.connection?.close();
     const first = new SyncEngine({
       baseUrl: "http://test.invalid",

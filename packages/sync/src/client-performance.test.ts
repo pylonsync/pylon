@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, expect, test } from "bun:test";
 import { LocalStore } from "./local-store";
 import { MutationQueue } from "./mutation-queue";
-import { IndexedDBMutationPersistence, IndexedDBPersistence, persistChange } from "./persistence";
+import { IndexedDBMutationPersistence, IndexedDBPersistence } from "./persistence";
 import { SyncEngine, type ChangeEvent, type ReplicaPersistence, type Row } from "./index";
 
 const disks: IndexedDBPersistence[] = [];
@@ -19,7 +19,8 @@ async function disk() {
   return persistence;
 }
 
-function reconcileEngine(persistence: ReplicaPersistence) {
+/** An engine that writes `persistence` under the replica id "r". */
+async function reconcileEngine(persistence: ReplicaPersistence) {
   const engine = new SyncEngine({ baseUrl: "http://test.invalid", multiTab: false });
   const internals = engine as unknown as {
     persistence: ReplicaPersistence;
@@ -29,9 +30,11 @@ function reconcileEngine(persistence: ReplicaPersistence) {
     dropEntity(entity: string, seq: number): Promise<void>;
     enqueueReconcile(entity: string, rows: Row[], removed: string[], seq: number): Promise<void>;
     enqueueApply(changes: ChangeEvent[], cursor: { last_seq: number }): Promise<void>;
+    writeTarget: Promise<string | null>;
   };
+  await persistence.saveTag({ userId: null, tenantId: null, replica: "r" }, null, true);
   internals.persistence = persistence;
-  engine.store._persistFn = (ev) => persistChange(persistence, ev);
+  internals.writeTarget = Promise.resolve("r");
   return { engine, internals };
 }
 
@@ -130,9 +133,8 @@ test("row versions track writes, removals, reconciliation, and reset", () => {
 
 test("1000 reconcile rows use one transaction and retain cursor and tombstone fences", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
-  await persistence.saveCursor({ last_seq: 20 });
-  await persistence.saveRow("A", "old", { id: "old" });
+  const { engine, internals } = await reconcileEngine(persistence);
+  await persistence.commit("r", [change("A", "old")], { last_seq: 20 });
   engine.store.applyChange(change("A", "old"));
   engine.store.revokeRow("A", "blocked", 30);
   const db = persistence.connection!;
@@ -155,14 +157,14 @@ test("1000 reconcile rows use one transaction and retain cursor and tombstone fe
 
 test("reconcile failure freezes later cursor writes and reset fences queued work", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
-  await persistence.saveCursor({ last_seq: 0 });
-  const saveBatch = persistence.saveBatch.bind(persistence);
-  persistence.saveBatch = async () => false;
+  const { engine, internals } = await reconcileEngine(persistence);
+  await persistence.commit("r", [], { last_seq: 0 });
+  const commit = persistence.commit.bind(persistence);
+  persistence.commit = async () => false;
   await internals.enqueueReconcile("A", [{ id: "1" }], [], 1);
   expect(engine.store.get("A", "1")).not.toBeNull();
   expect(internals.persistDegraded).toBe(true);
-  persistence.saveBatch = saveBatch;
+  persistence.commit = commit;
   await internals.enqueueApply([{ ...change("A", "2"), seq: 2 }], { last_seq: 2 });
   expect(engine.getCursor().last_seq).toBe(2);
   expect((await persistence.loadSnapshot()).cursor?.last_seq).toBe(0);
@@ -178,33 +180,17 @@ test("reconcile failure freezes later cursor writes and reset fences queued work
 
 test("a late reconcile failure cannot change persistence state after reset", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
+  const { engine, internals } = await reconcileEngine(persistence);
   let release!: (durable: boolean) => void;
-  persistence.saveBatch = () => new Promise<boolean>((resolve) => { release = resolve; });
+  persistence.commit = () => new Promise<boolean>((resolve) => { release = resolve; });
   const pending = internals.enqueueReconcile("A", [{ id: "old" }], [], 1);
-  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
   internals.replicaEpoch++;
   engine.store.clearAll();
-  await persistence.clear();
+  await persistence.saveTag({ userId: null, tenantId: null, replica: "r2" }, "r", true);
   release(false);
   await pending;
   expect(internals.persistDegraded).toBe(false);
-  expect(engine.store.list("A")).toEqual([]);
-});
-
-test("reconcile single-row fallback stops if reset happens during persistence", async () => {
-  const persistence = await disk();
-  Object.defineProperty(persistence, "saveBatch", { value: undefined });
-  const { engine, internals } = reconcileEngine(persistence);
-  let writes = 0;
-  engine.store._persistFn = async () => {
-    writes++;
-    internals.replicaEpoch++;
-    engine.store.clearAll();
-    return true;
-  };
-  await internals.enqueueReconcile("A", [{ id: "1" }, { id: "2" }], [], 1);
-  expect(writes).toBe(1);
   expect(engine.store.list("A")).toEqual([]);
 });
 
@@ -330,10 +316,10 @@ test("hydration preserves live entry identity and deduplicates stored IDs in ord
 
 test("dropping 1000 entity rows uses one transaction and preserves cursor and tombstones", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
+  const { engine, internals } = await reconcileEngine(persistence);
   const rows = Array.from({ length: 1000 }, (_, i) => ({ id: String(i) }));
   await internals.enqueueReconcile("A", rows, [], 20);
-  await persistence.saveCursor({ last_seq: 20 });
+  await persistence.commit("r", [], { last_seq: 20 });
   const db = persistence.connection!;
   const transaction = db.transaction.bind(db);
   let writes = 0;
@@ -355,7 +341,7 @@ test("dropping 1000 entity rows uses one transaction and preserves cursor and to
 
 test("queued entity removal cannot delete rows after replica reset", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
+  const { engine, internals } = await reconcileEngine(persistence);
   await internals.enqueueReconcile("A", [{ id: "same" }], [], 1);
   let release!: () => void;
   internals.applyQueue = new Promise<void>((resolve) => { release = resolve; });
@@ -369,36 +355,22 @@ test("queued entity removal cannot delete rows after replica reset", async () =>
 });
 
 
-test("entity removal failure freezes persistence and fallback stops after reset", async () => {
+test("entity removal failure freezes persistence", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
+  const { engine, internals } = await reconcileEngine(persistence);
   engine.store.applyInMemory([change("A", "1"), change("A", "2")]);
-  persistence.saveBatch = async () => false;
+  persistence.commit = async () => false;
   await internals.dropEntity("A", 10);
   expect(internals.persistDegraded).toBe(true);
   expect(engine.store.list("A")).toEqual([]);
-  Object.defineProperty(persistence, "saveBatch", { value: undefined });
-  engine.store.applyInMemory([
-    { ...change("A", "1"), seq: 11 },
-    { ...change("A", "2"), seq: 11 },
-  ]);
-  let deletes = 0;
-  engine.store._persistFn = async () => {
-    deletes++;
-    internals.replicaEpoch++;
-    engine.store.clearAll();
-    return true;
-  };
-  await internals.dropEntity("A", 20);
-  expect(deletes).toBe(1);
 });
 
 
 test("a thrown removal batch freezes the disk cursor and still broadcasts removal", async () => {
   const persistence = await disk();
-  const { engine, internals } = reconcileEngine(persistence);
+  const { engine, internals } = await reconcileEngine(persistence);
   engine.store.applyChange(change("A", "1"));
-  persistence.saveBatch = async () => { throw new Error("disk failed"); };
+  persistence.commit = async () => { throw new Error("disk failed"); };
   const messages: unknown[] = [];
   (engine as unknown as { broadcastToTabs(message: unknown): void }).broadcastToTabs = (message) => messages.push(message);
   await internals.dropEntity("A", 10);

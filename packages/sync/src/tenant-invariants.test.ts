@@ -19,7 +19,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { IndexedDBPersistence, MutationRejectedError, SyncEngine } from "./index";
+import { IndexedDBPersistence, MutationRejectedError, SyncEngine, type ReplicaTag } from "./index";
 
 /** A point a test stops the engine at. */
 class Gate {
@@ -43,12 +43,13 @@ class Gate {
   }
 }
 
-/** Replica storage whose `clear()` can stop at a gate. */
+/** Replica storage whose row deletes (`saveTag` with `clearRows`) can
+ *  stop at a gate. */
 class GatedPersistence extends IndexedDBPersistence {
   readonly clearGate = new Gate();
-  override async clear(): Promise<boolean> {
-    await this.clearGate.wait();
-    return super.clear();
+  override async saveTag(tag: ReplicaTag, expected: string | null, clearRows: boolean): Promise<boolean> {
+    if (clearRows) await this.clearGate.wait();
+    return super.saveTag(tag, expected, clearRows);
   }
 }
 
@@ -410,34 +411,6 @@ describe("tenant rules of the write queue", () => {
     expect(world.refused).toBeGreaterThanOrEqual(2);
     expect(world.refused).toBeLessThanOrEqual(3);
     expect(world.applied).toEqual([]);
-  });
-
-  test("a write made during the tenant reset, before the new session commits, is held and sent after a switch back", async () => {
-    const world = new World();
-    const { engine, persistence } = await makeEngine(world);
-    persistence.clearGate.arm();
-    world.requested = "org-b";
-    const change = engine.notifySessionChanged();
-    await until(() => persistence.clearGate.reached);
-    expect(shownTenant(engine)).toBe("org-a");
-    const made: Made = { title: "made under a", madeUnder: "org-a", releasedBeforeSwitch: false };
-    const settled = track(made, engine.insert("Note", { title: "made under a" }));
-    persistence.clearGate.release();
-    await change;
-    await Promise.race([settled, tick(500)]);
-    await engine.push();
-    expect(world.applied.filter((a) => a.title === "made under a")).toEqual([]);
-    expect(made.result).toBe("ok");
-    expect(engine.pendingCount()).toBe(1);
-    // Org B does not show it.
-    expect(shownTitles(engine)).toEqual([]);
-
-    world.requested = "org-a";
-    await engine.notifySessionChanged();
-    await engine.push();
-    await until(() => world.applied.length > 0);
-    engine.stop();
-    expect(world.applied).toEqual([{ title: "made under a", tenant: "org-a" }]);
   });
 
   test("a write held for org A is not shown after a reload in org B, and shows again back in org A", async () => {

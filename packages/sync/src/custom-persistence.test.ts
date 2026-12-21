@@ -7,7 +7,7 @@
 //
 //   1. A cached replica hydrates the store on start() with the network
 //      DOWN — the offline-gym cold start.
-//   2. Applied changes flow through the adapter (saveRow), so the next
+//   2. Applied changes flow through the adapter (commit), so the next
 //      cold start has them.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -22,54 +22,9 @@ import {
   type SyncCursor,
   type SyncEngineConfig,
 } from "./index";
+import { MemoryReplica } from "./test-harness/memory-replica";
 
-class MemoryPersistence implements ReplicaPersistence {
-  entities = new Map<string, Map<string, Row>>();
-  cursor: SyncCursor | null = null;
-  identity: string | null | undefined = undefined;
-  savedRows: Array<[string, string]> = [];
-
-  async open(): Promise<void> {}
-  async loadSnapshot() {
-    const entities: Record<string, Row[]> = {};
-    for (const [e, rows] of this.entities) entities[e] = [...rows.values()];
-    return {
-      entities,
-      cursor: this.cursor,
-      hadCache: this.entities.size > 0 || this.cursor != null,
-    };
-  }
-  async loadIdentity() {
-    return this.identity;
-  }
-  async saveIdentity(userId: string | null) {
-    this.identity = userId;
-    return true;
-  }
-  async saveCursor(cursor: SyncCursor) {
-    this.cursor = cursor;
-    return true;
-  }
-  async saveRow(entity: string, id: string, data: Row) {
-    let m = this.entities.get(entity);
-    if (!m) {
-      m = new Map();
-      this.entities.set(entity, m);
-    }
-    m.set(id, data);
-    this.savedRows.push([entity, id]);
-    return true;
-  }
-  async deleteRow(entity: string, id: string) {
-    this.entities.get(entity)?.delete(id);
-    return true;
-  }
-  async clear() {
-    this.entities.clear();
-    this.cursor = null;
-    return true;
-  }
-}
+class MemoryPersistence extends MemoryReplica {}
 
 /** An adapter that also stores queued writes. */
 class MemoryPersistenceWithQueue extends MemoryPersistence {
@@ -327,28 +282,29 @@ test("createSyncEngine uses the page's session only without a baseUrl and a toke
   expect(createSyncEngine(undefined, { token: "t" }).usesPageSession()).toBe(false);
 });
 
-test("applied changes persist through the adapter", async () => {
+test("pulled rows are stored through the adapter for the next offline start", async () => {
   const mem = new MemoryPersistence();
-  globalThis.fetch = offlineFetch();
+  const session = sessionOnlyFetch("user-1");
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull")) {
+      return Response.json({
+        changes: [
+          { seq: 1, entity: "Workout", row_id: "w9", kind: "insert", data: { id: "w9", title: "New Session" }, timestamp: "" },
+        ],
+        cursor: { last_seq: 1 },
+        has_more: false,
+      });
+    }
+    return session(input, init);
+  }) as typeof fetch;
   engine = makeEngine(mem);
   await engine.start();
+  expect(mem.savedRows).toContainEqual(["Workout", "w9"]);
+  expect(mem.tag).toMatchObject({ userId: "user-1", tenantId: null });
 
-  await engine.store.applyChangesAsync([
-    {
-      kind: "insert",
-      entity: "Workout",
-      row_id: "w9",
-      seq: 1,
-      data: { id: "w9", title: "New Session" },
-      timestamp: "",
-    },
-  ]);
-  // Adapter writes settle on the applyChanges await (the engine passes
-  // each change through persistChange → saveRow).
-  expect(mem.savedRows.some(([e, id]) => e === "Workout" && id === "w9")).toBe(true);
-
-  // ...and the NEXT engine (fresh memory) sees it on a cold offline start.
-  await engine.stop();
+  // The next engine (fresh memory) shows it on a cold offline start.
+  engine.stop();
+  globalThis.fetch = offlineFetch();
   engine = makeEngine(mem);
   await engine.start();
   expect(engine.store.list("Workout").some((r) => r.id === "w9")).toBe(true);

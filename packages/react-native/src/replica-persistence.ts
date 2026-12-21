@@ -1,47 +1,55 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type {
-  MutationQueuePersistence,
-  PendingMutation,
-  ReplicaPersistence,
-  Row,
-  StoredIdentity,
-  SyncCursor,
+import {
+  replicaOf,
+  type ChangeEvent,
+  type MutationQueuePersistence,
+  type PendingMutation,
+  type ReplicaPersistence,
+  type ReplicaSnapshot,
+  type ReplicaTag,
+  type Row,
+  type StoredIdentity,
+  type SyncCursor,
 } from "@pylonsync/sync";
 
 // ---------------------------------------------------------------------------
 // AsyncStorage-backed replica persistence
 //
-// The engine's durable replica on React Native. Without this, an RN app's
-// replica was memory-only: a cold launch with no connectivity (the gym
-// basement — the core Spotter-class use case) rendered an empty store
-// until the network came back.
+// The engine's durable replica on React Native, so a cold launch with no
+// network shows the stored rows.
 //
-// Layout: one JSON blob per entity (`<prefix>:e:<Entity>`) plus cursor +
-// identity keys. Writes go through an in-memory mirror with per-entity
-// coalescing: a burst of `saveRow`s (a pull page applying) collapses into
-// one AsyncStorage write per entity per tick, and callers' promises
-// resolve with that write's real durability — the engine holds the
-// persisted cursor back when a row write fails, so a crash can never
-// leave the cursor ahead of what's actually on disk (the same contract
-// the IndexedDB backend documents).
+// Layout: one JSON blob per entity (`<prefix>:e:<Entity>`), the cursor, and
+// the tag. AsyncStorage has no transactions. One engine owns the storage,
+// so the tag is checked against the copy in memory, and writes run one at a
+// time in an order that keeps a crash safe:
+// - a commit writes the rows, then the cursor, so the cursor is never
+//   ahead of the rows;
+// - a tag change that deletes the rows deletes the cursor first, then the
+//   rows, and writes the new tag last, so rows are never stored under
+//   another session's tag.
 // ---------------------------------------------------------------------------
 
 const CURSOR_KEY = "cursor";
+/** Tags written by older builds: the user only. */
 const IDENTITY_KEY = "identity";
-/** JSON `{ userId, tenantId }`. Older builds stored only IDENTITY_KEY. */
+/** JSON `StoredIdentity`. */
 const SESSION_KEY = "identity-session";
 
 export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
   private prefix: string;
+  /** The stored rows by entity, then id. Read by `open`. */
   private mirror = new Map<string, Map<string, Row>>();
-  private pendingFlush = new Map<string, Promise<boolean>>();
-  private loaded = false;
+  /** The stored tag, read by `open`. */
+  private tag: StoredIdentity | undefined = undefined;
+  private opened: Promise<void> | null = null;
+  /** Writes, one at a time. */
+  private last: Promise<unknown> = Promise.resolve();
 
   private readonly mutations: AsyncStorageMutationPersistence;
 
   constructor(appName = "default") {
     this.prefix = `pylon:${appName}:replica`;
-    // Outside the replica prefix: `clear()` drops rows, not queued writes.
+    // Outside the replica prefix: deleting the rows keeps queued writes.
     this.mutations = new AsyncStorageMutationPersistence(`pylon:${appName}:mutations`);
   }
 
@@ -53,146 +61,109 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
     return `${this.prefix}:${suffix}`;
   }
 
-  async open(): Promise<void> {
-    if (this.loaded) return;
+  /** Reads the rows and the tag. Rejects when a stored value cannot be
+   *  parsed; a later `open` reads again. */
+  open(): Promise<void> {
+    this.opened ??= this.read().catch((err) => {
+      this.opened = null;
+      throw err;
+    });
+    return this.opened;
+  }
+
+  private async read(): Promise<void> {
     const allKeys = await AsyncStorage.getAllKeys();
     const entityKeys = allKeys.filter((k) => k.startsWith(this.key("e:")));
-    if (entityKeys.length > 0) {
-      // Only the surface every async-storage major ships: per-key gets.
-      const values = await Promise.all(entityKeys.map((k) => AsyncStorage.getItem(k)));
-      for (let i = 0; i < entityKeys.length; i++) {
-        const k = entityKeys[i];
-        const v = values[i];
-        if (!v) continue;
-        const entity = k.slice(this.key("e:").length);
-        try {
-          const rows = JSON.parse(v) as Row[];
-          const m = new Map<string, Row>();
-          for (const r of rows) {
-            const id = r.id;
-            if (typeof id === "string") m.set(id, r);
-          }
-          this.mirror.set(entity, m);
-        } catch {
-          // A corrupt blob loses that entity's cache, not the session.
-        }
+    // Only the surface every async-storage major ships: per-key gets.
+    const values = await Promise.all(entityKeys.map((k) => AsyncStorage.getItem(k)));
+    const mirror = new Map<string, Map<string, Row>>();
+    entityKeys.forEach((k, i) => {
+      const v = values[i];
+      if (!v) return;
+      const rows = new Map<string, Row>();
+      for (const r of JSON.parse(v) as Row[]) {
+        if (typeof r.id === "string") rows.set(r.id, r);
       }
-    }
-    this.loaded = true;
+      mirror.set(k.slice(this.key("e:").length), rows);
+    });
+    this.mirror = mirror;
+    this.tag = await this.readTag();
   }
 
-  async loadSnapshot(): Promise<{
-    entities: Record<string, Row[]>;
-    cursor: SyncCursor | null;
-    hadCache: boolean;
-  }> {
-    await this.open();
-    const entities: Record<string, Row[]> = {};
-    for (const [entity, rows] of this.mirror) {
-      entities[entity] = [...rows.values()];
-    }
-    let cursor: SyncCursor | null = null;
-    const rawCursor = await AsyncStorage.getItem(this.key(CURSOR_KEY));
-    if (rawCursor) {
-      try {
-        cursor = JSON.parse(rawCursor) as SyncCursor;
-      } catch {
-        cursor = null;
-      }
-    }
-    return {
-      entities,
-      cursor,
-      hadCache: this.mirror.size > 0 || cursor != null,
-    };
-  }
-
-  async loadIdentity(): Promise<StoredIdentity | string | null | undefined> {
+  private async readTag(): Promise<StoredIdentity | undefined> {
     const session = await AsyncStorage.getItem(this.key(SESSION_KEY));
-    if (session != null) {
-      try {
-        return JSON.parse(session) as StoredIdentity;
-      } catch {
-        // Fall back to the user-only key below.
-      }
-    }
+    if (session != null) return JSON.parse(session) as StoredIdentity;
     const raw = await AsyncStorage.getItem(this.key(IDENTITY_KEY));
-    if (raw == null) return undefined; // never recorded
-    return raw === "" ? null : raw; // "" encodes anonymous
+    if (raw == null) return undefined;
+    return { userId: raw === "" ? null : raw }; // "" encodes anonymous
   }
 
-  async saveIdentity(userId: string | null, tenantId?: string | null): Promise<boolean> {
-    try {
-      await AsyncStorage.setItem(this.key(IDENTITY_KEY), userId ?? "");
-      if (tenantId === undefined) {
-        await AsyncStorage.removeItem(this.key(SESSION_KEY));
-      } else {
-        await AsyncStorage.setItem(this.key(SESSION_KEY), JSON.stringify({ userId, tenantId }));
+  async loadSnapshot(): Promise<ReplicaSnapshot> {
+    await this.open();
+    await this.last;
+    const entities: Record<string, Row[]> = {};
+    for (const [entity, rows] of this.mirror) entities[entity] = [...rows.values()];
+    const rawCursor = await AsyncStorage.getItem(this.key(CURSOR_KEY));
+    const cursor = rawCursor ? (JSON.parse(rawCursor) as SyncCursor) : null;
+    return { entities, cursor, hadCache: this.mirror.size > 0 || cursor != null, identity: this.tag };
+  }
+
+  async loadIdentity(): Promise<StoredIdentity | undefined> {
+    await this.open();
+    await this.last;
+    return this.tag;
+  }
+
+  saveTag(tag: ReplicaTag, expected: string | null, clearRows: boolean): Promise<boolean> {
+    return this.write(expected, async () => {
+      if (clearRows) {
+        await AsyncStorage.removeItem(this.key(CURSOR_KEY));
+        const entities = [...this.mirror.keys()];
+        this.mirror.clear();
+        for (const entity of entities) await AsyncStorage.removeItem(this.key(`e:${entity}`));
       }
-      return true;
-    } catch {
-      return false;
-    }
+      // Older builds read the user-only key.
+      await AsyncStorage.setItem(this.key(IDENTITY_KEY), tag.userId ?? "");
+      await AsyncStorage.setItem(this.key(SESSION_KEY), JSON.stringify(tag));
+      this.tag = { ...tag };
+    });
   }
 
-  async saveCursor(cursor: SyncCursor): Promise<boolean> {
-    try {
-      await AsyncStorage.setItem(this.key(CURSOR_KEY), JSON.stringify(cursor));
-      return true;
-    } catch {
-      return false;
-    }
+  commit(replica: string, changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean> {
+    return this.write(replica, async () => {
+      const touched = new Set<string>();
+      for (const change of changes) {
+        let rows = this.mirror.get(change.entity);
+        if (!rows) this.mirror.set(change.entity, (rows = new Map()));
+        if (change.kind === "delete") rows.delete(change.row_id);
+        else if (change.data) rows.set(change.row_id, change.data);
+        touched.add(change.entity);
+      }
+      for (const entity of touched) {
+        const rows = this.mirror.get(entity);
+        await AsyncStorage.setItem(this.key(`e:${entity}`), JSON.stringify(rows ? [...rows.values()] : []));
+      }
+      if (cursor) await AsyncStorage.setItem(this.key(CURSOR_KEY), JSON.stringify(cursor));
+    });
   }
 
-  async saveRow(entity: string, id: string, data: Row): Promise<boolean> {
-    let m = this.mirror.get(entity);
-    if (!m) {
-      m = new Map();
-      this.mirror.set(entity, m);
-    }
-    m.set(id, data);
-    return this.flushEntity(entity);
-  }
-
-  async deleteRow(entity: string, id: string): Promise<boolean> {
-    const m = this.mirror.get(entity);
-    if (m) m.delete(id);
-    return this.flushEntity(entity);
-  }
-
-  /** Coalesce a same-tick burst of writes into one AsyncStorage set per
-   * entity; every caller in the burst shares the write's durability. */
-  private flushEntity(entity: string): Promise<boolean> {
-    const existing = this.pendingFlush.get(entity);
-    if (existing) return existing;
-    const p = (async () => {
-      await Promise.resolve(); // let the burst finish mutating the mirror
-      this.pendingFlush.delete(entity);
-      const m = this.mirror.get(entity);
+  /** Run `apply` after the earlier writes when the stored tag's replica is
+   *  `replica`. `true` once it finished. A failed write makes the copy in
+   *  memory unreliable: it is read again before the next one. */
+  private write(replica: string | null, apply: () => Promise<void>): Promise<boolean> {
+    const run = this.last.then(async () => {
       try {
-        await AsyncStorage.setItem(
-          this.key(`e:${entity}`),
-          JSON.stringify(m ? [...m.values()] : []),
-        );
+        await this.open();
+        if (replicaOf(this.tag) !== replica) return false;
+        await apply();
         return true;
       } catch {
-        return false; // quota/etc — engine holds the cursor back
+        this.opened = null;
+        return false;
       }
-    })();
-    this.pendingFlush.set(entity, p);
-    return p;
-  }
-
-  async clear(): Promise<boolean> {
-    this.mirror.clear();
-    try {
-      const allKeys = await AsyncStorage.getAllKeys();
-      const mine = allKeys.filter((k) => k.startsWith(this.prefix));
-      await Promise.all(mine.map((k) => AsyncStorage.removeItem(k)));
-      return true;
-    } catch {
-      return false;
-    }
+    });
+    this.last = run;
+    return run;
   }
 }
 

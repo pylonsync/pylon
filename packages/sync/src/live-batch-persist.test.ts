@@ -197,14 +197,14 @@ test("the final snapshot batch commits missing rows as deletes with the cursor",
     globalThis.fetch = (async (_input: RequestInfo | URL) =>
       Response.json({ snapshot: true, has_more: false, ...pages.shift() })) as typeof fetch;
 
-    const saveBatch = t.persistence.saveBatch.bind(t.persistence);
+    const commit = t.persistence.commit.bind(t.persistence);
     let rejected = false;
-    t.persistence.saveBatch = async (changes, cursor) => {
+    t.persistence.commit = async (replica, changes, cursor) => {
       if (changes.some((c) => c.kind === "delete")) {
         rejected = true;
         return false;
       }
-      return saveBatch(changes, cursor);
+      return commit(replica, changes, cursor);
     };
     await t.engine.pull();
     expect(rejected).toBe(true);

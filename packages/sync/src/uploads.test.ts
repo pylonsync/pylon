@@ -13,6 +13,7 @@ import {
   UploadRejectedError,
 } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
+import { seedReplica } from "./test-harness/memory-replica";
 
 const photo = (bytes = 1024, name = "hail.jpg") =>
   new File([new Uint8Array(bytes)], name, { type: "image/jpeg" });
@@ -185,8 +186,7 @@ describe("queued uploads survive a reload", () => {
     }) as unknown as typeof fetch;
     const disk = new IndexedDBPersistence(name);
     await disk.open();
-    await disk.saveIdentity("rep1");
-    await disk.saveRow("Photo", "p1", { id: "p1", fileId: null, url: null });
+    await seedReplica(disk, { userId: "rep1", rows: { Photo: [{ id: "p1", fileId: null, url: null }] } });
     disk.connection?.close();
 
     const first = new SyncEngine({

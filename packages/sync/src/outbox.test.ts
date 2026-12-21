@@ -19,6 +19,7 @@ import {
   type PendingMutation,
 } from "./mutation-queue";
 import { createTestEnv, type TestEnv } from "./test-harness";
+import { seedReplica } from "./test-harness/memory-replica";
 
 /** In-memory stand-in for the IndexedDB queue store. */
 class MemoryQueueStore implements MutationQueuePersistence {
@@ -294,9 +295,11 @@ describe("pending writes after a reload", () => {
     const name = `reload-${Math.random().toString(36).slice(2)}`;
     const disk = new IndexedDBPersistence(name);
     await disk.open();
-    await disk.saveIdentity("u1");
-    await disk.saveCursor({ last_seq: 5 });
-    await disk.saveRow("Knock", "k-old", { id: "k-old", door: "1", outcome: "no answer" });
+    await seedReplica(disk, {
+      userId: "u1",
+      cursor: { last_seq: 5 },
+      rows: { Knock: [{ id: "k-old", door: "1", outcome: "no answer" }] },
+    });
     const { IndexedDBMutationPersistence } = await import("./persistence");
     const now = Date.now();
     const seed = new IndexedDBMutationPersistence(disk);

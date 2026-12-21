@@ -5,6 +5,8 @@ import { expect, mock, test } from "bun:test";
 const items = new Map<string, string>();
 /** Delay for the next setItem calls, in call order. */
 const delays: number[] = [];
+/** Keys whose removal fails. */
+const failRemove = new Set<string>();
 
 mock.module("@react-native-async-storage/async-storage", () => ({
   default: {
@@ -14,7 +16,10 @@ mock.module("@react-native-async-storage/async-storage", () => ({
       if (delay > 0) await new Promise((r) => setTimeout(r, delay));
       items.set(k, v);
     },
-    removeItem: async (k: string) => void items.delete(k),
+    removeItem: async (k: string) => {
+      if (failRemove.has(k)) throw new Error("storage full");
+      items.delete(k);
+    },
     getAllKeys: async () => [...items.keys()],
   },
 }));
@@ -42,15 +47,62 @@ test("the newest queue snapshot is the one on disk", async () => {
   expect((await queue.loadAll()).map((m) => m.id)).toEqual(["a", "b"]);
 });
 
-test("clearing the replica keeps queued writes", async () => {
+const note = (id: string) =>
+  ({ seq: 1, entity: "Todo", row_id: id, kind: "insert", data: { id }, timestamp: "" }) as const;
+
+test("deleting the rows on a tag change keeps queued writes", async () => {
   items.clear();
   const persistence = new AsyncStorageReplicaPersistence("clear");
-  await persistence.saveRow("Todo", "t1", { id: "t1" });
+  expect(await persistence.saveTag({ userId: "a", tenantId: null, replica: "r1" }, null, true)).toBe(true);
+  expect(await persistence.commit("r1", [note("t1")], { last_seq: 3 })).toBe(true);
   await persistence.mutationPersistence().saveAll([mutation("a")]);
-  await persistence.clear();
-  expect((await persistence.loadSnapshot()).entities).toEqual({});
+  expect(await persistence.saveTag({ userId: "b", tenantId: null, replica: "r2" }, "r1", true)).toBe(true);
   const fresh = new AsyncStorageReplicaPersistence("clear");
+  const snapshot = await fresh.loadSnapshot();
+  expect(snapshot.entities).toEqual({});
+  expect(snapshot.cursor).toBeNull();
+  expect(snapshot.identity).toMatchObject({ userId: "b", replica: "r2" });
   expect((await fresh.mutationPersistence().loadAll()).map((m) => m.id)).toEqual(["a"]);
+});
+
+test("a write for another replica stores nothing", async () => {
+  items.clear();
+  const persistence = new AsyncStorageReplicaPersistence("other");
+  await persistence.saveTag({ userId: "a", tenantId: null, replica: "r1" }, null, true);
+  expect(await persistence.commit("r0", [note("t1")], { last_seq: 3 })).toBe(false);
+  expect(await persistence.saveTag({ userId: "b", tenantId: null, replica: "r2" }, "r0", true)).toBe(false);
+  const snapshot = await new AsyncStorageReplicaPersistence("other").loadSnapshot();
+  expect(snapshot.entities).toEqual({});
+  expect(snapshot.identity).toMatchObject({ userId: "a", replica: "r1" });
+});
+
+test("a tag change whose row delete fails keeps the earlier tag", async () => {
+  items.clear();
+  const persistence = new AsyncStorageReplicaPersistence("fail");
+  await persistence.saveTag({ userId: "a", tenantId: null, replica: "r1" }, null, true);
+  await persistence.commit("r1", [note("t1")], { last_seq: 3 });
+  failRemove.add("pylon:fail:replica:e:Todo");
+  try {
+    expect(await persistence.saveTag({ userId: "b", tenantId: null, replica: "r2" }, "r1", true)).toBe(false);
+  } finally {
+    failRemove.clear();
+  }
+  const snapshot = await new AsyncStorageReplicaPersistence("fail").loadSnapshot();
+  // The rows left are still under a's tag, with no cursor.
+  expect(snapshot.identity).toMatchObject({ userId: "a" });
+  expect(snapshot.cursor).toBeNull();
+});
+
+test("an unreadable stored row blob is a failed read", async () => {
+  items.clear();
+  items.set("pylon:cut:replica:e:Todo", "[{cut off");
+  await expect(new AsyncStorageReplicaPersistence("cut").loadSnapshot()).rejects.toThrow();
+});
+
+test("a tag from an older build names the user only", async () => {
+  items.clear();
+  items.set("pylon:old:replica:identity", "u1");
+  expect(await new AsyncStorageReplicaPersistence("old").loadIdentity()).toEqual({ userId: "u1" });
 });
 
 test("an unreadable stored queue is a failed read", async () => {

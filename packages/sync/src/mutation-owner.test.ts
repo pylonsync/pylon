@@ -11,6 +11,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { IndexedDBPersistence, SyncEngine, type ChangeEvent } from "./index";
 import type { PendingMutation } from "./mutation-queue";
 import { createTestEnv, type TestEnv } from "./test-harness";
+import { seedReplica } from "./test-harness/memory-replica";
 
 const session = (userId: string | null) => ({
   userId,
@@ -131,8 +132,7 @@ describe("mutation owner", () => {
     // (u1's session expired) and u1's queued write.
     const disk = new IndexedDBPersistence(name);
     await disk.open();
-    await disk.saveIdentity(null);
-    await disk.saveCursor({ last_seq: 1 });
+    await seedReplica(disk, { userId: null, cursor: { last_seq: 1 } });
     const { IndexedDBMutationPersistence } = await import("./persistence");
     const seed = new IndexedDBMutationPersistence(disk);
     await seed.claim();
@@ -181,10 +181,10 @@ describe("mutation owner", () => {
     internals.broadcastToTabs = () => {};
     const hooks = internals.multiTabHooks();
     let clears = 0;
-    const realClear = persistence.clear.bind(persistence);
-    persistence.clear = async () => {
-      clears += 1;
-      return realClear();
+    const saveTag = persistence.saveTag.bind(persistence);
+    persistence.saveTag = async (tag, expected, clearRows) => {
+      if (clearRows) clears += 1;
+      return saveTag(tag, expected, clearRows);
     };
     hooks.onResetReceived(false);
     hooks.onAppliedReceived(
