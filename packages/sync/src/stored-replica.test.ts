@@ -309,3 +309,97 @@ test("a follower tab shows the stored rows only once the leader's session confir
   expect(follower.sessionResolved()).toBe(true);
   expect(titles(follower)).toEqual(["stored"]);
 });
+
+test("a session answer that arrives while storage loads waits for the stored rows", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  let loaded!: () => void;
+  const slow = new Promise<void>((r) => (loaded = r));
+  const load = mem.loadSnapshot.bind(mem);
+  mem.loadSnapshot = async () => {
+    await slow;
+    return load();
+  };
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const engine = makeEngine(mem, server);
+  const started = engine.start();
+  await tick(5);
+  // The app asks for the session while the snapshot is still loading.
+  const read = engine.refreshSessionIfStale();
+  await tick(20);
+  loaded();
+  await Promise.race([Promise.all([started, read]), tick(2000).then(() => Promise.reject(new Error("start stalled")))]);
+  expect(titles(engine)).toEqual(["stored"]);
+  expect(mem.identity).toEqual({ userId: "u1", tenantId: null });
+});
+
+test("a write made before the first answer takes the stored identity, and is not sent as another user", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  const server = new Server({ userId: "u2", tenantId: null });
+  const engine = makeEngine(mem, server);
+  const { started } = await startUntilSessionRead(engine, server);
+  void engine.insert("Note", { title: "early" }).catch(() => {});
+  const early = engine.mutations.pending().find((m) => m.change.data?.title === "early");
+  // Stamped as the stored user, not left for the next answer to claim.
+  expect(early).toMatchObject({ owner: "u1", tenant: null });
+  expect(early?.ownerPending).toBeUndefined();
+  // Not shown before the answer.
+  expect(titles(engine)).toEqual([]);
+  server.answer();
+  await started;
+  await tick(20);
+  expect(server.pushed).not.toContain(early!.change.row_id);
+  expect(titles(engine)).toEqual([]);
+});
+
+test("rows are not saved under a tag the storage did not confirm", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  // The tag save for u2 fails.
+  const save = mem.saveIdentity.bind(mem);
+  mem.saveIdentity = async (userId, tenantId) => (userId === "u2" ? false : save(userId, tenantId));
+  const server = new Server({ userId: "u1", tenantId: null }, true);
+  const pull = server.fetch;
+  server.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull") && server.session?.userId === "u2") {
+      return new Response(
+        JSON.stringify({
+          changes: [{ seq: 50, entity: "Note", row_id: "b1", kind: "insert", data: { id: "b1", title: "u2's" } }],
+          cursor: { last_seq: 50 },
+          has_more: false,
+        }),
+        { status: 200 },
+      );
+    }
+    return pull(input, init);
+  }) as typeof fetch;
+  const engine = makeEngine(mem, server);
+  await engine.start();
+  server.session = { userId: "u2", tenantId: null };
+  await engine.notifySessionChanged();
+  await tick(50);
+  expect(titles(engine)).toEqual(["u2's"]);
+  // Storage holds no u2 row, so no later run shows it under another tag.
+  expect(mem.entities.get("Note")?.has("b1") ?? false).toBe(false);
+  expect(mem.identity?.userId).not.toBe("u2");
+});
+
+test("a stored replica of another user reconnects a socket opened with an earlier token", async () => {
+  const mem = stored({ userId: "u1", tenantId: null });
+  const server = new Server(null, true);
+  const engine = makeEngine(mem, server);
+  await engine.start();
+  // Offline start: the replica shows as u1. Then u2 signs in.
+  const cycles: number[] = [];
+  const e = engine as unknown as { cycleTransport: () => void };
+  const cycle = e.cycleTransport.bind(engine);
+  e.cycleTransport = () => {
+    cycles.push(1);
+    cycle();
+  };
+  const key = (engine as unknown as { tokenStorageKey: () => string }).tokenStorageKey();
+  engine.storage.set(key, "tok-u2");
+  server.session = { userId: "u2", tenantId: null };
+  await engine.notifySessionChanged();
+  await tick(20);
+  expect(titles(engine)).toEqual([]);
+  expect(cycles.length).toBeGreaterThan(0);
+});

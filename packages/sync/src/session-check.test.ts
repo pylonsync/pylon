@@ -13,7 +13,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import { MutationRejectedError, SyncEngine, type PendingMutation } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
-import { MemoryUploadStore, UploadManager, type UploadStore } from "./upload-queue";
+import { MemoryUploadStore, UploadManager, sessionVerdict, type UploadStore } from "./upload-queue";
 
 const photo = () => new File([new Uint8Array(64)], "roof.jpg", { type: "image/jpeg" });
 const target = { entity: "Photo", id: "p1", field: "fileId", urlField: "url" };
@@ -102,6 +102,42 @@ describe("session stamp", () => {
     f.multiTabHooks().onMutationsOwned([[mine!.id, "u1", "org-b"]]);
     expect(follower.mutations.get(mine!.id)).toMatchObject({ owner: "u1", tenant: "org-b" });
     follower.stop();
+  });
+  test("a stored identity with no tenant checks the user only", () => {
+    expect(sessionVerdict("u1", null, { userId: "u1" })).toBe("send");
+    expect(sessionVerdict("u1", "org-a", { userId: "u1" })).toBe("send");
+    expect(sessionVerdict("u1", "org-a", { userId: "u1", tenantId: "org-b" })).toBe("hold");
+    expect(sessionVerdict("u1", null, { userId: "u2" })).toBe("discard");
+  });
+
+  test("a leader whose session came from another tab does not stamp a forwarded write with it", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uA", tenantId: "org-a" });
+    await env.start();
+    // A promoted follower: the session it holds was broadcast, not read
+    // with its token.
+    const engine = env.engine as unknown as {
+      sessionToken: string | null | undefined;
+      refreshSessionIfStale: () => Promise<void>;
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    };
+    engine.sessionToken = undefined;
+    let reads = 0;
+    engine.refreshSessionIfStale = async () => {
+      reads += 1;
+    };
+    engine.multiTabHooks().onMutationsForwarded([
+      {
+        id: "op-f",
+        change: { entity: "Note", row_id: "n-f", kind: "insert", data: { id: "n-f" }, op_id: "op-f" },
+        status: "pending",
+        ownerPending: true,
+        createdAt: Date.now(),
+        queuedAt: Date.now(),
+      } as PendingMutation,
+    ]);
+    expect(env.engine.mutations.get("op-f")).toMatchObject({ ownerPending: true });
+    expect(reads).toBe(1);
   });
 });
 
@@ -232,6 +268,70 @@ describe("uploads and the session check", () => {
     await until(() => e.server.files.stored.size === 1);
     expect([...e.server.files.stored.values()][0]).toMatchObject({ owner: "u2", tenant: "org-b" });
   });
+  test("a pending upload whose stamp save fails is stamped again later and sent", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    let failures = 1;
+    class FlakyStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, stamp: { userId: string | null; tenantId?: string | null }) {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("store busy");
+        }
+        return super.claimOwner(localId, stamp);
+      }
+    }
+    const store = new FlakyStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(pendingPhoto());
+    const uploads = (env.engine as unknown as Uploading).uploads;
+    await uploads.reload();
+    await uploads.process();
+    expect(env.server.files.stored.size).toBe(0);
+    const e = env;
+    await until(() => e.server.files.stored.size === 1, 4000);
+    expect([...e.server.files.stored.values()][0]).toMatchObject({ owner: "u1", tenant: "org-a" });
+  });
+
+  test("an upload another tab stamped during its save is attached with that stamp", async () => {
+    const store = new MemoryUploadStore();
+    const updates: ({ userId: string | null; tenantId?: string | null } | undefined)[] = [];
+    const manager = new UploadManager({
+      transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
+      currentSession: () => undefined,
+      stamp: () => undefined,
+      sessionChanged: () => {},
+      isLeader: () => false,
+      isRunning: () => true,
+      update: async (_entity, _id, _patch, stamp) => {
+        updates.push(stamp);
+      },
+      changed: () => {},
+      broadcast: () => {},
+      later: () => {},
+    });
+    await manager.attachStore(store);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const put = store.put.bind(store);
+    store.put = async (record) => {
+      // IndexedDB copies the record when `put` is called.
+      const copy = { ...record };
+      await gate;
+      await put(copy);
+      // The leader stamped it first, in org B.
+      await store.claimOwner(record.localId, { userId: "u1", tenantId: "org-b" });
+    };
+    const queued = manager.enqueue(photo(), { attach: target });
+    await new Promise((r) => setTimeout(r, 0));
+    manager.sessionLearned({ userId: "u1", tenantId: "org-a" });
+    release();
+    const { localId } = await queued;
+    expect(updates).toEqual([{ userId: "u1", tenantId: "org-b" }]);
+    expect(manager.get(localId)).toMatchObject({ owner: "u1", tenant: "org-b" });
+  });
 });
 
 describe("the stamp of a write made during a token change", () => {
@@ -241,11 +341,10 @@ describe("the stamp of a write made during a token change", () => {
     env = null;
   });
 
-  test("a write made on the rows a token-change pull rebuilt is stamped by the read sent with the rebuild", async () => {
+  test("a write made during a token change is stamped with the session before it and never sent as the new user", async () => {
     env = createTestEnv({ transport: "poll" });
     env.signIn({ userId: "uA", tenantId: "org-a" });
     await env.start();
-    // The session read waits until the test lets it go.
     let answer: () => void = () => {};
     const held = new Promise<void>((r) => (answer = r));
     let reads = 0;
@@ -264,15 +363,18 @@ describe("the stamp of a write made during a token change", () => {
       void env.engine.pull();
       const e = env;
       await until(() => reads > 0);
-      const done = e.engine.insert("Note", { title: "B's note" });
-      done.catch(() => {});
-      const m = e.engine.mutations.pending().find((p) => p.change.data?.title === "B's note");
-      // Not stamped as A: the rows on screen are B's token's.
-      expect(m).toMatchObject({ ownerPending: true });
+      const done = e.engine.insert("Note", { title: "window" }).then(
+        () => "ok",
+        (err: MutationRejectedError) => err.code,
+      );
+      const m = e.engine.mutations.pending().find((p) => p.change.data?.title === "window");
+      expect(m).toMatchObject({ owner: "uA", tenant: "org-a" });
       answer();
-      await until(() => e.server.receivedPushes.some((p) => p.data?.title === "B's note"));
-      expect(e.server.receivedPushes.find((p) => p.data?.title === "B's note")?.userId).toBe("uB");
-      expect(e.engine.resolvedSession().userId).toBe("uB");
+      await until(() => e.engine.resolvedSession().userId === "uB");
+      await e.flush(100);
+      expect(e.server.receivedPushes.filter((p) => p.data?.title === "window")).toEqual([]);
+      expect(e.engine.pendingCount()).toBe(0);
+      expect(["ok", "DISCARDED"]).toContain(await done);
     } finally {
       globalThis.fetch = serve;
     }

@@ -686,6 +686,15 @@ export class SyncEngine {
    * contradicts. See `storedIdentityDiffers`.
    */
   private _replicaIdentity: StoredIdentity | undefined = undefined;
+  /** The identity tag storage confirmed it holds (`undefined` = none or
+   *  not confirmed). Rows are saved only while it is the in-memory tag
+   *  (`identityConfirmed`), so no run stores one user's rows under
+   *  another's tag. */
+  private savedIdentity: StoredIdentity | undefined = undefined;
+  /** A reset wiped the stored tag and no tag was saved since. */
+  private identityCleared = false;
+  /** Identity saves, one at a time, in order. */
+  private identitySaves: Promise<void> = Promise.resolve();
 
   /**
    * The session of the server-rendered page, for an engine that uses the
@@ -705,9 +714,10 @@ export class SyncEngine {
   /** No session answer has been applied since `start()`: the first one
    *  checks the stored replica (`applySessionTransition`). */
   private storedAnswerPending = false;
-  /** Leader: a token-change pull rebuilt the replica and the session for
-   *  that token is not committed yet. */
-  private rebuiltForToken = false;
+  /** Resolves once `start` read the stored identity and held the stored
+   *  rows. A session answer waits for it before it checks them. */
+  private storedLoaded: Promise<void> = Promise.resolve();
+  private markStoredLoaded: () => void = () => {};
 
   /**
    * Rows and cursor read from storage that are not shown yet: they wait
@@ -1534,6 +1544,7 @@ export class SyncEngine {
   private async startInner(): Promise<void> {
     this.running = true;
     this.storedAnswerPending = true;
+    this.storedLoaded = new Promise<void>((resolve) => (this.markStoredLoaded = resolve));
     this.setConnectionStatus("connecting");
     warnIfMisconfigured(this.config.baseUrl);
     // Arm the loading-settle safety net before any async work, so a multi-tab
@@ -1598,11 +1609,14 @@ export class SyncEngine {
         // (`releaseStoredReplica`). Until then the store shows none of
         // them, so a shared browser never shows one user's rows to another.
         this._replicaIdentity = storedIdentityOf(await this.persistence.loadIdentity());
+        this.savedIdentity = this._replicaIdentity;
+        this.identityCleared = false;
         this.pageSession = this.usesPageSession() ? pageSessionHint() : undefined;
         if (hadCache) this.holdStoredReplica(cached, cachedCursor);
         this._hydrated = true;
         this.store.notify();
         if (this.pageSession) this.releaseStoredReplica(!this.storedIdentityDiffers(this.pageSession));
+        this.markStoredLoaded();
 
         // Auto-save changes to IndexedDB. Returns a Promise<boolean>
         // (true = durable) so the async apply path (applyChangesAsync)
@@ -1612,6 +1626,10 @@ export class SyncEngine {
         const persistence = this.persistence;
         this.store._persistFn = async (change: ChangeEvent) => {
           if (!persistence) return true;
+          // The stored tag is not this replica's: the row is not saved (the
+          // cursor stays back, so a later run pulls it again).
+          await this.identitySaves;
+          if (!this.identityConfirmed()) return false;
           return persistChange(persistence, change);
         };
 
@@ -1648,6 +1666,7 @@ export class SyncEngine {
     // on it; leaving false would pin every app with persist:false
     // into a permanent "Loading…" state.
     this._hydrated = true;
+    this.markStoredLoaded();
 
     // Multi-tab coordination: elect a leader before deciding whether
     // to open the WS / pull / poll. Followers stay passive and mirror
@@ -3221,7 +3240,6 @@ export class SyncEngine {
     // A later start reads the stored replica again.
     this.releaseStoredReplica(false);
     this.storedIdentityAssumed = false;
-    this.rebuiltForToken = false;
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
       this.identityRetryTimer = null;
@@ -3428,11 +3446,36 @@ export class SyncEngine {
     if (!this.session.hasObserved()) return;
     const { userId, tenantId } = this.session.resolved();
     const tag = this._replicaIdentity;
-    if (tag && tag.userId === userId && tag.tenantId === tenantId) return;
-    this._replicaIdentity = { userId, tenantId };
-    if (this.persistence && !this.persistDegraded) {
-      void this.persistence.saveIdentity(userId, tenantId);
+    if (!tag || tag.userId !== userId || tag.tenantId !== tenantId) {
+      this._replicaIdentity = { userId, tenantId };
     }
+    this.saveReplicaIdentity();
+  }
+
+  /** Whether storage holds the in-memory tag. A replica stored before
+   *  tags existed has none until the first session answer tags it; after
+   *  a reset the tag must be saved again first. */
+  private identityConfirmed(): boolean {
+    const tag = this._replicaIdentity;
+    const saved = this.savedIdentity;
+    if (tag === undefined) return saved === undefined && !this.identityCleared;
+    return saved !== undefined && saved.userId === tag.userId && saved.tenantId === tag.tenantId;
+  }
+
+  /** Save the in-memory tag unless storage confirmed it. A failed save
+   *  leaves it unconfirmed; the next call tries again. */
+  private saveReplicaIdentity(): void {
+    const persistence = this.persistence;
+    if (!persistence) return;
+    this.identitySaves = this.identitySaves.then(async () => {
+      const tag = this._replicaIdentity;
+      if (tag === undefined || this.identityConfirmed()) return;
+      const saved = await persistence.saveIdentity(tag.userId, tag.tenantId).catch(() => false);
+      if (saved) {
+        this.savedIdentity = tag;
+        this.identityCleared = false;
+      }
+    });
   }
 
   /**
@@ -3446,7 +3489,7 @@ export class SyncEngine {
    *   replayed as the incoming one (cross-identity write leak).
    */
   private async resetReplicaInner(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean } = {},
+    opts: { wipeMutations?: boolean; fromLeader?: boolean; forSession?: boolean } = {},
   ): Promise<void> {
     this.replicaEpoch += 1;
     this.liveBatch = null;
@@ -3459,7 +3502,7 @@ export class SyncEngine {
   }
 
   private async resetReplicaSteps(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean },
+    opts: { wipeMutations?: boolean; fromLeader?: boolean; forSession?: boolean },
   ): Promise<void> {
     const wipeMutations = opts.wipeMutations === true;
     // Stored rows not shown yet belong to the replica being wiped.
@@ -3517,18 +3560,19 @@ export class SyncEngine {
       try {
         await this.persistence.clear();
         await this.persistence.saveCursor({ last_seq: 0 });
-        // clear() wiped the cursor store (identity tag included). The
-        // replica is about to be re-pulled for the CURRENT identity, so
-        // re-tag it to match — otherwise the on-disk tag reads "unknown"
-        // until the next cold-start pull re-records it.
-        if (this.session.hasObserved()) {
-          const { userId, tenantId } = this.session.resolved();
-          this._replicaIdentity = { userId, tenantId };
-        }
-        const tag = this._replicaIdentity;
-        if (tag !== undefined) await this.persistence.saveIdentity(tag.userId, tag.tenantId);
       } catch {
         /* best-effort */
+      }
+      // clear() wiped the identity tag. Rows are saved again once the tag
+      // of the session they are pulled for is saved: here when that is the
+      // committed session, else when the next session commits (a session
+      // change resets before its commit, and a token-change pull before
+      // its answer).
+      this.savedIdentity = undefined;
+      this._replicaIdentity = undefined;
+      this.identityCleared = true;
+      if (!opts.forSession && !this.identityPending && this.isMultiTabLeader) {
+        this.persistReplicaIdentity();
       }
     }
     // Leader broadcasts the reset so follower replicas wipe their
@@ -3688,9 +3732,6 @@ export class SyncEngine {
       // Until the session refresh below says who the new token belongs
       // to, owned writes wait (see `pushable`).
       this.identityPending = true;
-      // The rows on screen from here on are the new token's, whose
-      // session is not known yet: writes wait for it (`writeStamp`).
-      this.rebuiltForToken = true;
       // We're holding the "pull" slot in the op queue — bypass the
       // queue's reset path to avoid self-deadlock. Queued writes stay:
       // each carries its owner, and push drops the ones that belong to
@@ -4954,6 +4995,8 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
+      // The stored rows and identity are checked against this answer.
+      await this.storedLoaded;
       // A tab promoted to leader reads its own session; the read it made
       // as a follower is older.
       if (opts.onlyIfUnobserved && (this.session.hasObserved() || this.isMultiTabLeader)) {
@@ -5017,7 +5060,6 @@ export class SyncEngine {
         if (committed) return;
         committed = true;
         const firstResolution = !this.session.hasObserved();
-        const before = firstResolution ? undefined : this.session.resolved();
         this.session.commitObservation(next);
         // Uploads this tab made before it knew the session and is still
         // saving were made in this one.
@@ -5037,31 +5079,17 @@ export class SyncEngine {
           const wasPending = this.identityPending || firstResolution;
           if (opts.token !== undefined) this.sessionToken = opts.token;
           // Writes made while no session was known for the current token
-          // are stamped now. A follower's forwarded write takes this
-          // session, read with the token the tabs share. This tab's own
-          // writes made after a token-change rebuild (`writeStamp`) were
-          // made against the rebuilt rows: this answer describes them when
-          // it is the read sent with the rebuild, or when it matches the
-          // session before the change. Otherwise the rows may be either
-          // session's, and the writes take the previous one: held or
-          // discarded, never sent where nobody saw them.
+          // (before the first one, or forwarded by a tab during a token
+          // change) belong to this one: it was read with the token the
+          // tabs share.
           if (wasPending) {
-            const matchesBefore =
-              before !== undefined &&
-              before.userId === next.userId &&
-              before.tenantId === next.tenantId;
-            const own = before === undefined || replicaAlreadyReset || matchesBefore ? next : before;
-            const owners = this.mutations.pending().flatMap((m): WriteOwner[] => {
-              if (!m.ownerPending) return [];
-              const stamp = this.forwardedOpIds.has(m.id) ? next : own;
-              return [[m.id, stamp.userId, stamp.tenantId]];
-            });
-            const stamped = new Set(this.mutations.adoptOwners(owners));
+            const stamped = this.mutations.stampPendingOwner(next.userId, next.tenantId);
             this.sendForwardedOwners(
-              owners.filter(([id]) => stamped.has(id) && this.forwardedOpIds.has(id)),
+              stamped
+                .filter((id) => this.forwardedOpIds.has(id))
+                .map((id): WriteOwner => [id, next.userId, next.tenantId]),
             );
           }
-          this.rebuiltForToken = false;
           this.identityPending = false;
           this.identityRetryAttempts = 0;
           if (
@@ -5114,7 +5142,9 @@ export class SyncEngine {
       // earlier token or tenant to compare, so the checks below do not see
       // this.
       if (storedForOther && this._hadCachedReplica && this.isMultiTabLeader) {
-        this.session.observeToken(this.currentToken());
+        // A socket opened with an earlier token carries that identity's
+        // frames: reconnect it before the wipe.
+        if (this.session.observeToken(this.currentToken()).tokenChanged) this.cycleTransport();
         reshowWrites = true;
         await this.resetAndPull({ wipeMutations: false }, commit);
       } else if (userFlipped && this.isMultiTabLeader) {
@@ -5196,7 +5226,7 @@ export class SyncEngine {
     afterReset?: () => void,
   ): Promise<void> {
     return this.opQueue.enqueue("reset-pull", async () => {
-      await this.resetReplicaInner(opts);
+      await this.resetReplicaInner({ ...opts, forSession: true });
       // The replica is empty: the caller commits the new session here, so
       // the app does not wait for the whole re-pull to learn who is signed in.
       afterReset?.();
@@ -5211,20 +5241,23 @@ export class SyncEngine {
    *  has not answered). Leader only: a follower has no token record. */
   private tokenSession(): SessionStamp | undefined {
     if (this.identityPending || !this.session.hasObserved()) return undefined;
-    if (this.sessionToken !== undefined && this.currentToken() !== this.sessionToken) return undefined;
+    // A session another tab sent (a promoted follower) was not read with
+    // this tab's token.
+    if (this.sessionToken === undefined || this.currentToken() !== this.sessionToken) return undefined;
     return this.session.resolved();
   }
 
-  /** The stamp a write or upload made now gets: the session of the rows
-   *  this tab shows (`knownSession`). `undefined` = not known; the write
-   *  waits (`ownerPending`) and the session answer stamps it. That is the
-   *  case before any session is known, and in the leader after a
-   *  token-change pull rebuilt the replica until the session for that
-   *  token commits. The stamp is stored with the write, and the push
-   *  sends it only in that session. */
+  /** The stamp a write or upload made now gets: the session this tab
+   *  knows (`knownSession`). During a token change that is the session
+   *  committed before it: a read that finds another user discards the
+   *  write, and one that finds another tenant holds it. `undefined` = no
+   *  session known; the write waits (`ownerPending`) and the first answer
+   *  stamps it. The stamp is stored with the write, and the push sends it
+   *  only in that session. */
   private writeStamp(): SessionStamp | undefined {
-    if (this.isMultiTabLeader && this.rebuiltForToken) return undefined;
-    return this.knownSession();
+    // Before the first answer, the rows this tab loaded are the stored
+    // identity's (shown or not): a write made now is made as it.
+    return this.knownSession() ?? this._replicaIdentity;
   }
 
   /**

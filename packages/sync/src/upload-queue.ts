@@ -258,7 +258,9 @@ export interface SessionStamp {
  * the tenant it was made in; in another tenant it is held, so it is sent
  * after a switch back. A guest's write after that guest signed in goes to
  * the account's session, whatever its tenant. `tenant` undefined (not
- * known) passes. `current` undefined: the session is not known.
+ * known) passes, and so does any tenant when `current` has none (a stored
+ * identity saved without one). `current` undefined: the session is not
+ * known.
  */
 export function sessionVerdict(
   owner: string | null,
@@ -267,6 +269,8 @@ export function sessionVerdict(
 ): OwnerVerdict {
   const verdict = ownerVerdict(owner, current?.userId);
   if (verdict !== "send" || current === undefined || owner !== current.userId) return verdict;
+  // A stored identity saved without a tenant names the user only.
+  if (current.tenantId === undefined) return "send";
   return tenant === undefined || tenant === current.tenantId ? "send" : "hold";
 }
 
@@ -513,7 +517,14 @@ export class UploadManager {
           tenantId: record.tenant,
         });
         if (!stored) throw new Error("queueUpload: the upload was removed during its save");
-      }
+        // Another tab can have stamped it first: the write takes the
+        // stored stamp.
+        if (stored.ownerPending) record.ownerPending = true;
+        else {
+          record.owner = stored.owner;
+          if (stored.tenant !== undefined) record.tenant = stored.tenant;
+          else delete record.tenant;
+        }      }
     } catch (err) {
       await this.store.delete(localId).catch(() => {});
       throw err;
@@ -609,7 +620,9 @@ export class UploadManager {
       try {
         stored = await this.store.claimOwner(record.localId, stamp);
       } catch (err) {
+        // Tried again with backoff; the upload waits until then.
         console.warn("[sync] upload owner save failed:", err);
+        this.scheduleRetry();
         continue;
       }
       if (!stored) {
