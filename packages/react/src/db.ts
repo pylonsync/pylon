@@ -136,7 +136,9 @@ export function getSync(): SyncEngine {
     _sync = createSyncEngine();
     setActiveEngine(_sync);
   }
-  if (!_started) {
+  // Nothing stops an engine that a server render starts, and it syncs with
+  // whatever app listens on localhost:4321. React Native defines `window`.
+  if (!_started && typeof window !== "undefined") {
     _started = true;
     _sync.start();
   }
