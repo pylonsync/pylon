@@ -143,6 +143,8 @@ init({
 
 In browser contexts, omitting `baseUrl` falls back to `window.location.origin` — the right answer for Next.js + Vercel deploys that use a `next.config.js` rewrite to proxy `/api/*` to the backend. In SSR it falls back to `http://localhost:4321` (the `pylon dev` default).
 
+The sync engine starts by itself only where `window` exists (browsers and React Native). A server render does not start it. In a Node or Bun script that needs live data, call `await db.sync.start()`.
+
 ## With Next.js
 
 Use [`@pylonsync/next`](https://npmjs.com/package/@pylonsync/next) for App Router server helpers, middleware, and cookie-aware auth. The full deploy story including Vercel env vars and CORS is at [docs.pylonsync.com/operations/vercel](https://docs.pylonsync.com/operations/vercel).
