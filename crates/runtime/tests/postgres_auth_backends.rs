@@ -460,3 +460,96 @@ fn oidc_token_backend_rotation_is_set_once_under_concurrency() {
     assert!(times.iter().all(|t| *t == times[0]), "{times:?}");
     b.revoke_grant(&format!("{hash}-grant")).unwrap();
 }
+
+/// Each store removes every credential of one user, reports the count, and
+/// leaves another user's credentials alone.
+fn clears_one_user(
+    sessions: &dyn SessionBackend,
+    api_keys: &dyn pylon_auth::api_key::ApiKeyBackend,
+    accounts: &dyn AccountBackend,
+    devices: &dyn pylon_auth::trusted_device::TrustedDeviceStore,
+) {
+    use pylon_auth::{api_key::ApiKey, trusted_device::TrustedDevice};
+    let run = format!("{:x}", rand::random::<u64>());
+    let (user, other) = (format!("u-1-{run}"), format!("u-2-{run}"));
+    for (owner, n) in [(&user, 1), (&user, 2), (&other, 3)] {
+        sessions.save(&Session::new(owner.clone()));
+        api_keys
+            .put(&ApiKey {
+                id: format!("key_{n}_{run}"),
+                user_id: owner.clone(),
+                name: "k".into(),
+                prefix: "p".into(),
+                secret_hash: "h".into(),
+                scopes: None,
+                expires_at: None,
+                last_used_at: None,
+                created_at: 100,
+            })
+            .unwrap();
+        accounts.upsert(&Account {
+            id: format!("acc_{n}_{run}"),
+            user_id: owner.clone(),
+            provider_id: "google".into(),
+            account_id: format!("sub_{n}_{run}"),
+            access_token: None,
+            refresh_token: None,
+            id_token: None,
+            access_token_expires_at: None,
+            refresh_token_expires_at: None,
+            scope: None,
+            password: None,
+            avatar_url: None,
+            external_orgs: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+        devices.create(TrustedDevice::mint(owner.clone(), None, 60));
+    }
+    let stored_sessions = |owner: &str| {
+        let all = sessions.load_all();
+        all.iter().filter(|s| s.user_id == owner).count()
+    };
+    assert_eq!(stored_sessions(&user), 2);
+
+    assert_eq!(sessions.remove_for_user(&user), Ok(()));
+    assert_eq!(api_keys.delete_for_user(&user), Ok(2));
+    assert_eq!(accounts.delete_for_user(&user), Ok(2));
+    assert_eq!(devices.revoke_all_for_user(&user), Ok(2));
+    for (owner, left) in [(&user, 0), (&other, 1)] {
+        assert_eq!(stored_sessions(owner), left);
+        assert_eq!(api_keys.list_for_user(owner).len(), left);
+        assert_eq!(accounts.find_for_user(owner).len(), left);
+        assert_eq!(devices.list_for_user(owner).len(), left);
+    }
+    // Nothing left is a success, so a retry can finish.
+    assert_eq!(api_keys.delete_for_user(&user), Ok(0));
+}
+
+#[test]
+fn sqlite_credential_stores_clear_one_user() {
+    use pylon_runtime::{
+        account_backend::SqliteAccountBackend, api_key_backend::SqliteApiKeyBackend,
+        session_backend::SqliteSessionBackend, trusted_device_backend::SqliteTrustedDeviceBackend,
+    };
+    clears_one_user(
+        &SqliteSessionBackend::in_memory().unwrap(),
+        &SqliteApiKeyBackend::in_memory().unwrap(),
+        &SqliteAccountBackend::in_memory().unwrap(),
+        &SqliteTrustedDeviceBackend::in_memory().unwrap(),
+    );
+}
+
+#[test]
+fn postgres_credential_stores_clear_one_user() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let p = pool(&url);
+    clears_one_user(
+        &PostgresSessionBackend::with_pool(p.clone()).unwrap(),
+        &PostgresApiKeyBackend::with_pool(p.clone()).unwrap(),
+        &PostgresAccountBackend::with_pool(p.clone()).unwrap(),
+        &PostgresTrustedDeviceBackend::with_pool(p).unwrap(),
+    );
+}

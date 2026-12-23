@@ -151,8 +151,9 @@ pub trait TrustedDeviceStore: Send + Sync {
 
     /// Delete every record owned by `user_id`. Returns the count
     /// deleted. Called from `/api/auth/account` deletion + from
-    /// "sign me out everywhere" flows.
-    fn revoke_all_for_user(&self, user_id: &str) -> usize;
+    /// "sign me out everywhere" flows. MUST report failure: a record that
+    /// survives still skips the second factor.
+    fn revoke_all_for_user(&self, user_id: &str) -> Result<usize, String>;
 }
 
 /// In-memory store keyed by token. Used in tests, dev mode, and the
@@ -213,11 +214,11 @@ impl TrustedDeviceStore for InMemoryTrustedDeviceStore {
         before != map.len()
     }
 
-    fn revoke_all_for_user(&self, user_id: &str) -> usize {
+    fn revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
         let mut map = self.inner.write().unwrap();
         let before = map.len();
         map.retain(|_, v| v.uid_neq(user_id));
-        before - map.len()
+        Ok(before - map.len())
     }
 }
 
@@ -314,7 +315,7 @@ mod tests {
         store.create(TrustedDevice::mint("u1", None, 60));
         store.create(TrustedDevice::mint("u1", None, 60));
         store.create(TrustedDevice::mint("u2", None, 60));
-        let removed = store.revoke_all_for_user("u1");
+        let removed = store.revoke_all_for_user("u1").unwrap();
         assert_eq!(removed, 2);
         assert_eq!(store.list_for_user("u1").len(), 0);
         assert_eq!(store.list_for_user("u2").len(), 1);

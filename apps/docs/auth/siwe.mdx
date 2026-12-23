@@ -134,7 +134,7 @@ Pylon lowercases the recovered address before lookup and storage. This makes che
 - **secp256k1 and Keccak-256:** Pylon uses the `k256` crate, the same audited primitives Ethereum uses.
 - **Nonce binding to address:** using `nonce-for-A` to sign in as B fails verification.
 - **Single-use nonces:** Pylon consumes each nonce on first verify, regardless of success.
-- **Domain pinning:** Pylon refuses a message signed for a domain that is not the app's, so a signature collected by another site cannot sign in here.
+- **Domain pinning:** Pylon refuses a message signed for a domain that is not the app's, so a signature made for another site cannot sign in here. It does not stop a phishing page that asks the user to sign a message naming your domain; the wallet's own domain warning covers that.
 - **Expiration enforcement:** Pylon honors `expirationTime` and `notBefore`.
 - **EIP-191 prefix:** Pylon applies it correctly, which defeats signature reuse from any other Ethereum-signed payload.
 

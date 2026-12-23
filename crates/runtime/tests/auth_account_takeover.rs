@@ -110,12 +110,14 @@ const ADMIN_TOKEN: &str = "account-takeover-admin-token";
 const MINT_SECRET: &str = "account-takeover-mint-secret-0123456789";
 
 fn start() -> (u16, Arc<Runtime>) {
-    // SAFETY: set before any server thread in this binary starts.
-    unsafe {
+    static ENV: std::sync::Once = std::sync::Once::new();
+    // SAFETY: every test calls `start` first and waits here, so this runs
+    // before any server thread in this binary starts.
+    ENV.call_once(|| unsafe {
         std::env::set_var("PYLON_DEV_MODE", "1");
         std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
         std::env::set_var("PYLON_TRUSTED_SECRET", MINT_SECRET);
-    }
+    });
     let port = loop {
         let base = 20_000 + rand::random::<u16>() % 8_000;
         if (0..4).all(|o| pylon_runtime::listen::port_is_free(base + o)) {

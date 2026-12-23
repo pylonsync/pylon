@@ -139,6 +139,20 @@ impl SessionBackend for SqliteSessionBackend {
         }
     }
 
+    fn remove_for_user(&self, user_id: &str) -> Result<(), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        guard
+            .execute(
+                &format!("DELETE FROM {TABLE} WHERE user_id = ?1"),
+                rusqlite::params![user_id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("sqlite remove_for_user failed: {e}"))
+    }
+
     fn remove_many(&self, tokens: &[String]) {
         let Ok(mut guard) = self.conn.lock() else {
             return;
@@ -267,6 +281,18 @@ mod pg {
             }) {
                 tracing::warn!("[pg] session remove failed: {e}");
             }
+        }
+
+        fn remove_for_user(&self, user_id: &str) -> Result<(), String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
+                        &[&user_id],
+                    )
+                })
+                .map(|_| ())
+                .map_err(|e| format!("pg remove_for_user failed: {e}"))
         }
 
         fn remove_many(&self, tokens: &[String]) {

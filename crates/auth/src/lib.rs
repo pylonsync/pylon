@@ -2673,6 +2673,9 @@ pub trait SessionBackend: Send + Sync {
             self.remove(token);
         }
     }
+    /// Remove every session of a user. MUST report failure: a row that
+    /// survives is a live session again after a restart.
+    fn remove_for_user(&self, user_id: &str) -> Result<(), String>;
 }
 
 /// A session store. In-memory by default; optionally backed by a
@@ -2932,30 +2935,39 @@ impl SessionStore {
             .collect()
     }
 
-    /// Revoke all sessions for a user. Returns the count removed.
+    /// Revoke all sessions for a user. Returns the count removed. A backend
+    /// failure is logged; see [`Self::try_revoke_all_for_user`].
     pub fn revoke_all_for_user(&self, user_id: &str) -> usize {
-        let n = self.revoke_all_for_user_inner(user_id);
-        if n > 0 {
-            self.sessions_ended([user_id]);
+        let (n, stored) = self.revoke_all_for_user_inner(user_id);
+        if let Err(e) = stored {
+            tracing::error!("[auth] removing the stored sessions of user {user_id} failed: {e}");
         }
         n
     }
 
-    fn revoke_all_for_user_inner(&self, user_id: &str) -> usize {
-        let tokens: Vec<String> = {
+    /// [`Self::revoke_all_for_user`] that fails when the backend keeps the
+    /// sessions. They have stopped working in this process either way; a
+    /// stored one would work again after a restart. Safe to call again.
+    pub fn try_revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let (n, stored) = self.revoke_all_for_user_inner(user_id);
+        stored.map(|()| n)
+    }
+
+    fn revoke_all_for_user_inner(&self, user_id: &str) -> (usize, Result<(), String>) {
+        let removed = {
             let mut sessions = self.sessions.lock().unwrap();
-            let tokens: Vec<String> = sessions
-                .iter()
-                .filter(|(_, s)| s.user_id == user_id)
-                .map(|(t, _)| t.clone())
-                .collect();
-            for t in &tokens {
-                sessions.remove(t);
-            }
-            tokens
+            let before = sessions.len();
+            sessions.retain(|_, s| s.user_id != user_id);
+            before - sessions.len()
         };
-        self.remove_from_backend(&tokens);
-        tokens.len()
+        let stored = self
+            .backend
+            .as_ref()
+            .map_or(Ok(()), |b| b.remove_for_user(user_id));
+        if removed > 0 {
+            self.sessions_ended([user_id]);
+        }
+        (removed, stored)
     }
 
     /// Sweep expired sessions. Returns the count removed.
@@ -3208,18 +3220,11 @@ pub trait AccountBackend: Send + Sync {
     fn find_for_user(&self, user_id: &str) -> Vec<Account>;
     /// Remove a single provider link. Returns `true` if a row was removed.
     fn unlink(&self, provider_id: &str, account_id: &str) -> bool;
-    /// Remove every account link for a user. Used during account
-    /// deletion to ensure no OAuth references survive past a user row
-    /// delete. Default implementation walks `find_for_user` + `unlink`;
-    /// SQL backends can override with a single DELETE.
-    fn delete_for_user(&self, user_id: &str) -> usize {
-        let accounts = self.find_for_user(user_id);
-        let n = accounts.len();
-        for a in accounts {
-            self.unlink(&a.provider_id, &a.account_id);
-        }
-        n
-    }
+    /// Remove every account link for a user and return how many there
+    /// were. Used during account deletion to ensure no OAuth references
+    /// survive past a user row delete. MUST report failure: a link that
+    /// survives still signs in.
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String>;
     /// Every account in the store. Used by `AccountStore::list_all_unfiltered`
     /// to power the Studio admin inspector. Backends that can stream
     /// (SQLite, Postgres) just `SELECT *`; the in-memory backend
@@ -3279,6 +3284,12 @@ impl AccountBackend for InMemoryAccountBackend {
             .remove(&(provider_id.to_string(), account_id.to_string()))
             .is_some()
     }
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let before = accounts.len();
+        accounts.retain(|_, account| account.user_id != user_id);
+        Ok(before - accounts.len())
+    }
     fn list_all(&self) -> Vec<Account> {
         self.accounts.lock().unwrap().values().cloned().collect()
     }
@@ -3330,7 +3341,7 @@ impl AccountStore {
     pub fn find_for_user(&self, user_id: &str) -> Vec<Account> {
         self.backend.find_for_user(user_id)
     }
-    pub fn delete_for_user(&self, user_id: &str) -> usize {
+    pub fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         self.backend.delete_for_user(user_id)
     }
 
@@ -4559,6 +4570,34 @@ mod tests {
         assert_eq!(taken(&seen), ["dave"]);
     }
 
+    #[test]
+    fn a_kept_stored_session_is_an_error_until_a_retry_removes_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Backend(Arc<AtomicBool>);
+        impl SessionBackend for Backend {
+            fn load_all(&self) -> Vec<Session> {
+                Vec::new()
+            }
+            fn save(&self, _: &Session) {}
+            fn remove(&self, _: &str) {}
+            fn remove_for_user(&self, _: &str) -> Result<(), String> {
+                match self.0.load(Ordering::Relaxed) {
+                    true => Err("disk full".into()),
+                    false => Ok(()),
+                }
+            }
+        }
+        let failing = Arc::new(AtomicBool::new(true));
+        let store = SessionStore::with_backend(Box::new(Backend(Arc::clone(&failing))));
+        let session = store.create("u1".into());
+        assert!(store.try_revoke_all_for_user("u1").is_err());
+        assert!(store.get(&session.token).is_none());
+        // Nothing is left in memory, and the stored copy still counts.
+        assert!(store.try_revoke_all_for_user("u1").is_err());
+        failing.store(false, Ordering::Relaxed);
+        assert_eq!(store.try_revoke_all_for_user("u1"), Ok(0));
+    }
+
     /// Review P3: the sweep ran every backend DELETE while holding the
     /// sessions lock (every request waited), one statement per token, and
     /// called the listeners once per user (each call scanned every
@@ -4579,6 +4618,9 @@ mod tests {
             fn save(&self, _: &Session) {}
             fn remove(&self, _: &str) {
                 self.0.batches.lock().unwrap().push((1, false));
+            }
+            fn remove_for_user(&self, _: &str) -> Result<(), String> {
+                Ok(())
             }
             fn remove_many(&self, tokens: &[String]) {
                 let unlocked = self

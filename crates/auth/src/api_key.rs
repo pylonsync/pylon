@@ -82,6 +82,9 @@ pub trait ApiKeyBackend: Send + Sync {
     fn put(&self, key: &ApiKey) -> Result<(), String>;
     fn get(&self, id: &str) -> Option<ApiKey>;
     fn delete(&self, id: &str) -> bool;
+    /// Delete every key of a user and return how many there were. MUST
+    /// report failure: a key that survives still signs in.
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String>;
     /// All keys for a given user, used by management endpoints.
     fn list_for_user(&self, user_id: &str) -> Vec<ApiKey>;
     /// Update `last_used_at`. Called on every successful auth — must
@@ -122,6 +125,12 @@ impl ApiKeyBackend for InMemoryApiKeyBackend {
     }
     fn delete(&self, id: &str) -> bool {
         self.keys.lock().unwrap().remove(id).is_some()
+    }
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut keys = self.keys.lock().unwrap();
+        let before = keys.len();
+        keys.retain(|_, key| key.user_id != user_id);
+        Ok(before - keys.len())
     }
     fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
         self.keys
@@ -259,6 +268,11 @@ impl ApiKeyStore {
 
     pub fn revoke(&self, id: &str) -> bool {
         self.backend.delete(id)
+    }
+
+    /// Delete every key of a user and return how many there were.
+    pub fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.backend.delete_for_user(user_id)
     }
 
     /// The key with this id, without verifying a secret. For server code
@@ -420,6 +434,9 @@ mod tests {
             }
             fn delete(&self, _id: &str) -> bool {
                 false
+            }
+            fn delete_for_user(&self, _user_id: &str) -> Result<usize, String> {
+                Err("connection closed".into())
             }
             fn list_for_user(&self, _user_id: &str) -> Vec<ApiKey> {
                 vec![]
