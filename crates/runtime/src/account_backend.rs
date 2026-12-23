@@ -140,31 +140,20 @@ const SELECT_COLS: &str = "id, user_id, provider_id, account_id, access_token, \
     refresh_token, id_token, access_token_expires_at, refresh_token_expires_at, \
     scope, password, avatar_url, external_orgs, created_at, updated_at";
 
-impl AccountBackend for SqliteAccountBackend {
-    fn upsert(&self, a: &Account) {
-        if let Ok(guard) = self.conn.lock() {
-            // ON CONFLICT on the composite key — preserves the original
-            // row id so external references stay valid across
-            // re-authentications.
-            let _ = guard.execute(
+impl SqliteAccountBackend {
+    /// Insert a link with the given `ON CONFLICT` clause. `false` when the
+    /// clause left the table unchanged.
+    fn insert(&self, a: &Account, on_conflict: &str) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        guard
+            .execute(
                 &format!(
-                    "INSERT INTO {SQLITE_TABLE}
-                       (id, user_id, provider_id, account_id, access_token, refresh_token,
-                        id_token, access_token_expires_at, refresh_token_expires_at,
-                        scope, password, avatar_url, external_orgs, created_at, updated_at)
+                    "INSERT INTO {SQLITE_TABLE} ({SELECT_COLS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                     ON CONFLICT(provider_id, account_id) DO UPDATE SET
-                       user_id = excluded.user_id,
-                       access_token = excluded.access_token,
-                       refresh_token = excluded.refresh_token,
-                       id_token = excluded.id_token,
-                       access_token_expires_at = excluded.access_token_expires_at,
-                       refresh_token_expires_at = excluded.refresh_token_expires_at,
-                       scope = excluded.scope,
-                       password = excluded.password,
-                       avatar_url = excluded.avatar_url,
-                       external_orgs = excluded.external_orgs,
-                       updated_at = excluded.updated_at"
+                     ON CONFLICT {on_conflict}"
                 ),
                 rusqlite::params![
                     a.id,
@@ -183,8 +172,77 @@ impl AccountBackend for SqliteAccountBackend {
                     a.created_at as i64,
                     a.updated_at as i64,
                 ],
-            );
-        }
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite account insert failed: {e}"))
+    }
+}
+
+impl AccountBackend for SqliteAccountBackend {
+    fn upsert(&self, a: &Account) {
+        // ON CONFLICT on the composite key — preserves the original
+        // row id so external references stay valid across
+        // re-authentications.
+        let _ = self.insert(
+            a,
+            "(provider_id, account_id) DO UPDATE SET
+               user_id = excluded.user_id,
+               access_token = excluded.access_token,
+               refresh_token = excluded.refresh_token,
+               id_token = excluded.id_token,
+               access_token_expires_at = excluded.access_token_expires_at,
+               refresh_token_expires_at = excluded.refresh_token_expires_at,
+               scope = excluded.scope,
+               password = excluded.password,
+               avatar_url = excluded.avatar_url,
+               external_orgs = excluded.external_orgs,
+               updated_at = excluded.updated_at",
+        );
+    }
+
+    fn insert_new(&self, a: &Account) -> Result<bool, String> {
+        self.insert(a, "(provider_id, account_id) DO NOTHING")
+    }
+
+    fn update_existing(&self, a: &Account) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        guard
+            .execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET
+                       access_token = ?4,
+                       refresh_token = ?5,
+                       id_token = ?6,
+                       access_token_expires_at = ?7,
+                       refresh_token_expires_at = ?8,
+                       scope = ?9,
+                       password = ?10,
+                       avatar_url = ?11,
+                       external_orgs = ?12,
+                       updated_at = ?13
+                     WHERE provider_id = ?1 AND account_id = ?2 AND user_id = ?3"
+                ),
+                rusqlite::params![
+                    a.provider_id,
+                    a.account_id,
+                    a.user_id,
+                    a.access_token,
+                    a.refresh_token,
+                    a.id_token,
+                    a.access_token_expires_at.map(|n| n as i64),
+                    a.refresh_token_expires_at.map(|n| n as i64),
+                    a.scope,
+                    a.password,
+                    a.avatar_url,
+                    a.external_orgs,
+                    a.updated_at as i64,
+                ],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite account update failed: {e}"))
     }
 
     fn find_by_provider(&self, provider_id: &str, account_id: &str) -> Option<Account> {
@@ -361,50 +419,104 @@ mod pg {
         }
     }
 
+    impl PostgresAccountBackend {
+        /// Insert a link with the given `ON CONFLICT` clause. `false` when the
+        /// clause left the table unchanged.
+        fn insert(&self, a: &Account, on_conflict: &str) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "INSERT INTO {PG_TABLE} ({SELECT_COLS})
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                             ON CONFLICT {on_conflict}"
+                        ),
+                        &[
+                            &a.id,
+                            &a.user_id,
+                            &a.provider_id,
+                            &a.account_id,
+                            &a.access_token,
+                            &a.refresh_token,
+                            &a.id_token,
+                            &a.access_token_expires_at.map(|n| n as i64),
+                            &a.refresh_token_expires_at.map(|n| n as i64),
+                            &a.scope,
+                            &a.password,
+                            &a.avatar_url,
+                            &a.external_orgs,
+                            &(a.created_at as i64),
+                            &(a.updated_at as i64),
+                        ],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg account insert failed: {e}"))
+        }
+    }
+
     impl AccountBackend for PostgresAccountBackend {
         fn upsert(&self, a: &Account) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "INSERT INTO {PG_TABLE}
-                           (id, user_id, provider_id, account_id, access_token, refresh_token,
-                            id_token, access_token_expires_at, refresh_token_expires_at,
-                            scope, password, avatar_url, external_orgs, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-                         ON CONFLICT (provider_id, account_id) DO UPDATE SET
-                           user_id = EXCLUDED.user_id,
-                           access_token = EXCLUDED.access_token,
-                           refresh_token = EXCLUDED.refresh_token,
-                           id_token = EXCLUDED.id_token,
-                           access_token_expires_at = EXCLUDED.access_token_expires_at,
-                           refresh_token_expires_at = EXCLUDED.refresh_token_expires_at,
-                           scope = EXCLUDED.scope,
-                           password = EXCLUDED.password,
-                           avatar_url = EXCLUDED.avatar_url,
-                           external_orgs = EXCLUDED.external_orgs,
-                           updated_at = EXCLUDED.updated_at"
-                    ),
-                    &[
-                        &a.id,
-                        &a.user_id,
-                        &a.provider_id,
-                        &a.account_id,
-                        &a.access_token,
-                        &a.refresh_token,
-                        &a.id_token,
-                        &a.access_token_expires_at.map(|n| n as i64),
-                        &a.refresh_token_expires_at.map(|n| n as i64),
-                        &a.scope,
-                        &a.password,
-                        &a.avatar_url,
-                        &a.external_orgs,
-                        &(a.created_at as i64),
-                        &(a.updated_at as i64),
-                    ],
-                )
-            }) {
+            if let Err(e) = self.insert(
+                a,
+                "(provider_id, account_id) DO UPDATE SET
+                   user_id = EXCLUDED.user_id,
+                   access_token = EXCLUDED.access_token,
+                   refresh_token = EXCLUDED.refresh_token,
+                   id_token = EXCLUDED.id_token,
+                   access_token_expires_at = EXCLUDED.access_token_expires_at,
+                   refresh_token_expires_at = EXCLUDED.refresh_token_expires_at,
+                   scope = EXCLUDED.scope,
+                   password = EXCLUDED.password,
+                   avatar_url = EXCLUDED.avatar_url,
+                   external_orgs = EXCLUDED.external_orgs,
+                   updated_at = EXCLUDED.updated_at",
+            ) {
                 tracing::warn!("[pg] account upsert failed: {e}");
             }
+        }
+
+        fn insert_new(&self, a: &Account) -> Result<bool, String> {
+            self.insert(a, "(provider_id, account_id) DO NOTHING")
+        }
+
+        fn update_existing(&self, a: &Account) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "UPDATE {PG_TABLE} SET
+                               access_token = $4,
+                               refresh_token = $5,
+                               id_token = $6,
+                               access_token_expires_at = $7,
+                               refresh_token_expires_at = $8,
+                               scope = $9,
+                               password = $10,
+                               avatar_url = $11,
+                               external_orgs = $12,
+                               updated_at = $13
+                             WHERE provider_id = $1 AND account_id = $2 AND user_id = $3"
+                        ),
+                        &[
+                            &a.provider_id,
+                            &a.account_id,
+                            &a.user_id,
+                            &a.access_token,
+                            &a.refresh_token,
+                            &a.id_token,
+                            &a.access_token_expires_at.map(|n| n as i64),
+                            &a.refresh_token_expires_at.map(|n| n as i64),
+                            &a.scope,
+                            &a.password,
+                            &a.avatar_url,
+                            &a.external_orgs,
+                            &(a.updated_at as i64),
+                        ],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg account update failed: {e}"))
         }
 
         fn find_by_provider(&self, provider_id: &str, account_id: &str) -> Option<Account> {

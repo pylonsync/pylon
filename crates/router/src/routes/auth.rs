@@ -1261,6 +1261,9 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// sign-in that found the row by that address. Call it before minting the
 /// session.
 ///
+/// Linked accounts go before sessions: an OAuth sign-in that runs at the same
+/// time looks for its link again once it has a session.
+///
 /// Anyone can register an address they do not own, so until the first proof
 /// every credential on the row may belong to somebody else. The first proof
 /// removes them all (password, second factor, phone, wallet, sessions, API
@@ -1272,7 +1275,7 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 ///
 /// `emailVerified` is written last, so a failure part way leaves the row
 /// unverified and the next sign-in runs this again. Claims of one user run one
-/// at a time (see [`lock_user_credentials`]), on a fresh read of the row: of
+/// at a time (see [`lock_email_claim`]), on a fresh read of the row: of
 /// two proofs that arrive together, the second must not end the session the
 /// first one made. No-op for a verified row,
 /// and for a User entity without an `emailVerified` field, where a first proof
@@ -1280,44 +1283,6 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 pub(crate) fn claim_account_by_email_proof(
     ctx: &RouterContext,
     row: &serde_json::Value,
-) -> Result<(), pylon_http::DataError> {
-    let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let lock = lock_user_credentials(user_id);
-    claim_account_with_lock(ctx, row, &lock)
-}
-
-/// Whether a User row's `emailVerified` is empty or false.
-pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
-    match row.get("emailVerified") {
-        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    }
-}
-
-/// Serializes the flows that add a credential to a user with the claim that
-/// removes them all.
-pub(crate) fn lock_user_credentials(user_id: &str) -> UserCredentialLock {
-    use std::hash::{Hash, Hasher};
-    static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    user_id.hash(&mut hasher);
-    let slot = hasher.finish() as usize % LOCKS.len();
-    UserCredentialLock {
-        _guard: LOCKS[slot].lock().unwrap_or_else(|e| e.into_inner()),
-    }
-}
-
-pub(crate) struct UserCredentialLock {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-/// [`claim_account_by_email_proof`] for a caller that holds the lock of the
-/// row's user.
-pub(crate) fn claim_account_with_lock(
-    ctx: &RouterContext,
-    row: &serde_json::Value,
-    _lock: &UserCredentialLock,
 ) -> Result<(), pylon_http::DataError> {
     let manifest = ctx.store.manifest();
     let entity = manifest.auth.user.entity.as_str();
@@ -1330,7 +1295,7 @@ pub(crate) fn claim_account_with_lock(
     let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
         return Ok(());
     };
-    if !is_email_unverified(row) {
+    if !crate::is_email_unverified(row) {
         return Ok(());
     }
     let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1341,13 +1306,14 @@ pub(crate) fn claim_account_with_lock(
         });
     }
 
+    let _claim = lock_email_claim(user_id);
     let Some(row) = ctx.store.get_by_id(entity, user_id)? else {
         return Err(pylon_http::DataError {
             code: "USER_NOT_FOUND".into(),
             message: "Account no longer exists".into(),
         });
     };
-    if !is_email_unverified(&row) {
+    if !crate::is_email_unverified(&row) {
         return Ok(());
     }
 
@@ -1358,17 +1324,31 @@ pub(crate) fn claim_account_with_lock(
         remove_credentials(ctx, &row, user_id, fields)?;
     }
 
-    let verified = if verified_field.field_type == "bool" {
-        serde_json::json!(true)
-    } else {
-        serde_json::json!(pylon_kernel::util::now_iso())
-    };
     ctx.store.update(
         entity,
         user_id,
-        &serde_json::json!({ "emailVerified": verified }),
+        &serde_json::json!({ "emailVerified": verified_value(verified_field) }),
     )?;
     Ok(())
+}
+
+/// The value of an `emailVerified` field for an address proven now.
+pub(crate) fn verified_value(field: &pylon_kernel::ManifestField) -> serde_json::Value {
+    if field.field_type == "bool" {
+        serde_json::json!(true)
+    } else {
+        serde_json::json!(pylon_kernel::util::now_iso())
+    }
+}
+
+/// Runs the claims of one user one at a time in this process.
+fn lock_email_claim(user_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    user_id.hash(&mut hasher);
+    let slot = hasher.finish() as usize % LOCKS.len();
+    LOCKS[slot].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The value that empties a credential field. `None` leaves the field alone:

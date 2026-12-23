@@ -430,7 +430,7 @@ pub mod builtin {
     /// code_verifier/challenge and stores them in the OAuth state
     /// record alongside the redirect URLs. Twitter's userinfo
     /// doesn't include email without an extra approval; users with
-    /// email-disabled accounts fall back to `<username>.<id>@x.invalid`
+    /// email-disabled accounts fall back to `<username>-<random>@x.invalid`
     /// (caller decides whether to accept). Returned `id` is the
     /// Twitter snowflake.
     pub static TWITTER: ProviderSpec = ProviderSpec {
@@ -526,7 +526,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             // Reddit doesn't expose email — fall back to a synthesized
-            // username.id@reddit.invalid so account-store still has a
+            // username-random@reddit.invalid so account-store still has a
             // value. Apps that require a real email should reject.
             email_path: "/name",
             email_verified_path: None,

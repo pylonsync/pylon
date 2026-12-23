@@ -21,7 +21,7 @@ Pylon ships native OAuth for 25 providers, plus OpenID Connect discovery for any
 | LinkedIn | `linkedin` | OIDC |
 | Facebook | `facebook` | `email public_profile` |
 | GitLab | `gitlab` | OIDC |
-| Reddit | `reddit` | No email exposed — synthesized as `<name>.<id>@reddit.invalid` |
+| Reddit | `reddit` | No email exposed — synthesized as `<name>-<random>@reddit.invalid` |
 | Notion | `notion` | Basic-auth + JSON body, `Notion-Version` header |
 | Linear | `linear` | GraphQL userinfo |
 | Vercel | `vercel` | — |
@@ -89,7 +89,7 @@ Default is `common` (any account — work, school, personal).
 
 ### Twitter / X
 
-Twitter requires PKCE. Pylon generates the verifier and challenge automatically and stores them in the OAuth state record. No extra config is needed. Twitter's userinfo does not include email by default, so Pylon synthesizes `<username>.<id>@x.invalid` to give account rows a value. Apps that require a real email should reject these accounts.
+Twitter requires PKCE. Pylon generates the verifier and challenge automatically and stores them in the OAuth state record. No extra config is needed. Twitter's userinfo does not include email by default, so Pylon synthesizes `<username>-<random>@x.invalid` to give account rows a value. Apps that require a real email should reject these accounts.
 
 ### Generic OIDC
 

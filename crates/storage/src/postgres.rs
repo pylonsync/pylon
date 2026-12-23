@@ -648,25 +648,7 @@ pub fn plan_from_snapshot(snapshot: &crate::SchemaSnapshot, target: &AppManifest
 // CRUD SQL generation helpers (used by live adapter, testable without a DB)
 // ---------------------------------------------------------------------------
 
-/// Generate a lex-sortable, monotonic-ish unique ID.
-///
-/// Format: 32 hex chars of `as_nanos()` (zero-padded) followed by 8 hex chars
-/// of a per-process atomic counter. The counter prevents collisions when two
-/// inserts hit the same nanosecond and — critically — keeps order stable: an
-/// id minted at the same nanosecond is monotonically greater than the
-/// previous one. Width is fixed at 40 chars so lexicographic comparison
-/// matches creation order, which is what cursor pagination relies on.
-pub fn generate_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{ts:032x}{seq:08x}")
-}
+pub use pylon_kernel::util::generate_id;
 
 /// Convert a JSON value to its string representation for use as a SQL parameter.
 ///

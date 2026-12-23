@@ -314,6 +314,7 @@ fn peer_ip_unix(fd: std::os::unix::io::RawFd) -> Option<std::net::IpAddr> {
     }
 }
 
+use pylon_kernel::util::generate_id;
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, StudioConfig};
 use rusqlite::Connection;
 
@@ -6485,18 +6486,6 @@ where
             Err(e)
         }
     }
-}
-
-fn generate_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{nanos:032x}{seq:08x}")
 }
 
 /// Honor a caller-supplied `id` if it's well-formed, otherwise generate
