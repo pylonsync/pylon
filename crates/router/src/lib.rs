@@ -1051,6 +1051,14 @@ pub(crate) struct OAuthError {
     pub(crate) message: String,
 }
 
+/// A completed OAuth callback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct OAuthLogin {
+    pub(crate) user_id: String,
+    pub(crate) session: pylon_auth::Session,
+    pub(crate) link: pylon_auth::session_handoff::AccountLink,
+}
+
 /// Shared OAuth code-for-session exchange. Returns the user_id + minted
 /// Truncate (and elide) error strings before they end up in
 /// `oauth_error_message` redirect URLs. Provider error bodies can be
@@ -1090,7 +1098,7 @@ pub(crate) fn complete_oauth_login_pkce(
     pkce_verifier: Option<&str>,
     dev_email: Option<&str>,
     dev_name: Option<&str>,
-) -> Result<(String, pylon_auth::Session), OAuthError> {
+) -> Result<OAuthLogin, OAuthError> {
     let (userinfo, tokens) = if let Some(code) = code {
         let registry = pylon_auth::OAuthRegistry::shared();
         let config = registry.get(provider).cloned().ok_or_else(|| OAuthError {
@@ -1158,7 +1166,15 @@ pub(crate) fn complete_oauth_login_pkce(
         });
     };
 
-    complete_login_from_userinfo(ctx, provider, &userinfo, &tokens)
+    let (user_id, session) = complete_login_from_userinfo(ctx, provider, &userinfo, &tokens)?;
+    Ok(OAuthLogin {
+        user_id,
+        session,
+        link: pylon_auth::session_handoff::AccountLink {
+            provider: provider.to_string(),
+            account_id: userinfo.provider_account_id,
+        },
+    })
 }
 
 /// Turn a provider's identity into a Pylon session: link or create
@@ -1343,17 +1359,7 @@ fn complete_login(
         )?
     };
     let mut session = ctx.session_store.create(user_id.clone());
-    // An email proof removes the links of an unverified user first and the
-    // sessions second. When it ran before this read, the link is gone; when it
-    // runs later, it finds the session.
-    let still_linked = ctx
-        .account_store
-        .find_by_provider(provider, &userinfo.provider_account_id)
-        .is_some_and(|link| link.user_id == user_id);
-    if !still_linked {
-        ctx.session_store.revoke(&session.token);
-        return Err(link_removed());
-    }
+    require_link(ctx, &session, provider, &userinfo.provider_account_id)?;
     // Federated org mirroring (0.6.2): when this provider is the app's
     // configured IdP, reconcile local Org memberships against the `orgs`
     // claim it just sent. Runs after the Account row is upserted, so the
@@ -1444,6 +1450,27 @@ fn sign_up_in_progress() -> OAuthError {
     }
 }
 
+/// Revoke a session that was just created from an account link when the link is
+/// gone.
+///
+/// An email proof removes the links of an unverified user first and the
+/// sessions second. When it ran before this read, the link is gone; when it
+/// runs later, it finds the session.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn require_link(
+    ctx: &RouterContext,
+    session: &pylon_auth::Session,
+    provider: &str,
+    account_id: &str,
+) -> Result<(), OAuthError> {
+    let link = ctx.account_store.find_by_provider(provider, account_id);
+    if link.is_some_and(|link| link.user_id == session.user_id) {
+        return Ok(());
+    }
+    ctx.session_store.revoke(&session.token);
+    Err(link_removed())
+}
+
 /// The sign-in lost its link while it ran.
 #[cfg(not(target_arch = "wasm32"))]
 fn link_removed() -> OAuthError {
@@ -1473,26 +1500,18 @@ fn user_lookup_failed(e: pylon_http::DataError) -> OAuthError {
     }
 }
 
-/// The fields that say whether the address of a new User row is proven, or
-/// `None` when the row could not say that it is unproven: a default of
-/// `emailVerified` would fill the empty value in.
+/// The value of `emailVerified` in a new User row whose address is not proven,
+/// or `None` when the field cannot hold one. It is always written: a default
+/// of the schema or of the database column would mark the row verified.
 #[cfg(not(target_arch = "wasm32"))]
-fn email_verified_fields(
-    field: Option<&pylon_kernel::ManifestField>,
-    verified: bool,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let mut fields = serde_json::Map::new();
-    let Some(field) = field else {
-        return Some(fields);
-    };
-    if verified {
-        fields.insert(field.name.clone(), routes::auth::verified_value(field));
-    } else if field.field_type == "bool" {
-        fields.insert(field.name.clone(), serde_json::json!(false));
-    } else if field.default.as_ref().is_some_and(|d| !d.is_null()) {
-        return None;
+fn unverified_value(field: &pylon_kernel::ManifestField) -> Option<serde_json::Value> {
+    let has_default = field.default.as_ref().is_some_and(|d| !d.is_null());
+    match field.field_type.as_str() {
+        "bool" => Some(serde_json::json!(false)),
+        _ if field.optional && !has_default => Some(serde_json::Value::Null),
+        "string" | "richtext" => Some(serde_json::json!("")),
+        _ => None,
     }
-    Some(fields)
 }
 
 /// Common path for OAuth callbacks that need to either match an
@@ -1576,14 +1595,19 @@ fn handle_oauth_user_lookup_or_create(
     if email_link == EmailLink::Unverified && verified_field.is_none() {
         return Err(not_confirmed());
     }
-    let verified_fields =
-        email_verified_fields(verified_field, email_link == EmailLink::ByEmail).ok_or_else(|| {
+    let verified = match verified_field {
+        Some(field) if email_link == EmailLink::ByEmail => {
+            Some(routes::auth::verified_value(field))
+        }
+        Some(field) => Some(unverified_value(field).ok_or_else(|| {
             tracing::warn!(
-                "[oauth] {}: refused a sign-up without a verified email, because the default of {user_entity_name}.emailVerified marks every new row verified",
+                "[oauth] {}: refused a sign-up without a verified email, because {user_entity_name}.emailVerified cannot be empty. Make the field optional and remove its default.",
                 userinfo.provider
             );
             not_confirmed()
-        })?;
+        })?),
+        None => None,
+    };
 
     // The link goes first: an email proof finds the user only through the row,
     // so it always sees the link and removes it.
@@ -1603,8 +1627,8 @@ fn handle_oauth_user_lookup_or_create(
         "displayName": display_name,
         "createdAt": now,
     });
-    if let Some(row) = row.as_object_mut() {
-        row.extend(verified_fields);
+    if let Some(verified) = verified {
+        row["emailVerified"] = verified;
     }
     ctx.store.insert(user_entity_name, &row).map_err(|e| {
         if let Err(e) = ctx.account_store.delete_for_user(&id) {
@@ -6580,7 +6604,7 @@ mod auth_gate_tests {
                 .unwrap_or_else(|e| panic!("{}", e.message));
             let row = store.last_insert.lock().unwrap().clone().expect("inserted");
             assert_eq!(row["email"], "new@example.com");
-            assert!(row.get("emailVerified").is_none(), "{row}");
+            assert!(row["emailVerified"].is_null(), "{row}");
         });
     }
 
@@ -6592,11 +6616,13 @@ mod auth_gate_tests {
         use serde_json::json;
         let anon = AuthContext::anonymous();
         for (verified_type, default, stored) in [
-            ("datetime", None, Some(None)),
+            ("datetime", None, Some(json!(null))),
             ("datetime", Some(json!("now")), None),
             ("datetime", Some(json!(false)), None),
-            ("bool", None, Some(Some(json!(false)))),
-            ("bool", Some(json!(true)), Some(Some(json!(false)))),
+            ("string", None, Some(json!(null))),
+            ("string", Some(json!("now")), Some(json!(""))),
+            ("bool", None, Some(json!(false))),
+            ("bool", Some(json!(true)), Some(json!(false))),
         ] {
             for link in [EmailLink::Unverified, EmailLink::Never] {
                 let options = UserCtxOptions {
@@ -6610,11 +6636,7 @@ mod auth_gate_tests {
                     let row = store.last_insert.lock().unwrap().clone();
                     let case = format!("{verified_type} {default:?}");
                     assert_eq!(result.is_ok(), stored.is_some(), "{case}");
-                    assert_eq!(
-                        row.map(|r| r.get("emailVerified").cloned()),
-                        stored,
-                        "{case}"
-                    );
+                    assert_eq!(row.map(|r| r["emailVerified"].clone()), stored, "{case}");
                 });
             }
         }

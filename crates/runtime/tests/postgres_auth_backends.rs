@@ -335,13 +335,17 @@ fn session_handoff_backend_is_single_use_and_keeps_the_binding() {
     let Some(url) = pg_url() else {
         return;
     };
-    use pylon_auth::session_handoff::{SessionHandoff, SessionHandoffBackend};
+    use pylon_auth::session_handoff::{AccountLink, SessionHandoff, SessionHandoffBackend};
     let b = pylon_runtime::session_handoff_backend::PostgresSessionHandoffBackend::with_pool(pool(
         &url,
     ))
     .expect("with_pool");
     let h = SessionHandoff {
         user_id: "user_pg_handoff".into(),
+        link: AccountLink {
+            provider: "google".into(),
+            account_id: "sub_pg_handoff".into(),
+        },
         target_host: "feedback.acme.com".into(),
         redirect_url: "https://feedback.acme.com/p".into(),
         binding: Some("bind_hash".into()),

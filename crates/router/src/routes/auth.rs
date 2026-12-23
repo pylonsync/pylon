@@ -170,10 +170,10 @@ fn request_cookie(ctx: &RouterContext, name: &str) -> Option<String> {
 /// started the sign-in.
 fn finish_browser_sign_in(
     ctx: &RouterContext,
-    user_id: &str,
-    session_token: &str,
+    login: crate::OAuthLogin,
     state: &pylon_auth::OAuthState,
 ) -> Result<(), crate::OAuthError> {
+    let session_token = login.session.token.as_str();
     if let Some(host) = tenant_redirect_host(ctx, &state.callback_url) {
         if request_host_normalized(ctx).as_deref() != Some(host.as_str()) {
             ctx.session_store.revoke(session_token);
@@ -187,9 +187,13 @@ fn finish_browser_sign_in(
                     message: "Start the sign-in from the site you want to be signed in to.".into(),
                 });
             };
-            let code =
-                ctx.session_handoff
-                    .create(user_id, &host, &state.callback_url, Some(binding));
+            let code = ctx.session_handoff.create(
+                &login.user_id,
+                login.link,
+                &host,
+                &state.callback_url,
+                Some(binding),
+            );
             ctx.add_response_header(
                 "Location",
                 format!("https://{host}/api/auth/handoff?code={}", url_encode(&code)),
@@ -1559,7 +1563,7 @@ const OPTIONAL_USER_STAMPS: &[&str] = &[
 ];
 
 /// `row` without the [`OPTIONAL_USER_STAMPS`] the User entity does not
-/// declare.
+/// declare. A verification time becomes `true` for a boolean `emailVerified`.
 fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json::Value {
     let manifest = ctx.store.manifest();
     let Some(user) = manifest
@@ -1575,6 +1579,11 @@ fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json:
     obj.retain(|k, _| {
         !OPTIONAL_USER_STAMPS.contains(&k.as_str()) || user.fields.iter().any(|f| &f.name == k)
     });
+    if let Some(field) = user.fields.iter().find(|f| f.name == "emailVerified") {
+        if obj.get("emailVerified").is_some_and(|v| v.is_string()) && field.field_type == "bool" {
+            obj.insert("emailVerified".into(), verified_value(field));
+        }
+    }
     serde_json::Value::Object(obj)
 }
 
@@ -2266,6 +2275,13 @@ pub(crate) fn handle(
                 // of times and still be flagged unverified.
                 let now = pylon_kernel::util::now_iso();
                 accept_invites_for_verified_email(ctx, user_id, &email);
+                let manifest = ctx.store.manifest();
+                let verified = manifest
+                    .entities
+                    .iter()
+                    .find(|e| e.name == manifest.auth.user.entity)
+                    .and_then(|e| e.fields.iter().find(|f| f.name == "emailVerified"))
+                    .map_or_else(|| serde_json::json!(now), verified_value);
                 // Schemas without an emailVerified field will reject
                 // the unknown column. Schemas with it (recommended)
                 // accept the update. Log + return failures so a
@@ -2275,7 +2291,7 @@ pub(crate) fn handle(
                 if let Err(e) = ctx.store.update(
                     &ctx.store.manifest().auth.user.entity,
                     user_id,
-                    &serde_json::json!({ "emailVerified": now }),
+                    &serde_json::json!({ "emailVerified": verified }),
                 ) {
                     tracing::warn!(
                         "[auth] email/verify: failed to persist emailVerified for user {}: {}",
@@ -2821,10 +2837,14 @@ pub(crate) fn handle(
                     ),
                 ));
             }
+            let session = create_session_with_device(ctx, record.user_id.clone());
+            let link = &record.link;
+            if let Err(e) = crate::require_link(ctx, &session, &link.provider, &link.account_id) {
+                return Some((e.status, json_error(e.code, &e.message)));
+            }
             // The sign-in record was written at the callback; the guest
             // session to merge is the one on this (tenant) host.
             merge_guest_into(ctx, &record.user_id, GuestMerge::Caller);
-            let session = create_session_with_device(ctx, record.user_id);
             ctx.set_browser_session_cookie(&session.token);
             ctx.add_response_header("Location", record.redirect_url);
             return Some((302, String::new()));
@@ -2905,17 +2925,15 @@ pub(crate) fn handle(
             // cookie set, just like the GET browser callback path.
             if is_browser {
                 return Some(match result {
-                    Ok((user_id, session)) => {
+                    Ok(login) => {
                         complete_sign_in(
                             ctx,
-                            &user_id,
+                            &login.user_id,
                             &format!("oauth:{provider}"),
                             &[],
                             GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                         );
-                        if let Err(err) =
-                            finish_browser_sign_in(ctx, &user_id, &session.token, &state_record)
-                        {
+                        if let Err(err) = finish_browser_sign_in(ctx, login, &state_record) {
                             ctx.add_response_header(
                                 "Location",
                                 sign_in_error_location(
@@ -2953,22 +2971,22 @@ pub(crate) fn handle(
             }
 
             return Some(match result {
-                Ok((user_id, session)) => {
+                Ok(login) => {
                     complete_sign_in(
                         ctx,
-                        &user_id,
+                        &login.user_id,
                         &format!("oauth:{provider}"),
                         &[],
                         GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                     );
-                    ctx.maybe_set_session_cookie(&session.token);
+                    ctx.maybe_set_session_cookie(&login.session.token);
                     (
                         200,
                         serde_json::json!({
-                            "token": session.token,
-                            "user_id": user_id,
+                            "token": login.session.token,
+                            "user_id": login.user_id,
                             "provider": provider,
-                            "expires_at": session.expires_at,
+                            "expires_at": login.session.expires_at,
                         })
                         .to_string(),
                     )
@@ -3018,17 +3036,15 @@ pub(crate) fn handle(
                 None,
                 None,
             ) {
-                Ok((user_id, session)) => {
+                Ok(login) => {
                     complete_sign_in(
                         ctx,
-                        &user_id,
+                        &login.user_id,
                         &format!("oauth:{provider}"),
                         &[],
                         GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                     );
-                    if let Err(err) =
-                        finish_browser_sign_in(ctx, &user_id, &session.token, &state_record)
-                    {
+                    if let Err(err) = finish_browser_sign_in(ctx, login, &state_record) {
                         ctx.add_response_header(
                             "Location",
                             sign_in_error_location(
@@ -3958,7 +3974,7 @@ pub(crate) fn handle(
                         serde_json::Value::String(now_iso.clone()),
                     );
                 }
-                let row = serde_json::Value::Object(row);
+                let row = stamp_user_fields(ctx, serde_json::Value::Object(row));
                 let id = match ctx.store.insert(&user_entity, &row) {
                     Ok(id) => id,
                     Err(e) => {
