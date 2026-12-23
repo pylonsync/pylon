@@ -1396,6 +1396,9 @@ fn complete_login(
                     {
                         session.tenant_id = Some(org_id);
                     }
+                    // Setting the tenant stores the session again, also when a
+                    // proof on another server just deleted it.
+                    require_link(ctx, &session, provider, &userinfo.provider_account_id)?;
                 }
             }
         }
