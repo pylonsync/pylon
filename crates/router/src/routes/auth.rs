@@ -1271,14 +1271,53 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// one person then holds both the account and the inbox.
 ///
 /// `emailVerified` is written last, so a failure part way leaves the row
-/// unverified and the next sign-in runs this again. Claims run one at a time,
-/// on a fresh read of the row: of two proofs that arrive together, the second
-/// must not end the session the first one made. No-op for a verified row,
+/// unverified and the next sign-in runs this again. Claims of one user run one
+/// at a time (see [`lock_user_credentials`]), on a fresh read of the row: of
+/// two proofs that arrive together, the second must not end the session the
+/// first one made. No-op for a verified row,
 /// and for a User entity without an `emailVerified` field, where a first proof
 /// cannot be told from a later one.
 pub(crate) fn claim_account_by_email_proof(
     ctx: &RouterContext,
     row: &serde_json::Value,
+) -> Result<(), pylon_http::DataError> {
+    let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let lock = lock_user_credentials(user_id);
+    claim_account_with_lock(ctx, row, &lock)
+}
+
+/// Whether a User row's `emailVerified` is empty or false.
+pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
+    match row.get("emailVerified") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Serializes the flows that add a credential to a user with the claim that
+/// removes them all.
+pub(crate) fn lock_user_credentials(user_id: &str) -> UserCredentialLock {
+    use std::hash::{Hash, Hasher};
+    static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    user_id.hash(&mut hasher);
+    let slot = hasher.finish() as usize % LOCKS.len();
+    UserCredentialLock {
+        _guard: LOCKS[slot].lock().unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+pub(crate) struct UserCredentialLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+/// [`claim_account_by_email_proof`] for a caller that holds the lock of the
+/// row's user.
+pub(crate) fn claim_account_with_lock(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    _lock: &UserCredentialLock,
 ) -> Result<(), pylon_http::DataError> {
     let manifest = ctx.store.manifest();
     let entity = manifest.auth.user.entity.as_str();
@@ -1291,12 +1330,7 @@ pub(crate) fn claim_account_by_email_proof(
     let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
         return Ok(());
     };
-    let is_unverified = |row: &serde_json::Value| match row.get("emailVerified") {
-        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    };
-    if !is_unverified(row) {
+    if !is_email_unverified(row) {
         return Ok(());
     }
     let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1307,15 +1341,13 @@ pub(crate) fn claim_account_by_email_proof(
         });
     }
 
-    static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _claim = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
     let Some(row) = ctx.store.get_by_id(entity, user_id)? else {
         return Err(pylon_http::DataError {
             code: "USER_NOT_FOUND".into(),
             message: "Account no longer exists".into(),
         });
     };
-    if !is_unverified(&row) {
+    if !is_email_unverified(&row) {
         return Ok(());
     }
 
@@ -8226,9 +8258,12 @@ pub(crate) fn handle(
         if let Err(e) = ctx.store.update(
             entity,
             &user_id,
-            &serde_json::json!({
-                "email": new_email, "emailVerified": now,
-            }),
+            &stamp_user_fields(
+                ctx,
+                serde_json::json!({
+                    "email": new_email, "emailVerified": now,
+                }),
+            ),
         ) {
             return Some((400, json_error(&e.code, &e.message)));
         }

@@ -21,7 +21,7 @@ Pylon ships native OAuth for 25 providers, plus OpenID Connect discovery for any
 | LinkedIn | `linkedin` | OIDC |
 | Facebook | `facebook` | `email public_profile` |
 | GitLab | `gitlab` | OIDC |
-| Reddit | `reddit` | No email exposed — synthesized as `<name>@reddit.invalid` |
+| Reddit | `reddit` | No email exposed — synthesized as `<name>.<id>@reddit.invalid` |
 | Notion | `notion` | Basic-auth + JSON body, `Notion-Version` header |
 | Linear | `linear` | GraphQL userinfo |
 | Vercel | `vercel` | — |
@@ -89,7 +89,7 @@ Default is `common` (any account — work, school, personal).
 
 ### Twitter / X
 
-Twitter requires PKCE. Pylon generates the verifier and challenge automatically and stores them in the OAuth state record. No extra config is needed. Twitter's userinfo does not include email by default, so Pylon synthesizes `<username>@x.invalid` to give account rows a value. Apps that require a real email should reject these accounts.
+Twitter requires PKCE. Pylon generates the verifier and challenge automatically and stores them in the OAuth state record. No extra config is needed. Twitter's userinfo does not include email by default, so Pylon synthesizes `<username>.<id>@x.invalid` to give account rows a value. Apps that require a real email should reject these accounts.
 
 ### Generic OIDC
 
@@ -212,7 +212,7 @@ On later sign-ins, Pylon looks up the user by `(provider, provider_account_id)`,
 Pylon reads whether the provider verified the email address.
 
 - The provider says that the address is verified: Pylon stamps `emailVerified`, and joins the existing account that has the address. If that account never verified the address, Pylon first [removes its other credentials](/auth/email-verification#accounts-registered-before-the-address-was-verified), unless the request already carries a session of that account or the `User` entity has no `emailVerified` field.
-- The provider does not say so: a new user gets a row without `emailVerified`. If an account already has the address, the sign-in fails with `EMAIL_NOT_VERIFIED`, and the person signs in the way they did before. If the `User` entity has no `emailVerified` field, Pylon also refuses the new user.
+- The provider does not say so: a new user gets a row without `emailVerified`. If an account already has the address, the sign-in fails with `EMAIL_NOT_VERIFIED`, and the person signs in the way they did before. If the `User` entity has no `emailVerified` field, or the field has a default that marks it verified, Pylon also refuses the new user.
 
 A person who is already linked to the provider signs in as before in both cases.
 

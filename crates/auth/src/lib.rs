@@ -1103,10 +1103,9 @@ impl OAuthConfig {
                     .ok_or_else(|| format!("no id at {id_path} in userinfo"))?;
                 let raw_email = json_pointer_string(&parsed, email_path)
                     .ok_or_else(|| format!("no email at {email_path} in userinfo"))?;
-                // Twitter/Reddit don't expose real emails — they map a
-                // username into the email slot. Tag it so account
-                // policies can distinguish "real verified email" from
-                // "we made this up." `.invalid` is reserved by RFC 6761.
+                // X and Reddit give a username, not an email. The placeholder
+                // holds the account id too: usernames change owners.
+                // `.invalid` is reserved by RFC 6761.
                 let email = if !raw_email.contains('@') {
                     let domain = match self.provider.as_str() {
                         "twitter" => "x.invalid",
@@ -1115,7 +1114,7 @@ impl OAuthConfig {
                             "{other}: userinfo `email` field is not an email address (got {raw_email:?}); refusing to synthesize",
                         )),
                     };
-                    format!("{raw_email}@{domain}")
+                    format!("{raw_email}.{provider_account_id}@{domain}")
                 } else {
                     raw_email
                 };
@@ -1734,7 +1733,7 @@ fn http_get_bearer(url: &str, token: &str) -> Result<String, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_github_emails(token: &str) -> Result<serde_json::Value, String> {
-    let out = http_get_bearer("https://api.github.com/user/emails", token)?;
+    let out = http_get_bearer("https://api.github.com/user/emails?per_page=100", token)?;
     serde_json::from_str(&out).map_err(|e| format!("emails not JSON: {e}"))
 }
 
