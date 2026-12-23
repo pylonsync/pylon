@@ -61,6 +61,7 @@ fn test_manifest() -> AppManifest {
             name: "User".into(),
             fields: vec![
                 string_field("email", false, true),
+                string_field("emailVerified", true, false),
                 string_field("displayName", true, false),
             ],
             indexes: vec![],
@@ -374,7 +375,9 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
         &main,
         "POST",
         "/api/entities/User",
-        Some(r#"{"email":"tenant-user@example.com","displayName":"Tenant User"}"#),
+        Some(
+            r#"{"email":"tenant-user@example.com","displayName":"Tenant User","emailVerified":"2026-01-01T00:00:00Z"}"#,
+        ),
         &admin,
     );
     assert_eq!(created.status, 201, "create user: {}", created.body);
@@ -532,6 +535,53 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
     let r = request(port, TENANT, "GET", &path_of(&handoff), None, &[]);
     assert_eq!(r.status, 403, "{}", r.body);
     assert!(r.body.contains("HANDOFF_OTHER_BROWSER"), "{}", r.body);
+    assert!(cookie_named(&r.set_cookies, &env.session_cookie).is_none());
+
+    // ── The owner of the address proves it while a handoff waits. The proof
+    //    removes the account link, so the handoff signs nobody in. ────────
+    let (handoff, binding) = sign_in_until_handoff(&env);
+    let r = request(
+        port,
+        &main,
+        "PATCH",
+        &format!("/api/entities/User/{user_id}"),
+        Some(r#"{"emailVerified":null}"#),
+        &admin,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = request(
+        port,
+        &main,
+        "POST",
+        "/api/auth/magic/send",
+        Some(r#"{"email":"tenant-user@example.com"}"#),
+        &[],
+    );
+    let sent: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let code = sent["dev_code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no dev code: {}", r.body));
+    let r = request(
+        port,
+        &main,
+        "POST",
+        "/api/auth/magic/verify",
+        Some(&format!(
+            r#"{{"email":"tenant-user@example.com","code":"{code}"}}"#
+        )),
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = request(
+        port,
+        TENANT,
+        "GET",
+        &path_of(&handoff),
+        None,
+        &[("Cookie", binding.as_str())],
+    );
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("ACCOUNT_LINK_REMOVED"), "{}", r.body);
     assert!(cookie_named(&r.set_cookies, &env.session_cookie).is_none());
 }
 

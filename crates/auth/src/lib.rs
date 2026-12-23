@@ -1049,6 +1049,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified: is_true(parsed.get("email_verified")),
                     name,
                     avatar_url,
                     orgs,
@@ -1060,12 +1061,16 @@ impl OAuthConfig {
                     .and_then(|v| v.as_str())
                     .or_else(|| parsed.get("login").and_then(|v| v.as_str()))
                     .map(String::from);
-                let email = parsed
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let email = email
-                    .or_else(|| fetch_github_primary_email(access_token).ok())
+                let profile_email = parsed.get("email").and_then(|v| v.as_str());
+                let (email, email_verified) =
+                    match (profile_email, fetch_github_emails(access_token)) {
+                        (profile, Ok(emails)) => github_email(profile, &emails),
+                        (Some(email), Err(e)) => {
+                            tracing::warn!("[oauth] GitHub email list unavailable: {e}");
+                            Some((email.to_string(), false))
+                        }
+                        (None, Err(_)) => None,
+                    }
                     .ok_or("no accessible email on GitHub account")?;
                 let provider_account_id = parsed
                     .get("id")
@@ -1082,6 +1087,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified,
                     name,
                     avatar_url,
                     orgs: None,
@@ -1090,16 +1096,14 @@ impl OAuthConfig {
             provider::UserinfoParser::Custom {
                 id_path,
                 email_path,
+                email_verified_path,
                 name_path,
             } => {
                 let provider_account_id = json_pointer_string(&parsed, id_path)
                     .ok_or_else(|| format!("no id at {id_path} in userinfo"))?;
                 let raw_email = json_pointer_string(&parsed, email_path)
                     .ok_or_else(|| format!("no email at {email_path} in userinfo"))?;
-                // Twitter/Reddit don't expose real emails — they map a
-                // username into the email slot. Tag it so account
-                // policies can distinguish "real verified email" from
-                // "we made this up." `.invalid` is reserved by RFC 6761.
+                // X and Reddit give a username, not an email.
                 let email = if !raw_email.contains('@') {
                     let domain = match self.provider.as_str() {
                         "twitter" => "x.invalid",
@@ -1108,7 +1112,7 @@ impl OAuthConfig {
                             "{other}: userinfo `email` field is not an email address (got {raw_email:?}); refusing to synthesize",
                         )),
                     };
-                    format!("{raw_email}@{domain}")
+                    placeholder_email(&raw_email, domain)
                 } else {
                     raw_email
                 };
@@ -1117,6 +1121,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified: is_true(email_verified_path.and_then(|p| parsed.pointer(p))),
                     name,
                     avatar_url: None,
                     orgs: None,
@@ -1126,6 +1131,17 @@ impl OAuthConfig {
             provider::UserinfoParser::LinearGraphql => unreachable!("handled above"),
         }
     }
+}
+
+/// An address for a User row whose provider gives no email:
+/// `<name>-<random>@<domain>`. Pass a domain under `.invalid` (RFC 6761),
+/// which never delivers. The random part keeps anyone from registering the
+/// address before the user first signs in.
+pub(crate) fn placeholder_email(name: &str, domain: &str) -> String {
+    use rand::Rng;
+    let suffix: [u8; 6] = rand::thread_rng().gen();
+    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{name}-{hex}@{domain}")
 }
 
 /// PKCE pair — the verifier stays server-side until token exchange,
@@ -1203,6 +1219,7 @@ fn parse_apple_id_token(id_token: &str, provider: &str) -> Result<UserInfo, Stri
         provider: provider.to_string(),
         provider_account_id,
         email,
+        email_verified: is_true(claims.get("email_verified")),
         name: None, // Apple sends `name` as a separate form field on FIRST signup only.
         avatar_url: None, // Apple has no profile-picture concept.
         orgs: None,
@@ -1387,10 +1404,22 @@ fn fetch_linear_userinfo(provider: &str, access_token: &str) -> Result<UserInfo,
         provider: provider.to_string(),
         provider_account_id,
         email,
+        // Linear does not say whether the address is verified.
+        email_verified: false,
         name,
         avatar_url: None,
         orgs: None,
     })
+}
+
+/// A provider's boolean claim. Apple, PayPal and Salesforce send some
+/// booleans as the string "true".
+pub(crate) fn is_true(claim: Option<&serde_json::Value>) -> bool {
+    match claim {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// Extract a provider profile-picture URL from a userinfo payload.
@@ -1479,6 +1508,10 @@ pub struct UserInfo {
     pub provider: String,
     pub provider_account_id: String,
     pub email: String,
+    /// Whether the provider states that the user owns `email`. `false` when
+    /// it says nothing: only a verified address may join an existing account
+    /// or be stored as verified.
+    pub email_verified: bool,
     pub name: Option<String>,
     /// Profile picture URL from the provider (OIDC `picture`, GitHub
     /// `avatar_url`). `None` when the provider has no picture concept
@@ -1708,21 +1741,31 @@ fn http_get_bearer(url: &str, token: &str) -> Result<String, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_github_primary_email(token: &str) -> Result<String, String> {
-    let out = http_get_bearer("https://api.github.com/user/emails", token)?;
-    let emails: serde_json::Value =
-        serde_json::from_str(&out).map_err(|e| format!("emails not JSON: {e}"))?;
-    emails
+fn fetch_github_emails(token: &str) -> Result<serde_json::Value, String> {
+    let out = http_get_bearer("https://api.github.com/user/emails?per_page=100", token)?;
+    serde_json::from_str(&out).map_err(|e| format!("emails not JSON: {e}"))
+}
+
+/// The address to sign a GitHub user in with, and whether GitHub verified it:
+/// the profile's public address when it is verified, else the primary verified
+/// address, else the public address as unverified.
+#[cfg(not(target_arch = "wasm32"))]
+fn github_email(profile: Option<&str>, emails: &serde_json::Value) -> Option<(String, bool)> {
+    let verified: Vec<(&str, bool)> = emails
         .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|e| {
-                    e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
-                        && e.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                })
-                .and_then(|e| e.get("email").and_then(|v| v.as_str()).map(String::from))
-        })
-        .ok_or_else(|| "no primary verified email on GitHub".into())
+        .into_iter()
+        .flatten()
+        .filter(|e| is_true(e.get("verified")))
+        .filter_map(|e| Some((e.get("email")?.as_str()?, is_true(e.get("primary")))))
+        .collect();
+    let public = verified
+        .iter()
+        .find(|(email, _)| profile.is_some_and(|p| p.eq_ignore_ascii_case(email)));
+    let primary = verified.iter().find(|(_, primary)| *primary);
+    match public.or(primary) {
+        Some((email, _)) => Some((email.to_string(), true)),
+        None => profile.map(|p| (p.to_string(), false)),
+    }
 }
 
 /// OAuth provider registry.
@@ -3210,6 +3253,14 @@ pub trait AccountBackend: Send + Sync {
     /// pair is the natural key — repeated calls for the same pair
     /// update the token bundle and `updated_at` on the existing row.
     fn upsert(&self, account: &Account);
+    /// Insert a link unless the `(provider_id, account_id)` pair has one.
+    /// Returns `false` when it does.
+    fn insert_new(&self, account: &Account) -> Result<bool, String>;
+    /// Update the token bundle of the link that `account.user_id` has.
+    /// Returns `false`, and writes nothing, when that link is gone. One
+    /// statement, so a refresh cannot restore a link that another request or
+    /// another server removed.
+    fn update_existing(&self, account: &Account) -> Result<bool, String>;
     /// Find an account by provider identity. Returns `None` if the user
     /// hasn't linked this provider yet.
     fn find_by_provider(&self, provider_id: &str, account_id: &str) -> Option<Account>;
@@ -3260,6 +3311,27 @@ impl AccountBackend for InMemoryAccountBackend {
     fn upsert(&self, account: &Account) {
         let key = (account.provider_id.clone(), account.account_id.clone());
         self.accounts.lock().unwrap().insert(key, account.clone());
+    }
+    fn insert_new(&self, account: &Account) -> Result<bool, String> {
+        use std::collections::hash_map::Entry;
+        let key = (account.provider_id.clone(), account.account_id.clone());
+        match self.accounts.lock().unwrap().entry(key) {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(slot) => {
+                slot.insert(account.clone());
+                Ok(true)
+            }
+        }
+    }
+    fn update_existing(&self, account: &Account) -> Result<bool, String> {
+        let key = (account.provider_id.clone(), account.account_id.clone());
+        match self.accounts.lock().unwrap().get_mut(&key) {
+            Some(stored) if stored.user_id == account.user_id => {
+                *stored = account.clone();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
     fn find_by_provider(&self, provider_id: &str, account_id: &str) -> Option<Account> {
         self.accounts
@@ -3334,6 +3406,14 @@ impl AccountStore {
     }
     pub fn upsert(&self, account: &Account) {
         self.backend.upsert(account);
+    }
+    /// See [`AccountBackend::insert_new`].
+    pub fn insert_new(&self, account: &Account) -> Result<bool, String> {
+        self.backend.insert_new(account)
+    }
+    /// See [`AccountBackend::update_existing`].
+    pub fn update_existing(&self, account: &Account) -> Result<bool, String> {
+        self.backend.update_existing(account)
     }
     pub fn find_by_provider(&self, provider_id: &str, account_id: &str) -> Option<Account> {
         self.backend.find_by_provider(provider_id, account_id)
@@ -3456,15 +3536,20 @@ impl AccountStore {
         let new_tokens = cfg
             .exchange_refresh_token(refresh)
             .map_err(RefreshError::RefreshFailed)?;
-        Ok(self.apply_refreshed_tokens(account, new_tokens))
+        self.apply_refreshed_tokens(account, new_tokens)
     }
 
-    /// Persist a refresh response on the account and return the new row.
+    /// Persist a refresh response on the account and return the new row, or
+    /// [`RefreshError::AccountNotFound`] when the link was removed meanwhile.
     /// A rotated refresh token replaces the old one together with its
     /// expiry; when the provider kept the old token
     /// ([`OAuthConfig::exchange_refresh_token`] copies it forward), its
     /// expiry stays.
-    fn apply_refreshed_tokens(&self, account: Account, new_tokens: TokenSet) -> Account {
+    fn apply_refreshed_tokens(
+        &self,
+        account: Account,
+        new_tokens: TokenSet,
+    ) -> Result<Account, RefreshError> {
         // Preserve created_at + user_id; rotate the token bundle.
         let mut updated = account.clone();
         updated.access_token = Some(new_tokens.access_token.clone());
@@ -3482,8 +3567,12 @@ impl AccountStore {
             updated.scope = Some(scope);
         }
         updated.updated_at = now_secs();
-        self.upsert(&updated);
-        updated
+        match self.update_existing(&updated) {
+            Ok(true) => {}
+            Ok(false) => return Err(RefreshError::AccountNotFound),
+            Err(e) => tracing::warn!("[auth] storing refreshed tokens failed: {e}"),
+        }
+        Ok(updated)
     }
 }
 
@@ -3582,11 +3671,51 @@ mod tests {
     }
 
     #[test]
+    fn github_signs_in_with_a_verified_address() {
+        let emails = serde_json::json!([
+            { "email": "old@example.com", "verified": false, "primary": false },
+            { "email": "Public@example.com", "verified": true, "primary": false },
+            { "email": "main@example.com", "verified": true, "primary": true },
+        ]);
+        let pick = |profile| github_email(profile, &emails);
+        let verified = |email: &str| Some((email.to_string(), true));
+        assert_eq!(
+            pick(Some("public@example.com")),
+            verified("Public@example.com")
+        );
+        assert_eq!(pick(Some("old@example.com")), verified("main@example.com"));
+        assert_eq!(pick(None), verified("main@example.com"));
+
+        let none = serde_json::json!([{ "email": "a@b.c", "verified": false, "primary": true }]);
+        assert_eq!(
+            github_email(Some("a@b.c"), &none),
+            Some(("a@b.c".into(), false))
+        );
+        assert_eq!(github_email(None, &none), None);
+    }
+
+    #[test]
+    fn only_an_explicit_claim_counts_as_verified() {
+        for (claim, expected) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!("true"), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!("false"), false),
+            (serde_json::json!(1), false),
+            (serde_json::Value::Null, false),
+        ] {
+            assert_eq!(is_true(Some(&claim)), expected, "{claim}");
+        }
+        assert!(!is_true(None));
+    }
+
+    #[test]
     fn account_new_carries_the_avatar_and_login_refresh_replaces_it() {
         let mut info = UserInfo {
             provider: "google".into(),
             provider_account_id: "g-sub".into(),
             email: "u@example.com".into(),
+            email_verified: true,
             name: Some("U".into()),
             avatar_url: Some("https://cdn/old.png".into()),
             orgs: None,
@@ -5133,6 +5262,18 @@ mod tests {
     }
 
     #[test]
+    fn a_token_refresh_does_not_restore_a_removed_link() {
+        let store = AccountStore::new();
+        let acc = fresh_account_with_expiry(10);
+        store.upsert(&acc);
+        store.delete_for_user(&acc.user_id).unwrap();
+        let tokens = parse_token_response(r#"{"access_token":"new"}"#).unwrap();
+        let err = store.apply_refreshed_tokens(acc, tokens).unwrap_err();
+        assert_eq!(err, RefreshError::AccountNotFound);
+        assert!(store.list_all_unfiltered().is_empty());
+    }
+
+    #[test]
     fn needs_reauth_only_for_missing_tokens_and_provider_refusals() {
         assert!(RefreshError::NoRefreshToken.needs_reauth());
         assert!(
@@ -5175,11 +5316,16 @@ mod tests {
         };
         // exchange_refresh_token copies an unrotated token forward without
         // an expiry: the stored expiry stays.
-        let kept = store.apply_refreshed_tokens(acc.clone(), tokens("rt_old", None));
+        store.upsert(&acc);
+        let kept = store
+            .apply_refreshed_tokens(acc.clone(), tokens("rt_old", None))
+            .unwrap();
         assert_eq!(kept.refresh_token.as_deref(), Some("rt_old"));
         assert_eq!(kept.refresh_token_expires_at, Some(1_000));
         assert_eq!(kept.access_token.as_deref(), Some("at_new"));
-        let rotated = store.apply_refreshed_tokens(acc, tokens("rt_new", Some(9_000)));
+        let rotated = store
+            .apply_refreshed_tokens(acc.clone(), tokens("rt_new", Some(9_000)))
+            .unwrap();
         assert_eq!(rotated.refresh_token.as_deref(), Some("rt_new"));
         assert_eq!(rotated.refresh_token_expires_at, Some(9_000));
         let saved = store

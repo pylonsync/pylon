@@ -122,6 +122,22 @@ pub fn now_epoch_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
+/// Current Unix-epoch nanoseconds from the platform clock (see
+/// [`now_epoch_secs`]). JS gives milliseconds on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_epoch_nanos() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_epoch_nanos() -> u128 {
+    js_sys::Date::now() as u128 * 1_000_000
+}
+
 /// Convert Unix-epoch seconds to an ISO-8601 string.
 pub fn epoch_to_iso(secs: u64) -> String {
     let days = secs / 86400;
@@ -319,6 +335,22 @@ pub fn canonical_datetime(s: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // File ID validation (defense-in-depth against path traversal)
 // ---------------------------------------------------------------------------
+
+/// Generate a lex-sortable, monotonic-ish unique ID.
+///
+/// Format: 32 hex chars of `as_nanos()` (zero-padded) followed by 8 hex chars
+/// of a per-process atomic counter. The counter prevents collisions when two
+/// inserts hit the same nanosecond and — critically — keeps order stable: an
+/// id minted at the same nanosecond is monotonically greater than the
+/// previous one. Width is fixed at 40 chars so lexicographic comparison
+/// matches creation order, which is what cursor pagination relies on.
+pub fn generate_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let ts = now_epoch_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{ts:032x}{seq:08x}")
+}
 
 /// Returns true if a user-provided file ID is safe to use as a path component.
 /// Rejects empty strings, `..`, slashes, and dotfiles.

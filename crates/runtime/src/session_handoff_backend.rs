@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::session_handoff::{SessionHandoff, SessionHandoffBackend};
+use pylon_auth::session_handoff::{AccountLink, SessionHandoff, SessionHandoffBackend};
 use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_session_handoff";
@@ -38,6 +38,8 @@ impl SqliteSessionHandoffBackend {
             "CREATE TABLE IF NOT EXISTS {TABLE} (
                 code_hash TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
+                link_provider TEXT NOT NULL DEFAULT '',
+                link_account_id TEXT NOT NULL DEFAULT '',
                 target_host TEXT NOT NULL,
                 redirect_url TEXT NOT NULL,
                 binding TEXT,
@@ -46,6 +48,24 @@ impl SqliteSessionHandoffBackend {
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
         ))
         .map_err(|e| format!("init schema: {e}"))?;
+        // Tables made before the link columns. SQLite has no
+        // ADD COLUMN IF NOT EXISTS.
+        for column in ["link_provider", "link_account_id"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    [TABLE, column],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("read schema: {e}"))?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE {TABLE} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
+                    [],
+                )
+                .map_err(|e| format!("add column {column}: {e}"))?;
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -63,10 +83,10 @@ impl SessionHandoffBackend for SqliteSessionHandoffBackend {
         };
         if let Err(e) = guard.execute(
             &format!(
-                "INSERT INTO {TABLE} (code_hash, user_id, target_host, redirect_url, binding, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                "INSERT INTO {TABLE} (code_hash, user_id, link_provider, link_account_id, target_host, redirect_url, binding, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
             ),
-            rusqlite::params![key, h.user_id, h.target_host, h.redirect_url, h.binding, h.expires_at as i64],
+            rusqlite::params![key, h.user_id, h.link.provider, h.link.account_id, h.target_host, h.redirect_url, h.binding, h.expires_at as i64],
         ) {
             tracing::error!(error = %e, "[session-handoff] SQLite put failed — the handoff will fail");
         }
@@ -75,14 +95,25 @@ impl SessionHandoffBackend for SqliteSessionHandoffBackend {
     fn take(&self, key: &str, now_unix_secs: u64) -> Option<SessionHandoff> {
         let guard = self.conn.lock().ok()?;
         let tx = guard.unchecked_transaction().ok()?;
-        #[allow(clippy::type_complexity)]
-        let row: Option<(String, String, String, Option<String>, i64)> = tx
+        let row = tx
             .query_row(
                 &format!(
-                    "SELECT user_id, target_host, redirect_url, binding, expires_at FROM {TABLE} WHERE code_hash = ?1"
+                    "SELECT user_id, link_provider, link_account_id, target_host, redirect_url, binding, expires_at FROM {TABLE} WHERE code_hash = ?1"
                 ),
                 rusqlite::params![key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(SessionHandoff {
+                        user_id: r.get(0)?,
+                        link: AccountLink {
+                            provider: r.get(1)?,
+                            account_id: r.get(2)?,
+                        },
+                        target_host: r.get(3)?,
+                        redirect_url: r.get(4)?,
+                        binding: r.get(5)?,
+                        expires_at: r.get::<_, i64>(6)? as u64,
+                    })
+                },
             )
             .ok();
         // Single use: delete what was read, and sweep anything expired.
@@ -91,17 +122,7 @@ impl SessionHandoffBackend for SqliteSessionHandoffBackend {
             rusqlite::params![key, now_unix_secs as i64],
         );
         let _ = tx.commit();
-        let (user_id, target_host, redirect_url, binding, expires_at) = row?;
-        if (expires_at as u64) <= now_unix_secs {
-            return None;
-        }
-        Some(SessionHandoff {
-            user_id,
-            target_host,
-            redirect_url,
-            binding,
-            expires_at: expires_at as u64,
-        })
+        row.filter(|handoff| handoff.expires_at > now_unix_secs)
     }
 }
 
@@ -122,12 +143,16 @@ mod pg {
                     "CREATE TABLE IF NOT EXISTS {TABLE} (
                         code_hash TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
+                        link_provider TEXT NOT NULL DEFAULT '',
+                        link_account_id TEXT NOT NULL DEFAULT '',
                         target_host TEXT NOT NULL,
                         redirect_url TEXT NOT NULL,
                         binding TEXT,
                         expires_at BIGINT NOT NULL
                     );
-                    CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
+                    CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);
+                    ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS link_provider TEXT NOT NULL DEFAULT '';
+                    ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS link_account_id TEXT NOT NULL DEFAULT '';"
                 ))
             })
             .map_err(|e| format!("PG init schema: {e}"))?;
@@ -160,10 +185,10 @@ mod pg {
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
-                        "INSERT INTO {TABLE} (code_hash, user_id, target_host, redirect_url, binding, expires_at)
-                         VALUES ($1, $2, $3, $4, $5, $6)"
+                        "INSERT INTO {TABLE} (code_hash, user_id, link_provider, link_account_id, target_host, redirect_url, binding, expires_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
                     ),
-                    &[&key, &h.user_id, &h.target_host, &h.redirect_url, &h.binding, &(h.expires_at as i64)],
+                    &[&key, &h.user_id, &h.link.provider, &h.link.account_id, &h.target_host, &h.redirect_url, &h.binding, &(h.expires_at as i64)],
                 )
             }) {
                 tracing::error!(error = %e, "[session-handoff] PG put failed — the handoff will fail");
@@ -179,7 +204,7 @@ mod pg {
                     c.query_opt(
                         &format!(
                             "DELETE FROM {TABLE} WHERE code_hash = $1
-                             RETURNING user_id, target_host, redirect_url, binding, expires_at"
+                             RETURNING user_id, link_provider, link_account_id, target_host, redirect_url, binding, expires_at"
                         ),
                         &[&key],
                     )
@@ -193,15 +218,19 @@ mod pg {
                 )
             });
             let row = row?;
-            let expires_at: i64 = row.get(4);
+            let expires_at: i64 = row.get(6);
             if (expires_at as u64) <= now_unix_secs {
                 return None;
             }
             Some(SessionHandoff {
                 user_id: row.get(0),
-                target_host: row.get(1),
-                redirect_url: row.get(2),
-                binding: row.get(3),
+                link: AccountLink {
+                    provider: row.get(1),
+                    account_id: row.get(2),
+                },
+                target_host: row.get(3),
+                redirect_url: row.get(4),
+                binding: row.get(5),
                 expires_at: expires_at as u64,
             })
         }
@@ -212,9 +241,17 @@ mod pg {
 mod tests {
     use super::*;
 
+    fn link() -> AccountLink {
+        AccountLink {
+            provider: "google".into(),
+            account_id: "sub_1".into(),
+        }
+    }
+
     fn record(expires_at: u64) -> SessionHandoff {
         SessionHandoff {
             user_id: "u_1".into(),
+            link: link(),
             target_host: "feedback.acme.com".into(),
             redirect_url: "https://feedback.acme.com/p".into(),
             binding: Some("h".into()),
@@ -228,6 +265,22 @@ mod tests {
         b.put("k1", &record(2_000));
         assert_eq!(b.take("k1", 1_000), Some(record(2_000)));
         assert_eq!(b.take("k1", 1_000), None);
+    }
+
+    #[test]
+    fn a_table_without_the_link_columns_gets_them() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE {TABLE} (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+               target_host TEXT NOT NULL, redirect_url TEXT NOT NULL, binding TEXT,
+               expires_at INTEGER NOT NULL);
+             INSERT INTO {TABLE} VALUES ('old', 'u_1', 'a.com', 'https://a.com/', NULL, 2000);"
+        ))
+        .unwrap();
+        let b = SqliteSessionHandoffBackend::from_connection(conn).unwrap();
+        assert_eq!(b.take("old", 1_000).unwrap().link, AccountLink::default());
+        b.put("k1", &record(2_000));
+        assert_eq!(b.take("k1", 1_000), Some(record(2_000)));
     }
 
     #[test]
@@ -254,6 +307,7 @@ mod tests {
         let (cookie, hash) = pylon_auth::session_handoff::new_binding();
         let code = store.create(
             "u_9",
+            link(),
             "feedback.acme.com",
             "https://feedback.acme.com/",
             Some(&hash),

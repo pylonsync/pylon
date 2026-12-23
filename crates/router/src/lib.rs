@@ -1051,6 +1051,14 @@ pub(crate) struct OAuthError {
     pub(crate) message: String,
 }
 
+/// A completed OAuth callback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct OAuthLogin {
+    pub(crate) user_id: String,
+    pub(crate) session: pylon_auth::Session,
+    pub(crate) link: pylon_auth::session_handoff::AccountLink,
+}
+
 /// Shared OAuth code-for-session exchange. Returns the user_id + minted
 /// Truncate (and elide) error strings before they end up in
 /// `oauth_error_message` redirect URLs. Provider error bodies can be
@@ -1090,7 +1098,7 @@ pub(crate) fn complete_oauth_login_pkce(
     pkce_verifier: Option<&str>,
     dev_email: Option<&str>,
     dev_name: Option<&str>,
-) -> Result<(String, pylon_auth::Session), OAuthError> {
+) -> Result<OAuthLogin, OAuthError> {
     let (userinfo, tokens) = if let Some(code) = code {
         let registry = pylon_auth::OAuthRegistry::shared();
         let config = registry.get(provider).cloned().ok_or_else(|| OAuthError {
@@ -1133,6 +1141,7 @@ pub(crate) fn complete_oauth_login_pkce(
             provider: provider.to_string(),
             provider_account_id: format!("dev:{email}"),
             email: email.to_string(),
+            email_verified: true,
             name: dev_name.map(String::from),
             avatar_url: None,
             // The dev path has no IdP and so no `orgs` claim; federation
@@ -1157,10 +1166,18 @@ pub(crate) fn complete_oauth_login_pkce(
         });
     };
 
-    complete_login_from_userinfo(ctx, provider, &userinfo, &tokens)
+    let (user_id, session) = complete_login_from_userinfo(ctx, provider, &userinfo, &tokens)?;
+    Ok(OAuthLogin {
+        user_id,
+        session,
+        link: pylon_auth::session_handoff::AccountLink {
+            provider: provider.to_string(),
+            account_id: userinfo.provider_account_id,
+        },
+    })
 }
 
-/// Turn a provider-vouched identity into a Pylon session: link or create
+/// Turn a provider's identity into a Pylon session: link or create
 /// the User row, upsert the Account link, mirror federated orgs, mint the
 /// session. Shared by the browser/SDK OAuth callback (identity from the
 /// back-channel code exchange) and native sign-in (identity from a
@@ -1172,7 +1189,14 @@ pub(crate) fn complete_login_from_userinfo(
     userinfo: &pylon_auth::UserInfo,
     tokens: &pylon_auth::TokenSet,
 ) -> Result<(String, pylon_auth::Session), OAuthError> {
-    complete_login(ctx, provider, userinfo, tokens, EmailLink::ByEmail)
+    let email_link = if userinfo.email.ends_with(".invalid") {
+        EmailLink::Never
+    } else if userinfo.email_verified {
+        EmailLink::ByEmail
+    } else {
+        EmailLink::Unverified
+    };
+    complete_login(ctx, provider, userinfo, tokens, email_link)
 }
 
 /// Whether a sign-in may join an existing User row that has the
@@ -1182,7 +1206,10 @@ pub(crate) fn complete_login_from_userinfo(
 pub(crate) enum EmailLink {
     /// The provider vouched for the email: join the row with that address.
     ByEmail,
-    /// The provider gives no email (Steam). `userinfo.email` is a unique
+    /// The provider gave an email without saying that the user owns it.
+    /// Never join the row with that address, and never mark it verified.
+    Unverified,
+    /// The provider gives no email (Steam, X, Reddit). `userinfo.email` is a
     /// placeholder; never join by it and never mark it verified. A User
     /// row is found only through the provider's account link.
     Never,
@@ -1252,10 +1279,10 @@ fn complete_login(
     // OAuth flow looked successful but the User row was never created
     // and /api/auth/me would resolve to a phantom identity.
     let user_entity_name = ctx.store.manifest().auth.user.entity.clone();
-    let user_id = if let Some(existing) = ctx
+    let existing = ctx
         .account_store
-        .find_by_provider(provider, &userinfo.provider_account_id)
-    {
+        .find_by_provider(provider, &userinfo.provider_account_id);
+    let user_id = if let Some(existing) = existing {
         // Returning user via the same provider. BUT: the User row
         // may have been deleted out from under the Account link
         // (Studio's "delete row" + cascade-not-implemented being
@@ -1263,51 +1290,12 @@ fn complete_login(
         // blindly, we mint a session for a phantom user — every
         // downstream `/api/auth/me` / `/api/entities/*` lookup
         // returns nothing and the app breaks in confusing ways.
-        //
-        // Defensive: confirm the User row still exists. If it
-        // doesn't, treat the orphan Account link as garbage,
-        // delete it, and fall through to the email-lookup branch
-        // (which will either find a freshly-recreated User by
-        // email or create one).
         let user_row = ctx
             .store
             .get_by_id(&user_entity_name, &existing.user_id)
-            .ok()
-            .flatten();
-        if user_row.is_none() {
-            tracing::warn!(
-                "[oauth] dropping stale Account link for provider={provider} account_id={} — User row \"{}\" no longer exists",
-                userinfo.provider_account_id,
-                existing.user_id
-            );
-            // Drop the stale link before falling through. Without
-            // this, the lookup-by-email branch creates a new User
-            // row but the old Account link still points at the
-            // deleted id, so the NEXT sign-in hits this same
-            // branch again. delete_for_user is keyed on user_id,
-            // which matches the dangling link.
-            if let Err(e) = ctx.account_store.delete_for_user(&existing.user_id) {
-                tracing::error!("[oauth] dropping the stale Account link failed: {e}");
-            }
-            // Fall through to the email-lookup branch below by
-            // shadowing `existing` to None. Rust doesn't have a
-            // direct fallthrough; the cleanest expression is a
-            // block returning Option, then matching on it.
-            handle_oauth_user_lookup_or_create(
-                ctx,
-                &user_entity_name,
-                &canonical_email,
-                userinfo,
-                tokens,
-                &now,
-                email_link,
-            )?
-        } else {
-            // User row exists — refresh the token bundle and
-            // reuse the linked id.
-            if let Some(row) = &user_row {
-                claim_row_if_email_vouched(ctx, row, &canonical_email, email_link)?;
-            }
+            .map_err(user_lookup_failed)?;
+        if let Some(row) = &user_row {
+            let vouched = claim_row_if_email_vouched(ctx, row, &canonical_email, email_link)?;
             let mut refreshed =
                 pylon_auth::Account::new(existing.user_id.clone(), userinfo, tokens);
             refreshed.created_at = existing.created_at;
@@ -1319,8 +1307,41 @@ fn complete_login(
                 refreshed.refresh_token = existing.refresh_token;
                 refreshed.refresh_token_expires_at = existing.refresh_token_expires_at;
             }
-            ctx.account_store.upsert(&refreshed);
+            if vouched {
+                // The claim removes every link of the row, this one too.
+                ctx.account_store.upsert(&refreshed);
+            } else if !ctx
+                .account_store
+                .update_existing(&refreshed)
+                .map_err(link_store_failed)?
+            {
+                return Err(link_removed());
+            }
             existing.user_id
+        } else {
+            // A sign-up stores the link just before the row.
+            let age = pylon_kernel::util::now_epoch_secs().saturating_sub(existing.created_at);
+            if age < SIGN_UP_GRACE_SECS {
+                return Err(sign_up_in_progress());
+            }
+            tracing::warn!(
+                "[oauth] dropping stale Account link for provider={provider} account_id={} — User row \"{}\" no longer exists",
+                userinfo.provider_account_id,
+                existing.user_id
+            );
+            // The new link below needs its place.
+            ctx.account_store
+                .delete_for_user(&existing.user_id)
+                .map_err(link_store_failed)?;
+            handle_oauth_user_lookup_or_create(
+                ctx,
+                &user_entity_name,
+                &canonical_email,
+                userinfo,
+                tokens,
+                &now,
+                email_link,
+            )?
         }
     } else {
         // No Account link existed at all for (provider, account_id) —
@@ -1337,12 +1358,13 @@ fn complete_login(
             email_link,
         )?
     };
+    let mut session = ctx.session_store.create(user_id.clone());
+    require_link(ctx, &session, provider, &userinfo.provider_account_id)?;
     // Federated org mirroring (0.6.2): when this provider is the app's
     // configured IdP, reconcile local Org memberships against the `orgs`
     // claim it just sent. Runs after the Account row is upserted, so the
     // claim is also stored for later inspection. A first login lands the
     // user in their first mirrored org rather than the tenant lobby.
-    let mut session = ctx.session_store.create(user_id.clone());
     if let Some(fed) = ctx.orgs.federation() {
         if fed.provider.eq_ignore_ascii_case(&userinfo.provider) {
             let declared = ctx.store.manifest().auth.org_roles.clone();
@@ -1374,6 +1396,9 @@ fn complete_login(
                     {
                         session.tenant_id = Some(org_id);
                     }
+                    // Setting the tenant stores the session again, also when a
+                    // proof on another server just deleted it.
+                    require_link(ctx, &session, provider, &userinfo.provider_account_id)?;
                 }
             }
         }
@@ -1383,7 +1408,7 @@ fn complete_login(
 
 /// Claim an existing User row for the provider's user when the provider just
 /// vouched for the row's own address
-/// (see [`routes::auth::claim_account_by_email_proof`]).
+/// (see [`routes::auth::claim_account_by_email_proof`]). Returns whether it did.
 ///
 /// Runs on every OAuth sign-in to an existing user, not only the first link: a
 /// row linked before the app declared `emailVerified` is unverified, and
@@ -1394,22 +1419,103 @@ fn claim_row_if_email_vouched(
     row: &serde_json::Value,
     canonical_email: &str,
     email_link: EmailLink,
-) -> Result<(), OAuthError> {
+) -> Result<bool, OAuthError> {
     if email_link != EmailLink::ByEmail {
-        return Ok(());
+        return Ok(false);
     }
     let row_email = row
         .get("email")
         .and_then(|v| v.as_str())
         .map(pylon_auth::normalize_email);
     if row_email.as_deref() != Some(canonical_email) {
-        return Ok(());
+        return Ok(false);
     }
     routes::auth::claim_account_by_email_proof(ctx, row).map_err(|e| OAuthError {
         status: 500,
         code: "EMAIL_CLAIM_FAILED",
         message: format!("{}: {}", e.code, e.message),
-    })
+    })?;
+    Ok(true)
+}
+
+/// How long a link without a User row may belong to a sign-up that has not
+/// stored the row yet. Longer than a Postgres insert can wait for a connection
+/// (10 seconds) and run (60 seconds).
+#[cfg(not(target_arch = "wasm32"))]
+const SIGN_UP_GRACE_SECS: u64 = 120;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_up_in_progress() -> OAuthError {
+    OAuthError {
+        status: 409,
+        code: "SIGN_UP_IN_PROGRESS",
+        message: "Another sign-up with this account is not finished. Try again in two minutes."
+            .into(),
+    }
+}
+
+/// Revoke a session that was just created from an account link when the link is
+/// gone.
+///
+/// An email proof removes the links of an unverified user first and the
+/// sessions second. When it ran before this read, the link is gone; when it
+/// runs later, it finds the session.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn require_link(
+    ctx: &RouterContext,
+    session: &pylon_auth::Session,
+    provider: &str,
+    account_id: &str,
+) -> Result<(), OAuthError> {
+    let link = ctx.account_store.find_by_provider(provider, account_id);
+    if link.is_some_and(|link| link.user_id == session.user_id) {
+        return Ok(());
+    }
+    ctx.session_store.revoke(&session.token);
+    Err(link_removed())
+}
+
+/// The sign-in lost its link while it ran.
+#[cfg(not(target_arch = "wasm32"))]
+fn link_removed() -> OAuthError {
+    OAuthError {
+        status: 409,
+        code: "ACCOUNT_LINK_REMOVED",
+        message: "The sign-in methods of this account changed. Sign in again.".into(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn link_store_failed(e: String) -> OAuthError {
+    tracing::error!("[oauth] storing the account link failed: {e}");
+    OAuthError {
+        status: 503,
+        code: "ACCOUNT_LINK_FAILED",
+        message: "The account link was not stored. Try again.".into(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_lookup_failed(e: pylon_http::DataError) -> OAuthError {
+    OAuthError {
+        status: 503,
+        code: "USER_LOOKUP_FAILED",
+        message: format!("{}: {}", e.code, e.message),
+    }
+}
+
+/// The value of `emailVerified` in a new User row whose address is not proven,
+/// or `None` when the field cannot hold one. It is always written: a default
+/// of the schema or of the database column would mark the row verified.
+#[cfg(not(target_arch = "wasm32"))]
+fn unverified_value(field: &pylon_kernel::ManifestField) -> Option<serde_json::Value> {
+    let has_default = field.default.as_ref().is_some_and(|d| !d.is_null());
+    match field.field_type.as_str() {
+        "bool" => Some(serde_json::json!(false)),
+        _ if field.optional && !has_default => Some(serde_json::Value::Null),
+        "string" | "richtext" => Some(serde_json::json!("")),
+        _ => None,
+    }
 }
 
 /// Common path for OAuth callbacks that need to either match an
@@ -1436,12 +1542,26 @@ fn handle_oauth_user_lookup_or_create(
     now: &str,
     email_link: EmailLink,
 ) -> Result<String, OAuthError> {
-    let by_email = if email_link == EmailLink::ByEmail {
-        ctx.store.lookup(user_entity_name, "email", canonical_email)
+    let by_email = if email_link == EmailLink::Never {
+        None
     } else {
-        Ok(None)
+        ctx.store
+            .lookup(user_entity_name, "email", canonical_email)
+            .map_err(user_lookup_failed)?
     };
-    if let Ok(Some(row)) = by_email {
+    if email_link == EmailLink::Unverified {
+        let provider = &userinfo.provider;
+        if by_email.is_some() {
+            return Err(OAuthError {
+                status: 409,
+                code: "EMAIL_NOT_VERIFIED",
+                message: format!(
+                    "An account already uses this email address, and {provider} did not confirm that the address is yours. Sign in the way you did before."
+                ),
+            });
+        }
+    }
+    if let Some(row) = by_email {
         // First-time link of this provider to an existing user
         // (matched by email).
         let id = row["id"].as_str().unwrap_or("").to_string();
@@ -1458,23 +1578,67 @@ fn handle_oauth_user_lookup_or_create(
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
     }
-    // Brand-new user. Create the User row + the Account link.
-    // Both fail loudly — a silent failure here is what produced
-    // the "session for nonexistent user" bug.
+    let verified_field = ctx
+        .store
+        .manifest()
+        .entities
+        .iter()
+        .find(|e| e.name == user_entity_name)
+        .and_then(|e| e.fields.iter().find(|f| f.name == "emailVerified"));
+    let not_confirmed = || OAuthError {
+        status: 403,
+        code: "EMAIL_NOT_VERIFIED",
+        message: format!(
+            "{} did not confirm that this email address is yours.",
+            userinfo.provider
+        ),
+    };
+    // Without the field, nobody can tell the row from a proven one, and the
+    // owner of the address would later join an account that somebody else can
+    // sign in to. A placeholder address has no owner.
+    if email_link == EmailLink::Unverified && verified_field.is_none() {
+        return Err(not_confirmed());
+    }
+    let verified = match verified_field {
+        Some(field) if email_link == EmailLink::ByEmail => {
+            Some(routes::auth::verified_value(field))
+        }
+        Some(field) => Some(unverified_value(field).ok_or_else(|| {
+            tracing::warn!(
+                "[oauth] {}: refused a sign-up without a verified email, because {user_entity_name}.emailVerified cannot be empty. Make the field optional and remove its default.",
+                userinfo.provider
+            );
+            not_confirmed()
+        })?),
+        None => None,
+    };
+
+    // The link goes first: an email proof finds the user only through the row,
+    // so it always sees the link and removes it.
+    let id = pylon_kernel::util::generate_id();
+    let account = pylon_auth::Account::new(id.clone(), userinfo, tokens);
+    if !ctx
+        .account_store
+        .insert_new(&account)
+        .map_err(link_store_failed)?
+    {
+        return Err(sign_up_in_progress());
+    }
     let display_name = userinfo.name.as_deref().unwrap_or(canonical_email);
     let mut row = serde_json::json!({
+        "id": id,
         "email": canonical_email,
         "displayName": display_name,
         "createdAt": now,
     });
-    // A placeholder address was never verified.
-    if email_link == EmailLink::ByEmail {
-        row["emailVerified"] = serde_json::Value::String(now.to_string());
+    if let Some(verified) = verified {
+        row["emailVerified"] = verified;
     }
-    let id = ctx
-        .store
-        .insert(user_entity_name, &row)
-        .map_err(|e| OAuthError {
+    ctx.store.insert(user_entity_name, &row).map_err(|e| {
+        if let Err(e) = ctx.account_store.delete_for_user(&id) {
+            tracing::error!("[oauth] removing the link of a failed sign-up failed: {e}");
+        }
+        OAuthError {
             status: 500,
             code: "USER_CREATE_FAILED",
             // Preserve the full upstream code/message — a failed
@@ -1486,10 +1650,8 @@ fn handle_oauth_user_lookup_or_create(
                 "failed to create User row for OAuth signup ({}): {}",
                 e.code, e.message
             ),
-        })?;
-    ctx.account_store
-        .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
-    Ok(id)
+        }
+    })
 }
 
 /// Parse a `key=value&key=value` query string into a map. Uses
@@ -3361,6 +3523,9 @@ fn is_privileged_user_field(
 ///    the caller is an unscoped global admin (`auth.is_unscoped_admin()`).
 ///    Checked before `readonly` so privileged `User` columns always return
 ///    `FORBIDDEN_FIELD` (403) and cannot be bypassed by tenant-scoped admins.
+///    `email` is refused on updates only: a changed address must go through the
+///    email change flow, or `emailVerified` would vouch for an address that
+///    nobody proved.
 /// 2. On updates (`is_update == true`), rejects any `.readonly()` field via
 ///    [`reject_readonly_payload`] (`READONLY_FIELD`, 400).
 pub fn reject_client_forbidden_fields(
@@ -3376,6 +3541,14 @@ pub fn reject_client_forbidden_fields(
     if entity == manifest.auth.user.entity && !auth.is_unscoped_admin() {
         let entity_def = manifest.entities.iter().find(|e| e.name == entity);
         for k in obj.keys() {
+            if is_update && k == "email" {
+                return Err((
+                    "FORBIDDEN_FIELD",
+                    format!(
+                        "Field \"email\" on \"{entity}\" is auth-managed. Change it with POST /api/auth/email/change/request."
+                    ),
+                ));
+            }
             if is_privileged_user_field(manifest, entity_def, k) {
                 return Err((
                     "FORBIDDEN_FIELD",
@@ -3618,6 +3791,15 @@ fn openapi_access_denied(is_dev: bool, is_admin: bool, is_public: bool) -> Optio
     ))
 }
 
+/// Whether a User row's `emailVerified` is empty or false.
+pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
+    match row.get("emailVerified") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    }
+}
+
 /// Pure gate logic, with the "is verification required" decision passed
 /// in. Split out from [`email_verification_gate`] so tests inject the
 /// flag directly instead of mutating the process-global
@@ -3650,10 +3832,7 @@ fn email_verification_gate_inner(
     // bounce on the underlying entity policy anyway.
     let entity = &ctx.store.manifest().auth.user.entity;
     let verified = match ctx.store.get_by_id(entity, user_id) {
-        Ok(Some(row)) => !row
-            .get("emailVerified")
-            .map(|v| v.is_null())
-            .unwrap_or(true),
+        Ok(Some(row)) => !is_email_unverified(&row),
         _ => false,
     };
     if verified {
@@ -5691,6 +5870,7 @@ mod auth_gate_tests {
         manifest: AppManifest,
         row_override: std::sync::Mutex<Option<serde_json::Value>>,
         last_update: std::sync::Mutex<Option<(String, String, serde_json::Value)>>,
+        last_insert: std::sync::Mutex<Option<serde_json::Value>>,
     }
     impl pylon_http::DataStore for UserStubStore {
         fn manifest(&self) -> &AppManifest {
@@ -5699,9 +5879,10 @@ mod auth_gate_tests {
         fn insert(
             &self,
             _e: &str,
-            _d: &serde_json::Value,
+            data: &serde_json::Value,
         ) -> Result<String, pylon_http::DataError> {
-            Ok("u-1".into())
+            *self.last_insert.lock().unwrap() = Some(data.clone());
+            Ok(data["id"].as_str().unwrap_or("u-1").into())
         }
         fn get_by_id(
             &self,
@@ -5816,18 +5997,41 @@ mod auth_gate_tests {
     where
         F: FnOnce(&RouterContext, &UserStubStore, &CaptureEmail, &MagicCodeStore),
     {
+        with_user_ctx_options(is_dev, auth, UserCtxOptions::default(), f)
+    }
+
+    struct UserCtxOptions {
+        /// Type and default of the `emailVerified` field.
+        verified_type: &'static str,
+        verified_default: Option<serde_json::Value>,
+        accounts: pylon_auth::AccountStore,
+    }
+    impl Default for UserCtxOptions {
+        fn default() -> Self {
+            Self {
+                verified_type: "datetime",
+                verified_default: None,
+                accounts: pylon_auth::AccountStore::new(),
+            }
+        }
+    }
+
+    fn with_user_ctx_options<F>(is_dev: bool, auth: &AuthContext, options: UserCtxOptions, f: F)
+    where
+        F: FnOnce(&RouterContext, &UserStubStore, &CaptureEmail, &MagicCodeStore),
+    {
         let mut manifest = empty_manifest();
         manifest.entities.push(ManifestEntity {
             name: "User".into(),
             fields: vec![ManifestField {
                 name: "emailVerified".into(),
-                field_type: "datetime".into(),
+                field_type: options.verified_type.into(),
                 optional: true,
                 unique: false,
                 crdt: None,
                 server_only: false,
                 readonly: false,
-                default: None,
+                default: options.verified_default,
                 enum_values: None,
                 encrypted: false,
                 sync_omit: false,
@@ -5840,11 +6044,12 @@ mod auth_gate_tests {
             manifest: manifest.clone(),
             row_override: std::sync::Mutex::new(None),
             last_update: std::sync::Mutex::new(None),
+            last_insert: std::sync::Mutex::new(None),
         };
         let session_store = SessionStore::new();
         let magic_codes = MagicCodeStore::new();
         let oauth_state = OAuthStateStore::new();
-        let account_store = pylon_auth::AccountStore::new();
+        let account_store = options.accounts;
         let api_keys = pylon_auth::api_key::ApiKeyStore::new();
         // OrgStore reads/writes via DataStore. Tests share the
         // routing-context stub.
@@ -6079,6 +6284,7 @@ mod auth_gate_tests {
             provider: "stack0".into(),
             provider_account_id: "sub-alice".into(),
             email: email.into(),
+            email_verified: true,
             name: Some("Alice".into()),
             avatar_url: None,
             orgs: None,
@@ -6130,6 +6336,12 @@ mod auth_gate_tests {
         }
         impl pylon_auth::AccountBackend for Broken {
             fn upsert(&self, _: &pylon_auth::Account) {}
+            fn insert_new(&self, _: &pylon_auth::Account) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn update_existing(&self, _: &pylon_auth::Account) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
             fn find_by_provider(&self, _: &str, _: &str) -> Option<pylon_auth::Account> {
                 None
             }
@@ -6358,6 +6570,228 @@ mod auth_gate_tests {
                 });
             }
         }
+    }
+
+    /// An address that the provider did not confirm never reaches the account
+    /// that has it, whether or not that account is verified.
+    #[test]
+    fn an_unverified_provider_email_does_not_join_an_existing_account() {
+        let anon = AuthContext::anonymous();
+        for verified in [false, true] {
+            with_user_ctx(true, &anon, |ctx, store, _, _| {
+                if verified {
+                    *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                        "id": "u-1",
+                        "email": "alice@example.com",
+                        "emailVerified": "2026-01-01T00:00:00Z",
+                    }));
+                }
+                let (mut info, tokens) = linked_identity("Alice@Example.com");
+                info.email_verified = false;
+                let err = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                    .err()
+                    .expect("refused");
+                assert_eq!((err.status, err.code), (409, "EMAIL_NOT_VERIFIED"));
+                assert!(ctx.account_store.find_for_user("u-1").is_empty());
+                assert!(store.last_update.lock().unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn an_unverified_provider_email_signs_up_unverified() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (mut info, tokens) = linked_identity("new@example.com");
+            info.email_verified = false;
+            crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let row = store.last_insert.lock().unwrap().clone().expect("inserted");
+            assert_eq!(row["email"], "new@example.com");
+            assert!(row["emailVerified"].is_null(), "{row}");
+        });
+    }
+
+    /// The row would read as verified, so nobody could tell the owner of the
+    /// address from the person who signed up with it, and a placeholder
+    /// address would pass the verification gate.
+    #[test]
+    fn a_sign_up_without_a_verified_email_never_stores_a_verified_row() {
+        use serde_json::json;
+        let anon = AuthContext::anonymous();
+        for (verified_type, default, stored) in [
+            ("datetime", None, Some(json!(null))),
+            ("datetime", Some(json!("now")), None),
+            ("datetime", Some(json!(false)), None),
+            ("string", None, Some(json!(null))),
+            ("string", Some(json!("now")), Some(json!(""))),
+            ("bool", None, Some(json!(false))),
+            ("bool", Some(json!(true)), Some(json!(false))),
+        ] {
+            for link in [EmailLink::Unverified, EmailLink::Never] {
+                let options = UserCtxOptions {
+                    verified_type,
+                    verified_default: default.clone(),
+                    ..Default::default()
+                };
+                with_user_ctx_options(true, &anon, options, |ctx, store, _, _| {
+                    let (info, tokens) = linked_identity("new@example.com");
+                    let result = complete_login(ctx, "stack0", &info, &tokens, link);
+                    let row = store.last_insert.lock().unwrap().clone();
+                    let case = format!("{verified_type} {default:?}");
+                    assert_eq!(result.is_ok(), stored.is_some(), "{case}");
+                    assert_eq!(row.map(|r| r["emailVerified"].clone()), stored, "{case}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_linked_user_signs_in_with_an_unverified_provider_email() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (mut info, tokens) = linked_identity("alice@example.com");
+            info.email_verified = false;
+            ctx.account_store
+                .upsert(&pylon_auth::Account::new("u-1".into(), &info, &tokens));
+            let (user_id, _) = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(user_id, "u-1");
+            assert!(!stamped_email_verified(store));
+        });
+    }
+
+    /// An email proof on this server or another one removes the link while a
+    /// sign-in runs. The sign-in must not bring it back or keep a session.
+    #[test]
+    fn a_sign_in_that_loses_its_link_to_an_email_proof_is_refused() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum ProofRuns {
+            BeforeUpdate,
+            BeforeLastLookup,
+        }
+        struct Proof {
+            links: pylon_auth::InMemoryAccountBackend,
+            runs: ProofRuns,
+            lookups: std::sync::atomic::AtomicUsize,
+        }
+        impl Proof {
+            fn remove_links(&self) {
+                for link in self.links.list_all() {
+                    self.links.delete_for_user(&link.user_id).unwrap();
+                }
+            }
+        }
+        use pylon_auth::{Account, AccountBackend};
+        impl AccountBackend for Proof {
+            fn upsert(&self, a: &Account) {
+                self.links.upsert(a)
+            }
+            fn insert_new(&self, a: &Account) -> Result<bool, String> {
+                self.links.insert_new(a)
+            }
+            fn update_existing(&self, a: &Account) -> Result<bool, String> {
+                if self.runs == ProofRuns::BeforeUpdate {
+                    self.remove_links();
+                }
+                self.links.update_existing(a)
+            }
+            fn find_by_provider(&self, provider: &str, id: &str) -> Option<Account> {
+                let earlier = self
+                    .lookups
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if earlier == 1 && self.runs == ProofRuns::BeforeLastLookup {
+                    self.remove_links();
+                }
+                self.links.find_by_provider(provider, id)
+            }
+            fn find_for_user(&self, user_id: &str) -> Vec<Account> {
+                self.links.find_for_user(user_id)
+            }
+            fn unlink(&self, provider: &str, id: &str) -> bool {
+                self.links.unlink(provider, id)
+            }
+            fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+                self.links.delete_for_user(user_id)
+            }
+            fn list_all(&self) -> Vec<Account> {
+                self.links.list_all()
+            }
+        }
+        let anon = AuthContext::anonymous();
+        for (returning, runs) in [
+            (true, ProofRuns::BeforeUpdate),
+            (true, ProofRuns::BeforeLastLookup),
+            (false, ProofRuns::BeforeLastLookup),
+        ] {
+            let email = if returning {
+                "alice@example.com"
+            } else {
+                "new@example.com"
+            };
+            let (mut info, tokens) = linked_identity(email);
+            info.email_verified = false;
+            let proof = Proof {
+                links: Default::default(),
+                runs,
+                lookups: Default::default(),
+            };
+            if returning {
+                proof
+                    .links
+                    .upsert(&Account::new("u-1".into(), &info, &tokens));
+            }
+            let options = UserCtxOptions {
+                accounts: pylon_auth::AccountStore::with_backend(Box::new(proof)),
+                ..Default::default()
+            };
+            with_user_ctx_options(true, &anon, options, |ctx, _, _, _| {
+                let err = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                    .err()
+                    .expect("refused");
+                assert_eq!(err.code, "ACCOUNT_LINK_REMOVED", "{returning} {runs:?}");
+                assert!(ctx.account_store.list_all_unfiltered().is_empty());
+                assert!(ctx.session_store.list_all_unfiltered().is_empty());
+            });
+        }
+    }
+
+    /// The link is stored before the row, so a second request can find a link
+    /// whose row is not there yet.
+    #[test]
+    fn a_link_without_a_row_is_stale_only_after_the_sign_up_had_time_to_finish() {
+        let anon = AuthContext::anonymous();
+        for (age, refused) in [(0, true), (SIGN_UP_GRACE_SECS + 1, false)] {
+            with_user_ctx(true, &anon, |ctx, _, _, _| {
+                let (mut info, tokens) = linked_identity("new@example.com");
+                info.email_verified = false;
+                let mut link = pylon_auth::Account::new("u-gone".into(), &info, &tokens);
+                link.created_at -= age;
+                ctx.account_store.upsert(&link);
+                let result = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens);
+                let code = result.as_ref().err().map(|e| e.code);
+                assert_eq!(code, refused.then_some("SIGN_UP_IN_PROGRESS"), "age {age}");
+                let links = ctx.account_store.find_for_user("u-gone").len();
+                assert_eq!(links, usize::from(refused), "age {age}");
+            });
+        }
+    }
+
+    #[test]
+    fn clients_cannot_change_the_email_of_a_user_row() {
+        let mut manifest = empty_manifest();
+        manifest.entities.push(ManifestEntity {
+            name: "User".into(),
+            ..Default::default()
+        });
+        let payload = serde_json::json!({ "email": "Admin@example.com" });
+        let alice = AuthContext::authenticated("u-1".into());
+        let refused = reject_client_forbidden_fields(&manifest, "User", &payload, &alice, true);
+        assert_eq!(refused.unwrap_err().0, "FORBIDDEN_FIELD");
+        reject_client_forbidden_fields(&manifest, "User", &payload, &alice, false).unwrap();
+        reject_client_forbidden_fields(&manifest, "Contact", &payload, &alice, true).unwrap();
+        let admin = AuthContext::admin();
+        reject_client_forbidden_fields(&manifest, "User", &payload, &admin, true).unwrap();
     }
 
     // A user linked to the provider before their row was ever stamped (the

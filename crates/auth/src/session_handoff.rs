@@ -22,6 +22,8 @@
 //!     other host, so it cannot be replayed against a different tenant.
 //!   - No session token is stored: the record holds the user id, and the
 //!     session is minted at redemption, on the tenant host.
+//!   - Link-bound: the record names the account link that signed the user in,
+//!     and the redemption is refused once that link is gone.
 //!   - Browser-bound: the OAuth start, which runs on the tenant host, sets a
 //!     random host-only cookie there and keeps its hash in the OAuth state.
 //!     The handoff carries that hash and only redeems in a browser that
@@ -31,11 +33,21 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// Names one provider account (see [`crate::AccountStore::find_by_provider`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountLink {
+    pub provider: String,
+    pub account_id: String,
+}
+
 /// A pending handoff: who signed in, which host may redeem it, and where to
 /// send the browser after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHandoff {
     pub user_id: String,
+    /// The account link the user signed in with. The redeeming request
+    /// refuses the sign-in when the link no longer exists.
+    pub link: AccountLink,
     /// Lowercased host, no port. Must equal the redeeming request's host.
     pub target_host: String,
     /// Absolute URL on `target_host` to redirect to after redemption.
@@ -136,6 +148,7 @@ impl SessionHandoffStore {
     pub fn create(
         &self,
         user_id: &str,
+        link: AccountLink,
         target_host: &str,
         redirect_url: &str,
         binding: Option<&str>,
@@ -145,6 +158,7 @@ impl SessionHandoffStore {
             &key_for(&code),
             &SessionHandoff {
                 user_id: user_id.to_string(),
+                link,
                 target_host: normalize_host(target_host),
                 redirect_url: redirect_url.to_string(),
                 binding: binding.map(str::to_string),
@@ -229,6 +243,7 @@ mod tests {
         let store = SessionHandoffStore::new();
         let code = store.create(
             "u_1",
+            AccountLink::default(),
             "Feedback.Acme.com",
             "https://feedback.acme.com/p",
             None,
@@ -249,7 +264,13 @@ mod tests {
     fn a_bound_code_redeems_only_with_the_cookie() {
         let store = SessionHandoffStore::new();
         let (cookie, hash) = new_binding();
-        let code = store.create("u_1", "a.com", "https://a.com/", Some(&hash));
+        let code = store.create(
+            "u_1",
+            AccountLink::default(),
+            "a.com",
+            "https://a.com/",
+            Some(&hash),
+        );
         assert_eq!(
             store.redeem(&code, "a.com", None),
             Err(HandoffError::OtherBrowser)
@@ -260,12 +281,24 @@ mod tests {
             Err(HandoffError::Invalid)
         );
 
-        let code = store.create("u_1", "a.com", "https://a.com/", Some(&hash));
+        let code = store.create(
+            "u_1",
+            AccountLink::default(),
+            "a.com",
+            "https://a.com/",
+            Some(&hash),
+        );
         assert_eq!(
             store.redeem(&code, "a.com", Some("hoff_someone_else")),
             Err(HandoffError::OtherBrowser)
         );
-        let code = store.create("u_1", "a.com", "https://a.com/", Some(&hash));
+        let code = store.create(
+            "u_1",
+            AccountLink::default(),
+            "a.com",
+            "https://a.com/",
+            Some(&hash),
+        );
         assert_eq!(
             store.redeem(&code, "a.com", Some(&cookie)).unwrap().user_id,
             "u_1"
@@ -277,6 +310,7 @@ mod tests {
         let store = SessionHandoffStore::new();
         let code = store.create(
             "u_1",
+            AccountLink::default(),
             "feedback.acme.com",
             "https://feedback.acme.com/",
             None,
@@ -298,6 +332,7 @@ mod tests {
             &key_for("hoff_old"),
             &SessionHandoff {
                 user_id: "u".into(),
+                link: AccountLink::default(),
                 target_host: "a.com".into(),
                 redirect_url: "https://a.com/".into(),
                 binding: None,
@@ -337,7 +372,7 @@ mod tests {
             }
         }
         let store = SessionHandoffStore::with_backend(Box::new(Shared(spy.clone())));
-        let code = store.create("u", "a.com", "https://a.com/", None);
+        let code = store.create("u", AccountLink::default(), "a.com", "https://a.com/", None);
         let keys = spy.0.lock().unwrap();
         assert_eq!(keys.len(), 1);
         assert_ne!(keys[0], code);

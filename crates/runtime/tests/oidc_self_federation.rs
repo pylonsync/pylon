@@ -82,6 +82,7 @@ fn test_manifest() -> AppManifest {
                 vec![
                     string_field("email", false, true),
                     string_field("displayName", true, false),
+                    string_field("emailVerified", true, false),
                 ],
             ),
             // Org/OrgMember/OrgInvite in the framework-required shapes
@@ -346,6 +347,43 @@ fn pylon_client_signs_in_against_pylon_idp() {
     assert_eq!(status, 200, "org create failed: {body}");
     let org: serde_json::Value = serde_json::from_str(&body).expect("org json");
     let org_id = org["id"].as_str().expect("org id").to_string();
+
+    // ── 0b. The IdP says that the address is unverified. ────────────────
+    // Anyone can register at the IdP with somebody else's address, so this
+    // sign-in must not reach the account that has the address.
+    let kickoff_url =
+        format!("{origin}/api/auth/login/selfidp?callback={origin}/&error_callback={origin}/login");
+    let (_, unverified_cookies, _, body) = http_request("GET", &kickoff_url, None, &[]);
+    let kickoff: serde_json::Value = serde_json::from_str(&body).expect("kickoff json");
+    let authorize_url = kickoff["redirect"].as_str().expect("redirect").to_string();
+    let (_, _, headers, _) = http_request("GET", &authorize_url, None, &idp_auth_ref);
+    let callback_url = header(&headers, "location")
+        .expect("code redirect")
+        .to_string();
+    let jar = cookie_jar(&unverified_cookies);
+    let (status, cookies, headers, body) =
+        http_request("GET", &callback_url, None, &[("Cookie", jar.as_str())]);
+    let target = header(&headers, "location").unwrap_or_default().to_string();
+    assert!(
+        target.starts_with(&format!("{origin}/login")) && target.contains("EMAIL_NOT_VERIFIED"),
+        "an unverified address must be refused, got {status} {target}: {body}"
+    );
+    let (_, _, _, body) = http_request(
+        "GET",
+        &format!("{origin}/api/auth/me"),
+        None,
+        &[("Cookie", cookie_jar(&cookies).as_str())],
+    );
+    let me: serde_json::Value = serde_json::from_str(&body).expect("me json");
+    assert_ne!(me["user_id"].as_str(), Some(user_id.as_str()), "{body}");
+
+    let (status, _, _, body) = http_request(
+        "PATCH",
+        &format!("{origin}/api/entities/User/{user_id}"),
+        Some(r#"{"emailVerified":"2026-01-01T00:00:00Z"}"#),
+        &[("Authorization", "Bearer selffed-admin-token")],
+    );
+    assert_eq!(status, 200, "verify the address: {body}");
 
     // ── 1. Client login kickoff — the PKCE regression assertion. ────────
     // callback/error_callback are where the app sends the browser AFTER the

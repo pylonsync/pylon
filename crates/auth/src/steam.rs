@@ -99,14 +99,9 @@ impl std::fmt::Display for SteamError {
 }
 
 /// The email address of a new User row for a Steam player, who has none:
-/// `steam-<steamid>-<random>@steam.invalid`. The `.invalid` TLD never
-/// delivers, and the random part keeps anyone from registering the address
-/// before the player first signs in.
+/// `steam-<steamid>-<random>@steam.invalid`.
 pub fn placeholder_email(steam_id: &str) -> String {
-    use rand::Rng;
-    let suffix: [u8; 6] = rand::thread_rng().gen();
-    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    format!("steam-{steam_id}-{hex}@steam.invalid")
+    crate::placeholder_email(&format!("steam-{steam_id}"), "steam.invalid")
 }
 
 /// True for an even-length hex string within `MAX_TICKET_HEX_LEN`.

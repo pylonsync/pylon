@@ -5,7 +5,7 @@ description: "Verify an authenticated user's email with the same code primitive 
 
 After a user signs up (via password, OAuth with an unverified email, etc.), you usually want to confirm they own the email address. The email-verification flow uses the same primitive as [magic-code sign-in](/auth/magic-codes), but gated on an authenticated session. It sends a code (6 digits by default) to the user's `email` field and stamps `emailVerified` on a successful verify.
 
-The OAuth and SSO sign-in paths stamp `emailVerified` automatically, because the upstream IdP already verified the email. Use this flow when the IdP did not verify the email (manual signup, edit-email flow, etc.).
+OAuth and SSO sign-ins stamp `emailVerified` when the provider says that it [verified the address](/auth/oauth#verified-email-addresses). Use this flow for every other user.
 
 ## Endpoints
 
@@ -111,7 +111,7 @@ Errors:
 
 ## Accounts registered before the address was verified
 
-Anyone can register with an address they do not own. The first sign-in that proves the address therefore removes every other credential from the account, then stamps `emailVerified`. These sign-ins prove an address: a magic code, a magic link, a password reset, OAuth, org SSO and SAML, and a [trusted mint](/auth/trusted-mint).
+Anyone can register with an address they do not own. The first sign-in that proves the address therefore removes every other credential from the account, then stamps `emailVerified`. These sign-ins prove an address: a magic code, a magic link, a password reset, OAuth with an address that the provider verified, org SSO and SAML, and a [trusted mint](/auth/trusted-mint).
 
 Pylon removes the password, TOTP secret and backup codes, `phone`, `walletAddress`, sessions, API keys, passkeys, linked OAuth accounts, trusted devices, OIDC grants, and pending email changes. The rows the account owns stay. The audit log records an `email_proof_reset` event.
 

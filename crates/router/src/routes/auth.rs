@@ -170,10 +170,10 @@ fn request_cookie(ctx: &RouterContext, name: &str) -> Option<String> {
 /// started the sign-in.
 fn finish_browser_sign_in(
     ctx: &RouterContext,
-    user_id: &str,
-    session_token: &str,
+    login: crate::OAuthLogin,
     state: &pylon_auth::OAuthState,
 ) -> Result<(), crate::OAuthError> {
+    let session_token = login.session.token.as_str();
     if let Some(host) = tenant_redirect_host(ctx, &state.callback_url) {
         if request_host_normalized(ctx).as_deref() != Some(host.as_str()) {
             ctx.session_store.revoke(session_token);
@@ -187,9 +187,13 @@ fn finish_browser_sign_in(
                     message: "Start the sign-in from the site you want to be signed in to.".into(),
                 });
             };
-            let code =
-                ctx.session_handoff
-                    .create(user_id, &host, &state.callback_url, Some(binding));
+            let code = ctx.session_handoff.create(
+                &login.user_id,
+                login.link,
+                &host,
+                &state.callback_url,
+                Some(binding),
+            );
             ctx.add_response_header(
                 "Location",
                 format!("https://{host}/api/auth/handoff?code={}", url_encode(&code)),
@@ -1261,6 +1265,9 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// sign-in that found the row by that address. Call it before minting the
 /// session.
 ///
+/// Linked accounts go before sessions: an OAuth sign-in that runs at the same
+/// time looks for its link again once it has a session.
+///
 /// Anyone can register an address they do not own, so until the first proof
 /// every credential on the row may belong to somebody else. The first proof
 /// removes them all (password, second factor, phone, wallet, sessions, API
@@ -1271,9 +1278,10 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// one person then holds both the account and the inbox.
 ///
 /// `emailVerified` is written last, so a failure part way leaves the row
-/// unverified and the next sign-in runs this again. Claims run one at a time,
-/// on a fresh read of the row: of two proofs that arrive together, the second
-/// must not end the session the first one made. No-op for a verified row,
+/// unverified and the next sign-in runs this again. Claims of one user run one
+/// at a time (see [`lock_email_claim`]), on a fresh read of the row: of
+/// two proofs that arrive together, the second must not end the session the
+/// first one made. No-op for a verified row,
 /// and for a User entity without an `emailVerified` field, where a first proof
 /// cannot be told from a later one.
 pub(crate) fn claim_account_by_email_proof(
@@ -1291,12 +1299,7 @@ pub(crate) fn claim_account_by_email_proof(
     let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
         return Ok(());
     };
-    let is_unverified = |row: &serde_json::Value| match row.get("emailVerified") {
-        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    };
-    if !is_unverified(row) {
+    if !crate::is_email_unverified(row) {
         return Ok(());
     }
     let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1307,15 +1310,14 @@ pub(crate) fn claim_account_by_email_proof(
         });
     }
 
-    static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _claim = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    let _claim = lock_email_claim(user_id);
     let Some(row) = ctx.store.get_by_id(entity, user_id)? else {
         return Err(pylon_http::DataError {
             code: "USER_NOT_FOUND".into(),
             message: "Account no longer exists".into(),
         });
     };
-    if !is_unverified(&row) {
+    if !crate::is_email_unverified(&row) {
         return Ok(());
     }
 
@@ -1326,17 +1328,31 @@ pub(crate) fn claim_account_by_email_proof(
         remove_credentials(ctx, &row, user_id, fields)?;
     }
 
-    let verified = if verified_field.field_type == "bool" {
-        serde_json::json!(true)
-    } else {
-        serde_json::json!(pylon_kernel::util::now_iso())
-    };
     ctx.store.update(
         entity,
         user_id,
-        &serde_json::json!({ "emailVerified": verified }),
+        &serde_json::json!({ "emailVerified": verified_value(verified_field) }),
     )?;
     Ok(())
+}
+
+/// The value of an `emailVerified` field for an address proven now.
+pub(crate) fn verified_value(field: &pylon_kernel::ManifestField) -> serde_json::Value {
+    if field.field_type == "bool" {
+        serde_json::json!(true)
+    } else {
+        serde_json::json!(pylon_kernel::util::now_iso())
+    }
+}
+
+/// Runs the claims of one user one at a time in this process.
+fn lock_email_claim(user_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    user_id.hash(&mut hasher);
+    let slot = hasher.finish() as usize % LOCKS.len();
+    LOCKS[slot].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The value that empties a credential field. `None` leaves the field alone:
@@ -1547,7 +1563,7 @@ const OPTIONAL_USER_STAMPS: &[&str] = &[
 ];
 
 /// `row` without the [`OPTIONAL_USER_STAMPS`] the User entity does not
-/// declare.
+/// declare. A verification time becomes `true` for a boolean `emailVerified`.
 fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json::Value {
     let manifest = ctx.store.manifest();
     let Some(user) = manifest
@@ -1563,6 +1579,11 @@ fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json:
     obj.retain(|k, _| {
         !OPTIONAL_USER_STAMPS.contains(&k.as_str()) || user.fields.iter().any(|f| &f.name == k)
     });
+    if let Some(field) = user.fields.iter().find(|f| f.name == "emailVerified") {
+        if obj.get("emailVerified").is_some_and(|v| v.is_string()) && field.field_type == "bool" {
+            obj.insert("emailVerified".into(), verified_value(field));
+        }
+    }
     serde_json::Value::Object(obj)
 }
 
@@ -2254,6 +2275,13 @@ pub(crate) fn handle(
                 // of times and still be flagged unverified.
                 let now = pylon_kernel::util::now_iso();
                 accept_invites_for_verified_email(ctx, user_id, &email);
+                let manifest = ctx.store.manifest();
+                let verified = manifest
+                    .entities
+                    .iter()
+                    .find(|e| e.name == manifest.auth.user.entity)
+                    .and_then(|e| e.fields.iter().find(|f| f.name == "emailVerified"))
+                    .map_or_else(|| serde_json::json!(now), verified_value);
                 // Schemas without an emailVerified field will reject
                 // the unknown column. Schemas with it (recommended)
                 // accept the update. Log + return failures so a
@@ -2263,7 +2291,7 @@ pub(crate) fn handle(
                 if let Err(e) = ctx.store.update(
                     &ctx.store.manifest().auth.user.entity,
                     user_id,
-                    &serde_json::json!({ "emailVerified": now }),
+                    &serde_json::json!({ "emailVerified": verified }),
                 ) {
                     tracing::warn!(
                         "[auth] email/verify: failed to persist emailVerified for user {}: {}",
@@ -2809,10 +2837,14 @@ pub(crate) fn handle(
                     ),
                 ));
             }
+            let session = create_session_with_device(ctx, record.user_id.clone());
+            let link = &record.link;
+            if let Err(e) = crate::require_link(ctx, &session, &link.provider, &link.account_id) {
+                return Some((e.status, json_error(e.code, &e.message)));
+            }
             // The sign-in record was written at the callback; the guest
             // session to merge is the one on this (tenant) host.
             merge_guest_into(ctx, &record.user_id, GuestMerge::Caller);
-            let session = create_session_with_device(ctx, record.user_id);
             ctx.set_browser_session_cookie(&session.token);
             ctx.add_response_header("Location", record.redirect_url);
             return Some((302, String::new()));
@@ -2893,17 +2925,15 @@ pub(crate) fn handle(
             // cookie set, just like the GET browser callback path.
             if is_browser {
                 return Some(match result {
-                    Ok((user_id, session)) => {
+                    Ok(login) => {
                         complete_sign_in(
                             ctx,
-                            &user_id,
+                            &login.user_id,
                             &format!("oauth:{provider}"),
                             &[],
                             GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                         );
-                        if let Err(err) =
-                            finish_browser_sign_in(ctx, &user_id, &session.token, &state_record)
-                        {
+                        if let Err(err) = finish_browser_sign_in(ctx, login, &state_record) {
                             ctx.add_response_header(
                                 "Location",
                                 sign_in_error_location(
@@ -2941,22 +2971,22 @@ pub(crate) fn handle(
             }
 
             return Some(match result {
-                Ok((user_id, session)) => {
+                Ok(login) => {
                     complete_sign_in(
                         ctx,
-                        &user_id,
+                        &login.user_id,
                         &format!("oauth:{provider}"),
                         &[],
                         GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                     );
-                    ctx.maybe_set_session_cookie(&session.token);
+                    ctx.maybe_set_session_cookie(&login.session.token);
                     (
                         200,
                         serde_json::json!({
-                            "token": session.token,
-                            "user_id": user_id,
+                            "token": login.session.token,
+                            "user_id": login.user_id,
                             "provider": provider,
-                            "expires_at": session.expires_at,
+                            "expires_at": login.session.expires_at,
                         })
                         .to_string(),
                     )
@@ -3006,17 +3036,15 @@ pub(crate) fn handle(
                 None,
                 None,
             ) {
-                Ok((user_id, session)) => {
+                Ok(login) => {
                     complete_sign_in(
                         ctx,
-                        &user_id,
+                        &login.user_id,
                         &format!("oauth:{provider}"),
                         &[],
                         GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                     );
-                    if let Err(err) =
-                        finish_browser_sign_in(ctx, &user_id, &session.token, &state_record)
-                    {
+                    if let Err(err) = finish_browser_sign_in(ctx, login, &state_record) {
                         ctx.add_response_header(
                             "Location",
                             sign_in_error_location(
@@ -3175,6 +3203,7 @@ pub(crate) fn handle(
             provider: "steam".to_string(),
             provider_account_id: steam.steam_id.clone(),
             email: pylon_auth::steam::placeholder_email(&steam.steam_id),
+            email_verified: false,
             name: Some(format!("Steam {}", steam.steam_id)),
             avatar_url: None,
             orgs: None,
@@ -3364,6 +3393,7 @@ pub(crate) fn handle(
             provider: provider_name.to_string(),
             provider_account_id: sub.to_string(),
             email: email.to_string(),
+            email_verified,
             name: claims
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -3530,20 +3560,6 @@ pub(crate) fn handle(
                     ));
                 }
             };
-        // Apple relay addresses are always verified; Google says so
-        // explicitly. An unverified Google address must not link to an
-        // existing account by email.
-        if provider == pylon_auth::native_id_token::NativeProvider::Google
-            && !identity.email_verified
-        {
-            return Some((
-                401,
-                json_error(
-                    "EMAIL_NOT_VERIFIED",
-                    "The Google account's email address is not verified",
-                ),
-            ));
-        }
         let name = data
             .get("name")
             .and_then(|v| v.as_str())
@@ -3555,6 +3571,7 @@ pub(crate) fn handle(
             provider: provider.name().to_string(),
             provider_account_id: identity.sub.clone(),
             email: identity.email.clone(),
+            email_verified: identity.email_verified,
             name,
             avatar_url: identity.picture.clone(),
             orgs: None,
@@ -3948,7 +3965,7 @@ pub(crate) fn handle(
                         serde_json::Value::String(now_iso.clone()),
                     );
                 }
-                let row = serde_json::Value::Object(row);
+                let row = stamp_user_fields(ctx, serde_json::Value::Object(row));
                 let id = match ctx.store.insert(&user_entity, &row) {
                     Ok(id) => id,
                     Err(e) => {
@@ -8228,9 +8245,12 @@ pub(crate) fn handle(
         if let Err(e) = ctx.store.update(
             entity,
             &user_id,
-            &serde_json::json!({
-                "email": new_email, "emailVerified": now,
-            }),
+            &stamp_user_fields(
+                ctx,
+                serde_json::json!({
+                    "email": new_email, "emailVerified": now,
+                }),
+            ),
         ) {
             return Some((400, json_error(&e.code, &e.message)));
         }

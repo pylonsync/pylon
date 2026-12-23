@@ -335,13 +335,17 @@ fn session_handoff_backend_is_single_use_and_keeps_the_binding() {
     let Some(url) = pg_url() else {
         return;
     };
-    use pylon_auth::session_handoff::{SessionHandoff, SessionHandoffBackend};
+    use pylon_auth::session_handoff::{AccountLink, SessionHandoff, SessionHandoffBackend};
     let b = pylon_runtime::session_handoff_backend::PostgresSessionHandoffBackend::with_pool(pool(
         &url,
     ))
     .expect("with_pool");
     let h = SessionHandoff {
         user_id: "user_pg_handoff".into(),
+        link: AccountLink {
+            provider: "google".into(),
+            account_id: "sub_pg_handoff".into(),
+        },
         target_host: "feedback.acme.com".into(),
         redirect_url: "https://feedback.acme.com/p".into(),
         binding: Some("bind_hash".into()),
@@ -552,4 +556,52 @@ fn postgres_credential_stores_clear_one_user() {
         &PostgresAccountBackend::with_pool(p.clone()).unwrap(),
         &PostgresTrustedDeviceBackend::with_pool(p).unwrap(),
     );
+}
+
+fn conditional_link_writes(accounts: &dyn AccountBackend) {
+    let link = |id: &str, user: &str, token: &str| Account {
+        id: format!("{id}_{user}"),
+        user_id: user.into(),
+        provider_id: "conditional".into(),
+        account_id: id.into(),
+        access_token: Some(token.into()),
+        refresh_token: None,
+        id_token: None,
+        access_token_expires_at: None,
+        refresh_token_expires_at: None,
+        scope: None,
+        password: None,
+        avatar_url: None,
+        external_orgs: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    let id = pylon_kernel::util::generate_id();
+    assert_eq!(accounts.update_existing(&link(&id, "u1", "a")), Ok(false));
+    assert!(accounts.find_by_provider("conditional", &id).is_none());
+
+    assert_eq!(accounts.insert_new(&link(&id, "u1", "a")), Ok(true));
+    assert_eq!(accounts.insert_new(&link(&id, "u2", "b")), Ok(false));
+    assert_eq!(accounts.update_existing(&link(&id, "u2", "b")), Ok(false));
+    assert_eq!(accounts.update_existing(&link(&id, "u1", "c")), Ok(true));
+
+    let stored = accounts.find_by_provider("conditional", &id).unwrap();
+    assert_eq!(stored.user_id, "u1");
+    assert_eq!(stored.access_token.as_deref(), Some("c"));
+    assert!(accounts.unlink("conditional", &id));
+}
+
+#[test]
+fn in_process_account_backends_write_links_conditionally() {
+    use pylon_runtime::account_backend::SqliteAccountBackend;
+    conditional_link_writes(&SqliteAccountBackend::in_memory().unwrap());
+    conditional_link_writes(&pylon_auth::InMemoryAccountBackend::new());
+}
+
+#[test]
+fn postgres_account_backend_writes_links_conditionally() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    conditional_link_writes(&PostgresAccountBackend::with_pool(pool(&url)).expect("with_pool"));
 }
