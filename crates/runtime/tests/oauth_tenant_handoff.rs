@@ -61,6 +61,7 @@ fn test_manifest() -> AppManifest {
             name: "User".into(),
             fields: vec![
                 string_field("email", false, true),
+                string_field("emailVerified", true, false),
                 string_field("displayName", true, false),
             ],
             indexes: vec![],
@@ -374,7 +375,9 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
         &main,
         "POST",
         "/api/entities/User",
-        Some(r#"{"email":"tenant-user@example.com","displayName":"Tenant User"}"#),
+        Some(
+            r#"{"email":"tenant-user@example.com","displayName":"Tenant User","emailVerified":"2026-01-01T00:00:00Z"}"#,
+        ),
         &admin,
     );
     assert_eq!(created.status, 201, "create user: {}", created.body);

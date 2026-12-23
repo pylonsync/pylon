@@ -131,6 +131,9 @@ pub enum UserinfoParser {
     Custom {
         id_path: &'static str,
         email_path: &'static str,
+        /// Where the provider says that the email is verified. `None` when it
+        /// does not say: the address then counts as unverified.
+        email_verified_path: Option<&'static str>,
         name_path: Option<&'static str>,
     },
 }
@@ -360,6 +363,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             email_path: "/email",
+            email_verified_path: Some("/verified"),
             name_path: Some("/global_name"),
         },
         token_exchange: TokenExchangeShape::Standard,
@@ -398,6 +402,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             email_path: "/email",
+            email_verified_path: None,
             name_path: Some("/display_name"),
         },
         token_exchange: TokenExchangeShape::BasicAuth,
@@ -443,6 +448,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/data/id",
             email_path: "/data/username",
+            email_verified_path: None,
             name_path: Some("/data/name"),
         },
         token_exchange: TokenExchangeShape::BasicAuth,
@@ -481,6 +487,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             email_path: "/email",
+            email_verified_path: None,
             name_path: Some("/name"),
         },
         token_exchange: TokenExchangeShape::Standard,
@@ -522,6 +529,7 @@ pub mod builtin {
             // username@reddit.invalid so account-store still has a
             // value. Apps that require a real email should reject.
             email_path: "/name",
+            email_verified_path: None,
             name_path: Some("/name"),
         },
         token_exchange: TokenExchangeShape::BasicAuth,
@@ -545,6 +553,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/bot/owner/user/id",
             email_path: "/bot/owner/user/person/email",
+            email_verified_path: None,
             name_path: Some("/bot/owner/user/name"),
         },
         token_exchange: TokenExchangeShape::BasicAuthJsonBody,
@@ -585,6 +594,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/user/id",
             email_path: "/user/email",
+            email_verified_path: None,
             name_path: Some("/user/name"),
         },
         token_exchange: TokenExchangeShape::Standard,
@@ -606,6 +616,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             email_path: "/email",
+            email_verified_path: None,
             name_path: Some("/first_name"),
         },
         token_exchange: TokenExchangeShape::BasicAuth,
@@ -646,6 +657,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/account_id",
             email_path: "/email",
+            email_verified_path: None,
             name_path: Some("/name"),
         },
         token_exchange: TokenExchangeShape::JsonBody,
@@ -667,6 +679,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/id",
             email_path: "/email",
+            email_verified_path: None,
             name_path: Some("/handle"),
         },
         token_exchange: TokenExchangeShape::BasicAuth,
@@ -690,6 +703,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/account_id",
             email_path: "/email",
+            email_verified_path: Some("/email_verified"),
             name_path: Some("/name/display_name"),
         },
         token_exchange: TokenExchangeShape::Standard,
@@ -715,6 +729,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/data/user/open_id",
             email_path: "/data/user/username",
+            email_verified_path: None,
             name_path: Some("/data/user/display_name"),
         },
         token_exchange: TokenExchangeShape::Standard,
@@ -755,6 +770,7 @@ pub mod builtin {
         userinfo_parser: UserinfoParser::Custom {
             id_path: "/data/0/user_id",
             email_path: "/data/0/email",
+            email_verified_path: None,
             name_path: Some("/data/0/name"),
         },
         token_exchange: TokenExchangeShape::Standard,

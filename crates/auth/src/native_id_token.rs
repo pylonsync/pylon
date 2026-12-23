@@ -266,12 +266,7 @@ pub fn verify_id_token_with_jwks(
         .filter(|s| !s.is_empty())
         .ok_or(NativeTokenError::MissingEmail)?
         .to_string();
-    // Apple encodes email_verified as the string "true" on some tokens.
-    let email_verified = match claims.get("email_verified") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::String(s)) => s == "true",
-        _ => false,
-    };
+    let email_verified = crate::is_true(claims.get("email_verified"));
     Ok(NativeIdentity {
         provider,
         sub,

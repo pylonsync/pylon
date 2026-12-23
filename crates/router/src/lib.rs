@@ -1133,6 +1133,7 @@ pub(crate) fn complete_oauth_login_pkce(
             provider: provider.to_string(),
             provider_account_id: format!("dev:{email}"),
             email: email.to_string(),
+            email_verified: true,
             name: dev_name.map(String::from),
             avatar_url: None,
             // The dev path has no IdP and so no `orgs` claim; federation
@@ -1160,7 +1161,7 @@ pub(crate) fn complete_oauth_login_pkce(
     complete_login_from_userinfo(ctx, provider, &userinfo, &tokens)
 }
 
-/// Turn a provider-vouched identity into a Pylon session: link or create
+/// Turn a provider's identity into a Pylon session: link or create
 /// the User row, upsert the Account link, mirror federated orgs, mint the
 /// session. Shared by the browser/SDK OAuth callback (identity from the
 /// back-channel code exchange) and native sign-in (identity from a
@@ -1172,7 +1173,14 @@ pub(crate) fn complete_login_from_userinfo(
     userinfo: &pylon_auth::UserInfo,
     tokens: &pylon_auth::TokenSet,
 ) -> Result<(String, pylon_auth::Session), OAuthError> {
-    complete_login(ctx, provider, userinfo, tokens, EmailLink::ByEmail)
+    let email_link = if userinfo.email.ends_with(".invalid") {
+        EmailLink::Never
+    } else if userinfo.email_verified {
+        EmailLink::ByEmail
+    } else {
+        EmailLink::Unverified
+    };
+    complete_login(ctx, provider, userinfo, tokens, email_link)
 }
 
 /// Whether a sign-in may join an existing User row that has the
@@ -1182,7 +1190,10 @@ pub(crate) fn complete_login_from_userinfo(
 pub(crate) enum EmailLink {
     /// The provider vouched for the email: join the row with that address.
     ByEmail,
-    /// The provider gives no email (Steam). `userinfo.email` is a unique
+    /// The provider gave an email without saying that the user owns it.
+    /// Never join the row with that address, and never mark it verified.
+    Unverified,
+    /// The provider gives no email (Steam, X, Reddit). `userinfo.email` is a
     /// placeholder; never join by it and never mark it verified. A User
     /// row is found only through the provider's account link.
     Never,
@@ -1412,6 +1423,16 @@ fn claim_row_if_email_vouched(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn user_entity_has_field(ctx: &RouterContext, entity: &str, field: &str) -> bool {
+    ctx.store
+        .manifest()
+        .entities
+        .iter()
+        .find(|e| e.name == entity)
+        .is_some_and(|e| e.fields.iter().any(|f| f.name == field))
+}
+
 /// Common path for OAuth callbacks that need to either match an
 /// existing User by email and link the provider, OR create a fresh
 /// User row. Called from two places:
@@ -1436,12 +1457,40 @@ fn handle_oauth_user_lookup_or_create(
     now: &str,
     email_link: EmailLink,
 ) -> Result<String, OAuthError> {
-    let by_email = if email_link == EmailLink::ByEmail {
-        ctx.store.lookup(user_entity_name, "email", canonical_email)
+    let by_email = if email_link == EmailLink::Never {
+        None
     } else {
-        Ok(None)
+        ctx.store
+            .lookup(user_entity_name, "email", canonical_email)
+            .map_err(|e| OAuthError {
+                status: 503,
+                code: "USER_LOOKUP_FAILED",
+                message: format!("{}: {}", e.code, e.message),
+            })?
     };
-    if let Ok(Some(row)) = by_email {
+    if email_link == EmailLink::Unverified {
+        let provider = &userinfo.provider;
+        if by_email.is_some() {
+            return Err(OAuthError {
+                status: 409,
+                code: "EMAIL_NOT_VERIFIED",
+                message: format!(
+                    "An account already uses this email address, and {provider} did not confirm that the address is yours. Sign in the way you did before."
+                ),
+            });
+        }
+        // Without the field, the row could not be told from a proven one, and
+        // the owner of the address would later join an account that somebody
+        // else can sign in to.
+        if !user_entity_has_field(ctx, user_entity_name, "emailVerified") {
+            return Err(OAuthError {
+                status: 403,
+                code: "EMAIL_NOT_VERIFIED",
+                message: format!("{provider} did not confirm that this email address is yours."),
+            });
+        }
+    }
+    if let Some(row) = by_email {
         // First-time link of this provider to an existing user
         // (matched by email).
         let id = row["id"].as_str().unwrap_or("").to_string();
@@ -1467,7 +1516,6 @@ fn handle_oauth_user_lookup_or_create(
         "displayName": display_name,
         "createdAt": now,
     });
-    // A placeholder address was never verified.
     if email_link == EmailLink::ByEmail {
         row["emailVerified"] = serde_json::Value::String(now.to_string());
     }
@@ -3361,6 +3409,9 @@ fn is_privileged_user_field(
 ///    the caller is an unscoped global admin (`auth.is_unscoped_admin()`).
 ///    Checked before `readonly` so privileged `User` columns always return
 ///    `FORBIDDEN_FIELD` (403) and cannot be bypassed by tenant-scoped admins.
+///    `email` is refused on updates only: a changed address must go through the
+///    email change flow, or `emailVerified` would vouch for an address that
+///    nobody proved.
 /// 2. On updates (`is_update == true`), rejects any `.readonly()` field via
 ///    [`reject_readonly_payload`] (`READONLY_FIELD`, 400).
 pub fn reject_client_forbidden_fields(
@@ -3376,6 +3427,14 @@ pub fn reject_client_forbidden_fields(
     if entity == manifest.auth.user.entity && !auth.is_unscoped_admin() {
         let entity_def = manifest.entities.iter().find(|e| e.name == entity);
         for k in obj.keys() {
+            if is_update && k == "email" {
+                return Err((
+                    "FORBIDDEN_FIELD",
+                    format!(
+                        "Field \"email\" on \"{entity}\" is auth-managed. Change it with POST /api/auth/email/change/request."
+                    ),
+                ));
+            }
             if is_privileged_user_field(manifest, entity_def, k) {
                 return Err((
                     "FORBIDDEN_FIELD",
@@ -5691,6 +5750,7 @@ mod auth_gate_tests {
         manifest: AppManifest,
         row_override: std::sync::Mutex<Option<serde_json::Value>>,
         last_update: std::sync::Mutex<Option<(String, String, serde_json::Value)>>,
+        last_insert: std::sync::Mutex<Option<serde_json::Value>>,
     }
     impl pylon_http::DataStore for UserStubStore {
         fn manifest(&self) -> &AppManifest {
@@ -5699,8 +5759,9 @@ mod auth_gate_tests {
         fn insert(
             &self,
             _e: &str,
-            _d: &serde_json::Value,
+            data: &serde_json::Value,
         ) -> Result<String, pylon_http::DataError> {
+            *self.last_insert.lock().unwrap() = Some(data.clone());
             Ok("u-1".into())
         }
         fn get_by_id(
@@ -5840,6 +5901,7 @@ mod auth_gate_tests {
             manifest: manifest.clone(),
             row_override: std::sync::Mutex::new(None),
             last_update: std::sync::Mutex::new(None),
+            last_insert: std::sync::Mutex::new(None),
         };
         let session_store = SessionStore::new();
         let magic_codes = MagicCodeStore::new();
@@ -6079,6 +6141,7 @@ mod auth_gate_tests {
             provider: "stack0".into(),
             provider_account_id: "sub-alice".into(),
             email: email.into(),
+            email_verified: true,
             name: Some("Alice".into()),
             avatar_url: None,
             orgs: None,
@@ -6358,6 +6421,78 @@ mod auth_gate_tests {
                 });
             }
         }
+    }
+
+    /// An address that the provider did not confirm never reaches the account
+    /// that has it, whether or not that account is verified.
+    #[test]
+    fn an_unverified_provider_email_does_not_join_an_existing_account() {
+        let anon = AuthContext::anonymous();
+        for verified in [false, true] {
+            with_user_ctx(true, &anon, |ctx, store, _, _| {
+                if verified {
+                    *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                        "id": "u-1",
+                        "email": "alice@example.com",
+                        "emailVerified": "2026-01-01T00:00:00Z",
+                    }));
+                }
+                let (mut info, tokens) = linked_identity("Alice@Example.com");
+                info.email_verified = false;
+                let err = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                    .err()
+                    .expect("refused");
+                assert_eq!((err.status, err.code), (409, "EMAIL_NOT_VERIFIED"));
+                assert!(ctx.account_store.find_for_user("u-1").is_empty());
+                assert!(store.last_update.lock().unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn an_unverified_provider_email_signs_up_unverified() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (mut info, tokens) = linked_identity("new@example.com");
+            info.email_verified = false;
+            crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let row = store.last_insert.lock().unwrap().clone().expect("inserted");
+            assert_eq!(row["email"], "new@example.com");
+            assert!(row.get("emailVerified").is_none(), "{row}");
+        });
+    }
+
+    #[test]
+    fn a_linked_user_signs_in_with_an_unverified_provider_email() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (mut info, tokens) = linked_identity("alice@example.com");
+            info.email_verified = false;
+            ctx.account_store
+                .upsert(&pylon_auth::Account::new("u-1".into(), &info, &tokens));
+            let (user_id, _) = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(user_id, "u-1");
+            assert!(!stamped_email_verified(store));
+        });
+    }
+
+    #[test]
+    fn clients_cannot_change_the_email_of_a_user_row() {
+        let mut manifest = empty_manifest();
+        manifest.entities.push(ManifestEntity {
+            name: "User".into(),
+            ..Default::default()
+        });
+        let payload = serde_json::json!({ "email": "Admin@example.com" });
+        let alice = AuthContext::authenticated("u-1".into());
+        let refused = reject_client_forbidden_fields(&manifest, "User", &payload, &alice, true);
+        assert_eq!(refused.unwrap_err().0, "FORBIDDEN_FIELD");
+        reject_client_forbidden_fields(&manifest, "User", &payload, &alice, false).unwrap();
+        reject_client_forbidden_fields(&manifest, "Contact", &payload, &alice, true).unwrap();
+        let admin = AuthContext::admin();
+        reject_client_forbidden_fields(&manifest, "User", &payload, &admin, true).unwrap();
     }
 
     // A user linked to the provider before their row was ever stamped (the

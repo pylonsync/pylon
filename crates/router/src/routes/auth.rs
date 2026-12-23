@@ -3175,6 +3175,7 @@ pub(crate) fn handle(
             provider: "steam".to_string(),
             provider_account_id: steam.steam_id.clone(),
             email: pylon_auth::steam::placeholder_email(&steam.steam_id),
+            email_verified: false,
             name: Some(format!("Steam {}", steam.steam_id)),
             avatar_url: None,
             orgs: None,
@@ -3364,6 +3365,7 @@ pub(crate) fn handle(
             provider: provider_name.to_string(),
             provider_account_id: sub.to_string(),
             email: email.to_string(),
+            email_verified,
             name: claims
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -3530,17 +3532,12 @@ pub(crate) fn handle(
                     ));
                 }
             };
-        // Apple relay addresses are always verified; Google says so
-        // explicitly. An unverified Google address must not link to an
-        // existing account by email.
-        if provider == pylon_auth::native_id_token::NativeProvider::Google
-            && !identity.email_verified
-        {
+        if !identity.email_verified {
             return Some((
                 401,
                 json_error(
                     "EMAIL_NOT_VERIFIED",
-                    "The Google account's email address is not verified",
+                    "The account's email address is not verified",
                 ),
             ));
         }
@@ -3555,6 +3552,7 @@ pub(crate) fn handle(
             provider: provider.name().to_string(),
             provider_account_id: identity.sub.clone(),
             email: identity.email.clone(),
+            email_verified: identity.email_verified,
             name,
             avatar_url: identity.picture.clone(),
             orgs: None,

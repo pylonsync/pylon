@@ -1049,6 +1049,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified: is_true(parsed.get("email_verified")),
                     name,
                     avatar_url,
                     orgs,
@@ -1060,12 +1061,16 @@ impl OAuthConfig {
                     .and_then(|v| v.as_str())
                     .or_else(|| parsed.get("login").and_then(|v| v.as_str()))
                     .map(String::from);
-                let email = parsed
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let email = email
-                    .or_else(|| fetch_github_primary_email(access_token).ok())
+                let profile_email = parsed.get("email").and_then(|v| v.as_str());
+                let (email, email_verified) =
+                    match (profile_email, fetch_github_emails(access_token)) {
+                        (profile, Ok(emails)) => github_email(profile, &emails),
+                        (Some(email), Err(e)) => {
+                            tracing::warn!("[oauth] GitHub email list unavailable: {e}");
+                            Some((email.to_string(), false))
+                        }
+                        (None, Err(_)) => None,
+                    }
                     .ok_or("no accessible email on GitHub account")?;
                 let provider_account_id = parsed
                     .get("id")
@@ -1082,6 +1087,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified,
                     name,
                     avatar_url,
                     orgs: None,
@@ -1090,6 +1096,7 @@ impl OAuthConfig {
             provider::UserinfoParser::Custom {
                 id_path,
                 email_path,
+                email_verified_path,
                 name_path,
             } => {
                 let provider_account_id = json_pointer_string(&parsed, id_path)
@@ -1117,6 +1124,7 @@ impl OAuthConfig {
                     provider: self.provider.clone(),
                     provider_account_id,
                     email,
+                    email_verified: is_true(email_verified_path.and_then(|p| parsed.pointer(p))),
                     name,
                     avatar_url: None,
                     orgs: None,
@@ -1203,6 +1211,7 @@ fn parse_apple_id_token(id_token: &str, provider: &str) -> Result<UserInfo, Stri
         provider: provider.to_string(),
         provider_account_id,
         email,
+        email_verified: is_true(claims.get("email_verified")),
         name: None, // Apple sends `name` as a separate form field on FIRST signup only.
         avatar_url: None, // Apple has no profile-picture concept.
         orgs: None,
@@ -1387,10 +1396,22 @@ fn fetch_linear_userinfo(provider: &str, access_token: &str) -> Result<UserInfo,
         provider: provider.to_string(),
         provider_account_id,
         email,
+        // Linear does not say whether the address is verified.
+        email_verified: false,
         name,
         avatar_url: None,
         orgs: None,
     })
+}
+
+/// A provider's boolean claim. Apple, PayPal and Salesforce send some
+/// booleans as the string "true".
+pub(crate) fn is_true(claim: Option<&serde_json::Value>) -> bool {
+    match claim {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// Extract a provider profile-picture URL from a userinfo payload.
@@ -1479,6 +1500,10 @@ pub struct UserInfo {
     pub provider: String,
     pub provider_account_id: String,
     pub email: String,
+    /// Whether the provider states that the user owns `email`. `false` when
+    /// it says nothing: only a verified address may join an existing account
+    /// or be stored as verified.
+    pub email_verified: bool,
     pub name: Option<String>,
     /// Profile picture URL from the provider (OIDC `picture`, GitHub
     /// `avatar_url`). `None` when the provider has no picture concept
@@ -1708,21 +1733,31 @@ fn http_get_bearer(url: &str, token: &str) -> Result<String, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_github_primary_email(token: &str) -> Result<String, String> {
+fn fetch_github_emails(token: &str) -> Result<serde_json::Value, String> {
     let out = http_get_bearer("https://api.github.com/user/emails", token)?;
-    let emails: serde_json::Value =
-        serde_json::from_str(&out).map_err(|e| format!("emails not JSON: {e}"))?;
-    emails
+    serde_json::from_str(&out).map_err(|e| format!("emails not JSON: {e}"))
+}
+
+/// The address to sign a GitHub user in with, and whether GitHub verified it:
+/// the profile's public address when it is verified, else the primary verified
+/// address, else the public address as unverified.
+#[cfg(not(target_arch = "wasm32"))]
+fn github_email(profile: Option<&str>, emails: &serde_json::Value) -> Option<(String, bool)> {
+    let verified: Vec<(&str, bool)> = emails
         .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|e| {
-                    e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
-                        && e.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                })
-                .and_then(|e| e.get("email").and_then(|v| v.as_str()).map(String::from))
-        })
-        .ok_or_else(|| "no primary verified email on GitHub".into())
+        .into_iter()
+        .flatten()
+        .filter(|e| is_true(e.get("verified")))
+        .filter_map(|e| Some((e.get("email")?.as_str()?, is_true(e.get("primary")))))
+        .collect();
+    let public = verified
+        .iter()
+        .find(|(email, _)| profile.is_some_and(|p| p.eq_ignore_ascii_case(email)));
+    let primary = verified.iter().find(|(_, primary)| *primary);
+    match public.or(primary) {
+        Some((email, _)) => Some((email.to_string(), true)),
+        None => profile.map(|p| (p.to_string(), false)),
+    }
 }
 
 /// OAuth provider registry.
@@ -3582,11 +3617,51 @@ mod tests {
     }
 
     #[test]
+    fn github_signs_in_with_a_verified_address() {
+        let emails = serde_json::json!([
+            { "email": "old@example.com", "verified": false, "primary": false },
+            { "email": "Public@example.com", "verified": true, "primary": false },
+            { "email": "main@example.com", "verified": true, "primary": true },
+        ]);
+        let pick = |profile| github_email(profile, &emails);
+        let verified = |email: &str| Some((email.to_string(), true));
+        assert_eq!(
+            pick(Some("public@example.com")),
+            verified("Public@example.com")
+        );
+        assert_eq!(pick(Some("old@example.com")), verified("main@example.com"));
+        assert_eq!(pick(None), verified("main@example.com"));
+
+        let none = serde_json::json!([{ "email": "a@b.c", "verified": false, "primary": true }]);
+        assert_eq!(
+            github_email(Some("a@b.c"), &none),
+            Some(("a@b.c".into(), false))
+        );
+        assert_eq!(github_email(None, &none), None);
+    }
+
+    #[test]
+    fn only_an_explicit_claim_counts_as_verified() {
+        for (claim, expected) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!("true"), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!("false"), false),
+            (serde_json::json!(1), false),
+            (serde_json::Value::Null, false),
+        ] {
+            assert_eq!(is_true(Some(&claim)), expected, "{claim}");
+        }
+        assert!(!is_true(None));
+    }
+
+    #[test]
     fn account_new_carries_the_avatar_and_login_refresh_replaces_it() {
         let mut info = UserInfo {
             provider: "google".into(),
             provider_account_id: "g-sub".into(),
             email: "u@example.com".into(),
+            email_verified: true,
             name: Some("U".into()),
             avatar_url: Some("https://cdn/old.png".into()),
             orgs: None,
