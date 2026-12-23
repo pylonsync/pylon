@@ -1439,16 +1439,17 @@ fn claim_row_if_email_vouched(
 }
 
 /// How long a link without a User row may belong to a sign-up that has not
-/// stored the row yet.
+/// stored the row yet. Longer than a Postgres insert can wait for a connection
+/// (10 seconds) and run (60 seconds).
 #[cfg(not(target_arch = "wasm32"))]
-const SIGN_UP_GRACE_SECS: u64 = 60;
+const SIGN_UP_GRACE_SECS: u64 = 120;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sign_up_in_progress() -> OAuthError {
     OAuthError {
         status: 409,
         code: "SIGN_UP_IN_PROGRESS",
-        message: "Another sign-up with this account is not finished. Try again in one minute."
+        message: "Another sign-up with this account is not finished. Try again in two minutes."
             .into(),
     }
 }

@@ -163,6 +163,10 @@ impl AppleSigner {
     }
 
     fn token(&self, sub: &str, email: &str, aud: &str) -> String {
+        self.token_with(sub, email, aud, "true")
+    }
+
+    fn token_with(&self, sub: &str, email: &str, aud: &str, email_verified: &str) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -175,7 +179,7 @@ impl AppleSigner {
             "iat": now,
             "sub": sub,
             "email": email,
-            "email_verified": "true",
+            "email_verified": email_verified,
         });
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         let input = format!("{header}.{payload}");
@@ -244,6 +248,20 @@ fn native_apple_sign_in_mints_a_session_and_links_the_account() {
         v["user_id"], user_id,
         "second sign-in reuses the linked user"
     );
+
+    // An address that Apple did not verify: the linked subject still signs
+    // in, and another subject does not reach the account.
+    for (sub, expected) in [("001234.abcdef", 200), ("009999.other", 409)] {
+        let token = signer.token_with(sub, "jane@example.com", BUNDLE_ID, "false");
+        let (status, body) = http(
+            port,
+            "POST",
+            "/api/auth/native/apple",
+            None,
+            &serde_json::json!({ "id_token": token }).to_string(),
+        );
+        assert_eq!(status, expected, "{sub}: {body}");
+    }
 }
 
 #[test]

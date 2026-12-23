@@ -3560,15 +3560,6 @@ pub(crate) fn handle(
                     ));
                 }
             };
-        if !identity.email_verified {
-            return Some((
-                401,
-                json_error(
-                    "EMAIL_NOT_VERIFIED",
-                    "The account's email address is not verified",
-                ),
-            ));
-        }
         let name = data
             .get("name")
             .and_then(|v| v.as_str())

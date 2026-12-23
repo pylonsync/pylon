@@ -48,13 +48,23 @@ impl SqliteSessionHandoffBackend {
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
         ))
         .map_err(|e| format!("init schema: {e}"))?;
-        // Tables made before the link columns. The statement fails when the
-        // column exists.
+        // Tables made before the link columns. SQLite has no
+        // ADD COLUMN IF NOT EXISTS.
         for column in ["link_provider", "link_account_id"] {
-            let _ = conn.execute(
-                &format!("ALTER TABLE {TABLE} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
-                [],
-            );
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    [TABLE, column],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("read schema: {e}"))?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE {TABLE} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"),
+                    [],
+                )
+                .map_err(|e| format!("add column {column}: {e}"))?;
+            }
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

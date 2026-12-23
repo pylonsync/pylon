@@ -122,6 +122,22 @@ pub fn now_epoch_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
+/// Current Unix-epoch nanoseconds from the platform clock (see
+/// [`now_epoch_secs`]). JS gives milliseconds on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_epoch_nanos() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_epoch_nanos() -> u128 {
+    js_sys::Date::now() as u128 * 1_000_000
+}
+
 /// Convert Unix-epoch seconds to an ISO-8601 string.
 pub fn epoch_to_iso(secs: u64) -> String {
     let days = secs / 86400;
@@ -330,12 +346,8 @@ pub fn canonical_datetime(s: &str) -> Option<String> {
 /// matches creation order, which is what cursor pagination relies on.
 pub fn generate_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let ts = now_epoch_nanos();
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{ts:032x}{seq:08x}")
 }

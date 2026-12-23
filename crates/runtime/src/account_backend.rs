@@ -477,7 +477,12 @@ mod pg {
         }
 
         fn insert_new(&self, a: &Account) -> Result<bool, String> {
-            self.insert(a, "(provider_id, account_id) DO NOTHING")
+            // The pool repeats a statement when the connection closes, so the
+            // conflict can be this link, stored by the first attempt.
+            Ok(self.insert(a, "(provider_id, account_id) DO NOTHING")?
+                || self
+                    .find_by_provider(&a.provider_id, &a.account_id)
+                    .is_some_and(|stored| stored.id == a.id))
         }
 
         fn update_existing(&self, a: &Account) -> Result<bool, String> {
