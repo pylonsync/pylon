@@ -6,7 +6,7 @@
   "dependencies": {
     "@resvg/resvg-wasm": "2.6.2",
     "clsx": "2.1.1",
-    "loro-crdt": "1.21.1",
+    "loro-crdt": "1.21.2",
     "satori": "0.65.0"
   },
   "overrides": {
