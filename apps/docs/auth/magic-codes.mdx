@@ -17,6 +17,8 @@ client            POST /api/auth/magic/verify { email, code }
 
 If the user does not exist when the code is verified, Pylon creates a `User` row with that email and stamps `emailVerified`. Typing the code proves control of the address.
 
+If the user exists but the address was never verified, see [Accounts registered before the address was verified](/auth/email-verification#accounts-registered-before-the-address-was-verified).
+
 ## Send a code
 
 ```bash

@@ -536,22 +536,7 @@ pub(crate) fn sso_sign_in_user(
     let user_id = match ctx.store.lookup(&user_entity, "email", email) {
         Ok(Some(row)) => {
             let id = row["id"].as_str().unwrap_or("").to_string();
-            // The IdP vouched for the email; stamp emailVerified if it
-            // wasn't already. Surface failures so a schema without the
-            // column doesn't silently leave the user unverified.
-            if row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                if let Err(e) = ctx.store.update(
-                    &user_entity,
-                    &id,
-                    &stamp_user_fields(ctx, serde_json::json!({ "emailVerified": now })),
-                ) {
-                    tracing::warn!(
-                        "[auth] org sso: failed to persist emailVerified for user {}: {}",
-                        id,
-                        e
-                    );
-                }
-            }
+            claim_account_by_email_proof(ctx, &row).map_err(|e| (e.code, e.message))?;
             id
         }
         _ => ctx
@@ -1262,6 +1247,189 @@ fn audit_invite_accept(ctx: &RouterContext, user_id: &str, org_id: &str, method:
     );
 }
 
+/// `User` fields that identify or authenticate a sign-in other than by email.
+const SIGN_IN_USER_FIELDS: [&str; 6] = [
+    "passwordHash",
+    "totpSecret",
+    "totpBackupCodes",
+    "phone",
+    "phoneVerified",
+    "walletAddress",
+];
+
+/// Record that the caller proved control of `row`'s email address, for a
+/// sign-in that found the row by that address. Call it before minting the
+/// session.
+///
+/// Anyone can register an address they do not own, so until the first proof
+/// every credential on the row may belong to somebody else. The first proof
+/// removes them all (password, second factor, phone, wallet, sessions, API
+/// keys, passkeys, linked accounts, trusted devices, OIDC grants, pending
+/// email changes) and stamps `emailVerified`.
+///
+/// Credentials stay when the request already carries a session of this user:
+/// one person then holds both the account and the inbox.
+///
+/// `emailVerified` is written last, so a failure part way leaves the row
+/// unverified and the next sign-in runs this again. No-op for a verified row,
+/// and for a User entity without an `emailVerified` field, where a first proof
+/// cannot be told from a later one.
+pub(crate) fn claim_account_by_email_proof(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+) -> Result<(), pylon_http::DataError> {
+    let manifest = ctx.store.manifest();
+    let entity = manifest.auth.user.entity.as_str();
+    let fields = manifest
+        .entities
+        .iter()
+        .find(|e| e.name == entity)
+        .map(|e| e.fields.as_slice())
+        .unwrap_or_default();
+    let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
+        return Ok(());
+    };
+    let unverified = match row.get("emailVerified") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    if !unverified {
+        return Ok(());
+    }
+    let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if user_id.is_empty() {
+        return Err(pylon_http::DataError {
+            code: "INVALID_USER_ROW".into(),
+            message: "User row has no id".into(),
+        });
+    }
+
+    let holds_session = ctx.auth_ctx.is_authenticated()
+        && !ctx.auth_ctx.is_api_key_auth()
+        && ctx.auth_ctx.user_id.as_deref() == Some(user_id);
+    if !holds_session {
+        remove_credentials(ctx, row, user_id, fields)?;
+    }
+
+    let verified = if verified_field.field_type == "bool" {
+        serde_json::json!(true)
+    } else {
+        serde_json::json!(pylon_kernel::util::now_iso())
+    };
+    ctx.store.update(
+        entity,
+        user_id,
+        &serde_json::json!({ "emailVerified": verified }),
+    )?;
+    Ok(())
+}
+
+/// Remove everything that can sign in as `row`'s user, or turn into something
+/// that can. Fails when a store that reports errors cannot be cleared.
+fn remove_credentials(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    user_id: &str,
+    fields: &[pylon_kernel::ManifestField],
+) -> Result<(), pylon_http::DataError> {
+    let entity = ctx.store.manifest().auth.user.entity.as_str();
+    // The credentials go first and the sessions second, so nobody can
+    // sign in again between the two.
+    let mut cleared = serde_json::Map::new();
+    for name in SIGN_IN_USER_FIELDS {
+        if row.get(name).map_or(true, |v| v.is_null()) {
+            continue;
+        }
+        let empty = match fields.iter().find(|f| f.name == name) {
+            Some(f) if !f.optional => serde_json::json!(""),
+            _ => serde_json::Value::Null,
+        };
+        cleared.insert(name.into(), empty);
+    }
+    if row.get("totpVerified").and_then(|v| v.as_bool()) == Some(true) {
+        cleared.insert("totpVerified".into(), serde_json::json!(false));
+    }
+    let cleared_fields = cleared.keys().cloned().collect::<Vec<_>>().join(",");
+    if !cleared.is_empty() {
+        ctx.store
+            .update(entity, user_id, &serde_json::Value::Object(cleared))?;
+    }
+    let sessions = ctx.session_store.revoke_all_for_user(user_id);
+    let api_keys = ctx
+        .api_keys
+        .list_for_user(user_id)
+        .iter()
+        .filter(|key| ctx.api_keys.revoke(&key.id))
+        .count();
+    let store_error = |code: &str, e: String| {
+        tracing::error!("[auth] email proof for user {user_id}: {e}");
+        pylon_http::DataError {
+            code: code.into(),
+            message: "Temporary storage error; please retry sign-in".into(),
+        }
+    };
+    let passkeys = ctx
+        .passkeys
+        .delete_for_user(user_id)
+        .map_err(|e| store_error("PASSKEY_STORE_FAILED", e))?;
+    ctx.verification
+        .revoke_for_user(user_id)
+        .map_err(|e| store_error("VERIFICATION_STORE_FAILED", e))?;
+    let accounts = ctx.account_store.delete_for_user(user_id);
+    ctx.trusted_devices.revoke_all_for_user(user_id);
+    revoke_oidc_grants_for_user(user_id);
+    if !cleared_fields.is_empty() || sessions + api_keys + passkeys + accounts > 0 {
+        ctx.audit.log(
+            audit(
+                ctx,
+                pylon_auth::audit::AuditAction::Custom("email_proof_reset".into()),
+            )
+            .user(user_id.to_string())
+            .actor(user_id.to_string())
+            .meta("cleared_fields", cleared_fields)
+            .meta("revoked_sessions", sessions.to_string())
+            .meta("revoked_api_keys", api_keys.to_string())
+            .meta("removed_passkeys", passkeys.to_string())
+            .meta("removed_accounts", accounts.to_string())
+            .build(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a SIWE message signed for `domain` is for this app: the host of
+/// `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or
+/// `PYLON_TRUSTED_ORIGINS` entry, a platform (tenant) domain, or loopback in
+/// dev mode. The request's own `Host` header is chosen by the caller and
+/// proves nothing about where the user signed.
+fn siwe_domain_is_trusted(
+    domain: &str,
+    config: &crate::public_url::PublicOriginConfig,
+    trusted_origins: &[String],
+    tenant_origin: impl Fn(&str) -> bool,
+    is_dev: bool,
+) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    !domain.is_empty()
+        && (config.allows_host(&domain)
+            || trusted_origins
+                .iter()
+                .flat_map(|o| crate::public_url::configured_hosts(o))
+                .any(|h| h == domain)
+            || tenant_origin(&format!("https://{domain}"))
+            || (is_dev && crate::public_url::is_loopback_host(&domain)))
+}
+
+/// The 403 for a caller that authenticated with an API key, on a route that
+/// issues or manages credentials. An API key can be scoped and revoked; a
+/// credential obtained through it would escape both.
+fn refuse_api_key(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
+    ctx.auth_ctx
+        .is_api_key_auth()
+        .then(|| (403, json_error("API_KEY_AUTH_FORBIDDEN", message)))
+}
+
 /// The signed-in user's email when it is verified (`emailVerified` on the
 /// User row is `true` or a valid timestamp). Errors when there is no
 /// session, no email, or no verification; a User entity without an `emailVerified` field can never
@@ -1788,28 +1956,8 @@ pub(crate) fn handle(
                 ) {
                     Ok(Some(row)) => {
                         let id = row["id"].as_str().unwrap_or("").to_string();
-                        // Magic-link login implicitly verifies the
-                        // email — the caller proved control by typing
-                        // the code we sent there. Stamp emailVerified
-                        // if not already set. Surface failures so a
-                        // missing-column schema doesn't silently keep
-                        // users unverified — the prior `let _ =`
-                        // swallow was exactly that class of bug.
-                        if row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                            if let Err(e) = ctx.store.update(
-                                &ctx.store.manifest().auth.user.entity,
-                                &id,
-                                &stamp_user_fields(
-                                    ctx,
-                                    serde_json::json!({ "emailVerified": now }),
-                                ),
-                            ) {
-                                tracing::warn!(
-                                        "[auth] magic-code login: failed to persist emailVerified for user {}: {}",
-                                        id,
-                                        e
-                                    );
-                            }
+                        if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                            return Some(store_failure(&e));
                         }
                         id
                     }
@@ -3674,24 +3822,10 @@ pub(crate) fn handle(
                 }
                 let id = existing_id.to_string();
                 // The caller has out-of-band proof of email control
-                // (Stripe / their own verified IDP). Stamp emailVerified
-                // if not already set, mirroring the magic-link flow.
-                // Only attempt the update if the manifest actually
-                // declares the column — apps on stripped-down User
-                // schemas won't have it.
-                let has_email_verified = ctx
-                    .store
-                    .manifest()
-                    .entities
-                    .iter()
-                    .find(|e| e.name == user_entity)
-                    .is_some_and(|e| e.fields.iter().any(|f| f.name == "emailVerified"));
-                if has_email_verified && row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                    let _ = ctx.store.update(
-                        &user_entity,
-                        &id,
-                        &stamp_user_fields(ctx, serde_json::json!({ "emailVerified": now_iso })),
-                    );
+                // (Stripe / their own verified IDP).
+                if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                    audit_failed("email_proof_failed", Some(&id), &intent);
+                    return Some(store_failure(&e));
                 }
                 (id, false)
             }
@@ -3805,6 +3939,11 @@ pub(crate) fn handle(
     if url == "/api/auth/jwt" && method == HttpMethod::Post {
         if !ctx.auth_ctx.is_authenticated() {
             return Some((401, json_error("AUTH_REQUIRED", "Login required")));
+        }
+        if let Some(refused) =
+            refuse_api_key(ctx, "Cannot exchange an API key for a JWT. Use a session.")
+        {
+            return Some(refused);
         }
         let secret = match std::env::var("PYLON_JWT_SECRET").ok() {
             Some(s) if !s.is_empty() => s,
@@ -5556,6 +5695,13 @@ pub(crate) fn handle(
                         ))
                     }
                 };
+                if role == pylon_auth::org::OrgRole::Owner && !caller_role.can_transfer_ownership()
+                {
+                    return Some((
+                        403,
+                        json_error("FORBIDDEN", "Only owners can invite an owner"),
+                    ));
+                }
                 let invited = match ctx.orgs.create_invite(org_id, email, role, &user_id) {
                     Some(inv) => inv,
                     None => {
@@ -6076,14 +6222,23 @@ pub(crate) fn handle(
             Ok(m) => m,
             Err(e) => return Some((400, json_error("SIWE_BAD_MESSAGE", &e.to_string()))),
         };
-        let expected_domain = ctx
-            .request_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.split(':').next().unwrap_or(v).to_string())
-            .unwrap_or_else(|| parsed.domain.clone());
-        let recovered = match pylon_auth::siwe::verify(ctx.siwe, &parsed, sig_hex, &expected_domain)
-        {
+        if !siwe_domain_is_trusted(
+            &parsed.domain,
+            &crate::public_url::PublicOriginConfig::from_env(),
+            ctx.trusted_origins,
+            ctx.tenant_origin,
+            ctx.is_dev,
+        ) {
+            return Some((
+                401,
+                json_error_with_hint(
+                    "SIWE_VERIFY_FAILED",
+                    &pylon_auth::siwe::SiweError::DomainMismatch.to_string(),
+                    "Set PYLON_PUBLIC_URL to the app's URL, or add the sign-in page's origin to PYLON_TRUSTED_ORIGINS",
+                ),
+            ));
+        }
+        let recovered = match pylon_auth::siwe::verify(ctx.siwe, &parsed, sig_hex, &parsed.domain) {
             Ok(addr) => addr,
             Err(e) => return Some((401, json_error("SIWE_VERIFY_FAILED", &e.to_string()))),
         };
@@ -6163,6 +6318,9 @@ pub(crate) fn handle(
     }
 
     if url == "/api/auth/passkey/register/begin" && method == HttpMethod::Post {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6207,6 +6365,9 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/register/finish" && method == HttpMethod::Post {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6423,6 +6584,19 @@ pub(crate) fn handle(
             }
             Err(e) => return Some((401, json_error("PASSKEY_VERIFY_FAILED", &e.to_string()))),
         };
+        match ctx
+            .store
+            .get_by_id(&ctx.store.manifest().auth.user.entity, &key.user_id)
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Some((
+                    401,
+                    json_error("PASSKEY_VERIFY_FAILED", "Account no longer exists"),
+                ))
+            }
+            Err(e) => return Some(store_failure(&e)),
+        }
         let session = ctx.session_store.create(key.user_id.clone());
         ctx.maybe_set_session_cookie(&session.token);
         complete_sign_in(ctx, &key.user_id, "passkey", &[], GuestMerge::Caller);
@@ -6435,6 +6609,9 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/keys" && method == HttpMethod::Get {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6457,6 +6634,9 @@ pub(crate) fn handle(
     }
     if let Some(id) = url.strip_prefix("/api/auth/passkey/keys/") {
         if method == HttpMethod::Delete {
+            if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+                return Some(refused);
+            }
             let user_id = match ctx.auth_ctx.user_id.as_deref() {
                 Some(u) => u.to_string(),
                 None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -7637,6 +7817,9 @@ pub(crate) fn handle(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+            return Some(store_failure(&e));
+        }
         let new_hash = pylon_auth::password::hash_password(new_password);
         if let Err(e) = ctx.store.update(
             entity,
@@ -7786,11 +7969,15 @@ pub(crate) fn handle(
             };
             let entity = &ctx.store.manifest().auth.user.entity;
             let user_id = match ctx.store.lookup(entity, "email", &consumed.email) {
-                Ok(Some(row)) => row
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                Ok(Some(row)) => {
+                    if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                        return Some(store_failure(&e));
+                    }
+                    row.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                }
                 _ => {
                     let now = pylon_kernel::util::now_iso();
                     match ctx.store.insert(
@@ -8144,6 +8331,19 @@ pub(crate) fn handle(
         if let Err((status, body)) = run_delete_account_hook(ctx, &user_id) {
             return Some((status, body));
         }
+        // A passkey mints sessions on its own, so an account that keeps one is
+        // not deleted. This runs while the session is still valid, so the
+        // caller can retry.
+        if let Err(e) = ctx.passkeys.delete_for_user(&user_id) {
+            tracing::error!(error = %e, "[auth] account delete: failed to delete passkeys");
+            return Some((
+                503,
+                json_error(
+                    "PASSKEY_STORE_FAILED",
+                    "Temporary storage error; please retry",
+                ),
+            ));
+        }
         // Revoke sessions first so a slow user-row delete doesn't
         // leave the attacker with a usable session.
         let revoked_sessions = ctx.session_store.revoke_all_for_user(&user_id);
@@ -8355,6 +8555,35 @@ mod tests {
     use super::{
         insert_oidc_email_claims, invite_accept_url, newest_avatar, oidc_email_is_verified,
     };
+
+    #[test]
+    fn siwe_accepts_only_the_apps_own_domains() {
+        let config = crate::public_url::PublicOriginConfig {
+            public_url: "https://api.acme.com".into(),
+            canonical_host: String::new(),
+            trusted_hosts: vec!["admin.acme.com".into()],
+        };
+        let origins = ["https://www.acme.com".to_string()];
+        let tenant = |origin: &str| origin == "https://shop.customer.com";
+        let trusted = |domain: &str, is_dev: bool| {
+            super::siwe_domain_is_trusted(domain, &config, &origins, tenant, is_dev)
+        };
+        for own in [
+            "api.acme.com",
+            "API.acme.com",
+            "admin.acme.com",
+            "www.acme.com",
+            "shop.customer.com",
+        ] {
+            assert!(trusted(own, false), "{own}");
+        }
+        for other in ["evil.example", "acme.com", "www.acme.com.evil.example", ""] {
+            assert!(!trusted(other, false), "{other}");
+            assert!(!trusted(other, true), "{other}");
+        }
+        assert!(trusted("localhost:4321", true));
+        assert!(!trusted("localhost:4321", false));
+    }
 
     #[test]
     fn invite_links_use_the_app_page_when_configured() {

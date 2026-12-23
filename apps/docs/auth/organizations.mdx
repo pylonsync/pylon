@@ -292,7 +292,7 @@ curl -X PUT https://your-app/api/auth/orgs/org_a1b2/members/usr_alice \
 
 Guardrails enforced server-side:
 
-- **Only Owners can promote to Owner.** Admins cannot self-promote. `400 BAD_ROLE` lists the built-in and manifest-declared roles when a role is unknown. `403 FORBIDDEN` is returned when a non-owner tries to promote a member to owner.
+- **Only Owners can promote or invite to Owner.** Admins cannot self-promote. `400 BAD_ROLE` lists the built-in and manifest-declared roles when a role is unknown. `403 FORBIDDEN` is returned when a non-owner tries to promote a member to owner or to invite someone as owner.
 - **The last Owner cannot be demoted.** A demotion that would leave zero owners returns `400 LAST_OWNER`. Promote someone else to Owner first, then demote.
 - **The last Owner cannot be removed.** `DELETE /members/:user_id` returns the same `400 LAST_OWNER` error.
 

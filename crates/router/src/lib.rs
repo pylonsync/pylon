@@ -1304,15 +1304,7 @@ fn complete_login(
             // User row exists — refresh the token bundle and
             // reuse the linked id.
             if let Some(row) = &user_row {
-                stamp_email_verified_if_vouched(
-                    ctx,
-                    &user_entity_name,
-                    &existing.user_id,
-                    row,
-                    &canonical_email,
-                    &now,
-                    email_link,
-                );
+                claim_row_if_email_vouched(ctx, row, &canonical_email, email_link)?;
             }
             let mut refreshed =
                 pylon_auth::Account::new(existing.user_id.clone(), userinfo, tokens);
@@ -1387,43 +1379,35 @@ fn complete_login(
     Ok((user_id, session))
 }
 
-/// Stamp `emailVerified` on an existing User row when the provider just
-/// vouched for the row's own address and the row has no stamp yet.
+/// Claim an existing User row for the provider's user when the provider just
+/// vouched for the row's own address
+/// (see [`routes::auth::claim_account_by_email_proof`]).
 ///
-/// Runs on every OAuth sign-in to an existing user, not only the first link.
-/// A row created before the app declared `emailVerified`, or linked before
-/// this ran on re-login, otherwise stayed unverified for good, and
-/// `PYLON_ADMIN_EMAILS` (which only promotes verified addresses) could never
-/// apply to it. Best-effort: a schema without the field drops the update,
-/// and sign-in still succeeds.
+/// Runs on every OAuth sign-in to an existing user, not only the first link: a
+/// row linked before the app declared `emailVerified` is unverified, and
+/// `PYLON_ADMIN_EMAILS` only promotes verified addresses.
 #[cfg(not(target_arch = "wasm32"))]
-fn stamp_email_verified_if_vouched(
+fn claim_row_if_email_vouched(
     ctx: &RouterContext,
-    user_entity_name: &str,
-    user_id: &str,
     row: &serde_json::Value,
     canonical_email: &str,
-    now: &str,
     email_link: EmailLink,
-) {
+) -> Result<(), OAuthError> {
     if email_link != EmailLink::ByEmail {
-        return;
+        return Ok(());
     }
     let row_email = row
         .get("email")
         .and_then(|v| v.as_str())
         .map(pylon_auth::normalize_email);
     if row_email.as_deref() != Some(canonical_email) {
-        return;
+        return Ok(());
     }
-    if !row.get("emailVerified").map_or(true, |v| v.is_null()) {
-        return;
-    }
-    let _ = ctx.store.update(
-        user_entity_name,
-        user_id,
-        &serde_json::json!({ "emailVerified": now }),
-    );
+    routes::auth::claim_account_by_email_proof(ctx, row).map_err(|e| OAuthError {
+        status: 500,
+        code: "EMAIL_CLAIM_FAILED",
+        message: format!("{}: {}", e.code, e.message),
+    })
 }
 
 /// Common path for OAuth callbacks that need to either match an
@@ -1457,8 +1441,7 @@ fn handle_oauth_user_lookup_or_create(
     };
     if let Ok(Some(row)) = by_email {
         // First-time link of this provider to an existing user
-        // (matched by email). Stamp emailVerified opportunistically
-        // since the provider just vouched for the address.
+        // (matched by email).
         let id = row["id"].as_str().unwrap_or("").to_string();
         if id.is_empty() {
             return Err(OAuthError {
@@ -1467,16 +1450,8 @@ fn handle_oauth_user_lookup_or_create(
                 message: "User row matched by email but had no id field".into(),
             });
         }
-        // The row was found by this address, so the provider vouched for it.
-        stamp_email_verified_if_vouched(
-            ctx,
-            user_entity_name,
-            &id,
-            &row,
-            canonical_email,
-            now,
-            email_link,
-        );
+        // Before the link is stored: the claim removes earlier links.
+        claim_row_if_email_vouched(ctx, &row, canonical_email, email_link)?;
         ctx.account_store
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
@@ -2357,6 +2332,11 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) {
                 revoked_keys += 1;
             }
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = ctx.passkeys.delete_for_user(user_id) {
+        // Passkey sign-in also checks that the User row exists.
+        tracing::error!(error = %e, "[auth] failed to delete passkeys of deleted user \"{user_id}\"");
     }
     let revoked_accounts = ctx.account_store.delete_for_user(user_id);
     let revoked_trust = ctx.trusted_devices.revoke_all_for_user(user_id);
@@ -5759,11 +5739,12 @@ mod auth_gate_tests {
         }
         fn lookup(
             &self,
-            _e: &str,
-            _f: &str,
-            _v: &str,
+            entity: &str,
+            field: &str,
+            value: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
-            Ok(None)
+            let row = self.get_by_id(entity, "u-1")?;
+            Ok(row.filter(|r| r[field] == value))
         }
         fn link(
             &self,
@@ -5829,7 +5810,26 @@ mod auth_gate_tests {
     where
         F: FnOnce(&RouterContext, &UserStubStore, &CaptureEmail, &MagicCodeStore),
     {
-        let manifest = empty_manifest();
+        let mut manifest = empty_manifest();
+        manifest.entities.push(ManifestEntity {
+            name: "User".into(),
+            fields: vec![ManifestField {
+                name: "emailVerified".into(),
+                field_type: "datetime".into(),
+                optional: true,
+                unique: false,
+                crdt: None,
+                server_only: false,
+                readonly: false,
+                default: None,
+                enum_values: None,
+                encrypted: false,
+                sync_omit: false,
+                max_length: None,
+                unsearchable: false,
+            }],
+            ..Default::default()
+        });
         let store = UserStubStore {
             manifest: manifest.clone(),
             row_override: std::sync::Mutex::new(None),
@@ -6097,6 +6097,100 @@ mod auth_gate_tests {
             .is_some_and(|(entity, id, data)| {
                 entity == "User" && id == "u-1" && data.get("emailVerified").is_some()
             })
+    }
+
+    /// Whoever registered "alice@example.com" without proving it loses their
+    /// session and API key when someone proves the address, on each sign-in
+    /// that finds the row by email.
+    #[test]
+    fn every_email_proof_resets_an_unverified_account() {
+        struct Dns;
+        impl pylon_auth::sso_domains::TxtLookup for Dns {
+            fn txt(&self, _name: &str) -> Result<Vec<String>, String> {
+                Ok(vec![
+                    pylon_auth::sso_domains::domain_verification_record("org-1", "example.com").1,
+                ])
+            }
+        }
+        for proof in ["password_reset", "oauth", "sso"] {
+            for verified in [false, true] {
+                let anon = AuthContext::anonymous();
+                with_user_ctx(true, &anon, |ctx, store, _, _| {
+                    if verified {
+                        *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                            "id": "u-1",
+                            "email": "alice@example.com",
+                            "emailVerified": "2026-01-01T00:00:00Z",
+                        }));
+                    }
+                    let session = ctx.session_store.create("u-1".into());
+                    let (key, _) = ctx
+                        .api_keys
+                        .create("u-1".into(), "k".into(), None, None)
+                        .unwrap();
+                    let change = ctx.verification.mint(
+                        pylon_auth::verification::TokenKind::EmailChange,
+                        "mallory@example.com",
+                        Some("u-1".into()),
+                        Some("mallory@example.com".into()),
+                    );
+                    match proof {
+                        "password_reset" => {
+                            let minted = ctx.verification.mint(
+                                pylon_auth::verification::TokenKind::PasswordReset,
+                                "alice@example.com",
+                                None,
+                                None,
+                            );
+                            let (status, body, _) = route(
+                                ctx,
+                                HttpMethod::Post,
+                                "/api/auth/password/reset/complete",
+                                &serde_json::json!({
+                                    "token": minted.plaintext,
+                                    "newPassword": "a-long-unusual-passphrase-91",
+                                })
+                                .to_string(),
+                                None,
+                            );
+                            assert_eq!(status, 200, "{body}");
+                        }
+                        "oauth" => {
+                            let (info, tokens) = linked_identity("alice@example.com");
+                            complete_login(ctx, "stack0", &info, &tokens, EmailLink::ByEmail)
+                                .unwrap_or_else(|e| panic!("{}", e.message));
+                            assert_eq!(ctx.account_store.find_for_user("u-1").len(), 1);
+                        }
+                        _ => {
+                            routes::auth::sso_sign_in_user(
+                                ctx,
+                                "org-1",
+                                &["example.com".into()],
+                                &Dns,
+                                "alice@example.com",
+                                "Alice",
+                                "member",
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let kept = ctx.api_keys.verify(&key).is_ok();
+                    assert_eq!(kept, verified, "{proof}: API key, verified={verified}");
+                    let change_kept = ctx
+                        .verification
+                        .consume(
+                            &change.plaintext,
+                            pylon_auth::verification::TokenKind::EmailChange,
+                        )
+                        .is_ok();
+                    assert_eq!(change_kept, verified, "{proof}: email change");
+                    if !verified || proof != "password_reset" {
+                        let live = ctx.session_store.resolve(Some(&session.token));
+                        assert_eq!(live.user_id.is_some(), verified, "{proof}: session");
+                    }
+                });
+            }
+        }
     }
 
     // A user linked to the provider before their row was ever stamped (the

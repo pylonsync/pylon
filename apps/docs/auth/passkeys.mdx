@@ -27,6 +27,8 @@ All under `/api/auth/`:
 | `/passkey/keys` | GET | session | List the caller's passkeys |
 | `/passkey/keys/:id` | DELETE | session | Revoke a passkey by id |
 
+The routes marked `session` answer `403 API_KEY_AUTH_FORBIDDEN` to an API key. Sign-in answers `401 PASSKEY_VERIFY_FAILED` when the passkey's account no longer exists.
+
 ## Registering a passkey
 
 The user must already be signed in (this is a credential add for an existing account).

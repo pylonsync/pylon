@@ -299,6 +299,38 @@ fn auth_backends_share_one_pool_not_one_conn_each() {
 }
 
 #[test]
+fn verification_backend_consumes_all_tokens_of_one_user() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    use pylon_auth::verification::{TokenKind, VerificationBackend, VerificationToken};
+    let b = PostgresVerificationBackend::with_pool(pool(&url)).expect("with_pool");
+    let run = format!("{:x}", rand::random::<u64>());
+    let id = |name: &str| format!("vt_{name}_{run}");
+    let (user, other) = (format!("u-1-{run}"), format!("u-2-{run}"));
+    let token = |id: &str, user_id: Option<&str>| VerificationToken {
+        id: id.into(),
+        kind: TokenKind::EmailChange,
+        email: "a@b.com".into(),
+        user_id: user_id.map(String::from),
+        payload: None,
+        token_hash: "h".into(),
+        token_prefix: "abcd1234".into(),
+        created_at: 100,
+        expires_at: 9_999_999_999,
+        consumed_at: None,
+    };
+    b.put(&token(&id("mine"), Some(&user)));
+    b.put(&token(&id("other"), Some(&other)));
+    b.put(&token(&id("inbox"), None));
+    assert_eq!(b.consume_all_for_user(&user, 200), Ok(1));
+    assert_eq!(b.consume_all_for_user(&user, 300), Ok(0));
+    assert_eq!(b.get(&id("mine")).unwrap().consumed_at, Some(200));
+    assert_eq!(b.get(&id("other")).unwrap().consumed_at, None);
+    assert_eq!(b.get(&id("inbox")).unwrap().consumed_at, None);
+}
+
+#[test]
 fn session_handoff_backend_is_single_use_and_keeps_the_binding() {
     let Some(url) = pg_url() else {
         return;

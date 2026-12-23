@@ -30,6 +30,8 @@ You cannot revoke a JWT before it expires. So the default lifetime is short (1 h
 | --- | --- | --- | --- |
 | `/api/auth/jwt` | POST | authenticated session | Exchange the current session for a JWT |
 
+An API key gets `403 API_KEY_AUTH_FORBIDDEN`: a JWT carries no scopes and cannot be revoked, so it would give the key more than it was issued.
+
 ```bash
 curl -X POST https://your-app/api/auth/jwt \
   -H 'Authorization: Bearer pylon_session_token'
