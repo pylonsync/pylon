@@ -207,7 +207,7 @@ On first OAuth sign-in for a given email, Pylon creates a `User` row:
 
 On later sign-ins, Pylon looks up the user by `(provider, provider_account_id)`, not by email, so a user who renamed their email keeps their account.
 
-Email verification is implicit. The OAuth provider already verified the email, so Pylon stamps `emailVerified` immediately. Your `User` entity should have:
+Email verification is implicit. The OAuth provider already verified the email, so Pylon stamps `emailVerified` immediately. When the address belongs to an existing account that never verified it, Pylon first [removes that account's other credentials](/auth/email-verification#accounts-registered-before-the-address-was-verified), unless the request already carries a session of that account or the `User` entity has no `emailVerified` field. Your `User` entity should have:
 
 ```jsonc
 { "name": "email",         "type": "string",  "unique": true },

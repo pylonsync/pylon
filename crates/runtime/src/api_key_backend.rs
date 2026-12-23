@@ -124,6 +124,19 @@ impl ApiKeyBackend for SqliteApiKeyBackend {
             .unwrap_or(false)
     }
 
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        guard
+            .execute(
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE user_id = ?1"),
+                rusqlite::params![user_id],
+            )
+            .map_err(|e| format!("sqlite delete_for_user failed: {e}"))
+    }
+
     fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
         let Ok(guard) = self.conn.lock() else {
             return vec![];
@@ -265,6 +278,18 @@ mod pg {
                     false
                 }
             }
+        }
+
+        fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
+                        &[&user_id],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| format!("pg delete_for_user failed: {e}"))
         }
 
         fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {

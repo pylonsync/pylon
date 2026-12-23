@@ -157,15 +157,17 @@ impl TrustedDeviceStore for SqliteTrustedDeviceBackend {
         .unwrap_or(false)
     }
 
-    fn revoke_all_for_user(&self, user_id: &str) -> usize {
-        let Ok(c) = self.conn.lock() else {
-            return 0;
-        };
-        c.execute(
-            &format!("DELETE FROM {SQLITE_TABLE} WHERE user_id = ?1"),
-            rusqlite::params![user_id],
-        )
-        .unwrap_or(0)
+    fn revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        guard
+            .execute(
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE user_id = ?1"),
+                rusqlite::params![user_id],
+            )
+            .map_err(|e| format!("sqlite revoke_all_for_user failed: {e}"))
     }
 }
 
@@ -338,19 +340,16 @@ mod pg {
             }
         }
 
-        fn revoke_all_for_user(&self, user_id: &str) -> usize {
-            match self.conn.with_client(|c| {
-                c.execute(
-                    &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
-                    &[&user_id],
-                )
-            }) {
-                Ok(n) => n as usize,
-                Err(e) => {
-                    tracing::warn!("[pg] trusted-device revoke_all failed: {e}");
-                    0
-                }
-            }
+        fn revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
+                        &[&user_id],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| format!("pg revoke_all_for_user failed: {e}"))
         }
     }
 
@@ -426,7 +425,7 @@ mod tests {
         s.create(TrustedDevice::mint("u1", None, 60));
         s.create(TrustedDevice::mint("u1", None, 60));
         s.create(TrustedDevice::mint("u2", None, 60));
-        assert_eq!(s.revoke_all_for_user("u1"), 2);
+        assert_eq!(s.revoke_all_for_user("u1"), Ok(2));
         assert_eq!(s.list_for_user("u1").len(), 0);
         assert_eq!(s.list_for_user("u2").len(), 1);
     }

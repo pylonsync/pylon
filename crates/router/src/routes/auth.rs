@@ -536,22 +536,7 @@ pub(crate) fn sso_sign_in_user(
     let user_id = match ctx.store.lookup(&user_entity, "email", email) {
         Ok(Some(row)) => {
             let id = row["id"].as_str().unwrap_or("").to_string();
-            // The IdP vouched for the email; stamp emailVerified if it
-            // wasn't already. Surface failures so a schema without the
-            // column doesn't silently leave the user unverified.
-            if row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                if let Err(e) = ctx.store.update(
-                    &user_entity,
-                    &id,
-                    &stamp_user_fields(ctx, serde_json::json!({ "emailVerified": now })),
-                ) {
-                    tracing::warn!(
-                        "[auth] org sso: failed to persist emailVerified for user {}: {}",
-                        id,
-                        e
-                    );
-                }
-            }
+            claim_account_by_email_proof(ctx, &row).map_err(|e| (e.code, e.message))?;
             id
         }
         _ => ctx
@@ -1262,6 +1247,260 @@ fn audit_invite_accept(ctx: &RouterContext, user_id: &str, org_id: &str, method:
     );
 }
 
+/// `User` fields that identify or authenticate a sign-in other than by email.
+const SIGN_IN_USER_FIELDS: [&str; 6] = [
+    "passwordHash",
+    "totpSecret",
+    "totpBackupCodes",
+    "phone",
+    "phoneVerified",
+    "walletAddress",
+];
+
+/// Record that the caller proved control of `row`'s email address, for a
+/// sign-in that found the row by that address. Call it before minting the
+/// session.
+///
+/// Anyone can register an address they do not own, so until the first proof
+/// every credential on the row may belong to somebody else. The first proof
+/// removes them all (password, second factor, phone, wallet, sessions, API
+/// keys, passkeys, linked accounts, trusted devices, OIDC grants, pending
+/// email changes) and stamps `emailVerified`.
+///
+/// Credentials stay when the request already carries a session of this user:
+/// one person then holds both the account and the inbox.
+///
+/// `emailVerified` is written last, so a failure part way leaves the row
+/// unverified and the next sign-in runs this again. Claims run one at a time,
+/// on a fresh read of the row: of two proofs that arrive together, the second
+/// must not end the session the first one made. No-op for a verified row,
+/// and for a User entity without an `emailVerified` field, where a first proof
+/// cannot be told from a later one.
+pub(crate) fn claim_account_by_email_proof(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+) -> Result<(), pylon_http::DataError> {
+    let manifest = ctx.store.manifest();
+    let entity = manifest.auth.user.entity.as_str();
+    let fields = manifest
+        .entities
+        .iter()
+        .find(|e| e.name == entity)
+        .map(|e| e.fields.as_slice())
+        .unwrap_or_default();
+    let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
+        return Ok(());
+    };
+    let is_unverified = |row: &serde_json::Value| match row.get("emailVerified") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    if !is_unverified(row) {
+        return Ok(());
+    }
+    let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if user_id.is_empty() {
+        return Err(pylon_http::DataError {
+            code: "INVALID_USER_ROW".into(),
+            message: "User row has no id".into(),
+        });
+    }
+
+    static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _claim = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(row) = ctx.store.get_by_id(entity, user_id)? else {
+        return Err(pylon_http::DataError {
+            code: "USER_NOT_FOUND".into(),
+            message: "Account no longer exists".into(),
+        });
+    };
+    if !is_unverified(&row) {
+        return Ok(());
+    }
+
+    let holds_session = ctx.auth_ctx.is_authenticated()
+        && !ctx.auth_ctx.is_api_key_auth()
+        && ctx.auth_ctx.user_id.as_deref() == Some(user_id);
+    if !holds_session {
+        remove_credentials(ctx, &row, user_id, fields)?;
+    }
+
+    let verified = if verified_field.field_type == "bool" {
+        serde_json::json!(true)
+    } else {
+        serde_json::json!(pylon_kernel::util::now_iso())
+    };
+    ctx.store.update(
+        entity,
+        user_id,
+        &serde_json::json!({ "emailVerified": verified }),
+    )?;
+    Ok(())
+}
+
+/// The value that empties a credential field. `None` leaves the field alone:
+/// a required date or number has no empty value, and none of those fields
+/// signs anybody in.
+fn cleared_value(
+    field: Option<&pylon_kernel::ManifestField>,
+    user_id: &str,
+) -> Option<serde_json::Value> {
+    match field {
+        Some(f) if !f.optional => match f.field_type.as_str() {
+            "string" | "richtext" if f.unique => {
+                Some(serde_json::json!(format!("removed:{user_id}")))
+            }
+            "string" | "richtext" => Some(serde_json::json!("")),
+            "bool" => Some(serde_json::json!(false)),
+            _ => None,
+        },
+        _ => Some(serde_json::Value::Null),
+    }
+}
+
+/// How many of each credential [`revoke_credentials`] removed.
+struct RevokedCredentials {
+    sessions: usize,
+    api_keys: usize,
+    passkeys: usize,
+    accounts: usize,
+    trusted_devices: usize,
+    oidc_grants: usize,
+}
+
+/// Remove every credential Pylon's own stores hold for a user. Fails when a
+/// store cannot be cleared; calling it again finishes the job. Sessions go
+/// last, so a caller that signed in with one can retry and nobody can use
+/// another credential to make a new one afterwards.
+fn revoke_credentials(
+    ctx: &RouterContext,
+    user_id: &str,
+) -> Result<RevokedCredentials, pylon_http::DataError> {
+    let failed = |store: &str, e: String| {
+        tracing::error!("[auth] removing the {store} of user {user_id} failed: {e}");
+        pylon_http::DataError {
+            code: "CREDENTIAL_STORE_FAILED".into(),
+            message: "Temporary storage error; please retry".into(),
+        }
+    };
+    let api_keys = ctx
+        .api_keys
+        .delete_for_user(user_id)
+        .map_err(|e| failed("API keys", e))?;
+    let passkeys = ctx
+        .passkeys
+        .delete_for_user(user_id)
+        .map_err(|e| failed("passkeys", e))?;
+    ctx.verification
+        .revoke_for_user(user_id)
+        .map_err(|e| failed("verification tokens", e))?;
+    let accounts = ctx
+        .account_store
+        .delete_for_user(user_id)
+        .map_err(|e| failed("linked accounts", e))?;
+    let trusted_devices = ctx
+        .trusted_devices
+        .revoke_all_for_user(user_id)
+        .map_err(|e| failed("trusted devices", e))?;
+    let oidc_grants =
+        try_revoke_oidc_grants_for_user(user_id).map_err(|e| failed("OIDC grants", e))?;
+    let sessions = ctx
+        .session_store
+        .try_revoke_all_for_user(user_id)
+        .map_err(|e| failed("sessions", e))?;
+    Ok(RevokedCredentials {
+        sessions,
+        api_keys,
+        passkeys,
+        accounts,
+        trusted_devices,
+        oidc_grants,
+    })
+}
+
+/// Remove everything that can sign in as `row`'s user, or turn into something
+/// that can.
+fn remove_credentials(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    user_id: &str,
+    fields: &[pylon_kernel::ManifestField],
+) -> Result<(), pylon_http::DataError> {
+    let entity = ctx.store.manifest().auth.user.entity.as_str();
+    // The credentials go first and the sessions second, so nobody can
+    // sign in again between the two.
+    let mut cleared = serde_json::Map::new();
+    for name in SIGN_IN_USER_FIELDS {
+        if row.get(name).map_or(true, |v| v.is_null()) {
+            continue;
+        }
+        let field = fields.iter().find(|f| f.name == name);
+        if let Some(empty) = cleared_value(field, user_id) {
+            cleared.insert(name.into(), empty);
+        }
+    }
+    if row.get("totpVerified").and_then(|v| v.as_bool()) == Some(true) {
+        cleared.insert("totpVerified".into(), serde_json::json!(false));
+    }
+    let cleared_fields = cleared.keys().cloned().collect::<Vec<_>>().join(",");
+    if !cleared.is_empty() {
+        ctx.store
+            .update(entity, user_id, &serde_json::Value::Object(cleared))?;
+    }
+    let revoked = revoke_credentials(ctx, user_id)?;
+    let removed = revoked.sessions + revoked.api_keys + revoked.passkeys + revoked.accounts;
+    if !cleared_fields.is_empty() || removed > 0 {
+        ctx.audit.log(
+            audit(
+                ctx,
+                pylon_auth::audit::AuditAction::Custom("email_proof_reset".into()),
+            )
+            .user(user_id.to_string())
+            .actor(user_id.to_string())
+            .meta("cleared_fields", cleared_fields)
+            .meta("revoked_sessions", revoked.sessions.to_string())
+            .meta("revoked_api_keys", revoked.api_keys.to_string())
+            .meta("removed_passkeys", revoked.passkeys.to_string())
+            .meta("removed_accounts", revoked.accounts.to_string())
+            .build(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a SIWE message signed for `domain` is for this app: the host of
+/// `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or
+/// `PYLON_TRUSTED_ORIGINS` entry, a platform (tenant) domain, or loopback in
+/// dev mode. The request's own `Host` header is chosen by the caller and
+/// proves nothing about where the user signed.
+fn siwe_domain_is_trusted(
+    domain: &str,
+    config: &crate::public_url::PublicOriginConfig,
+    trusted_origins: &[String],
+    tenant_origin: impl Fn(&str) -> bool,
+    is_dev: bool,
+) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    !domain.is_empty()
+        && (config.allows_host(&domain)
+            || trusted_origins
+                .iter()
+                .flat_map(|o| crate::public_url::configured_hosts(o))
+                .any(|h| h == domain)
+            || tenant_origin(&format!("https://{domain}"))
+            || (is_dev && crate::public_url::is_loopback_host(&domain)))
+}
+
+/// The 403 for a caller that authenticated with an API key, on a route that
+/// issues or manages credentials. An API key can be scoped and revoked; a
+/// credential obtained through it would escape both.
+fn refuse_api_key(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
+    ctx.auth_ctx
+        .is_api_key_auth()
+        .then(|| (403, json_error("API_KEY_AUTH_FORBIDDEN", message)))
+}
+
 /// The signed-in user's email when it is verified (`emailVerified` on the
 /// User row is `true` or a valid timestamp). Errors when there is no
 /// session, no email, or no verification; a User entity without an `emailVerified` field can never
@@ -1788,28 +2027,8 @@ pub(crate) fn handle(
                 ) {
                     Ok(Some(row)) => {
                         let id = row["id"].as_str().unwrap_or("").to_string();
-                        // Magic-link login implicitly verifies the
-                        // email — the caller proved control by typing
-                        // the code we sent there. Stamp emailVerified
-                        // if not already set. Surface failures so a
-                        // missing-column schema doesn't silently keep
-                        // users unverified — the prior `let _ =`
-                        // swallow was exactly that class of bug.
-                        if row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                            if let Err(e) = ctx.store.update(
-                                &ctx.store.manifest().auth.user.entity,
-                                &id,
-                                &stamp_user_fields(
-                                    ctx,
-                                    serde_json::json!({ "emailVerified": now }),
-                                ),
-                            ) {
-                                tracing::warn!(
-                                        "[auth] magic-code login: failed to persist emailVerified for user {}: {}",
-                                        id,
-                                        e
-                                    );
-                            }
+                        if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                            return Some(store_failure(&e));
                         }
                         id
                     }
@@ -3674,24 +3893,10 @@ pub(crate) fn handle(
                 }
                 let id = existing_id.to_string();
                 // The caller has out-of-band proof of email control
-                // (Stripe / their own verified IDP). Stamp emailVerified
-                // if not already set, mirroring the magic-link flow.
-                // Only attempt the update if the manifest actually
-                // declares the column — apps on stripped-down User
-                // schemas won't have it.
-                let has_email_verified = ctx
-                    .store
-                    .manifest()
-                    .entities
-                    .iter()
-                    .find(|e| e.name == user_entity)
-                    .is_some_and(|e| e.fields.iter().any(|f| f.name == "emailVerified"));
-                if has_email_verified && row.get("emailVerified").map_or(true, |v| v.is_null()) {
-                    let _ = ctx.store.update(
-                        &user_entity,
-                        &id,
-                        &stamp_user_fields(ctx, serde_json::json!({ "emailVerified": now_iso })),
-                    );
+                // (Stripe / their own verified IDP).
+                if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                    audit_failed("email_proof_failed", Some(&id), &intent);
+                    return Some(store_failure(&e));
                 }
                 (id, false)
             }
@@ -3805,6 +4010,11 @@ pub(crate) fn handle(
     if url == "/api/auth/jwt" && method == HttpMethod::Post {
         if !ctx.auth_ctx.is_authenticated() {
             return Some((401, json_error("AUTH_REQUIRED", "Login required")));
+        }
+        if let Some(refused) =
+            refuse_api_key(ctx, "Cannot exchange an API key for a JWT. Use a session.")
+        {
+            return Some(refused);
         }
         let secret = match std::env::var("PYLON_JWT_SECRET").ok() {
             Some(s) if !s.is_empty() => s,
@@ -4599,7 +4809,19 @@ pub(crate) fn handle(
                 ),
             ));
         }
-        let removed = ctx.trusted_devices.revoke_all_for_user(&user_id);
+        let removed = match ctx.trusted_devices.revoke_all_for_user(&user_id) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("[auth] revoking trusted devices failed: {e}");
+                return Some((
+                    503,
+                    json_error(
+                        "TRUSTED_DEVICE_STORE_FAILED",
+                        "Temporary storage error; please retry",
+                    ),
+                ));
+            }
+        };
         // Clear the trust cookie on the current request so the browser
         // doesn't keep presenting a now-revoked token.
         ctx.add_response_header(
@@ -5556,6 +5778,13 @@ pub(crate) fn handle(
                         ))
                     }
                 };
+                if role == pylon_auth::org::OrgRole::Owner && !caller_role.can_transfer_ownership()
+                {
+                    return Some((
+                        403,
+                        json_error("FORBIDDEN", "Only owners can invite an owner"),
+                    ));
+                }
                 let invited = match ctx.orgs.create_invite(org_id, email, role, &user_id) {
                     Some(inv) => inv,
                     None => {
@@ -6076,14 +6305,23 @@ pub(crate) fn handle(
             Ok(m) => m,
             Err(e) => return Some((400, json_error("SIWE_BAD_MESSAGE", &e.to_string()))),
         };
-        let expected_domain = ctx
-            .request_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.split(':').next().unwrap_or(v).to_string())
-            .unwrap_or_else(|| parsed.domain.clone());
-        let recovered = match pylon_auth::siwe::verify(ctx.siwe, &parsed, sig_hex, &expected_domain)
-        {
+        if !siwe_domain_is_trusted(
+            &parsed.domain,
+            &crate::public_url::PublicOriginConfig::from_env(),
+            ctx.trusted_origins,
+            ctx.tenant_origin,
+            ctx.is_dev,
+        ) {
+            return Some((
+                401,
+                json_error_with_hint(
+                    "SIWE_VERIFY_FAILED",
+                    &pylon_auth::siwe::SiweError::DomainMismatch.to_string(),
+                    "Set PYLON_PUBLIC_URL to the app's URL, or add the sign-in page's origin to PYLON_TRUSTED_ORIGINS",
+                ),
+            ));
+        }
+        let recovered = match pylon_auth::siwe::verify(ctx.siwe, &parsed, sig_hex, &parsed.domain) {
             Ok(addr) => addr,
             Err(e) => return Some((401, json_error("SIWE_VERIFY_FAILED", &e.to_string()))),
         };
@@ -6163,6 +6401,9 @@ pub(crate) fn handle(
     }
 
     if url == "/api/auth/passkey/register/begin" && method == HttpMethod::Post {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6207,6 +6448,9 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/register/finish" && method == HttpMethod::Post {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6423,6 +6667,19 @@ pub(crate) fn handle(
             }
             Err(e) => return Some((401, json_error("PASSKEY_VERIFY_FAILED", &e.to_string()))),
         };
+        match ctx
+            .store
+            .get_by_id(&ctx.store.manifest().auth.user.entity, &key.user_id)
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Some((
+                    401,
+                    json_error("PASSKEY_VERIFY_FAILED", "Account no longer exists"),
+                ))
+            }
+            Err(e) => return Some(store_failure(&e)),
+        }
         let session = ctx.session_store.create(key.user_id.clone());
         ctx.maybe_set_session_cookie(&session.token);
         complete_sign_in(ctx, &key.user_id, "passkey", &[], GuestMerge::Caller);
@@ -6435,6 +6692,9 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/keys" && method == HttpMethod::Get {
+        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            return Some(refused);
+        }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -6457,6 +6717,9 @@ pub(crate) fn handle(
     }
     if let Some(id) = url.strip_prefix("/api/auth/passkey/keys/") {
         if method == HttpMethod::Delete {
+            if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+                return Some(refused);
+            }
             let user_id = match ctx.auth_ctx.user_id.as_deref() {
                 Some(u) => u.to_string(),
                 None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
@@ -7637,6 +7900,9 @@ pub(crate) fn handle(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+            return Some(store_failure(&e));
+        }
         let new_hash = pylon_auth::password::hash_password(new_password);
         if let Err(e) = ctx.store.update(
             entity,
@@ -7786,11 +8052,15 @@ pub(crate) fn handle(
             };
             let entity = &ctx.store.manifest().auth.user.entity;
             let user_id = match ctx.store.lookup(entity, "email", &consumed.email) {
-                Ok(Some(row)) => row
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                Ok(Some(row)) => {
+                    if let Err(e) = claim_account_by_email_proof(ctx, &row) {
+                        return Some(store_failure(&e));
+                    }
+                    row.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                }
                 _ => {
                     let now = pylon_kernel::util::now_iso();
                     match ctx.store.insert(
@@ -8144,27 +8414,12 @@ pub(crate) fn handle(
         if let Err((status, body)) = run_delete_account_hook(ctx, &user_id) {
             return Some((status, body));
         }
-        // Revoke sessions first so a slow user-row delete doesn't
-        // leave the attacker with a usable session.
-        let revoked_sessions = ctx.session_store.revoke_all_for_user(&user_id);
-        // Delete all api keys for this user.
-        let mut revoked_keys = 0;
-        for key in ctx.api_keys.list_for_user(&user_id) {
-            if ctx.api_keys.revoke(&key.id) {
-                revoked_keys += 1;
-            }
-        }
-        // Remove all linked OAuth accounts. App-owned tables that
-        // reference the user are the `on_delete_account` hook's job
-        // (above); pylon only knows its own auth-side rows.
-        let revoked_accounts = ctx.account_store.delete_for_user(&user_id);
-        // Trusted-device records — same rationale as sessions/api keys.
-        // Without this, deleting an account leaves orphan trust cookies
-        // that would happen to match no user (find returns None) but
-        // still pollute the table.
-        let revoked_trust = ctx.trusted_devices.revoke_all_for_user(&user_id);
-        // Tokens this app's IdP issued to other apps for this user.
-        let revoked_oidc = revoke_oidc_grants_for_user(&user_id);
+        // Every credential goes before the row. An account that keeps one is
+        // not deleted, and the session goes last, so the caller can retry.
+        let revoked = match revoke_credentials(ctx, &user_id) {
+            Ok(revoked) => revoked,
+            Err(e) => return Some((503, json_error(&e.code, &e.message))),
+        };
         // Delete the user row.
         match ctx
             .store
@@ -8178,20 +8433,23 @@ pub(crate) fn handle(
             audit(ctx, pylon_auth::audit::AuditAction::AccountDelete)
                 .user(user_id.clone())
                 .actor(user_id.clone())
-                .meta("revoked_sessions", revoked_sessions.to_string())
-                .meta("revoked_api_keys", revoked_keys.to_string())
-                .meta("unlinked_accounts", revoked_accounts.to_string())
-                .meta("revoked_trusted_devices", revoked_trust.to_string())
-                .meta("revoked_oidc_grants", revoked_oidc.to_string())
+                .meta("revoked_sessions", revoked.sessions.to_string())
+                .meta("revoked_api_keys", revoked.api_keys.to_string())
+                .meta("unlinked_accounts", revoked.accounts.to_string())
+                .meta(
+                    "revoked_trusted_devices",
+                    revoked.trusted_devices.to_string(),
+                )
+                .meta("revoked_oidc_grants", revoked.oidc_grants.to_string())
                 .build(),
         );
         return Some((
             200,
             serde_json::json!({
                 "deleted": true,
-                "revoked_sessions": revoked_sessions,
-                "revoked_api_keys": revoked_keys,
-                "unlinked_accounts": revoked_accounts,
+                "revoked_sessions": revoked.sessions,
+                "revoked_api_keys": revoked.api_keys,
+                "unlinked_accounts": revoked.accounts,
             })
             .to_string(),
         ));
@@ -8353,8 +8611,69 @@ mod tests {
     }
 
     use super::{
-        insert_oidc_email_claims, invite_accept_url, newest_avatar, oidc_email_is_verified,
+        cleared_value, insert_oidc_email_claims, invite_accept_url, newest_avatar,
+        oidc_email_is_verified,
     };
+
+    #[test]
+    fn a_cleared_field_holds_a_value_its_type_allows() {
+        let field = |field_type: &str, optional: bool, unique: bool| pylon_kernel::ManifestField {
+            name: "phone".into(),
+            field_type: field_type.into(),
+            optional,
+            unique,
+            crdt: None,
+            server_only: false,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+            unsearchable: false,
+        };
+        let cleared = |f: pylon_kernel::ManifestField| cleared_value(Some(&f), "u1");
+        let null = Some(serde_json::Value::Null);
+        assert_eq!(cleared_value(None, "u1"), null);
+        assert_eq!(cleared(field("datetime", true, false)), null);
+        assert_eq!(cleared(field("string", false, false)), Some("".into()));
+        // Two emptied accounts cannot share one value of a unique field.
+        assert_eq!(
+            cleared(field("string", false, true)),
+            Some("removed:u1".into())
+        );
+        assert_eq!(cleared(field("bool", false, false)), Some(false.into()));
+        assert_eq!(cleared(field("datetime", false, false)), None);
+    }
+
+    #[test]
+    fn siwe_accepts_only_the_apps_own_domains() {
+        let config = crate::public_url::PublicOriginConfig {
+            public_url: "https://api.acme.com".into(),
+            canonical_host: String::new(),
+            trusted_hosts: vec!["admin.acme.com".into()],
+        };
+        let origins = ["https://www.acme.com".to_string()];
+        let tenant = |origin: &str| origin == "https://shop.customer.com";
+        let trusted = |domain: &str, is_dev: bool| {
+            super::siwe_domain_is_trusted(domain, &config, &origins, tenant, is_dev)
+        };
+        for own in [
+            "api.acme.com",
+            "API.acme.com",
+            "admin.acme.com",
+            "www.acme.com",
+            "shop.customer.com",
+        ] {
+            assert!(trusted(own, false), "{own}");
+        }
+        for other in ["evil.example", "acme.com", "www.acme.com.evil.example", ""] {
+            assert!(!trusted(other, false), "{other}");
+            assert!(!trusted(other, true), "{other}");
+        }
+        assert!(trusted("localhost:4321", true));
+        assert!(!trusted("localhost:4321", false));
+    }
 
     #[test]
     fn invite_links_use_the_app_page_when_configured() {
@@ -8825,18 +9144,20 @@ fn oidc_refresh_grant(
 /// wherever all of a user's sessions are revoked (sign out everywhere,
 /// password change or reset, email change, account delete), so the apps
 /// that sign in against this IdP lose their tokens too. Returns the number
-/// of grants; 0 when this app is not an IdP.
+/// of grants; 0 when this app is not an IdP, or on a logged failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn revoke_oidc_grants_for_user(user_id: &str) -> usize {
-    let Some(provider) = pylon_auth::oidc_provider::provider_or_init() else {
-        return 0;
-    };
-    match provider.revoke_user(user_id) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!("[oidc] revoking the grants of user \"{user_id}\" failed: {e}");
-            0
-        }
+    try_revoke_oidc_grants_for_user(user_id).unwrap_or_else(|e| {
+        tracing::error!("[oidc] revoking the grants of user \"{user_id}\" failed: {e}");
+        0
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_revoke_oidc_grants_for_user(user_id: &str) -> Result<usize, String> {
+    match pylon_auth::oidc_provider::provider_or_init() {
+        Some(provider) => provider.revoke_user(user_id),
+        None => Ok(0),
     }
 }
 

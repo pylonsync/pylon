@@ -101,6 +101,9 @@ pub trait VerificationBackend: Send + Sync {
     /// Mark as consumed. Implementations MUST be idempotent so
     /// concurrent verify requests can't both succeed.
     fn mark_consumed(&self, id: &str, now: u64) -> bool;
+    /// Mark every unconsumed token bound to `user_id` as consumed. Returns
+    /// how many there were.
+    fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String>;
     /// Best-effort sweep of expired-and-consumed rows. Called
     /// opportunistically — never blocking the hot path.
     fn purge_expired(&self, now: u64);
@@ -147,6 +150,17 @@ impl VerificationBackend for InMemoryVerificationBackend {
         }
         t.consumed_at = Some(now);
         true
+    }
+    fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String> {
+        let mut map = self.tokens.lock().unwrap();
+        let mut consumed = 0;
+        for t in map.values_mut() {
+            if t.user_id.as_deref() == Some(user_id) && t.consumed_at.is_none() {
+                t.consumed_at = Some(now);
+                consumed += 1;
+            }
+        }
+        Ok(consumed)
     }
     fn purge_expired(&self, now: u64) {
         let mut map = self.tokens.lock().unwrap();
@@ -263,6 +277,12 @@ impl VerificationStore {
             return Ok(t);
         }
         Err(VerificationError::NotFound)
+    }
+
+    /// Void every pending token bound to `user_id` (email changes the user
+    /// requested). Tokens addressed to an inbox carry no user id and stay.
+    pub fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.backend.consume_all_for_user(user_id, now_secs())
     }
 
     /// Opportunistic sweep — call from a background tick.

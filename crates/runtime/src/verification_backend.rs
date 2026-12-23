@@ -151,6 +151,21 @@ impl VerificationBackend for SqliteVerificationBackend {
         .unwrap_or(false)
     }
 
+    fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String> {
+        let c = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite verification mutex poisoned: {e}"))?;
+        c.execute(
+            &format!(
+                "UPDATE {SQLITE_TABLE} SET consumed_at = ?2
+                 WHERE user_id = ?1 AND consumed_at IS NULL"
+            ),
+            rusqlite::params![user_id, now as i64],
+        )
+        .map_err(|e| format!("sqlite verification consume_all_for_user failed: {e}"))
+    }
+
     fn purge_expired(&self, now: u64) {
         if let Ok(c) = self.conn.lock() {
             let _ = c.execute(
@@ -307,6 +322,21 @@ mod pg {
             }
         }
 
+        fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "UPDATE {PG_TABLE} SET consumed_at = $2
+                             WHERE user_id = $1 AND consumed_at IS NULL"
+                        ),
+                        &[&user_id, &(now as i64)],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| format!("pg verification consume_all_for_user failed: {e}"))
+        }
+
         fn purge_expired(&self, now: u64) {
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
@@ -368,6 +398,31 @@ mod tests {
         assert!(b.mark_consumed("vt_x", 200));
         assert!(!b.mark_consumed("vt_x", 300)); // second attempt loses
         assert_eq!(b.get("vt_x").unwrap().consumed_at, Some(200));
+    }
+
+    #[test]
+    fn consume_all_for_user_leaves_other_tokens() {
+        let b = SqliteVerificationBackend::in_memory().unwrap();
+        let token = |id: &str, user_id: Option<&str>| VerificationToken {
+            id: id.into(),
+            kind: TokenKind::EmailChange,
+            email: "a@b.com".into(),
+            user_id: user_id.map(String::from),
+            payload: None,
+            token_hash: "h".into(),
+            token_prefix: "abcd1234".into(),
+            created_at: 100,
+            expires_at: 9_999_999_999,
+            consumed_at: None,
+        };
+        b.put(&token("vt_mine", Some("u-1")));
+        b.put(&token("vt_other", Some("u-2")));
+        b.put(&token("vt_inbox", None));
+        assert_eq!(b.consume_all_for_user("u-1", 200), Ok(1));
+        assert_eq!(b.consume_all_for_user("u-1", 300), Ok(0));
+        assert_eq!(b.get("vt_mine").unwrap().consumed_at, Some(200));
+        assert_eq!(b.get("vt_other").unwrap().consumed_at, None);
+        assert_eq!(b.get("vt_inbox").unwrap().consumed_at, None);
     }
 
     #[test]

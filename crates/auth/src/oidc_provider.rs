@@ -218,6 +218,14 @@ impl AuthCodeStore {
         }
         Some(entry)
     }
+
+    /// Drop the unused codes issued to a user.
+    pub fn remove_user(&self, user_id: &str) {
+        self.codes
+            .lock()
+            .unwrap()
+            .retain(|_, code| code.user_id != user_id);
+    }
 }
 
 fn now_secs() -> u64 {
@@ -740,8 +748,10 @@ impl OidcProvider {
         }
     }
 
-    /// Revoke every grant of a user. Returns the number of grants.
+    /// Revoke every grant of a user, and the codes that could still be
+    /// exchanged for one. Returns the number of grants.
     pub fn revoke_user(&self, user_id: &str) -> Result<usize, String> {
+        self.auth_codes.remove_user(user_id);
         self.tokens.revoke_user(user_id)
     }
 
@@ -959,6 +969,29 @@ mod tests {
         assert_eq!(taken.user_id, "u1");
         // Single-use.
         assert!(store.take("tok123").is_none());
+    }
+
+    #[test]
+    fn revoking_a_user_drops_their_unused_codes() {
+        let provider = test_provider(std::sync::Arc::new(
+            crate::oidc_tokens::InMemoryOidcTokenStore::default(),
+        ));
+        for user in ["u1", "u2"] {
+            provider.auth_codes.put(AuthCode {
+                code: format!("code-{user}"),
+                user_id: user.into(),
+                client_id: "c1".into(),
+                redirect_uri: "https://app/cb".into(),
+                scopes: vec![],
+                nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
+                expires_at: 9_999_999_999,
+            });
+        }
+        provider.revoke_user("u1").unwrap();
+        assert!(provider.auth_codes.take("code-u1").is_none());
+        assert!(provider.auth_codes.take("code-u2").is_some());
     }
 
     #[test]

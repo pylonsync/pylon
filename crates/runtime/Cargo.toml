@@ -151,6 +151,9 @@ tempfile = "3"
 rsa = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
+# tests/auth_account_takeover.rs signs wallet sign-in messages.
+k256 = { workspace = true }
+sha3 = { workspace = true }
 # Used by tests/oidc_provider.rs to pre-generate the OIDC signing key
 # outside the timed HTTP request path (see the comment in start_server).
 pylon-auth = { path = "../auth" }

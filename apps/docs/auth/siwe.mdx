@@ -69,7 +69,7 @@ const { nonce } = await fetch(
 ).then((r) => r.json());
 
 const message = new SiweMessage({
-  domain: window.location.host,        // must match Pylon's Host header
+  domain: window.location.host,        // must be one of the app's own domains
   address,
   statement: "Sign in to Acme",
   uri: window.location.origin,
@@ -124,7 +124,7 @@ Pylon validates:
 
 - **Signature recovery:** secp256k1 ECDSA and a Keccak-256 hash of the EIP-191 prefix (`\x19Ethereum Signed Message:\n<len>`) followed by the message recover a 20-byte address. It must match `message.address`, case-insensitive.
 - **Nonce:** the nonce must exist in the nonce store, bind to `message.address`, and be single-use. Pylon consumes it on first verify.
-- **Domain:** `message.domain` must match the request's `Host` header. This stops replay across deployments.
+- **Domain:** `message.domain` must be one of the app's own domains: the host of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or `PYLON_TRUSTED_ORIGINS` entry, or a platform domain of the app. Include the port when the site has one. In dev mode, `localhost` on any port is accepted. The request's `Host` header is not used.
 - **Issued and expiration:** if `message.expirationTime` is set, it must be in the future. If `message.notBefore` is set, it must be in the past.
 
 Pylon lowercases the recovered address before lookup and storage. This makes checksummed `0x742d35Cc...` and lowercase `0x742d35cc...` addresses resolve to the same User row.
@@ -134,7 +134,7 @@ Pylon lowercases the recovered address before lookup and storage. This makes che
 - **secp256k1 and Keccak-256:** Pylon uses the `k256` crate, the same audited primitives Ethereum uses.
 - **Nonce binding to address:** using `nonce-for-A` to sign in as B fails verification.
 - **Single-use nonces:** Pylon consumes each nonce on first verify, regardless of success.
-- **Domain pinning:** Pylon validates `message.domain` against the `Host` header and rejects replay across deployments.
+- **Domain pinning:** Pylon refuses a message signed for a domain that is not the app's, so a signature made for another site cannot sign in here. It does not stop a phishing page that asks the user to sign a message naming your domain; the wallet's own domain warning covers that.
 - **Expiration enforcement:** Pylon honors `expirationTime` and `notBefore`.
 - **EIP-191 prefix:** Pylon applies it correctly, which defeats signature reuse from any other Ethereum-signed payload.
 
