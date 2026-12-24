@@ -29,6 +29,9 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+/// The longest domain name DNS allows.
+const MAX_DOMAIN_LEN: usize = 253;
+
 /// Returns true if the email's domain is on the disposable blocklist
 /// AND the blocklist isn't disabled via env. Safe to call hot — the
 /// HashSet construction is memoized via OnceLock.
@@ -43,6 +46,10 @@ pub fn is_disposable_email(email: &str) -> bool {
     let Some(domain) = extract_domain(email) else {
         return false;
     };
+    // No mail goes to a longer domain, and the walk below hashes every parent.
+    if domain.len() > MAX_DOMAIN_LEN {
+        return false;
+    }
     // The domain itself, then each parent down to two labels.
     let parents = std::iter::successors(Some(domain.as_str()), |d| Some(d.split_once('.')?.1));
     parents

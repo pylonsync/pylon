@@ -4,6 +4,7 @@
 
 ### Features
 
+* **llm:** `POST /api/llm/complete` and `POST /api/ai/stream` are off for clients by default and answer 403 `LLM_CLIENT_ACCESS_DISABLED`. `llm({ clientAccess: true })` opens them to signed-in users with a verified email. A guest session gets 401. Admins and `ctx.llm` in server functions work as before.
 * **auth:** `auth({ password: { signUp: false } })` turns off `POST /api/auth/password/register`, for an app where people sign up with an emailed code or a provider. The route answers 403 `PASSWORD_SIGN_UP_DISABLED`. Accounts that have a password still sign in with it.
 * **auth:** a throwaway email address is checked against the public disposable-email-domains list (about 12,000 domains, before: 80), which each release refreshes. A subdomain of a listed domain counts too. `POST /api/auth/magic/send` makes the check as well. An account that exists keeps signing in with its address.
 * **auth:** an app that signs people in for several products can name the product in the sign-in code and verification emails. `PYLON_EMAIL_BRAND_<KEY>_APP_NAME` defines an email brand. `POST /api/auth/magic/send`, `POST /api/auth/password/register` and `POST /api/auth/email/send-verification` take `emailBrand` with its key; the email then uses the brand's name as `{{app_name}}` and as the sender's display name. A key with no variable is ignored. `EmailMessage` has an optional `from_name`.

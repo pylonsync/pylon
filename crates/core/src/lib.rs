@@ -1135,6 +1135,11 @@ pub struct ManifestLlmConfig {
     /// model goes to the provider configured from env.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ManifestLlmProvider>,
+    /// Whether signed-in users with a proven email may call
+    /// `POST /api/llm/complete` and `POST /api/ai/stream`. Off by default:
+    /// only admins and server functions reach the provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_access: bool,
 }
 
 impl ManifestLlmConfig {
@@ -1143,6 +1148,7 @@ impl ManifestLlmConfig {
             && self.default_model.is_none()
             && self.allowed_models.is_empty()
             && self.providers.is_empty()
+            && !self.client_access
     }
 }
 

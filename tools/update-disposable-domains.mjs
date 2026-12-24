@@ -8,7 +8,7 @@
 // and the old one kept, when it is much shorter, holds something that is not
 // a domain, or names a large mail provider.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SOURCE =
@@ -48,5 +48,6 @@ if (invalid) fail(`"${invalid}" is not a domain`);
 const provider = MAIL_PROVIDERS.find((domain) => domains.includes(domain));
 if (provider) fail(`it holds ${provider}`);
 
-writeFileSync(TARGET, `${domains.join("\n")}\n`);
+writeFileSync(`${TARGET}.new`, `${domains.join("\n")}\n`);
+renameSync(`${TARGET}.new`, TARGET);
 console.log(`disposable domains: ${domains.length} (was ${current.length})`);

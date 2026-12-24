@@ -38,7 +38,7 @@ Lists show only the `prefix`. The full key appears once at creation time.
 
 ## Create a key
 
-With `PYLON_REQUIRE_EMAIL_VERIFICATION=1`, a user whose email is not verified gets 403 `EMAIL_NOT_VERIFIED`.
+With `PYLON_REQUIRE_EMAIL_VERIFICATION=1`, a user whose email is not verified gets 403 `EMAIL_NOT_VERIFIED`. An admin session is exempt.
 
 ```bash
 curl -X POST https://your-app/api/auth/api-keys \

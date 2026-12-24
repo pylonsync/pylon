@@ -218,6 +218,10 @@ fn a_throwaway_address_cannot_sign_up_and_an_account_still_signs_in() {
     for path in ["/api/auth/magic/send", "/api/auth/magic-link/send"] {
         assert_ne!(send(path, "early@mailinator.com"), disposable, "{path}");
     }
+
+    // An address no server accepts is refused before the domain check.
+    let long = format!("x@{}com", "a.".repeat(200_000));
+    assert_eq!(send("/api/auth/magic-link/send", &long), "INVALID_EMAIL");
 }
 
 #[test]

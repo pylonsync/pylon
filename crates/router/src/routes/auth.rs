@@ -2123,6 +2123,9 @@ pub(crate) fn handle(
                         id
                     }
                     _ => {
+                        if let Some(refused) = refuse_disposable_account(email) {
+                            return Some(refused);
+                        }
                         // A failed insert used to fall back to the email
                         // address as the user id. That mints a session for a
                         // user row that does not exist: every
@@ -2436,8 +2439,8 @@ pub(crate) fn handle(
         // this set PYLON_EMAIL_BLOCKLIST_DISABLED=1. Refused at signup
         // because every downstream gate (org create, payment) would
         // otherwise re-litigate it — block once at the identity boundary.
-        if pylon_auth::email_blocklist::is_disposable_email(&email) {
-            return Some((400, json_error("DISPOSABLE_EMAIL", crate::DISPOSABLE_EMAIL)));
+        if let Some(refused) = refuse_disposable_account(&email) {
+            return Some(refused);
         }
         let password = match data.get("password").and_then(|v| v.as_str()) {
             Some(p) => p,
@@ -4359,6 +4362,17 @@ pub(crate) fn handle(
                         ));
                     }
                 };
+            // Deleting a user ends their sessions, then deletes their keys.
+            // A session that still works here means that sweep, if one is
+            // running, has yet to reach this key.
+            if !ctx.auth_ctx.is_admin_token() {
+                if let Err(refused) =
+                    require_current_session(ctx, auth_token, API_KEYS_NEED_SESSION)
+                {
+                    ctx.api_keys.revoke(&key.id);
+                    return Some(refused);
+                }
+            }
             return Some((
                 200,
                 serde_json::json!({
@@ -8001,7 +8015,7 @@ pub(crate) fn handle(
             .unwrap_or("")
             .trim()
             .to_lowercase();
-        if email.is_empty() || !email.contains('@') {
+        if !pylon_auth::is_plausible_email(&email) {
             return Some((400, json_error("INVALID_EMAIL", "valid email required")));
         }
         let rl = pylon_auth::rate_limit::AuthRateLimiter::shared();
@@ -8104,6 +8118,9 @@ pub(crate) fn handle(
                         .to_string()
                 }
                 _ => {
+                    if let Some(refused) = refuse_disposable_account(&consumed.email) {
+                        return Some(refused);
+                    }
                     let now = pylon_kernel::util::now_iso();
                     match ctx.store.insert(
                         entity,
@@ -8559,9 +8576,15 @@ fn refuse_disposable_sign_up(ctx: &RouterContext, email: &str) -> Option<(u16, S
         .lookup(&ctx.store.manifest().auth.user.entity, "email", email)
     {
         Ok(Some(_)) => None,
-        Ok(None) => Some((400, json_error("DISPOSABLE_EMAIL", crate::DISPOSABLE_EMAIL))),
+        Ok(None) => refuse_disposable_account(email),
         Err(e) => Some(store_failure(&e)),
     }
+}
+
+/// Refuse to create an account for a throwaway address.
+fn refuse_disposable_account(email: &str) -> Option<(u16, String)> {
+    pylon_auth::email_blocklist::is_disposable_email(email)
+        .then(|| (400, json_error("DISPOSABLE_EMAIL", crate::DISPOSABLE_EMAIL)))
 }
 
 /// 429 for an email or phone over its daily wrong-code limit

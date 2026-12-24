@@ -3777,8 +3777,7 @@ pub(crate) fn require_gdpr_tenant_scope(
 ///   - The User row's `emailVerified` field is null
 ///   - The request is not to /api/auth/* (so the user can verify), or it
 ///     creates an API key
-///   - The request is not /api/manifest (clients need shapes to render
-///     the verify-email page itself)
+///   - The request is not /api/manifest (`api_shape_denied` decides there)
 ///
 /// On miss, returns 403 EMAIL_NOT_VERIFIED with a hint pointing at
 /// /api/auth/email/send-verification. Adds one extra DB read per
@@ -3830,7 +3829,7 @@ fn api_shape_denied(
 }
 
 /// Whether a User row's `emailVerified` is empty or false.
-pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
+pub fn is_email_unverified(row: &serde_json::Value) -> bool {
     match row.get("emailVerified") {
         None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
         Some(serde_json::Value::String(s)) => s.is_empty(),
@@ -3861,10 +3860,10 @@ fn email_verification_gate_inner(
     }
     // Auth surfaces stay open so the user can verify, log out, manage
     // sessions, request a new code. A new API key is not one of them: it is
-    // a credential that outlives the sign-up.
+    // a credential that outlives the sign-up. /api/manifest has its own rule.
     let path = url.split('?').next().unwrap_or(url);
     let creates_api_key = path == "/api/auth/api-keys" && method == HttpMethod::Post;
-    if path.starts_with("/api/auth/") && !creates_api_key {
+    if path == "/api/manifest" || (path.starts_with("/api/auth/") && !creates_api_key) {
         return None;
     }
     // Resolve emailVerified for this user. If we can't find the row
@@ -5974,6 +5973,11 @@ mod auth_gate_tests {
                 .is_none(),
                 "/api/auth/email/send-verification must bypass"
             );
+            assert!(
+                email_verification_gate_inner(ctx, HttpMethod::Get, "/api/manifest", true)
+                    .is_none(),
+                "/api/manifest must bypass"
+            );
             // Keys can be listed and revoked, not created.
             let keys = "/api/auth/api-keys";
             assert!(email_verification_gate_inner(ctx, HttpMethod::Get, keys, true).is_none());
@@ -6406,6 +6410,38 @@ mod auth_gate_tests {
             assert_eq!(entity, "User");
             assert_eq!(id, "u-1");
             assert!(data.get("emailVerified").is_some());
+        });
+    }
+
+    /// A code or link can outlive the account it was sent for.
+    #[test]
+    fn redeeming_a_sign_in_proof_creates_no_account_for_a_throwaway_address() {
+        with_user_ctx(true, &AuthContext::anonymous(), |ctx, _, _, magic_codes| {
+            let redeem = |email: &str| {
+                let code = magic_codes.try_create(email).unwrap();
+                let link = ctx.verification.mint(
+                    pylon_auth::verification::TokenKind::MagicLink,
+                    email,
+                    None,
+                    None,
+                );
+                [
+                    (
+                        "/api/auth/magic/verify",
+                        serde_json::json!({ "email": email, "code": code }),
+                    ),
+                    (
+                        "/api/auth/magic-link/verify",
+                        serde_json::json!({ "token": link.plaintext }),
+                    ),
+                ]
+                .map(|(path, body)| {
+                    let (_, reply, _) = route(ctx, HttpMethod::Post, path, &body.to_string(), None);
+                    reply.contains("DISPOSABLE_EMAIL")
+                })
+            };
+            assert_eq!(redeem("gone@mailinator.com"), [true, true]);
+            assert_eq!(redeem("new@company.test"), [false, false]);
         });
     }
 

@@ -2604,6 +2604,14 @@ export type LlmConfig = {
    * ```
    */
   providers?: Record<string, LlmProviderConfig>;
+  /**
+   * Let clients call `POST /api/llm/complete` and `POST /api/ai/stream`
+   * directly. Default: `false`, only admins and server functions
+   * (`ctx.llm`) reach the provider. With `true`, a signed-in user with a
+   * verified email may send any prompt, up to `PYLON_AI_RATE_LIMIT_MAX`
+   * calls per window. Guests never can.
+   */
+  clientAccess?: boolean;
 };
 
 /** One provider declared in `llm({ providers })`. */
@@ -2631,6 +2639,7 @@ export type ManifestLlmConfig = {
   default_model?: string;
   allowed_models?: string[];
   providers?: ManifestLlmProvider[];
+  client_access?: boolean;
 };
 
 export type ManifestLlmProvider = {
@@ -2778,6 +2787,7 @@ export function llm(cfg: LlmConfig = {}): ManifestLlmConfig {
       models: [...p.models],
     }));
   }
+  if (cfg.clientAccess) out.client_access = true;
   return out;
 }
 
