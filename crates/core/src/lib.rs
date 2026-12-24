@@ -726,6 +726,11 @@ pub struct ManifestAuthConfig {
     pub user: ManifestAuthUserConfig,
     #[serde(default)]
     pub session: ManifestAuthSessionConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "ManifestAuthPasswordConfig::is_default"
+    )]
+    pub password: ManifestAuthPasswordConfig,
     /// Org / membership / invite entity configuration. Apps that want
     /// org features declare the three entities in their schema and
     /// (optionally) override the entity names here. Default names are
@@ -751,6 +756,21 @@ pub struct ManifestAuthConfig {
     /// deletion, so the account is never gone while its data stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_delete_account: Option<String>,
+}
+
+/// Password sign-in options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManifestAuthPasswordConfig {
+    /// `POST /api/auth/password/register` creates no account. Accounts that
+    /// have a password still sign in with it.
+    #[serde(default)]
+    pub sign_up_disabled: bool,
+}
+
+impl ManifestAuthPasswordConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Validate application-defined organization role slugs. Kept in the kernel
@@ -1115,6 +1135,11 @@ pub struct ManifestLlmConfig {
     /// model goes to the provider configured from env.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ManifestLlmProvider>,
+    /// Whether signed-in users with a proven email may call
+    /// `POST /api/llm/complete` and `POST /api/ai/stream`. Off by default:
+    /// only admins and server functions reach the provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_access: bool,
 }
 
 impl ManifestLlmConfig {
@@ -1123,6 +1148,7 @@ impl ManifestLlmConfig {
             && self.default_model.is_none()
             && self.allowed_models.is_empty()
             && self.providers.is_empty()
+            && !self.client_access
     }
 }
 

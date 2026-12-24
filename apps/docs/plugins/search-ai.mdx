@@ -49,7 +49,7 @@ const { hits, facetCounts, total, loading } = db.useSearch<Post>("Post", {
 
 A built-in proxy to LLM providers so your API key stays server-side and clients never see it. Environment variables configure it, not a plugin entry.
 
-Two endpoints, both requiring an authenticated session:
+Two endpoints. They are off for clients until the app sets `llm({ clientAccess: true })`, and then take calls from signed-in users with a verified email. Guests get 401. Admins can always call them:
 
 - `POST /api/llm/complete` — non-streaming completion.
 - `POST /api/ai/stream` — SSE streaming completion.
@@ -107,7 +107,7 @@ buildManifest({
 Why proxy:
 
 1. **API keys stay server-side:** browser / native clients never see them.
-2. **Auth-gated:** both endpoints require a session.
+2. **Auth-gated:** both endpoints are off by default, and require a signed-in user with a verified email when on.
 3. **Model allowlist:** cap which models clients can invoke.
 
 ## Vector search

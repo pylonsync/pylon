@@ -493,6 +493,8 @@ function messageFromError(err: unknown): string {
 				return "Wrong email or password.";
 			case "USER_EXISTS":
 				return "That email is already in use.";
+			case "PASSWORD_SIGN_UP_DISABLED":
+				return "Create the account with an emailed code or a provider.";
 			case "WEAK_PASSWORD":
 				return "Pick a stronger password.";
 			case "RATE_LIMITED":

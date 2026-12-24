@@ -7,6 +7,7 @@ use pylon_plugin::builtin::ai_proxy::{AiMessage, AiProxyPlugin};
 
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
+use pylon_router::json_error_with_hint;
 
 /// The cookie that ties a connect flow to the browser that started it. It
 /// is on this host alone, and reaches the callback, which is a navigation
@@ -38,6 +39,79 @@ fn request_cookie(request: &crate::http_transport::Request, name: &str) -> Optio
         .filter(|value| !value.is_empty())
 }
 
+fn respond_json(
+    request: crate::http_transport::Request,
+    cors_origin: &str,
+    status: u16,
+    body: &str,
+) {
+    let response = with_security_headers(
+        Response::from_string(body)
+            .with_status_code(status)
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(
+                Header::from_bytes(
+                    "Access-Control-Allow-Origin",
+                    cors_origin.as_bytes().to_vec(),
+                )
+                .unwrap(),
+            ),
+    );
+    let _ = request.respond(response);
+}
+
+/// Why this caller cannot use the LLM routes, or `None` to serve the call.
+///
+/// `/api/llm/complete` and `/api/ai/stream` take any prompt and spend the
+/// app's provider budget, and a caller can make guest sessions and new
+/// accounts without limit, so a per-user limit alone bounds nothing. The app
+/// must declare `llm({ clientAccess: true })`, and the caller needs an
+/// account with a proven email. Admins skip all of it.
+fn client_llm_refusal(ctx: &ServerContext, authed: &AuthedRequest) -> Option<(u16, String)> {
+    let auth = &authed.auth_ctx;
+    if auth.is_admin {
+        return None;
+    }
+    let Some(user_id) = auth.user_id.as_deref().filter(|_| !auth.is_guest) else {
+        return Some((
+            401,
+            json_error("AUTH_REQUIRED", "The LLM routes require a signed-in user"),
+        ));
+    };
+    let manifest = ctx.runtime.manifest();
+    if !manifest.llm.client_access {
+        return Some((
+            403,
+            json_error_with_hint(
+                "LLM_CLIENT_ACCESS_DISABLED",
+                "This app does not accept LLM calls from clients",
+                "Call ctx.llm in a server function, or set llm({ clientAccess: true }) in app.ts.",
+            ),
+        ));
+    }
+    let proven = matches!(
+        ctx.runtime.get_by_id(&manifest.auth.user.entity, user_id),
+        Ok(Some(row)) if !pylon_router::is_email_unverified(&row)
+    );
+    if !proven {
+        return Some((
+            403,
+            json_error_with_hint(
+                "EMAIL_NOT_VERIFIED",
+                "Verify your email address before continuing.",
+                "POST /api/auth/email/send-verification → POST /api/auth/email/verify",
+            ),
+        ));
+    }
+    let retry_after = ctx.ai_rate_limiter.check(user_id).err()?;
+    Some((
+        429,
+        format!(
+            r#"{{"error":{{"code":"RATE_LIMITED","message":"AI requests rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
+        ),
+    ))
+}
+
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
@@ -47,14 +121,12 @@ pub(super) fn try_handle(
 ) -> Option<crate::http_transport::Request> {
     let runtime = &ctx.runtime;
     let mt = &ctx.metrics;
-    let ai_rate_limiter = &ctx.ai_rate_limiter;
     let llm_client_route = &ctx.llm_client_route;
     let stream_limiter = &ctx.stream_limiter;
     let method = meta.method.clone();
     let url = &meta.url;
     let cors_origin = &meta.cors_origin;
     let dispatch_peer_ip = meta.dispatch_peer_ip;
-    let peer_ip = &authed.peer_ip;
     let auth_ctx = &authed.auth_ctx;
 
     // --- /_pylon/connections — the hosting platform's management API ---
@@ -458,56 +530,12 @@ pub(super) fn try_handle(
     // --- POST /api/llm/complete — non-streaming LLM completion ---
     //
     // Anthropic-shaped JSON in/out. Supports tool_use loops via
-    // content blocks. Same auth + rate-limit + model-allowlist
-    // gates as /api/ai/stream — clients that already authed for
-    // streaming can use this when they don't need progressive
-    // output (sync agent loops, batch jobs).
+    // content blocks. `client_llm_refusal` decides who may call it.
     if url == "/api/llm/complete" && method == Method::Post {
-        if auth_ctx.user_id.is_none() {
-            let err = json_error(
-                "AUTH_REQUIRED",
-                "/api/llm/complete requires an authenticated session",
-            );
-            let response = with_security_headers(
-                Response::from_string(&err)
-                    .with_status_code(401u16)
-                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-                    .with_header(
-                        Header::from_bytes(
-                            "Access-Control-Allow-Origin",
-                            cors_origin.as_bytes().to_vec(),
-                        )
-                        .unwrap(),
-                    ),
-            );
-            let _ = request.respond(response);
-            mt.record_request("POST", 401);
+        if let Some((status, body)) = client_llm_refusal(ctx, authed) {
+            respond_json(request, cors_origin, status, &body);
+            mt.record_request("POST", status);
             return None;
-        }
-        let ai_identity = auth_ctx.user_id.as_deref().unwrap_or(&peer_ip);
-        if !auth_ctx.is_admin {
-            if let Err(retry_after) = ai_rate_limiter.check(ai_identity) {
-                let body = format!(
-                    r#"{{"error":{{"code":"RATE_LIMITED","message":"AI requests rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
-                );
-                let response = with_security_headers(
-                    Response::from_string(&body)
-                        .with_status_code(429u16)
-                        .with_header(
-                            Header::from_bytes("Content-Type", "application/json").unwrap(),
-                        )
-                        .with_header(
-                            Header::from_bytes(
-                                "Access-Control-Allow-Origin",
-                                cors_origin.as_bytes().to_vec(),
-                            )
-                            .unwrap(),
-                        ),
-                );
-                let _ = request.respond(response);
-                mt.record_request("POST", 429);
-                return None;
-            }
         }
         let client = match llm_client_route.clone() {
             Some(c) => c,
@@ -692,56 +720,10 @@ pub(super) fn try_handle(
 
     // --- POST /api/ai/stream — SSE streaming AI completion ---
     if url == "/api/ai/stream" && method == Method::Post {
-        // AI endpoints spend real money per call. Require auth so a
-        // drive-by caller can't burn through the provider budget.
-        if auth_ctx.user_id.is_none() {
-            let err = json_error(
-                "AUTH_REQUIRED",
-                "/api/ai/stream requires an authenticated session",
-            );
-            let response = with_security_headers(
-                Response::from_string(&err)
-                    .with_status_code(401u16)
-                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-                    .with_header(
-                        Header::from_bytes(
-                            "Access-Control-Allow-Origin",
-                            cors_origin.as_bytes().to_vec(),
-                        )
-                        .unwrap(),
-                    ),
-            );
-            let _ = request.respond(response);
-            mt.record_request("POST", 401);
+        if let Some((status, body)) = client_llm_refusal(ctx, authed) {
+            respond_json(request, cors_origin, status, &body);
+            mt.record_request("POST", status);
             return None;
-        }
-        // Per-user rate limit. Default 30/hour caps a runaway client
-        // (or compromised session) at ~$5/day on typical pricing.
-        // Admins skip the limit so internal tooling isn't blocked.
-        let ai_identity = auth_ctx.user_id.as_deref().unwrap_or(&peer_ip);
-        if !auth_ctx.is_admin {
-            if let Err(retry_after) = ai_rate_limiter.check(ai_identity) {
-                let body = format!(
-                    r#"{{"error":{{"code":"RATE_LIMITED","message":"AI requests rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
-                );
-                let response = with_security_headers(
-                    Response::from_string(&body)
-                        .with_status_code(429u16)
-                        .with_header(
-                            Header::from_bytes("Content-Type", "application/json").unwrap(),
-                        )
-                        .with_header(
-                            Header::from_bytes(
-                                "Access-Control-Allow-Origin",
-                                cors_origin.as_bytes().to_vec(),
-                            )
-                            .unwrap(),
-                        ),
-                );
-                let _ = request.respond(response);
-                mt.record_request("POST", 429);
-                return None;
-            }
         }
         let ai_provider = std::env::var("PYLON_AI_PROVIDER").unwrap_or_default();
         let ai_key = std::env::var("PYLON_AI_API_KEY").unwrap_or_default();

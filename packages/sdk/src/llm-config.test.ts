@@ -5,6 +5,8 @@ describe("llm", () => {
   test("leaves unset fields out of the manifest", () => {
     expect(llm()).toEqual({});
     expect(llm({ providers: {} })).toEqual({});
+    expect(llm({ clientAccess: false })).toEqual({});
+    expect(llm({ clientAccess: true })).toEqual({ client_access: true });
   });
 
   test("emits named providers in the shape the runtime reads", () => {

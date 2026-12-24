@@ -289,7 +289,8 @@ composer (`/`), optional `/login`.
 **Entities:** `Conversation` + `Message` (both `userId: field.owner()`,
 owner-scoped read/write, private per user; messages written with optimistic
 `db.insert`, no custom functions) + `User`. Multi-user (guest or signed-in).
-**Config:** `PYLON_AI_PROVIDER` + `PYLON_AI_API_KEY` + `PYLON_AI_MODEL` enable
+**Config:** `llm({ clientAccess: true })` in `app.ts` opens the route to signed-in
+users with a verified email (not guests). `PYLON_AI_PROVIDER` + `PYLON_AI_API_KEY` + `PYLON_AI_MODEL` enable
 replies; without them the app boots and shows a friendly "configure AI" notice.
 **SSE contract:** `data: {"choices":[{"delta":{"content":"…"}}]}` … `data:
 [DONE]`; 503 `AI_NOT_CONFIGURED` / 429 `RATE_LIMITED` shims handled in the client.

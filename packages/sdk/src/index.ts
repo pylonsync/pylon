@@ -2466,6 +2466,16 @@ export type AuthConfig = {
       claims?: string[];
     };
   };
+  password?: {
+    /**
+     * Whether `POST /api/auth/password/register` creates accounts. Default
+     * `true`. That route creates the account before the person proves the
+     * email address. Set `false` in an app that signs people up with an
+     * emailed code or a provider. Accounts that have a password still sign
+     * in with it.
+     */
+    signUp?: boolean;
+  };
   /**
    * Org / OrgMember / OrgInvite entity configuration. Apps that use
    * the framework's `/api/auth/orgs/*` surface declare these entities
@@ -2594,6 +2604,14 @@ export type LlmConfig = {
    * ```
    */
   providers?: Record<string, LlmProviderConfig>;
+  /**
+   * Let clients call `POST /api/llm/complete` and `POST /api/ai/stream`
+   * directly. Default: `false`, only admins and server functions
+   * (`ctx.llm`) reach the provider. With `true`, a signed-in user with a
+   * verified email may send any prompt, up to `PYLON_AI_RATE_LIMIT_MAX`
+   * calls per window. Guests never can.
+   */
+  clientAccess?: boolean;
 };
 
 /** One provider declared in `llm({ providers })`. */
@@ -2621,6 +2639,7 @@ export type ManifestLlmConfig = {
   default_model?: string;
   allowed_models?: string[];
   providers?: ManifestLlmProvider[];
+  client_access?: boolean;
 };
 
 export type ManifestLlmProvider = {
@@ -2768,6 +2787,7 @@ export function llm(cfg: LlmConfig = {}): ManifestLlmConfig {
       models: [...p.models],
     }));
   }
+  if (cfg.clientAccess) out.client_access = true;
   return out;
 }
 
@@ -2786,6 +2806,7 @@ export type ManifestAuthConfig = {
       claims: string[];
     };
   };
+  password?: { sign_up_disabled: boolean };
   org: {
     entity: string;
     member_entity: string;
@@ -2851,6 +2872,7 @@ export function auth(cfg: AuthConfig = {}): ManifestAuthConfig {
         claims: cfg.session?.cookieCache?.claims ?? ["is_admin", "tenant_id"],
       },
     },
+    ...(cfg.password?.signUp === false ? { password: { sign_up_disabled: true } } : {}),
     org: {
       entity: cfg.org?.entity ?? "Org",
       member_entity: cfg.org?.memberEntity ?? "OrgMember",

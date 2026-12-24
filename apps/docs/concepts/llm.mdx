@@ -302,9 +302,20 @@ will burn through quota.
 
 ## HTTP routes
 
+Both routes take any prompt from the caller, so they are off for clients by
+default and answer 403 `LLM_CLIENT_ACCESS_DISABLED`. Prefer a server function
+that builds the prompt and calls `ctx.llm`. To let clients call the routes:
+
+```ts
+llm: llm({ clientAccess: true });
+```
+
+A signed-in user with a verified email can then call them, up to
+`PYLON_AI_RATE_LIMIT_MAX` calls per window. A guest session gets 401. An admin
+can call them with either setting.
+
 `POST /api/llm/complete` is non-streaming and uses the same wire shape as
-`ctx.llm.complete`. Authenticated callers only; rate-limited per
-user with the same `PYLON_AI_*` envs. Browser clients hit this
+`ctx.llm.complete`. Browser clients call this
 when they want the full response in one shot.
 
 `POST /api/ai/stream` uses SSE streaming. It emits OpenAI-style chunks
@@ -316,6 +327,7 @@ with existing clients. Use this for progressive UI.
 | Code                        | HTTP | Meaning                                                          |
 | --------------------------- | ---- | ---------------------------------------------------------------- |
 | `LLM_NOT_CONFIGURED`        | 503  | No provider + key wired at boot.                                 |
+| `LLM_CLIENT_ACCESS_DISABLED` | 403 | A client called an LLM route and the app did not set `llm({ clientAccess: true })`. |
 | `LLM_REQUIRES_AUTH`         | -    | `ctx.llm.complete` called from a public/anonymous handler. Elevate first. |
 | `LLM_NOT_AVAILABLE_IN_QUERY`| -    | `ctx.llm.complete` called from a query handler. Move to mutation/action. |
 | `MODEL_OVERRIDE_FORBIDDEN`  | 403  | Caller supplied `model` but no allowlist is configured.          |

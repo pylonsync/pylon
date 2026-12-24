@@ -1246,19 +1246,6 @@ fn complete_login(
     // op (lookup, insert, account upsert) hits the canonical address.
     let canonical_email = pylon_auth::normalize_email(&userinfo.email);
 
-    // Disposable email blocker. The provider vouched for the address,
-    // but if it's still a known throwaway domain we don't want to
-    // create the User row — the abuse signal is the same regardless
-    // of which provider rubber-stamped it. PYLON_EMAIL_BLOCKLIST_DISABLED=1
-    // turns this off.
-    if pylon_auth::email_blocklist::is_disposable_email(&canonical_email) {
-        return Err(OAuthError {
-            status: 400,
-            code: "DISPOSABLE_EMAIL",
-            message: "Sign in with a permanent email address. Disposable / throwaway providers aren't accepted.".into(),
-        });
-    }
-
     // Use the kernel's ISO 8601 formatter for a timestamp both backends
     // parse cleanly: an epoch-seconds string with a stray Z (e.g.
     // "1761811234Z") is valid TEXT in SQLite but an invalid TIMESTAMPTZ
@@ -1445,6 +1432,10 @@ fn claim_row_if_email_vouched(
 const SIGN_UP_GRACE_SECS: u64 = 120;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) const DISPOSABLE_EMAIL: &str =
+    "Use a permanent email address. Throwaway email providers are not accepted.";
+
+#[cfg(not(target_arch = "wasm32"))]
 fn sign_up_in_progress() -> OAuthError {
     OAuthError {
         status: 409,
@@ -1577,6 +1568,14 @@ fn handle_oauth_user_lookup_or_create(
         ctx.account_store
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
+    }
+    // From here on it is a sign-up.
+    if pylon_auth::email_blocklist::is_disposable_email(canonical_email) {
+        return Err(OAuthError {
+            status: 400,
+            code: "DISPOSABLE_EMAIL",
+            message: DISPOSABLE_EMAIL.into(),
+        });
     }
     let verified_field = ctx
         .store
@@ -1810,21 +1809,27 @@ fn route_inner(
     // Why here vs per-route: this is a session-state gate, not a
     // capability gate. Centralising it means a new route added later
     // doesn't accidentally bypass the check.
-    if let Some((status, err)) = email_verification_gate(ctx, url) {
+    if let Some((status, err)) = email_verification_gate(ctx, method, url) {
         return (status, err);
     }
 
     // GET /api/manifest
-    // Public manifest. Clients need entity/field/route shapes to call
-    // the API, but they do NOT need raw policy expressions — those are
-    // server-enforcement details, and exposing them ("auth.userId ==
-    // data.ownerId") tells an attacker exactly which condition to
-    // satisfy. Strip allow_* expressions; keep policy NAMES so client
-    // tooling can still surface "denied by ownerReadTodos" errors.
-    // Admins get the full thing for tooling via ?full=1.
+    // Entity, field and route shapes, for tooling. Clients read them from
+    // generated code. Admin / dev by default, with the same opt-out as the
+    // OpenAPI spec: both list the app's tables. Raw policy expressions are
+    // left out; policy names stay, so tooling can name the policy that
+    // denied a call. Admins get everything with ?full=1.
     if url.starts_with("/api/manifest") && method == HttpMethod::Get {
         let path = url.split('?').next().unwrap_or(url);
         if path == "/api/manifest" {
+            if let Some(denied) = api_shape_denied(
+                "The manifest",
+                ctx.is_dev,
+                ctx.auth_ctx.is_admin,
+                openapi_is_public(),
+            ) {
+                return denied;
+            }
             let want_full = query_param(url, "full")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -1852,9 +1857,12 @@ fn route_inner(
     // that is a decision to make deliberately rather than a reason to
     // weaken the default.
     if url == "/api/openapi.json" && method == HttpMethod::Get {
-        if let Some(denied) =
-            openapi_access_denied(ctx.is_dev, ctx.auth_ctx.is_admin, openapi_is_public())
-        {
+        if let Some(denied) = api_shape_denied(
+            "OpenAPI spec",
+            ctx.is_dev,
+            ctx.auth_ctx.is_admin,
+            openapi_is_public(),
+        ) {
             return denied;
         }
         return (200, ctx.openapi.generate(""));
@@ -2486,10 +2494,12 @@ fn revoke_oidc_grants_for_user(_user_id: &str) -> usize {
 /// Best-effort across stores — each step logs but never fails the
 /// whole delete. The User row is already gone by this point;
 /// rolling back here doesn't make sense.
-fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) {
-    let logged = |store: &str, result: Result<usize, String>| {
+fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> CleanedAuthRows {
+    let mut errors = Vec::new();
+    let mut logged = |store: &str, result: Result<usize, String>| {
         result.unwrap_or_else(|e| {
             tracing::error!("[auth] cleaning {store} of deleted user \"{user_id}\" failed: {e}");
+            errors.push(format!("delete {store}: {e}"));
             0
         })
     };
@@ -2515,6 +2525,20 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) {
         revoked_trust,
         revoked_oidc
     );
+    CleanedAuthRows {
+        sessions: revoked_sessions,
+        api_keys: revoked_keys,
+        oidc_grants: revoked_oidc,
+        errors,
+    }
+}
+
+/// What [`cascade_clean_user_auth_stores`] removed.
+struct CleanedAuthRows {
+    sessions: usize,
+    api_keys: usize,
+    oidc_grants: usize,
+    errors: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2793,7 +2817,8 @@ pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     (200, envelope.to_string())
 }
 
-/// Hard-delete every row tied to `user_id` and revoke all active sessions.
+/// Hard-delete every row tied to `user_id`, and everything they can sign in
+/// with.
 /// Best-effort: a per-entity error is logged and counted but does not abort
 /// the sweep — partial success is better than leaving half the footprint.
 pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
@@ -2853,17 +2878,17 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
         }
     }
 
-    // Invalidate every active session for the user. Even after the row is
-    // gone, an in-flight session token would let a purged user keep acting.
-    let revoked = ctx.session_store.revoke_all_for_user(user_id);
-    // Same for tokens this app's IdP issued to other apps.
-    let oidc_grants_revoked = revoke_oidc_grants_for_user(user_id);
+    // A session, API key, passkey, linked account or OIDC grant would let a
+    // purged user keep acting.
+    let auth = cascade_clean_user_auth_stores(ctx, user_id);
+    errors.extend(auth.errors);
 
     let resp = serde_json::json!({
         "user_id": user_id,
         "rows_deleted": deleted,
-        "sessions_revoked": revoked,
-        "oidc_grants_revoked": oidc_grants_revoked,
+        "sessions_revoked": auth.sessions,
+        "api_keys_revoked": auth.api_keys,
+        "oidc_grants_revoked": auth.oidc_grants,
         "errors": errors,
         "purged_at": pylon_kernel::util::now_iso(),
     });
@@ -3750,33 +3775,44 @@ pub(crate) fn require_gdpr_tenant_scope(
 ///   - PYLON_REQUIRE_EMAIL_VERIFICATION=1 is set on the runtime
 ///   - The caller has a user session (admins + anonymous bypass)
 ///   - The User row's `emailVerified` field is null
-///   - The request is not to /api/auth/* (so the user can verify)
-///   - The request is not /api/manifest (clients need shapes to render
-///     the verify-email page itself)
+///   - The request is not to /api/auth/* (so the user can verify), or it
+///     creates an API key
+///   - The request is not /api/manifest (`api_shape_denied` decides there)
 ///
 /// On miss, returns 403 EMAIL_NOT_VERIFIED with a hint pointing at
 /// /api/auth/email/send-verification. Adds one extra DB read per
 /// gated request — the user lookup. Acceptable: this is opt-in.
-fn email_verification_gate(ctx: &RouterContext, url: &str) -> Option<(u16, String)> {
+fn email_verification_gate(
+    ctx: &RouterContext,
+    method: HttpMethod,
+    url: &str,
+) -> Option<(u16, String)> {
     let required = std::env::var("PYLON_REQUIRE_EMAIL_VERIFICATION").as_deref() == Ok("1");
-    email_verification_gate_inner(ctx, url, required)
+    email_verification_gate_inner(ctx, method, url, required)
 }
 
-/// Whether this app publishes its OpenAPI spec to anonymous callers.
+/// Whether this app publishes its OpenAPI spec and manifest to anonymous
+/// callers.
 fn openapi_is_public() -> bool {
     std::env::var("PYLON_OPENAPI_PUBLIC")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
 
-/// `None` to serve the spec, `Some(response)` to refuse.
+/// `None` to serve `what` (the OpenAPI spec or the manifest),
+/// `Some(response)` to refuse.
 ///
 /// The refusal names the env var. The message already disclosed that a
 /// spec exists, so saying how to publish it leaks nothing further — and
 /// without it, a developer who curls this endpoint on a deployed app
 /// reads the 404 as "Pylon has no OpenAPI support" and goes off to build
 /// their own generator. That has actually happened.
-fn openapi_access_denied(is_dev: bool, is_admin: bool, is_public: bool) -> Option<(u16, String)> {
+fn api_shape_denied(
+    what: &str,
+    is_dev: bool,
+    is_admin: bool,
+    is_public: bool,
+) -> Option<(u16, String)> {
     if is_dev || is_admin || is_public {
         return None;
     }
@@ -3784,15 +3820,16 @@ fn openapi_access_denied(is_dev: bool, is_admin: bool, is_public: bool) -> Optio
         404,
         json_error_with_hint(
             "NOT_FOUND",
-            "OpenAPI spec is admin-only outside dev mode",
-            "Set PYLON_OPENAPI_PUBLIC=true to serve it to anonymous callers \
-             (it enumerates every entity and callable function).",
+            &format!("{what} is admin-only outside dev mode"),
+            "Set PYLON_OPENAPI_PUBLIC=true to serve the OpenAPI spec and the \
+             manifest to anonymous callers (they list every entity and \
+             callable function).",
         ),
     ))
 }
 
 /// Whether a User row's `emailVerified` is empty or false.
-pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
+pub fn is_email_unverified(row: &serde_json::Value) -> bool {
     match row.get("emailVerified") {
         None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
         Some(serde_json::Value::String(s)) => s.is_empty(),
@@ -3809,6 +3846,7 @@ pub(crate) fn is_email_unverified(row: &serde_json::Value) -> bool {
 /// whole suite flaky. Production reads the env once, here.
 fn email_verification_gate_inner(
     ctx: &RouterContext,
+    method: HttpMethod,
     url: &str,
     required: bool,
 ) -> Option<(u16, String)> {
@@ -3821,10 +3859,11 @@ fn email_verification_gate_inner(
         return None;
     }
     // Auth surfaces stay open so the user can verify, log out, manage
-    // sessions, request a new code. /api/manifest is needed for the
-    // dashboard chrome to even render the verify-email page.
+    // sessions, request a new code. A new API key is not one of them: it is
+    // a credential that outlives the sign-up. /api/manifest has its own rule.
     let path = url.split('?').next().unwrap_or(url);
-    if path.starts_with("/api/auth/") || path == "/api/manifest" {
+    let creates_api_key = path == "/api/auth/api-keys" && method == HttpMethod::Post;
+    if path == "/api/manifest" || (path.starts_with("/api/auth/") && !creates_api_key) {
         return None;
     }
     // Resolve emailVerified for this user. If we can't find the row
@@ -5876,8 +5915,8 @@ mod auth_gate_tests {
     }
 
     /// Regression: gate respects PYLON_REQUIRE_EMAIL_VERIFICATION env,
-    /// blocks non-/api/auth/* for unverified users, lets /api/auth/* +
-    /// /api/manifest pass, and bypasses for admin / anonymous.
+    /// blocks non-/api/auth/* and new API keys for unverified users, lets
+    /// the rest of /api/auth/* pass, and bypasses for admin / anonymous.
     ///
     /// Tests the gate function directly because route() also hits other
     /// auth checks on the test routes, making end-to-end status codes
@@ -5904,12 +5943,14 @@ mod auth_gate_tests {
 
         // not required: gate never fires
         with_ctx(true, &user, |ctx| {
-            assert!(email_verification_gate_inner(ctx, "/api/fn", false).is_none());
+            assert!(
+                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", false).is_none()
+            );
         });
 
         // required, unverified user, non-auth route: blocked
         with_ctx(true, &user, |ctx| {
-            let r = email_verification_gate_inner(ctx, "/api/fn", true);
+            let r = email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true);
             assert!(r.is_some(), "gate must trigger for unverified user");
             let (status, body) = r.unwrap();
             assert_eq!(status, 403);
@@ -5919,28 +5960,45 @@ mod auth_gate_tests {
         // required, unverified user, /api/auth/me: bypassed
         with_ctx(true, &user, |ctx| {
             assert!(
-                email_verification_gate_inner(ctx, "/api/auth/me", true).is_none(),
+                email_verification_gate_inner(ctx, HttpMethod::Get, "/api/auth/me", true).is_none(),
                 "/api/auth/me must bypass"
             );
             assert!(
-                email_verification_gate_inner(ctx, "/api/auth/email/send-verification", true)
-                    .is_none(),
+                email_verification_gate_inner(
+                    ctx,
+                    HttpMethod::Post,
+                    "/api/auth/email/send-verification",
+                    true
+                )
+                .is_none(),
                 "/api/auth/email/send-verification must bypass"
             );
             assert!(
-                email_verification_gate_inner(ctx, "/api/manifest", true).is_none(),
-                "/api/manifest must bypass (chrome needs it to render)"
+                email_verification_gate_inner(ctx, HttpMethod::Get, "/api/manifest", true)
+                    .is_none(),
+                "/api/manifest must bypass"
             );
+            // Keys can be listed and revoked, not created.
+            let keys = "/api/auth/api-keys";
+            assert!(email_verification_gate_inner(ctx, HttpMethod::Get, keys, true).is_none());
+            let (status, body) =
+                email_verification_gate_inner(ctx, HttpMethod::Post, keys, true).unwrap();
+            assert_eq!(status, 403);
+            assert!(body.contains("EMAIL_NOT_VERIFIED"));
         });
 
         // required, admin: bypassed
         with_ctx(true, &admin, |ctx| {
-            assert!(email_verification_gate_inner(ctx, "/api/fn", true).is_none());
+            assert!(
+                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true).is_none()
+            );
         });
 
         // required, anonymous: bypassed (nothing to verify)
         with_ctx(true, &anon, |ctx| {
-            assert!(email_verification_gate_inner(ctx, "/api/fn", true).is_none());
+            assert!(
+                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true).is_none()
+            );
         });
     }
 
@@ -6352,6 +6410,38 @@ mod auth_gate_tests {
             assert_eq!(entity, "User");
             assert_eq!(id, "u-1");
             assert!(data.get("emailVerified").is_some());
+        });
+    }
+
+    /// A code or link can outlive the account it was sent for.
+    #[test]
+    fn redeeming_a_sign_in_proof_creates_no_account_for_a_throwaway_address() {
+        with_user_ctx(true, &AuthContext::anonymous(), |ctx, _, _, magic_codes| {
+            let redeem = |email: &str| {
+                let code = magic_codes.try_create(email).unwrap();
+                let link = ctx.verification.mint(
+                    pylon_auth::verification::TokenKind::MagicLink,
+                    email,
+                    None,
+                    None,
+                );
+                [
+                    (
+                        "/api/auth/magic/verify",
+                        serde_json::json!({ "email": email, "code": code }),
+                    ),
+                    (
+                        "/api/auth/magic-link/verify",
+                        serde_json::json!({ "token": link.plaintext }),
+                    ),
+                ]
+                .map(|(path, body)| {
+                    let (_, reply, _) = route(ctx, HttpMethod::Post, path, &body.to_string(), None);
+                    reply.contains("DISPOSABLE_EMAIL")
+                })
+            };
+            assert_eq!(redeem("gone@mailinator.com"), [true, true]);
+            assert_eq!(redeem("new@company.test"), [false, false]);
         });
     }
 
@@ -10903,7 +10993,7 @@ mod openapi_gate_tests {
 
     #[test]
     fn anonymous_callers_are_refused_by_default() {
-        let denied = openapi_access_denied(false, false, false);
+        let denied = api_shape_denied("OpenAPI spec", false, false, false);
         let (status, body) = denied.expect("should refuse");
         assert_eq!(status, 404);
         // The refusal has to name the escape hatch, or a developer reads it
@@ -10916,19 +11006,19 @@ mod openapi_gate_tests {
 
     #[test]
     fn dev_mode_serves_it() {
-        assert!(openapi_access_denied(true, false, false).is_none());
+        assert!(api_shape_denied("OpenAPI spec", true, false, false).is_none());
     }
 
     #[test]
     fn admins_get_it_in_production() {
-        assert!(openapi_access_denied(false, true, false).is_none());
+        assert!(api_shape_denied("OpenAPI spec", false, true, false).is_none());
     }
 
     #[test]
     fn the_public_flag_opens_it_to_anonymous_callers() {
         // What makes hosted docs (Mintlify, Scalar, Redoc) possible — they
         // fetch the spec URL with no credentials.
-        assert!(openapi_access_denied(false, false, true).is_none());
+        assert!(api_shape_denied("OpenAPI spec", false, false, true).is_none());
     }
 
     #[test]

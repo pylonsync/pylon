@@ -1,14 +1,14 @@
 //! Disposable / throwaway email domain blocklist.
 //!
-//! Refuses signups (password/register, magic-link/send, OAuth callback)
-//! when the email's domain is a known throwaway provider. Blocks at the
-//! identity-creation boundary instead of at downstream resource-creation
-//! sites, so apps don't have to re-litigate this in every gate.
+//! Refuses signups (password/register, magic/send, magic-link/send, OAuth
+//! callback) when the email's domain is a known throwaway provider. An
+//! account that exists already keeps signing in, also when its domain joins
+//! the list later.
 //!
-//! The built-in list is curated to ~80 well-known operators (mailinator,
-//! 10minutemail, guerrillamail, yopmail, etc.). The full public lists run
-//! to 100k+ entries and have meaningful false-positive rates; we trade
-//! coverage for low false positives.
+//! The list is <https://github.com/disposable-email-domains/disposable-email-domains>
+//! (CC0, about 12,000 domains), bundled as `disposable_domains.txt`.
+//! `tools/update-disposable-domains.mjs` refreshes it, and release.sh runs
+//! that for every release. A subdomain of a listed domain is refused too.
 //!
 //! ## Configuration
 //!
@@ -17,7 +17,7 @@
 //!   service where transient inboxes are a legitimate sign-up pattern
 //!   (e.g. a public testing tool).
 //! - `PYLON_EMAIL_BLOCKLIST_EXTRA="dom1.com,dom2.com"` — comma-separated
-//!   additions to the built-in list. Useful for blocking abuse you've
+//!   additions to the list. Useful for blocking abuse you've
 //!   actually seen without waiting for a release.
 //!
 //! ## Programmatic use
@@ -28,6 +28,9 @@
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
+
+/// The longest domain name DNS allows.
+const MAX_DOMAIN_LEN: usize = 253;
 
 /// Returns true if the email's domain is on the disposable blocklist
 /// AND the blocklist isn't disabled via env. Safe to call hot — the
@@ -43,7 +46,15 @@ pub fn is_disposable_email(email: &str) -> bool {
     let Some(domain) = extract_domain(email) else {
         return false;
     };
-    blocklist().contains(domain.as_str())
+    // No mail goes to a longer domain, and the walk below hashes every parent.
+    if domain.len() > MAX_DOMAIN_LEN {
+        return false;
+    }
+    // The domain itself, then each parent down to two labels.
+    let parents = std::iter::successors(Some(domain.as_str()), |d| Some(d.split_once('.')?.1));
+    parents
+        .filter(|d| d.contains('.'))
+        .any(|d| blocklist().contains(d))
 }
 
 /// Lower-cased domain part of an email, or None if malformed.
@@ -65,7 +76,11 @@ fn blocklist() -> &'static HashSet<String> {
 }
 
 fn build_blocklist() -> HashSet<String> {
-    let mut set: HashSet<String> = BUILTIN.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut set: HashSet<String> = PUBLIC_LIST
+        .lines()
+        .chain(MORE.iter().copied())
+        .map(str::to_string)
+        .collect();
     if let Ok(extra) = std::env::var("PYLON_EMAIL_BLOCKLIST_EXTRA") {
         for entry in extra.split(',') {
             let d = entry.trim().to_ascii_lowercase();
@@ -77,125 +92,20 @@ fn build_blocklist() -> HashSet<String> {
     set
 }
 
-/// Built-in blocklist. Curated to known throwaway operators that show
-/// up in real abuse signups; intentionally narrower than the 100k-entry
-/// public lists to keep false positives low.
-const BUILTIN: &[&str] = &[
-    // Mailinator family
-    "mailinator.com",
-    "mailinator.net",
-    "mailinator.org",
-    "mailinator2.com",
-    "binkmail.com",
-    "bobmail.info",
-    "chammy.info",
-    "devnullmail.com",
-    "letthemeatspam.com",
-    "mailin8r.com",
-    "mailnesia.com",
-    "reallymymail.com",
-    "sogetthis.com",
-    "spamherelots.com",
-    "superrito.com",
-    "thisisnotmyrealemail.com",
-    "tradermail.info",
-    "veryrealemail.com",
-    "zippymail.info",
-    // 10minutemail family
-    "10minutemail.com",
-    "10minutemail.net",
+/// Every line is one domain, in lower case.
+const PUBLIC_LIST: &str = include_str!("disposable_domains.txt");
+
+/// Throwaway and forwarding services that the public list does not have.
+const MORE: &[&str] = &[
     "10minutemail.org",
-    "10minutemail.de",
-    "20minutemail.com",
-    "30minutemail.com",
     "33mail.com",
-    // Guerrilla Mail
-    "guerrillamail.com",
-    "guerrillamail.net",
-    "guerrillamail.org",
-    "guerrillamail.biz",
-    "guerrillamail.de",
-    "guerrillamailblock.com",
-    "sharklasers.com",
-    "grr.la",
-    "pokemail.net",
-    "spam4.me",
-    // Temp Mail
+    "sneakemail.com",
+    "speed.1s.fr",
+    "temp-mail.io",
     "tempmail.com",
     "tempmail.net",
     "tempmail.org",
-    "temp-mail.org",
-    "temp-mail.io",
     "tempmailaddress.com",
-    "tempmailo.com",
-    "temp-mail.com",
-    "linshiyouxiang.net",
-    // Yopmail
-    "yopmail.com",
-    "yopmail.fr",
-    "yopmail.net",
-    // Other commonly-seen disposables
-    "throwawaymail.com",
-    "trashmail.com",
-    "trashmail.de",
-    "trashmail.net",
-    "trashmail.org",
-    "getairmail.com",
-    "getnada.com",
-    "nada.email",
-    "dispostable.com",
-    "emailondeck.com",
-    "fakeinbox.com",
-    "fakemail.fr",
-    "mintemail.com",
-    "mt2014.com",
-    "mt2015.com",
-    "mvrht.com",
-    "mytemp.email",
-    "mytrashmail.com",
-    "sneakemail.com",
-    "spambog.com",
-    "spambox.us",
-    "tempinbox.com",
-    "tempinbox.co.uk",
-    "trashmail.ws",
-    "e4ward.com",
-    "emltmp.com",
-    "jetable.org",
-    "jetable.fr.nf",
-    "mailcatch.com",
-    "mailexpire.com",
-    "mailfreeonline.com",
-    "mailmoat.com",
-    "mailshell.com",
-    "mailtothis.com",
-    "mailzilla.org",
-    "maildrop.cc",
-    "objectmail.com",
-    "proxymail.eu",
-    "rcpt.at",
-    "recode.me",
-    "rmqkr.net",
-    "safetymail.info",
-    "sandelf.de",
-    "spam.la",
-    "spamcero.com",
-    "spamfree24.org",
-    "spamhereplease.com",
-    "spamhole.com",
-    "spaml.com",
-    "spamspot.com",
-    "speed.1s.fr",
-    "suremail.info",
-    "tagyourself.com",
-    "talkinator.com",
-    "tilien.com",
-    "trbvm.com",
-    "twkly.ml",
-    "willhackforfood.biz",
-    "willselfdestruct.com",
-    "yapped.net",
-    "yuurok.com",
 ];
 
 #[cfg(test)]
@@ -218,6 +128,27 @@ mod tests {
         assert!(is_disposable_email("FOO@MAILINATOR.COM"));
         assert!(is_disposable_email("a@10minutemail.com"));
         assert!(is_disposable_email("user@yopmail.fr"));
+    }
+
+    #[test]
+    fn a_subdomain_of_a_listed_domain_is_blocked() {
+        clear_env();
+        assert!(is_disposable_email("a@inbox.mailinator.com"));
+        assert!(!is_disposable_email("a@mailinator.com.test"));
+    }
+
+    #[test]
+    fn the_public_list_is_bundled() {
+        assert!(PUBLIC_LIST.lines().count() > 5_000);
+        for domain in PUBLIC_LIST.lines() {
+            assert!(
+                domain.contains('.') && domain == domain.trim().to_ascii_lowercase(),
+                "{domain:?}"
+            );
+        }
+        for provider in ["gmail.com", "outlook.com", "icloud.com", "proton.me"] {
+            assert!(!is_disposable_email(&format!("a@{provider}")));
+        }
     }
 
     #[test]
