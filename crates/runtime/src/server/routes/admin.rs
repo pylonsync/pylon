@@ -157,7 +157,7 @@ pub(super) fn try_handle(
             };
             let functions = match fn_ops_ref.as_deref() {
                 Some(ops) => {
-                    Probe::run(|| ops.pool.health_probe(std::time::Duration::from_millis(500)))
+                    Probe::run(|| ops.pool.health_probe(std::time::Duration::from_secs(2)))
                         .to_json()
                 }
                 None => serde_json::Value::Null,
@@ -530,8 +530,28 @@ pub(super) fn try_handle(
             }
             (u, Method::Delete) => {
                 let username = u.trim_start_matches("/admin/operators/").to_string();
-                match pylon_auth::operator::delete(&account_store, &username) {
-                    Ok(op) => {
+                // Keys first, and none may be left: a key outlives the
+                // operator account and its sessions.
+                let keys_removed = pylon_auth::operator::list(account_store)
+                    .into_iter()
+                    .filter(|op| op.username == username)
+                    .try_for_each(|op| ctx.api_keys.delete_for_user(&op.user_id).map(|_| ()));
+                let deleted =
+                    keys_removed.map(|()| pylon_auth::operator::delete(account_store, &username));
+                match deleted {
+                    Err(e) => {
+                        tracing::error!(
+                            "[studio] removing the API keys of operator {username} failed: {e}"
+                        );
+                        (
+                            503,
+                            json_error(
+                                "CREDENTIAL_STORE_FAILED",
+                                "The operator was not deleted. Try again.",
+                            ),
+                        )
+                    }
+                    Ok(Ok(op)) => {
                         // Revoke every live session for the deleted operator.
                         // Removing the credential alone would leave a working
                         // cookie until it expired, which is not what anyone
@@ -543,7 +563,7 @@ pub(super) fn try_handle(
                         );
                         (200, serde_json::json!({"deleted": true}).to_string())
                     }
-                    Err(e) => (404, json_error("OPERATOR_NOT_FOUND", &e.to_string())),
+                    Ok(Err(e)) => (404, json_error("OPERATOR_NOT_FOUND", &e.to_string())),
                 }
             }
             _ => (

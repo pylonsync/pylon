@@ -842,6 +842,71 @@ impl<S: SimState> Shard<S> {
         Ok(())
     }
 
+    /// A ticket admits one subscriber id to one shard, until it expires.
+    fn check_ticket(
+        &self,
+        ticket: &crate::ShardTicket,
+        id: &SubscriberId,
+    ) -> Result<(), ShardError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if ticket.shard != self.id {
+            return Err(ShardError::Unauthorized(format!(
+                "ticket is for shard \"{}\"",
+                ticket.shard
+            )));
+        }
+        if ticket.sid != id.as_str() {
+            return Err(ShardError::Unauthorized(format!(
+                "ticket is for subscriber \"{}\"",
+                ticket.sid
+            )));
+        }
+        if ticket.is_expired(now) {
+            return Err(ShardError::Unauthorized("ticket has expired".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether a request that names subscriber `id` may act as it. A
+    /// connection is authorized once, when it subscribes; a request on its
+    /// own (the HTTP input route) proves who sends it each time:
+    ///
+    /// - an admin,
+    /// - a ticket for this shard and `id`, or
+    /// - the user the connection belongs to: their user id is `id`, or they
+    ///   opened it. A subscriber that joined with a ticket needs the ticket,
+    ///   because `authorize_input` can depend on its claims.
+    pub fn authorize_sender(&self, id: &SubscriberId, auth: &ShardAuth) -> Result<(), ShardError> {
+        if let Some(ticket) = &auth.ticket {
+            return self.check_ticket(ticket, id);
+        }
+        if auth.is_admin {
+            return Ok(());
+        }
+        let joined = self.subscriber_auth(id);
+        if joined
+            .as_ref()
+            .is_some_and(|joined| joined.ticket.is_some())
+        {
+            return Err(ShardError::Unauthorized(
+                "this subscriber joined with a ticket; send the ticket with the input".into(),
+            ));
+        }
+        let own = auth.user_id.as_deref().is_some_and(|user| {
+            user == id.as_str() || joined.is_some_and(|j| j.user_id.as_deref() == Some(user))
+        });
+        if own {
+            Ok(())
+        } else {
+            Err(ShardError::Unauthorized(
+                "you can send inputs only as your own subscriber".into(),
+            ))
+        }
+    }
+
     /// The checks of [`Shard::add_subscriber_authorized`], without adding.
     fn authorize_only(&self, id: &SubscriberId, auth: &ShardAuth) -> Result<(), ShardError> {
         if id.as_str().is_empty() {
@@ -850,25 +915,7 @@ impl<S: SimState> Shard<S> {
             ));
         }
         if let Some(ticket) = &auth.ticket {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if ticket.shard != self.id {
-                return Err(ShardError::Unauthorized(format!(
-                    "ticket is for shard \"{}\"",
-                    ticket.shard
-                )));
-            }
-            if ticket.sid != id.as_str() {
-                return Err(ShardError::Unauthorized(format!(
-                    "ticket is for subscriber \"{}\"",
-                    ticket.sid
-                )));
-            }
-            if ticket.is_expired(now) {
-                return Err(ShardError::Unauthorized("ticket has expired".into()));
-            }
+            self.check_ticket(ticket, id)?;
         }
         {
             let state = self.state.lock().unwrap();

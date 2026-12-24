@@ -37,7 +37,7 @@ Sessions live in memory by default. That is fine for development, but users get 
 PYLON_SESSION_DB=/var/lib/pylon/sessions.db
 ```
 
-Now sessions survive restarts, deploys, and crashes. The SQLite file is a write-through cache: reads still hit memory, and every save or remove writes to disk.
+Now sessions survive restarts, deploys, and crashes. The stored rows decide whether a session is live. Each server keeps a copy in memory and reads the row again when the copy is more than 5 seconds old.
 
 On **Stack0 Cloud**, persistent sessions are configured automatically.
 
@@ -93,6 +93,14 @@ Response:
 ```
 
 Useful when a user changes their password or you suspect account compromise.
+
+### What ends with a session
+
+- Requests with the token get `401`, or run as an anonymous caller on public routes. Other servers on the same Postgres database follow within 5 seconds.
+- Open connections close: the sync WebSocket, the SSE port, shard connections, and streams of server functions. Other servers do this at once when a cluster bus is set, and within 30 seconds without one.
+- [JWTs](/auth/jwt) issued from the session stop working on Pylon.
+
+If the session store cannot be written, sign-out answers `503 SESSION_STORE_FAILED` and the cookie stays, so the user can try again.
 
 ### List active sessions
 
@@ -269,5 +277,5 @@ Custom backends (Redis, DynamoDB, etc.) are a few lines of Rust. Implement the t
 - **`HttpOnly` cookies** — JS can't read the cookie via XSS
 - **`Secure` cookies in non-dev** — refused over plain HTTP
 - **`SameSite=lax`** — CSRF-resistant by default; switch to `strict` if you don't have cross-site sign-in flows
-- **Sessions can be revoked individually or en masse** — no JWT-style "until expiry, can't kill" problem
+- **Sessions can be revoked individually or all at once**
 - **`/me` returns the runtime-resolved context, not a fresh DB lookup** — admin-token requests show as admin even though they don't have a session row

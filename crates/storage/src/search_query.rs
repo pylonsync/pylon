@@ -90,15 +90,7 @@ pub fn run_search(
 
     // --- 3. Facet counts --------------------------------------------------
 
-    let wanted_facets: Vec<&String> = if query.facets.is_empty() {
-        config.facets.iter().collect()
-    } else {
-        query
-            .facets
-            .iter()
-            .filter(|f| config.facets.iter().any(|cf| cf == *f))
-            .collect()
-    };
+    let wanted_facets = query.wanted_facets(config);
 
     let mut facet_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     if total <= FACET_COUNT_MAX_ROWS {

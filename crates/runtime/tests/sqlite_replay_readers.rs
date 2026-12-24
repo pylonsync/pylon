@@ -28,6 +28,17 @@ fn check_reads(runtime: &Runtime) {
     let replay = runtime.sqlite_change_log_pull_range(1, 2).unwrap();
     assert_eq!(replay.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
     assert_eq!(replay[0].data, Some(json!({"id": "row-2"})));
+    let changed = runtime.sqlite_change_log_changed_rows(1, 2).unwrap();
+    assert_eq!(
+        changed
+            .iter()
+            .map(|c| (c.seq, c.entity.as_str(), c.row_id.as_str()))
+            .collect::<Vec<_>>(),
+        replay
+            .iter()
+            .map(|e| (e.seq, e.entity.as_str(), e.row_id.as_str()))
+            .collect::<Vec<_>>()
+    );
     assert!(runtime
         .sqlite_change_log_pull_range(4, 2)
         .unwrap()

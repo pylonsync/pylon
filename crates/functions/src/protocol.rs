@@ -415,6 +415,22 @@ impl CancelCallMessage {
     }
 }
 
+/// Rust → TS: asks whether the runtime's event loop still turns. The runtime
+/// answers `{"type":"pong"}` from the loop itself, so a handler that waits on
+/// the network answers and a loop that is blocked does not. A runtime that
+/// has no answer for it ignores the frame.
+#[derive(Debug, Clone, Serialize)]
+pub struct PingMessage {
+    #[serde(rename = "type")]
+    pub msg_type: &'static str, // always "ping"
+}
+
+impl Default for PingMessage {
+    fn default() -> Self {
+        Self { msg_type: "ping" }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TypeScript → Rust messages
 // ---------------------------------------------------------------------------
@@ -591,6 +607,10 @@ pub enum TsMessage {
     #[serde(rename = "ready")]
     Ready(ReadyMessage),
 
+    /// The answer to a [`PingMessage`]. It belongs to no call.
+    #[serde(rename = "pong")]
+    Pong,
+
     /// SSR — emit the response status + headers BEFORE the body chunks
     /// start flowing. Fire-and-forget; the host wires it into the HTTP
     /// response head. Sent once per render, before any RenderChunk.
@@ -633,7 +653,7 @@ impl TsMessage {
     /// type, so this match is deliberately exhaustive (no `_` catch-all).
     pub fn call_id(&self) -> Option<&str> {
         match self {
-            TsMessage::Ready(_) => None,
+            TsMessage::Ready(_) | TsMessage::Pong => None,
             TsMessage::Db(m) => Some(&m.call_id),
             TsMessage::Stream(m) => Some(&m.call_id),
             TsMessage::Schedule(m) => Some(&m.call_id),

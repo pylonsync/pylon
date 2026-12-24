@@ -207,14 +207,8 @@ pub(super) fn try_handle(
                 // Bind the freshly-minted asset to its initiator NOW so the
                 // `local-put` byte-receiver can reject a write from any
                 // OTHER user, and so a confirmed file can never later be
-                // overwritten by a different caller. Without this the
-                // owner was only recorded at confirm-time (after the PUT),
-                // leaving a window where any authed user who knew/guessed
-                // the id could overwrite another user's bytes. Ownership-
-                // less backends (Stack0/public S3 — gated by the opaque URL
-                // or intentionally public CDN) skip via
-                // `requires_owner_check()`.
-                let owner_result = if storage.requires_owner_check() {
+                // overwritten or deleted by a different caller.
+                let owner_result = if storage.tracks_owners() {
                     match auth_ctx.user_id.as_ref() {
                         Some(uid) => storage.record_owner(
                             &init.asset_id,
@@ -371,14 +365,10 @@ pub(super) fn try_handle(
 
         let storage = &file_ops.storage;
         let storage: &dyn pylon_storage::files::FileStorage = storage.as_ref();
-        let requires_owner_check = storage.requires_owner_check();
-        if requires_owner_check
-            && !file_confirm_authorized(
-                &storage.owner_of(&asset_id),
-                auth_ctx.user_id.as_deref(),
-                auth_ctx.tenant_id.as_deref(),
-            )
-        {
+        // Only the user and org that started the upload confirm it. No admin
+        // bypass: confirming must not become a way to take a file over.
+        let tracks_owners = storage.tracks_owners();
+        if tracks_owners && !matches!(caller_owns_file(storage, &asset_id, auth_ctx), Ok(true)) {
             let err = json_error("NOT_FOUND", "File not found");
             let response = with_security_headers(
                 Response::from_string(&err)
@@ -404,10 +394,9 @@ pub(super) fn try_handle(
                     // S3 binds the admitted size into the upload signature;
                     // this metadata check is defense-in-depth. Destructive
                     // cleanup is safe only after the owner check above has
-                    // proven this caller's init-time claim. Public S3 and
-                    // Stack0 have no such claim, so a caller-supplied ID
-                    // must never be allowed to delete an existing asset.
-                    if requires_owner_check {
+                    // proven this caller's init-time claim. Without one, a
+                    // caller-supplied ID must never delete an existing asset.
+                    if tracks_owners {
                         if let Err(e) = storage.delete(&stored.id) {
                             tracing::error!(
                                 file_id = %stored.id,
@@ -426,38 +415,13 @@ pub(super) fn try_handle(
                             ),
                         ),
                     )
-                } else if requires_owner_check {
+                } else {
                     // The init-time owner is authoritative. Rewriting it
                     // here would turn confirmation into an ownership claim.
                     (
                         200u16,
                         serde_json::to_string(&stored).unwrap_or_else(|_| "{}".into()),
                     )
-                } else if let Some(uid) = auth_ctx.user_id.as_ref() {
-                    // Backends without owner checks serve by URL; the
-                    // flag has no effect there.
-                    let owner = pylon_storage::files::FileOwner {
-                        user_id: uid.clone(),
-                        tenant_id: auth_ctx.tenant_id.clone(),
-                        public: false,
-                    };
-                    if let Err(e) = storage.record_owner(&stored.id, &owner) {
-                        tracing::error!(
-                            file_id = %stored.id,
-                            error = %e.message,
-                            "Failed to record file owner on confirm"
-                        );
-                        let _ = storage.delete(&stored.id);
-                        (500u16, json_error("OWNERSHIP_RECORD_FAILED", &e.message))
-                    } else {
-                        (
-                            200u16,
-                            serde_json::to_string(&stored).unwrap_or_else(|_| "{}".into()),
-                        )
-                    }
-                } else {
-                    // Unreachable — we already 401'd above when user_id is None.
-                    (500u16, json_error("INTERNAL", "auth lost between checks"))
                 }
             }
             Err(e) => (500u16, json_error(&e.code, &e.message)),
@@ -694,100 +658,32 @@ pub(super) fn try_handle(
             }
             let storage = &file_ops.storage;
             let storage: &dyn pylon_storage::files::FileStorage = storage.as_ref();
-            // Owner check: backends that record ownership (local) must
-            // match the requester. Stack0 returns None and we fall
-            // through — its API-key gate covers access.
-            if storage.requires_owner_check() {
-                match storage.owner_of(asset_id) {
-                    Ok(Some(owner)) => {
-                        // `is_unscoped_admin()`, not bare `is_admin`: an
-                        // admin acting within a tenant context stays scoped
-                        // to the owner check (#354/#355). Only an admin with
-                        // no active tenant may delete another user's asset.
-                        if !auth_ctx.is_unscoped_admin()
-                            && !file_owner_matches(
-                                &owner,
-                                auth_ctx.user_id.as_deref(),
-                                auth_ctx.tenant_id.as_deref(),
-                            )
-                        {
-                            let err = json_error("NOT_FOUND", "File not found");
-                            let response = with_security_headers(
-                                Response::from_string(&err)
-                                    .with_status_code(404u16)
-                                    .with_header(
-                                        Header::from_bytes("Content-Type", "application/json")
-                                            .unwrap(),
-                                    )
-                                    .with_header(
-                                        Header::from_bytes(
-                                            "Access-Control-Allow-Origin",
-                                            cors_origin.as_bytes().to_vec(),
-                                        )
-                                        .unwrap(),
-                                    ),
-                            );
-                            let _ = request.respond(response);
-                            mt.record_request("DELETE", 404);
-                            return None;
-                        }
-                    }
-                    Ok(None) => {
-                        // No owner record — for local backend this means
-                        // the file doesn't exist OR predates ownership
-                        // tracking. Either way: 404 to avoid leaking
-                        // existence.
-                        let err = json_error("NOT_FOUND", "File not found");
-                        let response = with_security_headers(
-                            Response::from_string(&err)
-                                .with_status_code(404u16)
-                                .with_header(
-                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                                )
-                                .with_header(
-                                    Header::from_bytes(
-                                        "Access-Control-Allow-Origin",
-                                        cors_origin.as_bytes().to_vec(),
-                                    )
-                                    .unwrap(),
-                                ),
-                        );
-                        let _ = request.respond(response);
-                        mt.record_request("DELETE", 404);
-                        return None;
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            file_id = %asset_id,
-                            error = %e.message,
-                            "Failed to authorize file deletion"
-                        );
-                        let err =
-                            json_error("FILE_AUTH_FAILED", "Unable to authorize file deletion");
-                        let response = with_security_headers(
-                            Response::from_string(&err)
-                                .with_status_code(500u16)
-                                .with_header(
-                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                                )
-                                .with_header(
-                                    Header::from_bytes(
-                                        "Access-Control-Allow-Origin",
-                                        cors_origin.as_bytes().to_vec(),
-                                    )
-                                    .unwrap(),
-                                ),
-                        );
-                        let _ = request.respond(response);
-                        mt.record_request("DELETE", 500);
-                        return None;
-                    }
+            // `is_unscoped_admin()`, not bare `is_admin`: an admin acting
+            // within a tenant context stays scoped to the owner check. A
+            // backend that keeps no owners leaves deletes to that admin.
+            // Someone else's file answers like one that does not exist.
+            let allowed = if auth_ctx.is_unscoped_admin() {
+                Ok(true)
+            } else if storage.tracks_owners() {
+                caller_owns_file(storage, asset_id, auth_ctx)
+            } else {
+                Ok(false)
+            };
+            let (status, body) = match allowed.map(|ok| ok.then(|| storage.delete(asset_id))) {
+                Ok(Some(Ok(true))) => (204u16, String::new()),
+                Ok(Some(Ok(false)) | None) => (404u16, json_error("NOT_FOUND", "File not found")),
+                Ok(Some(Err(e))) => (500u16, json_error(&e.code, &e.message)),
+                Err(e) => {
+                    tracing::error!(
+                        file_id = %asset_id,
+                        error = %e.message,
+                        "Failed to authorize file deletion"
+                    );
+                    (
+                        500u16,
+                        json_error("FILE_AUTH_FAILED", "Unable to authorize file deletion"),
+                    )
                 }
-            }
-            let (status, body) = match storage.delete(asset_id) {
-                Ok(true) => (204u16, String::new()),
-                Ok(false) => (404u16, json_error("NOT_FOUND", "File not found")),
-                Err(e) => (500u16, json_error(&e.code, &e.message)),
             };
             let response = with_security_headers(
                 Response::from_string(&body)

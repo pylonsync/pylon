@@ -144,6 +144,24 @@ impl Envelope {
         Some((user_id, tenant_id))
     }
 
+    /// Sessions of these users ended on the sending machine. The others
+    /// read those users' sessions again and end their connections.
+    pub fn sessions_ended(instance_id: &str, user_ids: &[String]) -> Self {
+        Self {
+            instance_id: instance_id.to_string(),
+            kind: "sessions-ended".to_string(),
+            payload: serde_json::json!({ "user_ids": user_ids }),
+        }
+    }
+
+    /// Decode a sessions-ended payload to the user ids.
+    pub fn as_sessions_ended(&self) -> Option<Vec<String>> {
+        if self.kind != "sessions-ended" {
+            return None;
+        }
+        serde_json::from_value(self.payload.get("user_ids")?.clone()).ok()
+    }
+
     /// Decode the change-event payload. Returns None if `kind` isn't
     /// `"change"` or the payload doesn't deserialize. Caller handles
     /// the None as "skip this envelope" — unknown / malformed events

@@ -60,6 +60,15 @@ fn postgres_logged_events_keep_payloads_and_a_failed_batch_uses_no_number() {
         .filter(|e| e.entity == "ChangeLogPayloadTest")
         .collect();
     assert_eq!(loaded, events);
+    let changed: Vec<_> = runtime
+        .pg_change_log_changed_rows(first - 1, 600)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.entity == "ChangeLogPayloadTest")
+        .map(|c| (c.seq, c.row_id))
+        .collect();
+    let logged: Vec<_> = events.iter().map(|e| (e.seq, e.row_id.clone())).collect();
+    assert_eq!(changed, logged);
     let nulls = client
         .query(
             "SELECT data IS NULL, data = 'null'::jsonb FROM pylon_change_log \

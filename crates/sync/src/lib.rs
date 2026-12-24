@@ -343,11 +343,172 @@ pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
     /// and the client retries the same cursor.
     fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError>;
 
+    /// [`pull_range`](Self::pull_range) without the rows' data: which row
+    /// each event changed. A conflict check needs no more, and reading the
+    /// data of a long history is most of its cost.
+    fn pull_changed_rows(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<ChangedRow>, StoreReadError> {
+        Ok(self
+            .pull_range(since, limit)?
+            .into_iter()
+            .map(|e| ChangedRow {
+                seq: e.seq,
+                entity: e.entity,
+                row_id: e.row_id,
+            })
+            .collect())
+    }
+
     /// The highest number any server has committed to the log, for a
     /// store that several servers write (Postgres). [`ChangeLog::pull`]
     /// reads it before it tells a client that no more events exist.
     fn head(&self) -> StoreHead {
         StoreHead::Unsupported
+    }
+}
+
+/// The row a logged event changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedRow {
+    pub seq: u64,
+    pub entity: String,
+    pub row_id: String,
+}
+
+/// What the conflict checks of one push have read from the durable log. A
+/// push shares it between its ops, so it reads each event at most once
+/// however many ops it holds.
+#[derive(Debug, Default)]
+pub struct ConflictHistory {
+    /// Every number in `from..=to` was read. Empty until `to > 0`.
+    from: u64,
+    to: u64,
+    /// The numbers of the events read, by the row they changed.
+    rows: std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
+    /// The highest number the log does not have. History that starts at or
+    /// before it cannot be checked.
+    missing: u64,
+    /// A read failed: the rest of the push does not try again.
+    failed: bool,
+    events_read: usize,
+}
+
+/// Why [`ConflictHistory::cover`] stopped.
+enum Uncovered {
+    /// A number is not in the log, or the allowance is used up.
+    Unknown,
+    /// The store could not be read.
+    Failed,
+}
+
+impl ConflictHistory {
+    const PAGE_SIZE: usize = 512;
+
+    fn add(&mut self, row: ChangedRow) {
+        self.rows
+            .entry(row.entity)
+            .or_default()
+            .entry(row.row_id)
+            .or_default()
+            .push(row.seq);
+    }
+
+    /// The latest event for the row after `base_seq` that is not excluded.
+    fn latest_change(
+        &self,
+        entity: &str,
+        row_id: &str,
+        base_seq: u64,
+        excluded: &std::collections::HashSet<u64>,
+    ) -> Option<u64> {
+        let seqs = self.rows.get(entity)?.get(row_id)?;
+        seqs.iter()
+            .copied()
+            .filter(|seq| *seq > base_seq && !excluded.contains(seq))
+            .max()
+    }
+
+    /// Read what is not read yet of `from..=to`. `in_memory` holds the
+    /// events of that range that the store may not have.
+    fn cover(
+        &mut self,
+        store: &dyn ChangeLogStore,
+        in_memory: &std::collections::HashMap<u64, ChangedRow>,
+        from: u64,
+        to: u64,
+        allowance: usize,
+    ) -> Result<(), Uncovered> {
+        if self.missing >= from {
+            return Err(Uncovered::Unknown);
+        }
+        // Nothing read yet, or `from` is past what was read: start there and
+        // not at the numbers in between, which this check does not need.
+        if self.to == 0 || from > self.to + 1 {
+            (self.from, self.to) = (from, from - 1);
+        }
+        if from < self.from {
+            let (first, last) = (from, self.from - 1);
+            self.read(store, in_memory, first, last, allowance, |_, _| {})?;
+            self.from = from;
+        }
+        if to > self.to {
+            let first = self.to + 1;
+            self.read(store, in_memory, first, to, allowance, |history, seq| {
+                history.to = seq
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Read `first..=last` in order, and call `reached` with each number
+    /// once everything up to it was read.
+    fn read(
+        &mut self,
+        store: &dyn ChangeLogStore,
+        in_memory: &std::collections::HashMap<u64, ChangedRow>,
+        first: u64,
+        last: u64,
+        allowance: usize,
+        reached: impl Fn(&mut Self, u64),
+    ) -> Result<(), Uncovered> {
+        let mut needed = first;
+        let mut page = Vec::new().into_iter().peekable();
+        while needed <= last {
+            if let Some(row) = in_memory.get(&needed) {
+                self.add(row.clone());
+            } else {
+                while page.next_if(|row: &ChangedRow| row.seq < needed).is_some() {}
+                if page.peek().is_none() {
+                    if self.failed {
+                        return Err(Uncovered::Failed);
+                    }
+                    if self.events_read >= allowance {
+                        return Err(Uncovered::Unknown);
+                    }
+                    let page_size = usize::try_from(last - needed + 1)
+                        .map_or(Self::PAGE_SIZE, |left| left.min(Self::PAGE_SIZE));
+                    let Ok(rows) = store.pull_changed_rows(needed - 1, page_size) else {
+                        self.failed = true;
+                        return Err(Uncovered::Failed);
+                    };
+                    self.events_read += rows.len();
+                    page = rows.into_iter().peekable();
+                }
+                match page.next_if(|row| row.seq == needed) {
+                    Some(row) => self.add(row),
+                    None => {
+                        self.missing = self.missing.max(needed);
+                        return Err(Uncovered::Unknown);
+                    }
+                }
+            }
+            reached(self, needed);
+            needed += 1;
+        }
+        Ok(())
     }
 }
 
@@ -1058,13 +1219,39 @@ impl ChangeLog {
         base_epoch: Option<&str>,
         excluded_seqs: &std::collections::HashSet<u64>,
     ) -> RowConflictCheck {
+        self.check_row_conflict_in(
+            entity,
+            row_id,
+            base_seq,
+            base_epoch,
+            excluded_seqs,
+            &mut ConflictHistory::default(),
+            usize::MAX,
+        )
+    }
+
+    /// [`Self::check_row_conflict_excluding`] for one op of a push. `history`
+    /// is shared by the push's ops. The check stops with
+    /// [`RowConflictCheck::HistoryUnavailable`] when it would read more of
+    /// the durable log after the push has read `allowance` events of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_row_conflict_in(
+        &self,
+        entity: &str,
+        row_id: &str,
+        base_seq: u64,
+        base_epoch: Option<&str>,
+        excluded_seqs: &std::collections::HashSet<u64>,
+        history: &mut ConflictHistory,
+        allowance: usize,
+    ) -> RowConflictCheck {
         // Another server may have committed past this log's number, and
         // its events may not have reached this ring. Read the store's head
         // first, so its numbers count as history to check.
         if self.read_head() == StoreHead::Unavailable {
             return RowConflictCheck::StoreUnavailable;
         }
-        let (current_seq, ring_seqs, missing_until, store) = {
+        let (current_seq, in_memory, missing_until, store) = {
             let events = self.events.lock().unwrap();
             let current_seq = *self.seq.lock().unwrap();
 
@@ -1108,36 +1295,47 @@ impl ChangeLog {
                 return RowConflictCheck::Modified { server_seq };
             }
 
-            // Fast contiguous suffix check for the common ordered path;
-            // collect retained seqs in `(base_seq, current_seq]` only if the
-            // ring does not form a complete suffix down to `base_seq + 1`.
-            let mut expected = current_seq;
-            if !has_peers {
+            // The ring usually ends with an unbroken run of numbers up to
+            // `current_seq`; `missing_until` is the number below that run.
+            let mut missing_until = current_seq;
+            if has_peers {
+                let ring_seqs: std::collections::HashSet<u64> = events
+                    .iter()
+                    .map(|e| e.seq)
+                    .filter(|&s| s > base_seq && s <= current_seq)
+                    .collect();
+                while missing_until > base_seq && ring_seqs.contains(&missing_until) {
+                    missing_until -= 1;
+                }
+            } else {
                 for e in events.iter().rev() {
-                    if e.seq == expected {
-                        expected = expected.saturating_sub(1);
-                        if expected <= base_seq {
-                            return RowConflictCheck::Clean;
+                    if e.seq == missing_until {
+                        missing_until = missing_until.saturating_sub(1);
+                        if missing_until <= base_seq {
+                            break;
                         }
-                    } else if e.seq < expected {
+                    } else if e.seq < missing_until {
                         break;
                     }
                 }
             }
-
-            let ring_seqs: std::collections::HashSet<u64> = events
-                .iter()
-                .map(|e| e.seq)
-                .filter(|&s| s > base_seq && s <= current_seq)
-                .collect();
-            let mut missing_until = current_seq;
-            while missing_until > base_seq && ring_seqs.contains(&missing_until) {
-                missing_until -= 1;
-            }
             if missing_until <= base_seq {
                 return RowConflictCheck::Clean;
             }
-            (current_seq, ring_seqs, missing_until, self.store.clone())
+            // Events that arrived out of order sit below the run.
+            let in_memory: std::collections::HashMap<u64, ChangedRow> = events
+                .iter()
+                .filter(|e| e.seq > base_seq && e.seq <= missing_until)
+                .map(|e| {
+                    let row = ChangedRow {
+                        seq: e.seq,
+                        entity: e.entity.clone(),
+                        row_id: e.row_id.clone(),
+                    };
+                    (e.seq, row)
+                })
+                .collect();
+            (current_seq, in_memory, missing_until, self.store.clone())
         };
 
         let Some(store) = store else {
@@ -1146,71 +1344,25 @@ impl ChangeLog {
             };
         };
 
-        // Verify combined (disk ∪ ring) coverage strictly across
-        // `(base_seq, missing_until]`. A seq already held in `ring_seqs`
-        // satisfies coverage even if disk doesn't hold it, and a transient
-        // store error returns `StoreUnavailable` instead of forcing
-        // a client replica reset.
-        const PAGE_SIZE: usize = 512;
-        let mut needed = base_seq.saturating_add(1);
-        let mut latest_match: Option<u64> = None;
-        while needed <= missing_until {
-            if ring_seqs.contains(&needed) {
-                needed = needed.saturating_add(1);
-                continue;
-            }
-            let Ok(page) = store.pull_range(needed.saturating_sub(1), PAGE_SIZE) else {
-                return match latest_match {
-                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::StoreUnavailable,
-                };
-            };
-            if page.is_empty() {
-                return match latest_match {
-                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::HistoryUnavailable {
-                        server_seq: current_seq,
-                    },
-                };
-            }
-            let mut progressed = false;
-            for e in &page {
-                if e.seq < needed {
-                    continue;
-                }
-                if e.seq > missing_until {
-                    break;
-                }
-                while needed < e.seq && ring_seqs.contains(&needed) {
-                    needed = needed.saturating_add(1);
-                }
-                if e.seq != needed {
-                    return match latest_match {
-                        Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                        None => RowConflictCheck::HistoryUnavailable {
-                            server_seq: current_seq,
-                        },
-                    };
-                }
-                if !excluded_seqs.contains(&e.seq) && e.entity == entity && e.row_id == row_id {
-                    latest_match = Some(latest_match.map_or(e.seq, |m| m.max(e.seq)));
-                }
-                needed = needed.saturating_add(1);
-                progressed = true;
-            }
-            if !progressed {
-                return match latest_match {
-                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::HistoryUnavailable {
-                        server_seq: current_seq,
-                    },
-                };
-            }
-        }
-
-        match latest_match {
-            Some(server_seq) => RowConflictCheck::Modified { server_seq },
-            None => RowConflictCheck::Clean,
+        // Every number in `(base_seq, missing_until]` must be on disk or in
+        // memory. A change found before that fails is still a change.
+        let covered = history.cover(
+            store.as_ref(),
+            &in_memory,
+            base_seq + 1,
+            missing_until,
+            allowance,
+        );
+        match (
+            history.latest_change(entity, row_id, base_seq, excluded_seqs),
+            covered,
+        ) {
+            (Some(server_seq), _) => RowConflictCheck::Modified { server_seq },
+            (None, Ok(())) => RowConflictCheck::Clean,
+            (None, Err(Uncovered::Unknown)) => RowConflictCheck::HistoryUnavailable {
+                server_seq: current_seq,
+            },
+            (None, Err(Uncovered::Failed)) => RowConflictCheck::StoreUnavailable,
         }
     }
 
@@ -3897,6 +4049,99 @@ mod tests {
             &std::collections::HashSet::new(),
         );
         assert_eq!(check, RowConflictCheck::Modified { server_seq: 6 });
+    }
+
+    // One push shares what its checks read: 500 checks of a 2,000-event
+    // history read the log once.
+    #[test]
+    fn the_checks_of_one_push_read_the_log_once() {
+        let store = SharedLog::with(1..=2_000);
+        let log = ChangeLog::new().with_store(store);
+        let mut history = ConflictHistory::default();
+        let none = std::collections::HashSet::new();
+
+        for n in 1..=500u64 {
+            let row = format!("t{n}");
+            let mut check = |base| {
+                log.check_row_conflict_in("Task", &row, base, None, &none, &mut history, usize::MAX)
+            };
+            assert_eq!(
+                check(0),
+                RowConflictCheck::Modified { server_seq: n },
+                "row {row}"
+            );
+            assert_eq!(check(n), RowConflictCheck::Clean, "row {row}");
+        }
+        assert!(
+            history.events_read < 2_000 + ConflictHistory::PAGE_SIZE,
+            "read {} events",
+            history.events_read
+        );
+    }
+
+    // The log lost number 5. A base before it cannot be verified; one after
+    // it can, in the same push.
+    #[test]
+    fn a_missing_number_fails_only_the_checks_that_need_it() {
+        let store = SharedLog::with(1..=20);
+        store.events.lock().unwrap().retain(|e| e.seq != 5);
+        let log = ChangeLog::new().with_store(store);
+        let mut history = ConflictHistory::default();
+        let none = std::collections::HashSet::new();
+        let mut check = |row: &str, base| {
+            log.check_row_conflict_in("Task", row, base, None, &none, &mut history, usize::MAX)
+        };
+
+        let unavailable = RowConflictCheck::HistoryUnavailable { server_seq: 20 };
+        assert_eq!(check("other", 2), unavailable);
+        assert_eq!(check("other", 10), RowConflictCheck::Clean);
+        assert_eq!(
+            check("t15", 10),
+            RowConflictCheck::Modified { server_seq: 15 }
+        );
+        assert_eq!(check("other", 2), unavailable);
+        // Found below the missing number: still a change.
+        assert_eq!(check("t4", 2), RowConflictCheck::Modified { server_seq: 4 });
+    }
+
+    // A check that stopped early leaves the rest unread. A later base does
+    // not read, or depend on, the numbers in between.
+    #[test]
+    fn a_later_base_skips_the_numbers_in_between() {
+        let store = SharedLog::with(1..=20_000);
+        store.events.lock().unwrap().retain(|e| e.seq != 9_000);
+        let log = ChangeLog::new().with_store(store);
+        let mut history = ConflictHistory::default();
+        let none = std::collections::HashSet::new();
+
+        log.check_row_conflict_in("Task", "gone", 0, None, &none, &mut history, 1_000);
+        let read = history.events_read;
+        let check =
+            log.check_row_conflict_in("Task", "t5", 19_900, None, &none, &mut history, usize::MAX);
+        assert_eq!(check, RowConflictCheck::Clean);
+        assert!(history.events_read - read <= ConflictHistory::PAGE_SIZE);
+    }
+
+    #[test]
+    fn a_check_stops_when_the_allowance_is_used_up() {
+        let store = SharedLog::with(1..=5_000);
+        let log = ChangeLog::new().with_store(store);
+        let mut history = ConflictHistory::default();
+        let none = std::collections::HashSet::new();
+
+        let limited =
+            log.check_row_conflict_in("Task", "other", 0, None, &none, &mut history, 1_000);
+        assert_eq!(
+            limited,
+            RowConflictCheck::HistoryUnavailable { server_seq: 5_000 }
+        );
+        assert!(history.events_read < 1_000 + ConflictHistory::PAGE_SIZE);
+
+        // Another op of the push with no limit reads on from there.
+        let full =
+            log.check_row_conflict_in("Task", "other", 0, None, &none, &mut history, usize::MAX);
+        assert_eq!(full, RowConflictCheck::Clean);
+        assert!(history.events_read < 5_000 + 2 * ConflictHistory::PAGE_SIZE);
     }
 
     // When the head cannot be read, a guarded write cannot be verified:

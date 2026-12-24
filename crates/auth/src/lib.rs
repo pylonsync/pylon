@@ -123,11 +123,20 @@ pub struct AuthContext {
     /// is an app policy. We only carry the boolean.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_trusted_device: bool,
+    /// True when the request carried a JWT (`POST /api/auth/jwt`, or one
+    /// signed elsewhere with the same secret). A JWT reads and writes data
+    /// as its user, but it must not get any other credential: every route
+    /// that issues or manages one refuses it, as it refuses an API key.
+    #[serde(skip)]
+    pub is_jwt: bool,
 }
 
 fn is_false(b: &bool) -> bool {
     !b
 }
+
+/// The user id [`AuthContext::admin`] carries.
+const ADMIN_TOKEN_USER_ID: &str = "__admin__";
 
 impl AuthContext {
     /// Create an anonymous/public auth context.
@@ -141,6 +150,7 @@ impl AuthContext {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         }
     }
 
@@ -155,6 +165,7 @@ impl AuthContext {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         }
     }
 
@@ -170,6 +181,7 @@ impl AuthContext {
             api_key_id: Some(key_id),
             api_key_scopes: scopes,
             is_trusted_device: false,
+            is_jwt: false,
         }
     }
 
@@ -177,6 +189,12 @@ impl AuthContext {
     /// session cookie / bearer session token).
     pub fn is_api_key_auth(&self) -> bool {
         self.api_key_id.is_some()
+    }
+
+    /// True iff this request was authenticated by a JWT. See
+    /// [`AuthContext::is_jwt`].
+    pub fn is_jwt_auth(&self) -> bool {
+        self.is_jwt
     }
 
     /// Create a guest auth context with a persistent anonymous ID.
@@ -193,13 +211,14 @@ impl AuthContext {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         }
     }
 
     /// Create an admin auth context that bypasses all policies.
     pub fn admin() -> Self {
         Self {
-            user_id: Some("__admin__".into()),
+            user_id: Some(ADMIN_TOKEN_USER_ID.into()),
             is_admin: true,
             is_guest: false,
             roles: vec!["admin".into()],
@@ -207,7 +226,14 @@ impl AuthContext {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         }
+    }
+
+    /// True for the identity of the deployment's admin token, which has no
+    /// session. A signed-in user with admin rights is not one.
+    pub fn is_admin_token(&self) -> bool {
+        self.is_admin && self.user_id.as_deref() == Some(ADMIN_TOKEN_USER_ID)
     }
 
     /// Convenience: build a user context from a user id.
@@ -441,14 +467,7 @@ fn resolve_bearer(
         match (jwt_secret, jwt_issuer) {
             (Some(secret), Some(issuer)) if !secret.is_empty() => {
                 return match jwt::verify(token, secret.as_bytes(), Some(issuer)) {
-                    Ok(claims) => {
-                        let mut ctx = AuthContext::authenticated(claims.sub);
-                        ctx.roles = claims.roles;
-                        if let Some(t) = claims.tenant_id {
-                            ctx = ctx.with_tenant(t);
-                        }
-                        Ok(ctx)
-                    }
+                    Ok(claims) => jwt_auth_context(claims, sessions).ok_or("INVALID_JWT"),
                     Err(_) => Err("INVALID_JWT"),
                 };
             }
@@ -458,6 +477,29 @@ fn resolve_bearer(
     }
 
     Ok(sessions.resolve(Some(token)))
+}
+
+/// The identity a verified JWT stands for, or `None` when the session it was
+/// minted from has ended.
+///
+/// The tenant counts only while the user belongs to it. A JWT minted by this
+/// server names its session, and its role claims are ignored here: the
+/// caller fills in the role the user holds now. A JWT signed elsewhere with
+/// the same secret names no session, so its role claims stand.
+#[cfg(not(target_arch = "wasm32"))]
+fn jwt_auth_context(claims: jwt::JwtClaims, sessions: &SessionStore) -> Option<AuthContext> {
+    let mut ctx = AuthContext::authenticated(claims.sub);
+    ctx.is_jwt = true;
+    match &claims.session_id {
+        Some(id) => {
+            sessions.get_by_id(ctx.user_id.as_deref()?, id)?;
+        }
+        None => ctx.roles = claims.roles,
+    }
+    ctx.tenant_id = claims
+        .tenant_id
+        .filter(|t| sessions.is_tenant_member(t, ctx.user_id.as_deref().unwrap_or_default()));
+    Some(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +543,10 @@ impl AuthMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub token: String,
+    /// Names the sign-in without being a credential: a JWT carries it. It
+    /// stays the same when the token is refreshed.
+    #[serde(default)]
+    pub id: String,
     pub user_id: String,
     /// Unix epoch seconds at which this session expires. 0 = never.
     #[serde(default)]
@@ -532,23 +578,16 @@ impl Session {
 
     /// Create a new session with a generated token and default 30-day expiry.
     pub fn new(user_id: String) -> Self {
-        let now = now_secs();
-        Self {
-            token: generate_token(),
-            user_id,
-            expires_at: now.saturating_add(Self::DEFAULT_LIFETIME_SECS),
-            device: None,
-            created_at: now,
-            tenant_id: None,
-            is_guest: false,
-        }
+        Self::with_lifetime(user_id, Self::DEFAULT_LIFETIME_SECS)
     }
 
     /// Create a session with a specific lifetime.
     pub fn with_lifetime(user_id: String, lifetime_secs: u64) -> Self {
         let now = now_secs();
+        let token = generate_token();
         Self {
-            token: generate_token(),
+            id: Self::id_for_token(&token),
+            token,
             user_id,
             expires_at: if lifetime_secs == 0 {
                 0
@@ -560,6 +599,16 @@ impl Session {
             tenant_id: None,
             is_guest: false,
         }
+    }
+
+    /// The id of a sign-in whose first token is `token`. A stored session
+    /// with no id gets this one, so every server derives the same id.
+    pub fn id_for_token(token: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"pylon-session-id:");
+        hash.update(token.as_bytes());
+        hex_encode(&hash.finalize()[..16])
     }
 
     /// Convert this session to an auth context, carrying the selected
@@ -2703,33 +2752,129 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Pluggable storage backend for sessions. The default is in-memory; apps
-/// deploying for real should supply a persistent backend (e.g. SQLite or
-/// Redis) so users don't log out on server restart.
+/// deploying for real should supply a persistent backend (SQLite or
+/// Postgres) so users don't log out on server restart.
+///
+/// Several servers can share one backend, so its rows decide which sessions
+/// exist. Every read and write reports failure: an error is not the same
+/// answer as "no such session".
 pub trait SessionBackend: Send + Sync {
-    fn load_all(&self) -> Vec<Session>;
-    fn save(&self, session: &Session);
-    fn remove(&self, token: &str);
+    /// Every stored session.
+    fn load_all(&self) -> Result<Vec<Session>, String>;
+    /// The stored session with this token.
+    fn load(&self, token: &str) -> Result<Option<Session>, String>;
+    /// Every stored session of a user.
+    fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String>;
+    /// Store a new session.
+    fn insert(&self, session: &Session) -> Result<(), String>;
+    /// Write a changed session over its stored row. `false` when the row is
+    /// gone: the session was revoked, and MUST NOT be stored again.
+    fn update(&self, session: &Session) -> Result<bool, String>;
+    /// Replace the row of `old_token` with `new` in one step: at no time do
+    /// both, or neither, exist. `false` when the old row is gone. `true` when
+    /// `new` is stored, also when the statement ran twice because its first
+    /// answer was lost.
+    fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String>;
+    /// Remove a session. `true` when this call removed the row.
+    fn remove(&self, token: &str) -> Result<bool, String>;
     /// Remove several sessions. Backends override it with one statement;
     /// the default removes them one at a time.
-    fn remove_many(&self, tokens: &[String]) {
+    fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
         for token in tokens {
+            self.remove(token)?;
+        }
+        Ok(())
+    }
+    /// Remove every session of a user. Returns the count removed.
+    fn remove_for_user(&self, user_id: &str) -> Result<usize, String>;
+}
+
+/// How long a server may answer for a session from memory before it reads
+/// the stored row again. Bounds how long a session revoked on another server
+/// works here when the cluster message about it is lost.
+const SESSION_RECHECK_SECS: u64 = 5;
+
+/// How many tokens with no stored session are remembered, so a client that
+/// repeats a dead token does not cost a database read each time.
+const MAX_ABSENT_TOKENS: usize = 10_000;
+
+/// A session in memory, and when its stored row was last read or written.
+struct CachedSession {
+    session: Session,
+    checked_at: u64,
+    /// The backend could not store it. The next recheck tries again.
+    unsaved: bool,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    by_token: HashMap<String, CachedSession>,
+    /// Session id to token, for a credential that names its session by id.
+    token_by_id: HashMap<String, String>,
+    /// Tokens known to have no session. A removed token never comes back,
+    /// so an entry here never goes stale.
+    absent: std::collections::HashSet<String>,
+    /// Counts removals of sessions in memory. A read of the backend that
+    /// overlaps one may have seen the row before it went, so its answer is
+    /// not kept.
+    removals: u64,
+}
+
+impl SessionCache {
+    fn insert(&mut self, session: Session) {
+        self.token_by_id
+            .insert(session.id.clone(), session.token.clone());
+        self.by_token.insert(
+            session.token.clone(),
+            CachedSession {
+                session,
+                checked_at: now_secs(),
+                unsaved: false,
+            },
+        );
+    }
+
+    /// `token` has no stored session from now on.
+    fn remove(&mut self, token: &str) -> Option<Session> {
+        self.removals += u64::from(self.by_token.contains_key(token));
+        if self.absent.len() >= MAX_ABSENT_TOKENS {
+            self.absent.clear();
+        }
+        self.absent.insert(token.to_string());
+        let removed = self.by_token.remove(token)?.session;
+        // A refresh gives the id to the new token before the old one goes.
+        if self.token_by_id.get(&removed.id).map(String::as_str) == Some(token) {
+            self.token_by_id.remove(&removed.id);
+        }
+        Some(removed)
+    }
+
+    fn remove_for_user(&mut self, user_id: &str) -> usize {
+        self.removals += 1;
+        let tokens: Vec<String> = self
+            .by_token
+            .values()
+            .filter(|c| c.session.user_id == user_id)
+            .map(|c| c.session.token.clone())
+            .collect();
+        for token in &tokens {
             self.remove(token);
         }
+        tokens.len()
     }
-    /// Remove every session of a user. MUST report failure: a row that
-    /// survives is a live session again after a restart.
-    fn remove_for_user(&self, user_id: &str) -> Result<(), String>;
 }
 
 /// A session store. In-memory by default; optionally backed by a
 /// persistent [`SessionBackend`].
 ///
-/// The in-memory map is always authoritative — reads don't touch the
-/// backend. The backend receives every `save`/`remove`, making it a
-/// write-through cache. On construction via [`SessionStore::with_backend`],
-/// the store hydrates from the backend so sessions survive restart.
+/// With a backend, its rows are the truth and the map is a cache of them: a
+/// session is answered from memory for [`SESSION_RECHECK_SECS`] and then
+/// read again, and a token that is not in memory is looked up. A session
+/// created, changed or revoked by another server is therefore seen here.
+/// [`SessionStore::forget_users`] drops the wait when a cluster message says
+/// that a user's sessions changed.
 pub struct SessionStore {
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<SessionCache>,
     backend: Option<Box<dyn SessionBackend>>,
     /// Default lifetime for new sessions (seconds). Sourced from the
     /// manifest's `auth.session.expires_in` config at server boot;
@@ -2746,13 +2891,23 @@ pub struct SessionStore {
 /// the org membership table.
 pub type TenantMembershipCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+/// How this server learned that sessions ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// This server ended them: a sign-out, a password change or reset, an
+    /// account deletion, a guest merge, or a [`SessionStore::refresh`].
+    /// Other servers do not know yet.
+    Revoked,
+    /// They expired, or their stored rows were gone. Every server finds that
+    /// out by itself.
+    Observed,
+}
+
 /// Called with the user ids (each once) whose sessions ended in one
-/// operation: revoked (sign-out, password change or reset, account
-/// deletion, a guest merge), rotated away by [`SessionStore::refresh`],
-/// or swept after expiry (one call for the whole sweep). Runs on the
-/// thread that ended the sessions, after the store's lock is released, so
-/// it may read the store.
-pub type SessionEndListener = Arc<dyn Fn(&[String]) + Send + Sync>;
+/// operation (one call for a whole expiry sweep). Runs on the thread that
+/// ended or missed the sessions, after the store's lock is released, so it
+/// may read the store.
+pub type SessionEndListener = Arc<dyn Fn(&[String], SessionEnd) + Send + Sync>;
 
 impl Default for SessionStore {
     fn default() -> Self {
@@ -2763,7 +2918,7 @@ impl Default for SessionStore {
 impl SessionStore {
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(SessionCache::default()),
             backend: None,
             default_lifetime_secs: Session::DEFAULT_LIFETIME_SECS,
             end_listeners: Mutex::new(Vec::new()),
@@ -2780,7 +2935,7 @@ impl SessionStore {
 
     /// Tell the listeners that sessions of `user_ids` ended. Call with the
     /// sessions lock released.
-    fn sessions_ended<'a>(&self, user_ids: impl IntoIterator<Item = &'a str>) {
+    fn sessions_ended<'a>(&self, user_ids: impl IntoIterator<Item = &'a str>, how: SessionEnd) {
         let listeners = self.end_listeners.lock().unwrap().clone();
         if listeners.is_empty() {
             return;
@@ -2795,15 +2950,7 @@ impl SessionStore {
             return;
         }
         for listener in &listeners {
-            listener(&users);
-        }
-    }
-
-    /// Remove `tokens` from the persistent backend, in one call. Call with
-    /// the sessions lock released: a backend write is I/O.
-    fn remove_from_backend(&self, tokens: &[String]) {
-        if let (Some(b), false) = (&self.backend, tokens.is_empty()) {
-            b.remove_many(tokens);
+            listener(&users, how);
         }
     }
 
@@ -2815,21 +2962,24 @@ impl SessionStore {
     }
 
     /// Build a session store backed by a persistent store. Existing sessions
-    /// are loaded from the backend on construction; every future mutation
-    /// writes through.
+    /// are loaded from the backend on construction, so a server that has just
+    /// started can answer for them while the database is unreachable.
     pub fn with_backend(backend: Box<dyn SessionBackend>) -> Self {
-        let mut map = HashMap::new();
-        for s in backend.load_all() {
-            if !s.is_expired() {
-                map.insert(s.token.clone(), s);
+        let mut cache = SessionCache::default();
+        match backend.load_all() {
+            Ok(sessions) => {
+                for s in sessions {
+                    if !s.is_expired() {
+                        cache.insert(s);
+                    }
+                }
             }
+            Err(e) => tracing::error!("[auth] loading the stored sessions failed: {e}"),
         }
         Self {
-            sessions: Mutex::new(map),
+            sessions: Mutex::new(cache),
             backend: Some(backend),
-            default_lifetime_secs: Session::DEFAULT_LIFETIME_SECS,
-            end_listeners: Mutex::new(Vec::new()),
-            tenant_check: std::sync::RwLock::new(None),
+            ..Self::new()
         }
     }
 
@@ -2848,42 +2998,216 @@ impl SessionStore {
     pub fn create_with_device(&self, user_id: String, device: Option<String>) -> Session {
         let mut session = Session::with_lifetime(user_id, self.default_lifetime_secs);
         session.device = device;
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.insert(session.token.clone(), session.clone());
-        if let Some(b) = &self.backend {
-            b.save(&session);
+        self.store_new(session)
+    }
+
+    /// Create a guest session with a generated anonymous ID.
+    pub fn create_guest(&self) -> Session {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let bytes: [u8; 16] = rng.gen();
+        let guest_id = format!("guest_{}", hex_encode(&bytes));
+        let mut session = Session::with_lifetime(guest_id, self.default_lifetime_secs);
+        session.is_guest = true;
+        self.store_new(session)
+    }
+
+    /// Create a second session for the user of the live session `parent`, or
+    /// `None` when `parent` has ended.
+    ///
+    /// The parent is read again after the new session is stored. A sign-out
+    /// everywhere either removes the new session with the rest, or has
+    /// already removed the parent by then.
+    pub fn create_from(&self, parent: &str) -> Option<Session> {
+        let user_id = self.get_stored(parent)?.user_id;
+        let session = self.create(user_id.clone());
+        if self
+            .get_stored(parent)
+            .is_some_and(|p| p.user_id == user_id)
+        {
+            return Some(session);
+        }
+        self.revoke(&session.token);
+        None
+    }
+
+    fn store_new(&self, session: Session) -> Session {
+        let saved = self.save(&session);
+        let mut cache = self.sessions.lock().unwrap();
+        cache.insert(session.clone());
+        if let Some(cached) = cache.by_token.get_mut(&session.token) {
+            cached.unsaved = !saved;
         }
         session
     }
 
-    /// Look up a session by token. Returns None if the session is expired.
+    /// Write a session to the backend. `false` when that failed: the session
+    /// works on this server, and each recheck tries to store it again.
+    fn save(&self, session: &Session) -> bool {
+        let Some(b) = &self.backend else {
+            return true;
+        };
+        b.insert(session)
+            .map_err(|e| tracing::error!("[auth] storing a new session failed: {e}"))
+            .is_ok()
+    }
+
+    /// Whether `token` was a session that ended, or never was one, as far as
+    /// this server has seen. `false` when it does not know.
+    pub fn is_known_ended(&self, token: &str) -> bool {
+        self.sessions.lock().unwrap().absent.contains(token)
+    }
+
+    /// Look up a session by token. Returns None if the session is expired
+    /// or was revoked, on this server or on another one.
     pub fn get(&self, token: &str) -> Option<Session> {
-        let mut session = {
-            let mut sessions = self.sessions.lock().unwrap();
-            match sessions.get(token) {
-                Some(s) if s.is_expired() => {
-                    sessions.remove(token);
+        self.cached(token)
+            .or_else(|| self.get_stored(token))
+            .map(|session| self.with_checked_tenant(session))
+    }
+
+    /// [`SessionStore::get`] that always reads the stored session. For a
+    /// decision that outlives the session, such as issuing another
+    /// credential to its user.
+    pub fn get_current(&self, token: &str) -> Option<Session> {
+        self.get_stored(token)
+            .map(|session| self.with_checked_tenant(session))
+    }
+
+    /// Look up a session of `user_id` by its [`Session::id`].
+    pub fn get_by_id(&self, user_id: &str, id: &str) -> Option<Session> {
+        let token = self.sessions.lock().unwrap().token_by_id.get(id).cloned();
+        if let Some(session) = token.and_then(|t| self.get(&t)) {
+            return (session.user_id == user_id && session.id == id).then_some(session);
+        }
+        // Created, or refreshed to a new token, by another server.
+        let session = self
+            .backend
+            .as_ref()?
+            .load_for_user(user_id)
+            .map_err(|e| tracing::warn!("[auth] reading a user's stored sessions failed: {e}"))
+            .ok()?
+            .into_iter()
+            .find(|s| s.id == id)?;
+        self.get(&session.token)
+    }
+
+    /// The session, when memory can answer for it without the backend.
+    fn cached(&self, token: &str) -> Option<Session> {
+        let mut cache = self.sessions.lock().unwrap();
+        let has_backend = self.backend.is_some();
+        let cached = cache.by_token.get_mut(token)?;
+        if cached.session.is_expired() {
+            return None;
+        }
+        let now = now_secs();
+        if has_backend && now.saturating_sub(cached.checked_at) >= SESSION_RECHECK_SECS {
+            // This caller reads the row. Others use the cached session in
+            // the meantime.
+            cached.checked_at = now;
+            return None;
+        }
+        Some(cached.session.clone())
+    }
+
+    /// The session as the backend has it now, which also updates memory.
+    ///
+    /// While the backend cannot be read, a session in memory keeps working:
+    /// a database outage must not sign everyone out.
+    fn get_stored(&self, token: &str) -> Option<Session> {
+        let in_memory = |cache: &SessionCache| {
+            cache
+                .by_token
+                .get(token)
+                .map(|c| c.session.clone())
+                .filter(|s| !s.is_expired())
+        };
+        let Some(backend) = &self.backend else {
+            return in_memory(&self.sessions.lock().unwrap());
+        };
+        const ATTEMPTS: usize = 4;
+        for attempt in 1..=ATTEMPTS {
+            let removals = {
+                let cache = self.sessions.lock().unwrap();
+                if cache.absent.contains(token) {
                     return None;
                 }
-                Some(s) => s.clone(),
-                None => return None,
-            }
-        };
-        // The active tenant was checked when it was selected, but membership
-        // can end afterwards. Check it on every lookup, outside the sessions
-        // lock (the check reads the database), and hand back the session
-        // without the tenant once the user no longer belongs to it. The
-        // stored session keeps its value, so a failed lookup never resets
-        // anyone's org for good; a later lookup checks again.
-        if let Some(tenant) = session.tenant_id.clone() {
-            let check = self.tenant_check.read().unwrap().clone();
-            if let Some(check) = check {
-                if !check(&tenant, &session.user_id) {
-                    session.tenant_id = None;
+                cache.removals
+            };
+            let stored = backend.load(token);
+            let mut cache = self.sessions.lock().unwrap();
+            if cache.removals != removals {
+                if attempt < ATTEMPTS {
+                    continue;
                 }
+                // Sessions end faster than one can be read. Use this answer
+                // for this caller only.
+                return match stored {
+                    Ok(session) => session.filter(|s| !s.is_expired()),
+                    Err(_) => in_memory(&cache),
+                };
             }
+            return match stored {
+                Ok(None) if cache.by_token.get(token).is_some_and(|c| c.unsaved) => {
+                    let session = in_memory(&cache)?;
+                    drop(cache);
+                    let saved = self.save(&session);
+                    let mut cache = self.sessions.lock().unwrap();
+                    // Gone when it was revoked in the meantime.
+                    match cache.by_token.get_mut(token) {
+                        Some(cached) => cached.unsaved = !saved,
+                        None => {
+                            drop(cache);
+                            if let Err(e) = backend.remove(token) {
+                                tracing::error!("[auth] removing a revoked session failed: {e}");
+                            }
+                            return None;
+                        }
+                    }
+                    Some(session)
+                }
+                // Removed while this read was under way.
+                Ok(Some(_)) if cache.absent.contains(token) => None,
+                Ok(Some(session)) => {
+                    cache.insert(session.clone());
+                    (!session.is_expired()).then_some(session)
+                }
+                Ok(None) => {
+                    let ended = cache.remove(token);
+                    drop(cache);
+                    if let Some(ended) = ended {
+                        self.sessions_ended([ended.user_id.as_str()], SessionEnd::Observed);
+                    }
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("[auth] reading a stored session failed: {e}");
+                    in_memory(&cache)
+                }
+            };
         }
-        Some(session)
+        None
+    }
+
+    /// The active tenant was checked when it was selected, but membership
+    /// can end afterwards. Check it on every lookup, outside the sessions
+    /// lock (the check reads the database), and hand back the session
+    /// without the tenant once the user no longer belongs to it. The
+    /// stored session keeps its value, so a failed lookup never resets
+    /// anyone's org for good; a later lookup checks again.
+    fn with_checked_tenant(&self, mut session: Session) -> Session {
+        session.tenant_id = session
+            .tenant_id
+            .take()
+            .filter(|tenant| self.is_tenant_member(tenant, &session.user_id));
+        session
+    }
+
+    /// Whether `user_id` belongs to `tenant` now. True when no membership
+    /// check is installed.
+    pub(crate) fn is_tenant_member(&self, tenant: &str, user_id: &str) -> bool {
+        let check = self.tenant_check.read().unwrap().clone();
+        check.is_none_or(|check| check(tenant, user_id))
     }
 
     /// Install the membership check [`SessionStore::get`] applies to a
@@ -2892,6 +3216,24 @@ impl SessionStore {
     /// the tenant is only checked when it is selected.
     pub fn set_tenant_membership_check(&self, check: TenantMembershipCheck) {
         *self.tenant_check.write().unwrap() = Some(check);
+    }
+
+    /// Another server changed or ended sessions of these users: read their
+    /// rows again on the next lookup.
+    pub fn forget_users(&self, user_ids: &[String]) {
+        if self.backend.is_none() {
+            return;
+        }
+        let mut cache = self.sessions.lock().unwrap();
+        // A read that is under way may have missed the change.
+        cache.removals += 1;
+        for cached in cache.by_token.values_mut() {
+            if user_ids.contains(&cached.session.user_id) {
+                cached.checked_at = 0;
+                // The other server may have ended all of them.
+                cached.unsaved = false;
+            }
+        }
     }
 
     /// Resolve a token to an auth context.
@@ -2908,53 +3250,45 @@ impl SessionStore {
 
     /// Refresh a session — issues a new token, copies user/device/tenant,
     /// extends expiry. The old token is revoked. Returns the new session or
-    /// None if the old token is missing/expired.
-    pub fn refresh(&self, old_token: &str) -> Option<Session> {
-        let refreshed = self.refresh_inner(old_token);
-        if let Some((user_id, _)) = &refreshed {
-            self.sessions_ended([user_id.as_str()]);
-        }
-        refreshed.and_then(|(_, new)| new)
-    }
-
-    /// `refresh` without the listeners: the user id of the removed
-    /// session, and the new session unless the old one had expired.
-    fn refresh_inner(&self, old_token: &str) -> Option<(String, Option<Session>)> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let old = sessions.remove(old_token)?;
-        if let Some(b) = &self.backend {
-            b.remove(old_token);
-        }
-        if old.is_expired() {
-            return Some((old.user_id, None));
-        }
-        // Use the store's configured lifetime so a manifest-set
-        // `auth.session.expires_in` survives session refresh. Previous
-        // bug: `Session::new(...)` baked in 30 days regardless of
-        // config — apps with a custom lifetime got the right value on
-        // first sign-in and lost it on the next refresh.
-        let mut new = Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs);
-        new.device = old.device.clone();
-        // Carry the active tenant forward. Without this, multi-tenant
-        // apps lose the user's selected org on every token rotation
-        // (every ~24h in default configs as the 30-day window rolls).
-        // The /api/auth/me probe then returns tenant_id: null, which
-        // makes the SyncEngine's reconcile pass run with no tenant
-        // context — its policy-filtered fetch returns 0 rows under
-        // `auth.tenantId == data.orgId` policies, and the local replica
-        // gets tombstoned. App-visible symptom: dashboards "flash data
-        // away" after working briefly, fixed only by a fresh
-        // /api/auth/select-org call.
-        new.tenant_id = old.tenant_id.clone();
-        // Carry guest status across token rotation so a refreshed guest
-        // session stays a guest (the prefix fallback also covers it, but
-        // keep the persisted flag accurate).
-        new.is_guest = old.is_guest;
-        sessions.insert(new.token.clone(), new.clone());
-        if let Some(b) = &self.backend {
-            b.save(&new);
-        }
-        Some((old.user_id, Some(new)))
+    /// None if the old token is missing, expired or revoked.
+    ///
+    /// `Err` when the backend could not remove the old token: the old
+    /// session still works, and the caller can try again.
+    pub fn refresh(&self, old_token: &str) -> Result<Option<Session>, String> {
+        let Some(old) = self.get_stored(old_token) else {
+            return Ok(None);
+        };
+        // The store's configured lifetime, so a manifest-set
+        // `auth.session.expires_in` survives a refresh. The active tenant,
+        // the guest flag and the id carry over: without the tenant, a
+        // refreshed client would lose its org, and its policy-filtered reads
+        // would return no rows.
+        let new = Session {
+            id: old.id.clone(),
+            device: old.device.clone(),
+            tenant_id: old.tenant_id.clone(),
+            is_guest: old.is_guest,
+            ..Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs)
+        };
+        // Only the caller that replaces the old row keeps the new session.
+        // When another request or server did it first, the old session was
+        // revoked or refreshed there.
+        let removed = match &self.backend {
+            Some(b) => b.rotate(old_token, &new)?,
+            None => true,
+        };
+        let removed = {
+            let mut cache = self.sessions.lock().unwrap();
+            let cached = cache.remove(old_token).is_some();
+            // With no backend, the map decides who removed it.
+            let removed = removed && (cached || self.backend.is_some());
+            if removed {
+                cache.insert(new.clone());
+            }
+            removed
+        };
+        self.sessions_ended([old.user_id.as_str()], SessionEnd::Revoked);
+        Ok(removed.then_some(new))
     }
 
     /// Every session in the store, including expired ones, with no
@@ -2962,123 +3296,138 @@ impl SessionStore {
     /// can see orphaned sessions / debug stuck logins. Don't use for
     /// app code — `list_for_user` is the right surface there.
     pub fn list_all_unfiltered(&self) -> Vec<Session> {
-        self.sessions
-            .lock()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default()
+        self.stored_or_cached(|b| b.load_all(), |_| true)
     }
 
     /// List all active sessions for a user.
     pub fn list_for_user(&self, user_id: &str) -> Vec<Session> {
-        let sessions = self.sessions.lock().unwrap();
+        let mut sessions =
+            self.stored_or_cached(|b| b.load_for_user(user_id), |s| s.user_id == user_id);
+        sessions.retain(|s| !s.is_expired());
         sessions
+    }
+
+    /// Sessions read from the backend, or the matching ones in memory when
+    /// there is no backend or it cannot be read.
+    fn stored_or_cached(
+        &self,
+        load: impl FnOnce(&dyn SessionBackend) -> Result<Vec<Session>, String>,
+        matches: impl Fn(&Session) -> bool,
+    ) -> Vec<Session> {
+        if let Some(b) = &self.backend {
+            match load(b.as_ref()) {
+                Ok(sessions) => return sessions,
+                Err(e) => tracing::warn!("[auth] listing the stored sessions failed: {e}"),
+            }
+        }
+        let cache = self.sessions.lock().unwrap();
+        cache
+            .by_token
             .values()
-            .filter(|s| s.user_id == user_id && !s.is_expired())
+            .map(|c| &c.session)
+            .filter(|s| matches(s))
             .cloned()
             .collect()
     }
 
-    /// Revoke all sessions for a user. Returns the count removed. A backend
-    /// failure is logged; see [`Self::try_revoke_all_for_user`].
+    /// Revoke all sessions for a user. Returns the count removed. When the
+    /// backend keeps them, that is logged, and they stop working on this
+    /// server only; see [`Self::try_revoke_all_for_user`].
     pub fn revoke_all_for_user(&self, user_id: &str) -> usize {
-        let (n, stored) = self.revoke_all_for_user_inner(user_id);
-        if let Err(e) = stored {
+        self.try_revoke_all_for_user(user_id).unwrap_or_else(|e| {
             tracing::error!("[auth] removing the stored sessions of user {user_id} failed: {e}");
-        }
-        n
+            self.forget_revoked(user_id, 0)
+        })
     }
 
-    /// [`Self::revoke_all_for_user`] that fails when the backend keeps the
-    /// sessions. They have stopped working in this process either way; a
-    /// stored one would work again after a restart. Safe to call again.
+    /// [`Self::revoke_all_for_user`] that fails, and changes nothing, when
+    /// the backend keeps the sessions. Safe to call again.
     pub fn try_revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
-        let (n, stored) = self.revoke_all_for_user_inner(user_id);
-        stored.map(|()| n)
+        // The rows go first. A lookup that overlaps this call and read a row
+        // before it went is discarded, because the map removal counts as a
+        // removal.
+        let stored = match &self.backend {
+            Some(b) => b.remove_for_user(user_id)?,
+            None => 0,
+        };
+        Ok(self.forget_revoked(user_id, stored))
     }
 
-    fn revoke_all_for_user_inner(&self, user_id: &str) -> (usize, Result<(), String>) {
-        let removed = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let before = sessions.len();
-            sessions.retain(|_, s| s.user_id != user_id);
-            before - sessions.len()
-        };
-        let stored = self
-            .backend
-            .as_ref()
-            .map_or(Ok(()), |b| b.remove_for_user(user_id));
+    /// Drop a user's revoked sessions, `stored` of which had a row, from
+    /// memory. Returns how many ended.
+    fn forget_revoked(&self, user_id: &str, stored: usize) -> usize {
+        let cached = self.sessions.lock().unwrap().remove_for_user(user_id);
+        let removed = stored.max(cached);
         if removed > 0 {
-            self.sessions_ended([user_id]);
+            self.sessions_ended([user_id], SessionEnd::Revoked);
         }
-        (removed, stored)
+        removed
     }
 
     /// Sweep expired sessions. Returns the count removed.
     pub fn sweep_expired(&self) -> usize {
         let (expired, ended_users): (Vec<String>, Vec<String>) = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let expired: Vec<String> = sessions
-                .iter()
-                .filter(|(_, s)| s.is_expired())
-                .map(|(t, _)| t.clone())
+            let mut cache = self.sessions.lock().unwrap();
+            let expired: Vec<String> = cache
+                .by_token
+                .values()
+                .filter(|c| c.session.is_expired())
+                .map(|c| c.session.token.clone())
                 .collect();
             let users = expired
                 .iter()
-                .filter_map(|t| sessions.remove(t).map(|s| s.user_id))
+                .filter_map(|t| cache.remove(t).map(|s| s.user_id))
                 .collect();
             (expired, users)
         };
-        self.remove_from_backend(&expired);
-        self.sessions_ended(ended_users.iter().map(String::as_str));
+        if let (Some(b), false) = (&self.backend, expired.is_empty()) {
+            if let Err(e) = b.remove_many(&expired) {
+                tracing::warn!("[auth] removing the expired stored sessions failed: {e}");
+            }
+        }
+        self.sessions_ended(ended_users.iter().map(String::as_str), SessionEnd::Observed);
         ended_users.len()
+    }
+
+    /// Change a live session. `Ok(false)` when it has ended, on this server
+    /// or on another one. `Err` when the change could not be stored; the
+    /// session is then unchanged.
+    fn change(&self, token: &str, apply: impl FnOnce(&mut Session)) -> Result<bool, String> {
+        let Some(mut session) = self.get_stored(token) else {
+            return Ok(false);
+        };
+        apply(&mut session);
+        if let Some(b) = &self.backend {
+            if !b.update(&session)? {
+                self.sessions.lock().unwrap().remove(token);
+                self.sessions_ended([session.user_id.as_str()], SessionEnd::Observed);
+                return Ok(false);
+            }
+        }
+        let mut cache = self.sessions.lock().unwrap();
+        // A revocation may have removed it since.
+        if !cache.by_token.contains_key(token) {
+            return Ok(false);
+        }
+        cache.insert(session);
+        Ok(true)
+    }
+
+    fn change_or_log(&self, token: &str, apply: impl FnOnce(&mut Session)) -> bool {
+        self.change(token, apply).unwrap_or_else(|e| {
+            tracing::error!("[auth] storing a session change failed: {e}");
+            false
+        })
     }
 
     /// Attach a device label to a session (typically on login from a browser).
     pub fn set_device(&self, token: &str, device: String) -> bool {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(s) = sessions.get_mut(token) {
-            s.device = Some(device);
-            if let Some(b) = &self.backend {
-                b.save(s);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Create a guest session with a generated anonymous ID.
-    pub fn create_guest(&self) -> Session {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let bytes: [u8; 16] = rng.gen();
-        let guest_id = format!("guest_{}", hex_encode(&bytes));
-        let mut session = self.create(guest_id);
-        // `create` stored it as non-guest; flip the flag + re-persist so the
-        // session resolves to a guest context (not an authenticated user).
-        session.is_guest = true;
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.insert(session.token.clone(), session.clone());
-        }
-        if let Some(b) = &self.backend {
-            b.save(&session);
-        }
-        session
+        self.change_or_log(token, |s| s.device = Some(device))
     }
 
     /// Upgrade a guest session to a real user. Replaces the user_id.
     pub fn upgrade(&self, token: &str, real_user_id: String) -> bool {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(token) {
-            session.user_id = real_user_id;
-            if let Some(b) = &self.backend {
-                b.save(session);
-            }
-            true
-        } else {
-            false
-        }
+        self.change_or_log(token, |s| s.user_id = real_user_id)
     }
 
     /// Switch the session's active tenant (organization). `None` clears it.
@@ -3086,37 +3435,39 @@ impl SessionStore {
     /// tenant BEFORE invoking this — the session store takes the value on
     /// trust. Returns true if the session exists, false otherwise.
     pub fn set_tenant(&self, token: &str, tenant_id: Option<String>) -> bool {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(token) {
-            session.tenant_id = tenant_id;
-            if let Some(b) = &self.backend {
-                b.save(session);
-            }
-            true
-        } else {
-            false
-        }
+        self.change_or_log(token, |s| s.tenant_id = tenant_id)
     }
 
-    /// Remove a session.
+    /// [`Self::set_tenant`] that reports a change that could not be stored.
+    pub fn try_set_tenant(&self, token: &str, tenant_id: Option<String>) -> Result<bool, String> {
+        self.change(token, |s| s.tenant_id = tenant_id)
+    }
+
+    /// Remove a session. A backend failure is logged; see
+    /// [`Self::try_revoke`].
     pub fn revoke(&self, token: &str) -> bool {
-        let removed = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let removed = sessions.remove(token);
-            if removed.is_some() {
-                if let Some(b) = &self.backend {
-                    b.remove(token);
-                }
-            }
-            removed
-        };
-        match removed {
-            Some(session) => {
-                self.sessions_ended([session.user_id.as_str()]);
-                true
-            }
+        self.try_revoke(token).unwrap_or_else(|e| {
+            tracing::error!("[auth] removing a stored session failed: {e}");
+            false
+        })
+    }
+
+    /// Remove a session, including one that only another server has in
+    /// memory. `Ok(false)` when there was none. `Err` when the backend keeps
+    /// the session: it still works. Safe to call again.
+    pub fn try_revoke(&self, token: &str) -> Result<bool, String> {
+        // Read the owner before the row goes; the listeners need it.
+        let owner = self.get_stored(token).map(|s| s.user_id);
+        let stored = match &self.backend {
+            Some(b) => b.remove(token)?,
             None => false,
-        }
+        };
+        let cached = self.sessions.lock().unwrap().remove(token);
+        let Some(user_id) = cached.map(|s| s.user_id).or(owner) else {
+            return Ok(stored);
+        };
+        self.sessions_ended([user_id.as_str()], SessionEnd::Revoked);
+        Ok(true)
     }
 }
 
@@ -3917,6 +4268,7 @@ mod tests {
         assert!(store.set_tenant(&original.token, Some("org-42".into())));
         let refreshed = store
             .refresh(&original.token)
+            .unwrap()
             .expect("refresh returned None for a live session");
         assert_eq!(refreshed.user_id, original.user_id);
         assert_eq!(refreshed.tenant_id, Some("org-42".into()));
@@ -4654,7 +5006,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::<String>::new()));
             let sink = Arc::clone(&seen);
             let weak = Arc::downgrade(store);
-            store.on_session_end(Arc::new(move |user_ids: &[String]| {
+            store.on_session_end(Arc::new(move |user_ids: &[String], _| {
                 for user_id in user_ids {
                     if let Some(store) = weak.upgrade() {
                         let _ = store.list_for_user(user_id);
@@ -4682,18 +5034,14 @@ mod tests {
         assert!(taken(&seen).is_empty());
 
         let carol = store.create("carol".into());
-        let fresh = store.refresh(&carol.token).expect("refreshed");
+        let fresh = store.refresh(&carol.token).unwrap().expect("refreshed");
         assert_eq!(fresh.user_id, "carol");
         assert_eq!(taken(&seen), ["carol"]);
 
         for _ in 0..2 {
             let mut expired = Session::new("dave".into());
             expired.expires_at = 1;
-            store
-                .sessions
-                .lock()
-                .unwrap()
-                .insert(expired.token.clone(), expired);
+            store.sessions.lock().unwrap().insert(expired);
         }
         assert_eq!(store.sweep_expired(), 2);
         assert_eq!(taken(&seen), ["dave"]);
@@ -4704,27 +5052,132 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct Backend(Arc<AtomicBool>);
         impl SessionBackend for Backend {
-            fn load_all(&self) -> Vec<Session> {
-                Vec::new()
+            fn load_all(&self) -> Result<Vec<Session>, String> {
+                Ok(Vec::new())
             }
-            fn save(&self, _: &Session) {}
-            fn remove(&self, _: &str) {}
-            fn remove_for_user(&self, _: &str) -> Result<(), String> {
+            fn load(&self, _: &str) -> Result<Option<Session>, String> {
+                Err("disk full".into())
+            }
+            fn load_for_user(&self, _: &str) -> Result<Vec<Session>, String> {
+                Err("disk full".into())
+            }
+            fn insert(&self, _: &Session) -> Result<(), String> {
+                Ok(())
+            }
+            fn update(&self, _: &Session) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn remove(&self, _: &str) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn remove_for_user(&self, _: &str) -> Result<usize, String> {
                 match self.0.load(Ordering::Relaxed) {
                     true => Err("disk full".into()),
-                    false => Ok(()),
+                    false => Ok(0),
                 }
             }
         }
         let failing = Arc::new(AtomicBool::new(true));
         let store = SessionStore::with_backend(Box::new(Backend(Arc::clone(&failing))));
         let session = store.create("u1".into());
+        // Nothing changed, so the user can try again with this session.
         assert!(store.try_revoke_all_for_user("u1").is_err());
-        assert!(store.get(&session.token).is_none());
-        // Nothing is left in memory, and the stored copy still counts.
+        assert_eq!(store.get(&session.token), Some(session));
         assert!(store.try_revoke_all_for_user("u1").is_err());
         failing.store(false, Ordering::Relaxed);
-        assert_eq!(store.try_revoke_all_for_user("u1"), Ok(0));
+        assert_eq!(store.try_revoke_all_for_user("u1"), Ok(1));
+        // One session: a failed sign-out is reported, and changes nothing.
+        let session = store.create("u1".into());
+        assert!(store.try_revoke(&session.token).is_err());
+        assert!(store.refresh(&session.token).is_err());
+        assert!(store
+            .try_set_tenant(&session.token, Some("org".into()))
+            .is_err());
+        assert_eq!(store.get(&session.token), Some(session));
+    }
+
+    /// A sign-in whose row could not be written works, and its row is written
+    /// by a later recheck. One revoked in the meantime stays revoked.
+    #[test]
+    fn a_session_that_could_not_be_stored_is_stored_later() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Default)]
+        struct Database {
+            down: AtomicBool,
+            rows: Mutex<HashMap<String, Session>>,
+        }
+        impl Database {
+            fn rows(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Session>>, String> {
+                match self.down.load(Ordering::SeqCst) {
+                    true => Err("down".into()),
+                    false => Ok(self.rows.lock().unwrap()),
+                }
+            }
+        }
+        struct Backend(Arc<Database>);
+        impl SessionBackend for Backend {
+            fn load_all(&self) -> Result<Vec<Session>, String> {
+                Ok(self.0.rows()?.values().cloned().collect())
+            }
+            fn load(&self, token: &str) -> Result<Option<Session>, String> {
+                Ok(self.0.rows()?.get(token).cloned())
+            }
+            fn load_for_user(&self, user: &str) -> Result<Vec<Session>, String> {
+                let rows = self.0.rows()?;
+                Ok(rows
+                    .values()
+                    .filter(|s| s.user_id == user)
+                    .cloned()
+                    .collect())
+            }
+            fn insert(&self, s: &Session) -> Result<(), String> {
+                self.0.rows()?.insert(s.token.clone(), s.clone());
+                Ok(())
+            }
+            fn update(&self, s: &Session) -> Result<bool, String> {
+                Ok(self.0.rows()?.insert(s.token.clone(), s.clone()).is_some())
+            }
+            fn rotate(&self, old: &str, new: &Session) -> Result<bool, String> {
+                let mut rows = self.0.rows()?;
+                let found = rows.remove(old).is_some();
+                if found {
+                    rows.insert(new.token.clone(), new.clone());
+                }
+                Ok(found)
+            }
+            fn remove(&self, token: &str) -> Result<bool, String> {
+                Ok(self.0.rows()?.remove(token).is_some())
+            }
+            fn remove_for_user(&self, user: &str) -> Result<usize, String> {
+                let mut rows = self.0.rows()?;
+                let before = rows.len();
+                rows.retain(|_, s| s.user_id != user);
+                Ok(before - rows.len())
+            }
+        }
+        let database = Arc::new(Database::default());
+        let store = SessionStore::with_backend(Box::new(Backend(Arc::clone(&database))));
+        let other = SessionStore::with_backend(Box::new(Backend(Arc::clone(&database))));
+
+        database.down.store(true, Ordering::SeqCst);
+        let kept = store.create("alice".into());
+        let revoked = store.create("bob".into());
+        assert_eq!(store.get_current(&kept.token), Some(kept.clone()));
+        database.down.store(false, Ordering::SeqCst);
+
+        store.try_revoke(&revoked.token).unwrap();
+        assert_eq!(store.get_current(&kept.token), Some(kept.clone()));
+        assert_eq!(other.get(&kept.token), Some(kept.clone()));
+        assert!(store.get_current(&revoked.token).is_none());
+        assert!(other.get(&revoked.token).is_none());
+
+        // Stored now, so an end on the other server counts here.
+        other.try_revoke(&kept.token).unwrap();
+        assert!(store.get_current(&kept.token).is_none());
+        assert!(store.is_known_ended(&kept.token));
     }
 
     /// Review P3: the sweep ran every backend DELETE while holding the
@@ -4741,17 +5194,32 @@ mod tests {
         }
         struct Backend(Arc<Recording>);
         impl SessionBackend for Backend {
-            fn load_all(&self) -> Vec<Session> {
-                Vec::new()
+            fn load_all(&self) -> Result<Vec<Session>, String> {
+                Ok(Vec::new())
             }
-            fn save(&self, _: &Session) {}
-            fn remove(&self, _: &str) {
-                self.0.batches.lock().unwrap().push((1, false));
+            fn load(&self, _: &str) -> Result<Option<Session>, String> {
+                Ok(None)
             }
-            fn remove_for_user(&self, _: &str) -> Result<(), String> {
+            fn load_for_user(&self, _: &str) -> Result<Vec<Session>, String> {
+                Ok(Vec::new())
+            }
+            fn insert(&self, _: &Session) -> Result<(), String> {
                 Ok(())
             }
-            fn remove_many(&self, tokens: &[String]) {
+            fn update(&self, _: &Session) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn remove(&self, _: &str) -> Result<bool, String> {
+                self.0.batches.lock().unwrap().push((1, false));
+                Ok(true)
+            }
+            fn remove_for_user(&self, _: &str) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
                 let unlocked = self
                     .0
                     .store
@@ -4764,6 +5232,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((tokens.len(), unlocked));
+                Ok(())
             }
         }
         let rec = Arc::new(Recording {
@@ -4776,17 +5245,13 @@ mod tests {
         *rec.store.lock().unwrap() = Arc::downgrade(&store);
         let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let sink = Arc::clone(&calls);
-        store.on_session_end(Arc::new(move |users: &[String]| {
+        store.on_session_end(Arc::new(move |users: &[String], _| {
             sink.lock().unwrap().push(users.to_vec());
         }));
         for user in ["a", "b", "c", "c"] {
             let mut expired = Session::new(user.into());
             expired.expires_at = 1;
-            store
-                .sessions
-                .lock()
-                .unwrap()
-                .insert(expired.token.clone(), expired);
+            store.sessions.lock().unwrap().insert(expired);
         }
         assert_eq!(store.sweep_expired(), 4);
         assert_eq!(*rec.batches.lock().unwrap(), [(4, true)]);
@@ -5462,6 +5927,72 @@ mod tests {
             resolve_bearer_token(None, &sessions, &api_keys, Some("admin"), None, None).unwrap();
         assert!(!ctx.is_admin);
         assert!(ctx.user_id.is_none());
+    }
+
+    const JWT_SECRET: &str = "a-very-long-jwt-secret-of-many-bytes-not-too-short";
+
+    fn mint_jwt(user: &str, session_id: Option<String>, tenant: Option<&str>) -> String {
+        let now = now_secs();
+        jwt::mint(
+            JWT_SECRET.as_bytes(),
+            &jwt::JwtClaims {
+                sub: user.into(),
+                iat: now,
+                exp: now + 60,
+                iss: "iss".into(),
+                tenant_id: tenant.map(String::from),
+                roles: vec!["owner".into()],
+                session_id,
+            },
+        )
+    }
+
+    fn resolve_jwt(sessions: &SessionStore, token: &str) -> Result<AuthContext, &'static str> {
+        let api_keys = api_key::ApiKeyStore::new();
+        resolve_bearer_token(
+            Some(token),
+            sessions,
+            &api_keys,
+            None,
+            Some(JWT_SECRET),
+            Some("iss"),
+        )
+    }
+
+    #[test]
+    fn a_jwt_works_only_while_its_session_is_live() {
+        let sessions = SessionStore::new();
+        let session = sessions.create("u1".into());
+        let token = mint_jwt("u1", Some(session.id.clone()), Some("org1"));
+        let ctx = resolve_jwt(&sessions, &token).unwrap();
+        assert_eq!(ctx.user_id.as_deref(), Some("u1"));
+        assert_eq!(ctx.tenant_id.as_deref(), Some("org1"));
+        assert!(ctx.is_jwt_auth());
+        // The role comes from the membership table, not from the claims.
+        assert!(ctx.roles.is_empty());
+        // A refresh is the same sign-in.
+        let session = sessions.refresh(&session.token).unwrap().unwrap();
+        assert!(resolve_jwt(&sessions, &token).is_ok());
+        // A session of somebody else does not count.
+        assert!(resolve_jwt(&sessions, &mint_jwt("u2", Some(session.id.clone()), None)).is_err());
+        sessions.revoke(&session.token);
+        assert_eq!(resolve_jwt(&sessions, &token), Err("INVALID_JWT"));
+    }
+
+    #[test]
+    fn a_jwt_loses_its_tenant_with_the_membership() {
+        let sessions = SessionStore::new();
+        let session = sessions.create("u1".into());
+        sessions
+            .set_tenant_membership_check(Arc::new(|tenant, user| (tenant, user) == ("org1", "u1")));
+        for (id, roles) in [(Some(session.id.clone()), 0), (None, 1)] {
+            let member = mint_jwt("u1", id.clone(), Some("org1"));
+            let removed = mint_jwt("u1", id, Some("org2"));
+            let ctx = resolve_jwt(&sessions, &member).unwrap();
+            assert_eq!(ctx.tenant_id.as_deref(), Some("org1"));
+            assert_eq!(ctx.roles.len(), roles);
+            assert_eq!(resolve_jwt(&sessions, &removed).unwrap().tenant_id, None);
+        }
     }
 
     #[test]

@@ -947,6 +947,90 @@ fn start_server(
     // before the notifier so the notifier can hold a strong ref and
     // forward every change event into the registry's `on_change`.
     let reactive_registry = crate::reactive::ReactiveRegistry::new(Arc::clone(&ws_hub));
+
+    // Admin token: read once at startup, not per-request.
+    let admin_token: Option<String> = std::env::var("PYLON_ADMIN_TOKEN").ok();
+    // Completes a resolved identity as the HTTP handler does after it
+    // resolves the token: admin designation, then the role in the active
+    // org. Without the role, a read policy that calls `auth.hasAnyRole(...)`
+    // denies every broadcast to a socket.
+    let enrich_identity: crate::request_auth::AuthEnricher = {
+        let rt = Arc::clone(&runtime);
+        let orgs = Arc::clone(&orgs);
+        Arc::new(move |ctx: &mut pylon_auth::AuthContext| {
+            lift_admin(&rt, ctx);
+            pylon_auth::org::enrich_active_org_role(&orgs, ctx);
+        })
+    };
+    ws_hub.set_auth_enricher(Arc::clone(&enrich_identity));
+    // The one resolver every transport uses: HTTP, both sync WebSockets, the
+    // SSE port, and shard connections (see `crate::request_auth`).
+    let ws_auth = Arc::new(crate::request_auth::AuthResolver {
+        enrich: Some(enrich_identity),
+        sessions: Arc::clone(&session_store),
+        api_keys: Arc::clone(&api_keys),
+        admin_token: admin_token.clone(),
+        jwt_secret: jwt_secret().cloned(),
+        jwt_issuer: jwt_issuer().cloned(),
+        accounts: Some(Arc::clone(&account_store)),
+        watched: Arc::default(),
+        database: match runtime.pg_shared_pool() {
+            Some(pool) => crate::request_auth::DatabaseProbe::new(move || {
+                pool.health_probe(std::time::Duration::from_secs(1)).is_ok()
+            }),
+            None => Default::default(),
+        },
+    });
+    ws_hub.set_auth_resolver(Arc::clone(&ws_auth));
+    // A connection keeps the identity it authenticated with. When a session
+    // ends (sign-out, revocation, password change, expiry), here or on
+    // another machine, the connections that used it are ended; the client
+    // reconnects with the token it holds now. The periodic pass also catches
+    // credentials no session event reports: an expired JWT, a revoked API
+    // key, a lost org membership.
+    let live_connections = Arc::new(crate::live_connections::LiveConnections::new(
+        Arc::clone(&ws_hub),
+        Arc::clone(&reactive_registry),
+        Arc::clone(&ws_auth),
+    ));
+    {
+        let live = Arc::downgrade(&live_connections);
+        let bus = Arc::clone(&cluster_bus);
+        session_store.on_session_end(Arc::new(move |user_ids: &[String], how| {
+            let Some(live) = live.upgrade() else {
+                return;
+            };
+            live.sessions_ended(user_ids);
+            if how == pylon_auth::SessionEnd::Revoked && bus.is_active() {
+                bus.publish(&pylon_cluster::Envelope::sessions_ended(
+                    bus.instance_id(),
+                    user_ids,
+                ));
+            }
+        }));
+    }
+    {
+        let live = Arc::downgrade(&live_connections);
+        let sessions = Arc::downgrade(&session_store);
+        let _ = std::thread::Builder::new()
+            .name("pylon-revalidate".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                std::thread::sleep(WS_REVALIDATE_INTERVAL);
+                // Expired sessions end here; the listener above ends their
+                // connections.
+                match sessions.upgrade() {
+                    Some(sessions) => {
+                        sessions.sweep_expired();
+                    }
+                    None => return,
+                }
+                match live.upgrade() {
+                    Some(live) => live.revalidate_all(),
+                    None => return,
+                }
+            });
+    }
     let fn_notifier: Arc<dyn pylon_router::ChangeNotifier> = Arc::new(
         crate::datastore::WsSseNotifier::with_cluster_bus(
             Arc::clone(&ws_hub),
@@ -958,7 +1042,8 @@ fn start_server(
         // Per-CRDT-broadcast re-auth needs the policy engine on the
         // notifier so a subscriber whose entity-read permission is
         // revoked mid-session stops receiving frames immediately.
-        .with_policy(Arc::clone(&policy_engine)),
+        .with_policy(Arc::clone(&policy_engine))
+        .with_live_connections(Arc::clone(&live_connections)),
     );
     // Writes made on the runtime itself (auth routes, the org store) are
     // logged and broadcast like entity API writes.
@@ -1028,6 +1113,7 @@ fn start_server(
         Arc::clone(&shared_manifest),
         Some(Arc::clone(&reactive_registry)),
         Some(Arc::clone(&policy_engine)),
+        Some(Arc::clone(&live_connections)),
     );
     // Live delivery: one dispatcher hands numbered changes, local and from
     // peers, to the hubs in number order. Started before the WS and SSE
@@ -1418,9 +1504,6 @@ fn start_server(
     let allow_credentials = !cors_allowlist.iter().any(|o| o == "*");
     let cors_allowlist = Arc::new(cors_allowlist);
 
-    // Admin token: read once at startup, not per-request.
-    let admin_token: Option<String> = std::env::var("PYLON_ADMIN_TOKEN").ok();
-
     // Trusted proxy hops for resolving the real client IP behind a
     // reverse proxy (Fly LB, nginx, CloudFront, etc.). Default 0 =
     // ignore X-Forwarded-For and use the socket peer (safe-by-default;
@@ -1608,95 +1691,6 @@ fn start_server(
             .ok()
         })
     };
-    // Build a shared WS auth bundle so the WS handshake resolves
-    // bearer tokens the same way HTTP does — admin token, API key,
-    // JWT, session. Pre-v0.3.72 the WS path only validated session
-    // tokens, leaving admin/API-key/JWT bearers silently broken on
-    // WS. Caught in the 2026-05-10 codex pass-3 audit (P3).
-    // Second half of WS identity resolution, mirroring what the HTTP
-    // handler does right after `resolve_bearer_token` (see the
-    // `lift_admin` / `enrich_active_org_role` block in the request
-    // path). The WS handshake resolved the bearer but stopped there, so
-    // sockets carried an EMPTY `roles` vec and any read policy calling
-    // `auth.hasAnyRole(...)` denied every broadcast to that client —
-    // invisible in practice, because unfiltered presence frames kept
-    // flowing on the same socket. Same closure is reused when a client's
-    // active org changes (`hub.set_auth_enricher`), since roles are
-    // per-active-org.
-    let ws_enrich: crate::ws::AuthEnricher = {
-        let rt = Arc::clone(&runtime);
-        let accounts = Arc::clone(&account_store);
-        let orgs_for_ws = Arc::clone(&orgs);
-        Arc::new(move |ctx: &mut pylon_auth::AuthContext| {
-            // The resolver already made an operator session no one on the
-            // app's surface; this keeps a re-enriched identity the same.
-            drop_operator_identity(&accounts, ctx);
-            lift_admin(&rt, ctx);
-            pylon_auth::org::enrich_active_org_role(&orgs_for_ws, ctx);
-        })
-    };
-    ws_hub.set_auth_enricher(Arc::clone(&ws_enrich));
-    // The one resolver every transport uses: HTTP, both sync WebSockets, the
-    // SSE port, and shard connections (see `crate::request_auth`).
-    let ws_auth = Arc::new(crate::request_auth::AuthResolver {
-        enrich: Some(Arc::clone(&ws_enrich)),
-        sessions: Arc::clone(&session_store),
-        api_keys: Arc::clone(&api_keys),
-        admin_token: admin_token.clone(),
-        jwt_secret: jwt_secret().cloned(),
-        jwt_issuer: jwt_issuer().cloned(),
-        accounts: Some(Arc::clone(&account_store)),
-    });
-    // A WebSocket keeps the identity it authenticated with. When a session
-    // ends (sign-out, revocation, password change, refresh, expiry), the
-    // connections that used it are ended and their reactive subscriptions
-    // dropped; the client reconnects with the token it holds now. The
-    // periodic pass also catches credentials no session event reports: an
-    // expired JWT, a revoked API key.
-    ws_hub.set_auth_resolver(Arc::clone(&ws_auth));
-    {
-        let hub = Arc::downgrade(&ws_hub);
-        let reactive = Arc::downgrade(&reactive_registry);
-        session_store.on_session_end(Arc::new(move |user_ids: &[String]| {
-            let Some(hub) = hub.upgrade() else {
-                return;
-            };
-            let ended = hub.revalidate_users(user_ids);
-            if let Some(reactive) = reactive.upgrade() {
-                for id in ended {
-                    reactive.disconnect_client(id);
-                }
-            }
-        }));
-    }
-    {
-        let hub = Arc::downgrade(&ws_hub);
-        let reactive = Arc::downgrade(&reactive_registry);
-        let sessions = Arc::downgrade(&session_store);
-        let _ = std::thread::Builder::new()
-            .name("pylon-ws-revalidate".into())
-            .stack_size(128 * 1024)
-            .spawn(move || loop {
-                std::thread::sleep(WS_REVALIDATE_INTERVAL);
-                // Expired sessions end here; the listener above ends
-                // their connections.
-                match sessions.upgrade() {
-                    Some(sessions) => {
-                        sessions.sweep_expired();
-                    }
-                    None => return,
-                }
-                let Some(hub) = hub.upgrade() else {
-                    return;
-                };
-                let ended = hub.revalidate_all_clients();
-                if let Some(reactive) = reactive.upgrade() {
-                    for id in ended {
-                        reactive.disconnect_client(id);
-                    }
-                }
-            });
-    }
     {
         let hub = Arc::clone(&ws_hub);
         let auth = Arc::clone(&ws_auth);

@@ -1,11 +1,11 @@
 ---
 title: JWT sessions
-description: "Exchange an opaque session for an optional short-lived, stateless JWT."
+description: "Exchange an opaque session for a short-lived JWT that other services can verify."
 ---
 
 By default, Pylon sessions are opaque 256-bit tokens that the server resolves and can revoke immediately. Most apps should use them.
 
-You sometimes need a stateless token format. Two cases: to authenticate microservices that verify without a session-store round-trip, or to pass through systems that expect a JWT. For these, Pylon creates HS256 JWTs from an existing session. The opaque session stays the source of truth; revoke, refresh, and list still use it. The JWT is a short-lived projection that downstream services validate on their own.
+You sometimes need a token that another service can verify without a session lookup, or that a system expects as a JWT. For these, Pylon creates HS256 JWTs from an existing session. The opaque session stays the source of truth; revoke, refresh, and list still use it.
 
 ## When to use JWTs (and when not to)
 
@@ -16,7 +16,9 @@ You sometimes need a stateless token format. Two cases: to authenticate microser
 | Accept tokens minted elsewhere (e.g. Auth0, third-party SSO) | Use the `jwt` plugin instead of `/api/auth/jwt` |
 | Need to revoke a specific token before it expires | Opaque session, not JWT |
 
-You cannot revoke a JWT before it expires. So the default lifetime is short (1 hour), and the opaque session is still the revoke target. If a JWT leaks, you must wait for it to expire or rotate `PYLON_JWT_SECRET` (which invalidates every JWT).
+A JWT names the session it came from in its `sid` claim. Pylon accepts it only while that session is live, so signing out or revoking the session ends the JWT on every Pylon server. A session refresh keeps it.
+
+Another service that checks only the signature accepts the JWT until it expires. The default lifetime is short (1 hour) for that reason. To end every JWT everywhere, rotate `PYLON_JWT_SECRET`.
 
 ## Algorithm
 
@@ -30,7 +32,9 @@ You cannot revoke a JWT before it expires. So the default lifetime is short (1 h
 | --- | --- | --- | --- |
 | `/api/auth/jwt` | POST | authenticated session | Exchange the current session for a JWT |
 
-An API key gets `403 API_KEY_AUTH_FORBIDDEN`: a JWT carries no scopes and cannot be revoked, so it would give the key more than it was issued.
+An API key gets `403 API_KEY_AUTH_FORBIDDEN`: a JWT carries no scopes, so it would give the key more than it was issued.
+
+A JWT cannot issue or manage credentials. This endpoint and the routes that create sessions, API keys, passkeys, backup codes, and email changes answer `403 JWT_AUTH_FORBIDDEN`. Use the session.
 
 ```bash
 curl -X POST https://your-app/api/auth/jwt \
@@ -53,13 +57,16 @@ Errors:
 | 401 | `AUTH_REQUIRED` | Caller isn't signed in |
 | 501 | `JWT_NOT_CONFIGURED` | `PYLON_JWT_SECRET` is not set or empty |
 
-The JWT carries the caller's identity at mint time: `sub` (user id), `tenant_id`, and `roles`. A `select-org` after minting does not update the JWT. The next call to `/api/auth/jwt` reflects the new active tenant.
+The JWT carries the caller's identity at mint time: `sub` (user id), `sid` (session id), `tenant_id`, and `roles`. A `select-org` after minting does not update the JWT. The next call to `/api/auth/jwt` reflects the new active tenant.
+
+On Pylon, the `tenant_id` counts only while the user is a member of that org, and the role is the one the user holds now. The `roles` claim is for other services.
 
 ## Claims
 
 ```typescript
 type JwtClaims = {
   sub: string;            // user_id
+  sid?: string;           // id of the session it came from (not a credential)
   iat: number;            // issued-at (unix seconds)
   exp: number;            // expires-at (unix seconds)
   iss: string;            // PYLON_JWT_ISSUER (defaults to "pylon")
@@ -77,13 +84,15 @@ A request can carry either an opaque session token or a JWT in `Authorization: B
 3. JWT (when `PYLON_JWT_SECRET` is set AND the token's 3-segment shape looks like a JWT)
 4. Session token
 
-JWT verification runs on every request that carries a JWT-shaped bearer. It checks the signature, `alg=HS256`, `exp` not in the past, and `iss` matches `PYLON_JWT_ISSUER` if set.
+JWT verification runs on every request that carries a JWT-shaped bearer. It checks the signature, `alg=HS256`, `exp` not in the past, `iss` matches `PYLON_JWT_ISSUER`, and the session named by `sid` is live.
+
+A JWT that another system signed with the same secret has no `sid`. Pylon accepts it until it expires, with its `roles` claim. The same holds for a JWT that Pylon 0.22.100 or older issued: rotate `PYLON_JWT_SECRET` after the upgrade if you set a long `PYLON_JWT_LIFETIME_SECS`.
 
 If verification fails, Pylon returns `401` with one of:
 
 | Code | Reason |
 | --- | --- |
-| `INVALID_JWT` | Signature mismatch, expired, wrong issuer, malformed |
+| `INVALID_JWT` | Signature mismatch, expired, wrong issuer, malformed, or its session ended |
 | `JWT_MISCONFIGURED` | `PYLON_JWT_SECRET` is set but `PYLON_JWT_ISSUER` is missing — refuse-to-validate by design (see Security guarantees) |
 
 ## Configuration
@@ -127,11 +136,11 @@ That plugin validates inbound JWTs against the upstream issuer's JWKS (RS256 / E
 - **HS256 + 256-bit secret** — `openssl rand -hex 32` produces a 32-byte secret. Anything shorter and `PYLON_JWT_SECRET` validates but the security argument weakens.
 - **`alg=HS256` enforced** — the `alg=none` attack and HS256/RS256 algorithm-confusion attack don't apply; Pylon's verify rejects any header where `alg != "HS256"`.
 - **Issuer pin** — refuse-to-validate when `PYLON_JWT_SECRET` is set but `PYLON_JWT_ISSUER` is missing.
-- **No revoke path** — JWTs are valid until `exp`. Keep lifetimes short (1 hour default). The underlying opaque session is still revocable via `/api/auth/session` / `/sessions` DELETE.
-- **Claims captured at mint time** — `tenant_id` and `roles` snapshot the session at issuance. Updating roles or running `/select-org` doesn't invalidate existing JWTs.
+- **Ends with its session on Pylon** — `DELETE /api/auth/session` and `/sessions` end the JWTs of those sessions. A service that verifies only the signature accepts them until `exp`.
+- **Claims captured at mint time** — other services see the `tenant_id` and `roles` of the moment the JWT was issued.
 
 ## Where to go next
 
 - **[Sessions](/auth/sessions)** — the opaque-token default and why it's usually the right answer
-- **[API keys](/auth/api-keys)** — long-lived server-to-server bearer tokens, also stateless but with explicit revoke
+- **[API keys](/auth/api-keys)** — long-lived server-to-server bearer tokens with scopes and revocation
 - **[Plugins / integrations](/plugins/integrations)** — accepting JWTs from upstream IdPs

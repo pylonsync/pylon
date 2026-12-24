@@ -115,6 +115,8 @@ pub(super) struct RequestMeta {
 
 /// Post-middleware per-request identity and client IP resolved before API/file/Studio handlers.
 pub(super) struct AuthedRequest {
+    /// Whether the request may act as a Studio operator.
+    pub(super) surface: crate::request_auth::Surface,
     pub(super) peer_ip: String,
     pub(super) auth_token: Option<String>,
     pub(super) bearer_rejected: bool,

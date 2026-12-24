@@ -11,6 +11,7 @@ use pylon_policy::{PolicyEngine, PolicyResult};
 use pylon_sync::{ChangeEvent, ChangeKind};
 
 use crate::ip_limit::{IpConnCounter, IpConnGuard};
+use crate::live_connections::{EndsWith, WatchGuard};
 use crate::request_auth::{AuthResolver, CookieTrust, Credentials, Surface};
 
 const NUM_SHARDS: usize = 16;
@@ -33,6 +34,8 @@ struct SseClient {
     bytes: Arc<tokio::sync::Semaphore>,
     writer: tokio::task::AbortHandle,
     auth: AuthContext,
+    /// Ends the stream with its credential. See [`AuthResolver::watch`].
+    watch: Option<WatchGuard>,
     #[cfg(test)]
     timeout: Option<Duration>,
 }
@@ -201,13 +204,14 @@ impl SseShard {
             bytes: Arc::new(tokio::sync::Semaphore::new(CLIENT_QUEUE_BYTES)),
             writer,
             auth,
+            watch: None,
             #[cfg(test)]
             timeout,
         };
         clients.insert(id, client);
     }
 
-    #[allow(dead_code)]
+    /// End a stream: dropping the client aborts its writer.
     fn remove(&self, id: u64) {
         self.clients.lock().unwrap().remove(&id);
     }
@@ -713,6 +717,33 @@ impl SseHub {
         id
     }
 
+    /// End the stream when `token` stops standing for `identity`.
+    fn watch_client(
+        &self,
+        id: u64,
+        auth: &AuthResolver,
+        token: Option<&str>,
+        identity: &AuthContext,
+    ) {
+        let shard = &self.shards[(id as usize) % NUM_SHARDS];
+        let watched = Arc::downgrade(shard);
+        let guard = auth.watch(
+            token,
+            Surface::App,
+            identity,
+            EndsWith::Identity,
+            move || {
+                if let Some(shard) = watched.upgrade() {
+                    shard.remove(id);
+                }
+            },
+        );
+        // A stream that has ended by now drops the guard here.
+        if let Some(client) = shard.clients.lock().unwrap().get_mut(&id) {
+            client.watch = guard;
+        }
+    }
+
     /// Total number of connected SSE clients across all shards.
     pub fn client_count(&self) -> usize {
         self.shards.iter().map(|s| s.count()).sum()
@@ -804,6 +835,42 @@ struct SseRequest {
     query_token: Option<String>,
 }
 
+/// The longest request head the port reads, and the time a client has to
+/// send it.
+const MAX_REQUEST_HEAD: usize = 32 * 1024;
+const REQUEST_HEAD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Read a request up to the blank line that ends its headers. A client can
+/// send it in any number of packets. `None` when the head is too long, or
+/// the client closes or runs out of time first.
+fn read_request_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + REQUEST_HEAD_DEADLINE;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok()?;
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        // The blank line can straddle two reads.
+        let from = head.len().saturating_sub(3);
+        head.extend_from_slice(&chunk[..n]);
+        if let Some(end) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(from + end + 4);
+            return (head.len() <= MAX_REQUEST_HEAD).then_some(head);
+        }
+        if head.len() > MAX_REQUEST_HEAD {
+            return None;
+        }
+    }
+}
+
 fn parse_sse_request(buf: &[u8]) -> Option<SseRequest> {
     let text = std::str::from_utf8(buf).ok()?;
     let mut lines = text.split("\r\n");
@@ -839,14 +906,13 @@ fn handle_sse_connection(
     mut stream: TcpStream,
     guard: IpConnGuard,
 ) {
-    // Consume the HTTP request headers. We use these to extract the
-    // credentials before sending the SSE response.
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let request = parse_sse_request(&buf[..n]).unwrap_or(SseRequest {
-        headers: Vec::new(),
-        query_token: None,
-    });
+    let Some(request) = read_request_head(&mut stream).and_then(|head| parse_sse_request(&head))
+    else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
     let header = |name: &str| {
         request
             .headers
@@ -897,6 +963,7 @@ fn handle_sse_connection(
         );
         return;
     }
+    let token = identity.token;
     let mut auth_ctx = identity.ctx;
     auth.enrich(&mut auth_ctx);
 
@@ -942,12 +1009,47 @@ fn handle_sse_connection(
 
     // Hand the stream + auth + IP-conn guard to the hub. The shard's
     // workers own writes; per-client filtering uses the auth captured
-    // here on every change-event broadcast.
-    hub.add_client(stream, auth_ctx, Some(guard));
+    // here on every change-event broadcast, until the credential ends.
+    let id = hub.add_client(stream, auth_ctx.clone(), Some(guard));
+    hub.watch_client(id, auth, token.as_deref(), &auth_ctx);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_request_head_split_across_packets_keeps_its_token() {
+        let (mut client, mut server) = socket_pair();
+        let sender = std::thread::spawn(move || {
+            for part in [
+                "GET / HT",
+                "TP/1.1\r\nAuthorization: Bearer a",
+                "bc\r\n\r",
+                "\n",
+            ] {
+                client.write_all(part.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            client
+        });
+        let head = read_request_head(&mut server).unwrap();
+        let request = parse_sse_request(&head).unwrap();
+        assert_eq!(
+            request.headers,
+            [("Authorization".to_string(), "Bearer abc".to_string())]
+        );
+        drop(sender.join().unwrap());
+        assert!(read_request_head(&mut server).is_none());
+    }
+
+    #[test]
+    fn a_request_head_has_a_maximum_length() {
+        let (mut client, mut server) = socket_pair();
+        std::thread::spawn(move || {
+            let _ = client.write_all(&vec![b'a'; MAX_REQUEST_HEAD * 2]);
+        });
+        assert!(read_request_head(&mut server).is_none());
+    }
+
     use super::*;
     use pylon_kernel::AppManifest;
 

@@ -116,7 +116,13 @@ export default action({
 });
 ```
 
-The browser goes to the returned URL, the person approves, and the provider sends the browser to `/api/connections/square/callback`. Pylon stores the tokens and sends the browser to `postRedirect`.
+The browser goes to the returned URL, the person approves, and the provider sends the browser to `/api/connections/square/callback`. Pylon stores the tokens and sends the browser to `postRedirect`, a path in your app.
+
+The person who starts a connection must also finish it. At the callback Pylon checks that the browser is signed in as the user who started the flow. A flow started with `POST /api/connections/<name>/auth-url` (the `ConnectAccount` button uses it) can also finish in the same browser without a session cookie. Any other browser gets `CONNECTION_OTHER_BROWSER` and nothing is stored, so an authorization URL sent to someone else does not connect their account.
+
+In a native app, open a web page of your app where the user is signed in, and start the connection there. The callback runs on the host in `PYLON_PUBLIC_URL`, so start the connection on that host.
+
+With `PYLON_COOKIE_SAME_SITE=strict`, or with bearer tokens instead of cookies, the callback carries no session cookie. Start the connection from the browser with `POST /api/connections/<name>/auth-url`, not with `ctx.connections.authorizeUrl` in a server function. `ConnectAccount` makes that request with the cookie; with a bearer token, send the request yourself with the `Authorization` header.
 
 Store keys with `ctx.connections.setCredentials(name, { ...fields })`. Remove a connection with `ctx.connections.disconnect(name)`.
 
@@ -148,7 +154,8 @@ When an app connection's token is about to expire, Pylon posts `{ connection, pr
 | --- | --- |
 | `CONNECTIONS_NOT_CONFIGURED` | The manifest declares no connections. |
 | `CONNECTION_UNKNOWN` | No connection has this name. |
-| `CONNECTION_FORBIDDEN` | A user connection with no signed-in caller, or a change to an app connection without admin. |
+| `CONNECTION_FORBIDDEN` | A user connection with no signed-in caller, a change to an app connection without admin, or `authorizeUrl` with no signed-in user to finish it. |
+| `CONNECTION_OTHER_BROWSER` | The browser at the callback is not signed in as the user who started the flow. Sign in and connect again. |
 | `CONNECTION_WRONG_KIND` | An OAuth call on an API-key connection, or the reverse. |
 | `CONNECTION_MANAGED` | The hosting platform runs this connection's OAuth flow. |
 | `CONNECTION_NOT_LINKED` | Nothing is connected yet. |

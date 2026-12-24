@@ -464,7 +464,7 @@ pub(super) fn try_handle(
         return None;
     }
 
-    // --- Deep health: shallow /health + a 500ms responsive-
+    // --- Deep health: shallow /health + a 2s responsive-
     // ness probe on the bun function runtime and, on Postgres, a
     // 2s database probe (a free pool slot + SELECT 1). Distinct route so
     // operators can choose: /health for "is the listener up?"
@@ -504,7 +504,7 @@ pub(super) fn try_handle(
     if url == "/health/deep" && method == Method::Get {
         let uptime = start_time.elapsed().as_secs();
         let probe = match fn_ops_ref.as_deref() {
-            Some(ops) => ops.pool.health_probe(std::time::Duration::from_millis(500)),
+            Some(ops) => ops.pool.health_probe(std::time::Duration::from_secs(2)),
             None => Ok(()), // no runtime configured = nothing to probe
         }
         // The database too: a pool that cannot hand out a connection

@@ -38,6 +38,7 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::ip_limit::IpConnCounter;
 pub use crate::ip_limit::IpConnGuard;
+use crate::live_connections::{EndsWith, WatchGuard};
 
 /// Bounds on a version 3 connection's datagram size (`?dmax=`). The low end
 /// leaves room for a datagram's header and one update; the high end is the
@@ -636,6 +637,11 @@ where
     }
     let writer_queue = Arc::clone(&queue);
     let writer_shard = Arc::clone(&shard);
+    let session_ended = SessionEnded::default();
+    let _watch = session_ended
+        .watch(&auth, params.credentials.explicit.clone(), &auth_ctx)
+        .await;
+    let writer_ended = session_ended.clone();
     // Pings carry the time they were sent, in microseconds since this. Only
     // a pong that answers one still outstanding is a round trip, once.
     let epoch = std::time::Instant::now();
@@ -698,6 +704,12 @@ where
                 return reason.to_string();
             }
             tokio::select! {
+                _ = writer_ended.wait() => {
+                    // The client connects again with the credentials it has
+                    // now, and is refused if they are no longer valid.
+                    close_with(&mut sink, CloseCode::Again, SESSION_ENDED.into()).await;
+                    return SESSION_ENDED.to_string();
+                }
                 _ = wake.notified() => {}
                 _ = ping.tick() => {
                     let sent = epoch.elapsed().as_micros() as u64;
@@ -728,6 +740,12 @@ where
                 break ConnectionEnd::Closed(
                     stopped.unwrap_or_else(|e| format!("writer task failed: {e}")),
                 );
+            }
+            // No further input counts. The writer says why and stops, unless
+            // it is stuck in a send.
+            _ = session_ended.wait() => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut writer).await;
+                break ConnectionEnd::Closed(SESSION_ENDED.into());
             }
             // The queue closed while the writer is stuck in a send to a
             // client that stopped reading; or the client went silent.
@@ -845,6 +863,50 @@ where
     shard.remove_queued_subscriber(&queue);
     writer.abort();
     end
+}
+
+pub(crate) const SESSION_ENDED: &str = "session ended";
+
+/// Tells a connection's tasks that the credential it opened with has ended.
+#[derive(Clone)]
+pub(crate) struct SessionEnded(tokio::sync::watch::Sender<bool>);
+
+impl Default for SessionEnded {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(false))
+    }
+}
+
+impl SessionEnded {
+    /// Start watching the credential (see [`AuthResolver::watch`]). It reads
+    /// the session, so it runs off the async workers.
+    pub(crate) async fn watch(
+        &self,
+        auth: &Arc<AuthResolver>,
+        token: Option<String>,
+        identity: &pylon_auth::AuthContext,
+    ) -> Option<WatchGuard> {
+        let (auth, identity, ended) = (Arc::clone(auth), identity.clone(), self.clone());
+        tokio::task::spawn_blocking(move || {
+            auth.watch(
+                token.as_deref(),
+                Surface::App,
+                &identity,
+                EndsWith::Identity,
+                move || {
+                    ended.0.send_replace(true);
+                },
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Returns once the credential has ended. Safe to cancel.
+    pub(crate) async fn wait(&self) {
+        let _ = self.0.subscribe().wait_for(|ended| *ended).await;
+    }
 }
 
 type WsSink<S> = futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>;

@@ -127,6 +127,7 @@ impl RelayAuthClaims {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::live_connections::{EndsWith, WatchGuard};
 use crate::metrics::Metrics;
 
 // ---------------------------------------------------------------------------
@@ -301,6 +302,37 @@ impl<W: std::io::Write> SseBody<W> {
     }
 }
 
+/// Whether the credential that opened a function stream still stands.
+pub(super) struct StreamWatch {
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    _guard: Option<WatchGuard>,
+}
+
+impl StreamWatch {
+    pub(super) fn new(
+        auth: &crate::request_auth::AuthResolver,
+        token: Option<&str>,
+        surface: crate::request_auth::Surface,
+        identity: &pylon_auth::AuthContext,
+        stream: &Arc<crate::stream_hub::StreamEntry>,
+    ) -> Self {
+        let stream = Arc::clone(stream);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ended);
+        Self {
+            _guard: auth.watch(token, surface, identity, EndsWith::User, move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                stream.wake();
+            }),
+            ended,
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Serve a hub-backed resumable stream as SSE.
 ///
 /// Replays frames after `since`, then live-tails with heartbeats until
@@ -311,6 +343,8 @@ impl<W: std::io::Write> SseBody<W> {
 /// The producer never blocks on this connection: frames come from the
 /// hub's ring, and a disconnect just drops the subscriber while the
 /// handler keeps filling the buffer for a later resume.
+///
+/// The stream stops when the caller's session ends.
 ///
 /// Holds a StreamLimiter slot for the connection's lifetime. Returns
 /// `Err(request)` when the limiter is at cap (caller answers 503).
@@ -326,6 +360,7 @@ pub(super) fn spawn_hub_sse(
     // parsers yield both as empty chunks). Resume connections are only
     // ever opened by cursor-aware clients and get the full framing.
     legacy_quiet: bool,
+    watch: StreamWatch,
     method: &'static str,
     stream_limiter: &Arc<StreamLimiter>,
     peer_ip: std::net::IpAddr,
@@ -382,7 +417,24 @@ pub(super) fn spawn_hub_sse(
             }
             let mut after = since;
             loop {
-                match hub.wait_frames(&entry, after, std::time::Duration::from_secs(15)) {
+                let next =
+                    hub.wait_frames(&entry, after, std::time::Duration::from_secs(15), || {
+                        watch.has_ended()
+                    });
+                match next {
+                    crate::stream_hub::WaitOutcome::Stopped => {
+                        let frame = format!(
+                            "event: error\ndata: {}\n\n",
+                            serde_json::json!({
+                                "code": "SESSION_ENDED",
+                                "message": "the session that opened this stream has ended",
+                            })
+                        );
+                        if body.send(frame.as_bytes()).is_ok() {
+                            let _ = body.finish();
+                        }
+                        break;
+                    }
                     crate::stream_hub::WaitOutcome::Frames(frames, ended) => {
                         let mut out = String::new();
                         for f in &frames {

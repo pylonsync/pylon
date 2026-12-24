@@ -45,7 +45,10 @@ PYLON_CLUSTER_NAMESPACE=my-app \
 
 Postgres stores the entities, sessions, global sync sequence, and
 persistent change log. Redis carries low-latency events between the
-running processes.
+running processes. One of those events is a sign-out: the other servers
+close the user's open connections. Without the event, a server refuses
+requests of the session within 5 seconds and closes its connections
+within 30 seconds.
 
 Stack0 Cloud uses the built-in relay. It does not add Redis to a
 customer project. The control plane gives each project a derived relay

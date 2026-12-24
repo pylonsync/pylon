@@ -43,7 +43,9 @@ use wtransport::endpoint::endpoint_side::Server;
 use wtransport::error::ConnectionError;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
 
-use crate::shard_ws::{frame_v2_of, log_connection_end_as, process_input, ConnectionEnd};
+use crate::shard_ws::{
+    frame_v2_of, log_connection_end_as, process_input, ConnectionEnd, SessionEnded, SESSION_ENDED,
+};
 
 /// How long a certificate is valid. Browsers accept at most 14 days.
 const CERT_VALIDITY_DAYS: u32 = 13;
@@ -650,8 +652,13 @@ async fn run_session(
         queue.set_notifier(move || wake.notify_one());
     }
     let codec = wire::codec_byte(shard.snapshot_format());
+    let session_ended = SessionEnded::default();
+    let _watch = session_ended
+        .watch(&auth, hello.token.clone(), &auth_ctx)
+        .await;
     let writer = {
         let (queue, shard, conn) = (Arc::clone(&queue), Arc::clone(&shard), conn.clone());
+        let session_ended = session_ended.clone();
         async move {
             let mut transferred: Option<String> = None;
             loop {
@@ -688,7 +695,16 @@ async fn run_session(
                     close_after_notice(&conn, &mut send, code, &reason).await;
                     return reason;
                 }
-                wake.notified().await;
+                tokio::select! {
+                    _ = session_ended.wait() => {
+                        // The client connects again with the credentials it
+                        // has now, and is refused if they are not valid.
+                        close_after_notice(&conn, &mut send, close_code::AGAIN, SESSION_ENDED)
+                            .await;
+                        return SESSION_ENDED.to_string();
+                    }
+                    _ = wake.notified() => {}
+                }
             }
         }
     };
@@ -733,6 +749,12 @@ async fn run_session(
                     if let Some(acks) = wire::decode_datagram_acks(&datagram) {
                         queue.push_datagram_acks(&acks);
                     }
+                }
+                // No further input counts. The writer says why and stops,
+                // unless it is stuck in a send.
+                _ = session_ended.wait() => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut writer).await;
+                    return close(conn, close_code::AGAIN, SESSION_ENDED);
                 }
                 stopped = &mut writer => {
                     return ConnectionEnd::Closed(

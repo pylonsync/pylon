@@ -1174,60 +1174,15 @@ impl Shard {
             .map(|(id, h)| (*id, Arc::clone(h)))
             .collect()
     }
+}
 
-    /// Refresh the `tenant_id` on every connection in this shard whose
-    /// authenticated `user_id` matches. Returns the number of clients
-    /// updated so the hub-level aggregator can log + emit metrics.
-    ///
-    /// Called from the runtime's session-changed hook so the per-WS
-    /// `AuthContext` tracks the user's freshly-selected org without
-    /// requiring a reconnect. Read paths (`broadcast_change`,
-    /// `send_text_to_user`) acquire read locks, so a concurrent
-    /// update is a brief write-lock contention — no tearing.
-    fn update_tenant_for_user(
-        &self,
-        user_id: &str,
-        new_tenant: Option<&str>,
-        enrich: Option<&AuthEnricher>,
-    ) -> usize {
-        let handles: Vec<ClientSocket> = {
-            let clients = self.clients.lock().unwrap();
-            clients
-                .values()
-                .filter(|h| {
-                    let auth = match h.auth.read() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    auth.user_id.as_deref() == Some(user_id)
-                })
-                .map(Arc::clone)
-                .collect()
-        };
-        let mut updated = 0usize;
-        for handle in handles {
-            let mut auth = match handle.auth.write() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            auth.tenant_id = new_tenant.map(|t| t.to_string());
-            // Roles are per-ACTIVE-ORG, so the old org's role must not
-            // survive the switch — `enrich_active_org_role` no-ops when
-            // `roles` is already populated, so reset to the credential's
-            // own roles (JWT claims; usually none) before re-running.
-            // Skipped when no enricher is installed: clearing without a
-            // way to repopulate would only lose information.
-            if let Some(enrich) = enrich {
-                auth.roles = match handle.base_roles.read() {
-                    Ok(g) => g.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                enrich(&mut auth);
-            }
-            updated += 1;
-        }
-        updated
-    }
+/// What [`WsHub::refresh_identity`] did.
+#[derive(Default)]
+pub struct RefreshedClients {
+    /// Connections that act as this identity now.
+    pub updated: Vec<(u64, AuthContext)>,
+    /// Connections that were ended.
+    pub ended: Vec<u64>,
 }
 
 /// High-performance WebSocket broadcast hub with sharded client storage.
@@ -1328,7 +1283,7 @@ pub struct WsHub {
     /// inside the wire projection.
     auth_user: pylon_kernel::ManifestAuthUserConfig,
     /// Identity-completion hook re-applied when a client's active org
-    /// changes (`update_tenant_for_user`). See [`AuthEnricher`].
+    /// changes (`refresh_identity`). See [`AuthEnricher`].
     auth_enricher: Mutex<Option<AuthEnricher>>,
     /// The token resolver the connections authenticated with, used to
     /// re-resolve them when a session ends ([`WsHub::revalidate_user`]).
@@ -2045,41 +2000,68 @@ impl WsHub {
         }
     }
 
-    /// Refresh the `tenant_id` on every active WS connection
-    /// authenticated as `user_id`. Called by the runtime's
-    /// session-changed hook (after `/api/auth/select-org`,
-    /// `/api/auth/clear-org`, or a cluster-bus envelope from a peer)
-    /// so the per-client `AuthContext` carried into subsequent
-    /// `broadcast_change` / `handle_crdt_control` /
-    /// `handle_reactive_control` invocations reflects the user's
-    /// freshly-selected org.
+    /// Resolve the token of every connection of `user_id` again, and move
+    /// the connection to the identity it stands for now: another org after
+    /// `/api/auth/select-org`, and the role in that org. Each connection
+    /// follows its own token, so selecting an org in one session does not
+    /// move the sockets of another session, a JWT or an API key.
     ///
-    /// Without this refresh, the WS retained the `AuthContext`
-    /// captured at handshake time for its whole lifetime: a user who
-    /// switched orgs mid-session kept subscribing under the *previous*
-    /// tenant and saw no rows from the org they just landed on. The
-    /// `session-changed` client envelope alone wasn't enough — the
-    /// client SDK refreshed its local session view but the server's
-    /// per-socket auth stayed stale until reconnect.
+    /// Called by the session-changed hook, here and for a change on another
+    /// server. Without it a socket keeps the identity from its handshake: it
+    /// would show nothing from the org the user just selected, and keep
+    /// delivering rows from the one they left.
     ///
-    /// Runs synchronously across shards. The update path is
-    /// write-locked but trivially fast (one struct-field swap per
-    /// connection) and rare (session mutations only). Read paths
-    /// (`broadcast_change`, `send_text_to_user`) wait at most one
-    /// write release.
-    ///
-    /// Returns the total number of connections touched, primarily
-    /// for telemetry — a session-change with zero matching sockets
-    /// means the user has no open tabs on this machine.
-    pub fn update_tenant_for_user(&self, user_id: &str, new_tenant: Option<&str>) -> usize {
-        let enrich = match self.auth_enricher.lock() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+    /// A connection whose token no longer resolves to the user is ended.
+    pub fn refresh_identity(&self, user_id: &str) -> RefreshedClients {
+        let mut refreshed = RefreshedClients::default();
+        let Some(resolver) = self.auth_resolver() else {
+            return refreshed;
         };
-        self.shards
-            .iter()
-            .map(|s| s.update_tenant_for_user(user_id, new_tenant, enrich.as_ref()))
-            .sum()
+        let users = HashSet::from([user_id]);
+        for shard in &self.shards {
+            for (id, handle) in shard.clients_of_users(&users) {
+                let Some(token) = handle.token.as_deref() else {
+                    continue;
+                };
+                let resolved = resolver
+                    .recheck_token(Some(token), Surface::App)
+                    .ok()
+                    .filter(|ctx| ctx.user_id.as_deref() == Some(user_id));
+                let Some(resolved) = resolved else {
+                    // A key or JWT whose lookup failed is checked again by
+                    // the next pass.
+                    if !resolver.has_ended(token, || false) {
+                        continue;
+                    }
+                    self.end_client(id, &handle);
+                    refreshed.ended.push(id);
+                    continue;
+                };
+                let base_roles = resolved.roles.clone();
+                let auth = self.current_auth(&resolved, base_roles.clone());
+                *handle
+                    .base_roles
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = base_roles;
+                *handle
+                    .auth
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = auth.clone();
+                self.room_access_cache
+                    .lock()
+                    .unwrap()
+                    .retain(|(client, _), _| *client != id);
+                refreshed.updated.push((id, auth));
+            }
+        }
+        refreshed
+    }
+
+    fn auth_resolver(&self) -> Option<Arc<AuthResolver>> {
+        self.auth_resolver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Install the resolver used to re-check connection tokens when a
@@ -2121,11 +2103,7 @@ impl WsHub {
     }
 
     fn revalidate(&self, only_users: Option<&HashSet<&str>>) -> Vec<u64> {
-        let resolver = match self.auth_resolver.lock() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        let Some(resolver) = resolver else {
+        let Some(resolver) = self.auth_resolver() else {
             return Vec::new();
         };
         let mut ended = Vec::new();
@@ -2136,9 +2114,9 @@ impl WsHub {
             };
             for (id, handle) in handles {
                 // An anonymous connection has no credential to end.
-                if handle.token.is_none() {
+                let Some(token) = handle.token.as_deref() else {
                     continue;
-                }
+                };
                 let previous = match handle.auth.read() {
                     Ok(g) => g.clone(),
                     Err(poisoned) => poisoned.into_inner().clone(),
@@ -2146,10 +2124,12 @@ impl WsHub {
                 // Resolve from the credential before adding current database
                 // roles and admin status. Stored privileges can be revoked
                 // without changing the user or active tenant.
-                let still_valid = resolver
-                    .recheck_token(handle.token.as_deref(), Surface::App)
-                    .is_ok_and(|ctx| self.current_auth(&ctx, ctx.roles.clone()) == previous);
-                if !still_valid {
+                let ended_now = resolver.has_ended(token, || {
+                    resolver
+                        .recheck_token(Some(token), Surface::App)
+                        .is_ok_and(|ctx| self.current_auth(&ctx, ctx.roles.clone()) == previous)
+                });
+                if ended_now {
                     self.end_client(id, &handle);
                     ended.push(id);
                 }
@@ -3309,13 +3289,7 @@ fn handle_reactive_control(
             // Map AuthContext → AuthInfo. Carries the FULL identity
             // (roles included) so RBAC-style policies see the same
             // values on re-run as on the first run.
-            let auth_info = pylon_functions::protocol::AuthInfo {
-                user_id: auth_ctx.user_id.clone(),
-                is_admin: auth_ctx.is_admin,
-                tenant_id: auth_ctx.tenant_id.clone(),
-                roles: auth_ctx.roles.clone(),
-                is_guest: auth_ctx.is_guest,
-            };
+            let auth_info = crate::reactive::auth_info(auth_ctx);
             // Dispatch the initial run to the re-runner thread —
             // the WS reader thread MUST NOT block on fn_ops.call.
             // The re-runner picks it up, runs the handler, captures
@@ -4050,6 +4024,7 @@ mod tests {
             manifest,
             None,
             None,
+            None,
         );
         let handler = bus.0.lock().unwrap().clone().unwrap();
         for entity in ["Restricted", "FormerlyPrivate", "User", "Unknown"] {
@@ -4271,6 +4246,8 @@ mod tests {
             jwt_issuer: None,
             accounts: None,
             enrich: None,
+            watched: Arc::default(),
+            database: Default::default(),
         };
         let upgrade = |extra: Vec<crate::http_transport::Header>| {
             let mut headers = vec![
@@ -4533,7 +4510,7 @@ mod tests {
         // Org switch: the previous org's role must not survive, or a
         // member of org1 keeps owner rights while scoped to org2. The
         // enricher no-ops on a non-empty `roles`, which is why
-        // `update_tenant_for_user` clears before re-running it.
+        // `refresh_identity` starts from the credential's own roles.
         ctx.tenant_id = Some("org2".into());
         ctx.roles.clear();
         let deny_enrich: AuthEnricher = Arc::new(|_c: &mut AuthContext| {});
@@ -5386,6 +5363,8 @@ mod tests {
             jwt_issuer: None,
             accounts: None,
             enrich: None,
+            watched: Arc::default(),
+            database: Default::default(),
         });
         let identity = Ok(Identity {
             ctx: AuthContext::user("ping-tester".into()),
