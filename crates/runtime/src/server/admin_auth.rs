@@ -144,6 +144,20 @@ pub(super) fn admin_bearer(request: &crate::http_transport::Request) -> Option<&
     (scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty()).then(|| token.trim())
 }
 
+/// Whether the request bears `PYLON_STUDIO_TOKEN`, the hosting platform's key
+/// to `POST /admin/studio-ticket`. It opens no other route. A value under 32
+/// characters counts as unset.
+pub(super) fn bears_studio_token(request: &crate::http_transport::Request) -> bool {
+    let Some(expected) = std::env::var("PYLON_STUDIO_TOKEN")
+        .ok()
+        .filter(|t| t.len() >= 32)
+    else {
+        return false;
+    };
+    admin_bearer(request)
+        .is_some_and(|t| pylon_auth::constant_time_eq(t.as_bytes(), expected.as_bytes()))
+}
+
 pub(super) fn verify_admin_or_metrics_auth(
     request: &crate::http_transport::Request,
     admin_token: Option<&str>,

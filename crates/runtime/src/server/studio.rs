@@ -304,7 +304,7 @@ pub(crate) enum StudioAccess {
 // Studio access tickets — one-command owner sign-in (`pylon studio`)
 //
 // The operator never sees the app's admin token. The control plane (which
-// holds the token) POSTs /admin/studio-ticket to mint a single-use,
+// holds PYLON_STUDIO_TOKEN) POSTs /admin/studio-ticket to mint a single-use,
 // short-lived ticket; the browser then GETs /studio/enter?ticket=<t>, which
 // consumes it and mints an operator session. The ticket is bound to a
 // reserved `cloud-owner` operator, so the existing studio_access() operator

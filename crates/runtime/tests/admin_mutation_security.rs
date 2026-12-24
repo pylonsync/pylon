@@ -11,6 +11,7 @@ use pylon_runtime::Runtime;
 use serde_json::{json, Value};
 
 const ADMIN_TOKEN: &str = "studio-e2e-admin-token";
+const STUDIO_TOKEN: &str = "review-studio-token-of-32-characters-or-more";
 
 fn user_field(name: &str, ty: &str) -> ManifestField {
     ManifestField {
@@ -83,6 +84,7 @@ fn start_server(rt: Arc<Runtime>) -> u16 {
         std::env::set_var("PYLON_FUNCTIONS_DIR", functions);
         std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
         std::env::set_var("PYLON_METRICS_TOKEN", "review-metrics-token");
+        std::env::set_var("PYLON_STUDIO_TOKEN", STUDIO_TOKEN);
         std::env::set_var("PYLON_CORS_ORIGIN", "https://app.example.test");
         std::env::remove_var("PYLON_ADMIN_EMAILS");
         std::env::set_var("PYLON_AUTH_LOGIN_IP_PER_MIN", "1000");
@@ -170,14 +172,8 @@ fn http_with(
     (status, body)
 }
 
-fn studio_cookie(port: u16) -> String {
-    let (status, body) = http(
-        port,
-        "POST",
-        "/admin/studio-ticket",
-        Some(ADMIN_TOKEN),
-        None,
-    );
+fn studio_cookie(port: u16, token: &str) -> String {
+    let (status, body) = http(port, "POST", "/admin/studio-ticket", Some(token), None);
     assert_eq!(status, 200, "{body}");
     let value: Value = serde_json::from_str(&body).unwrap();
     let path = format!("/studio/enter?ticket={}", value["ticket"].as_str().unwrap());
@@ -234,7 +230,7 @@ fn admin_mutations_enforce_credentials_origin_and_body_limits() {
         .0,
         201
     );
-    let cookie = studio_cookie(port);
+    let cookie = studio_cookie(port, ADMIN_TOKEN);
     let app_cookie = cookie.replacen("_studio=", "=", 1);
     let legacy_headers = format!("Cookie: {app_cookie}\r\nOrigin: https://evil.example.test\r\nContent-Type: application/json\r\n");
     assert_eq!(
@@ -395,4 +391,31 @@ fn admin_mutations_enforce_credentials_origin_and_body_limits() {
         .0,
         200
     );
+}
+
+/// The hosting platform's token signs an owner in to Studio and does nothing
+/// else with the admin API.
+#[test]
+fn the_studio_token_issues_a_ticket_and_opens_no_other_route() {
+    let port = start_server(test_runtime());
+    let cookie = studio_cookie(port, STUDIO_TOKEN);
+    let headers = format!("Cookie: {cookie}\r\n");
+    let (status, _) = http_with(port, "GET", "/admin/operators", None, None, &headers);
+    assert_eq!(status, 200, "the ticket's session is an operator");
+
+    let payload = json!({"username":"x", "password":"review-password-12345"}).to_string();
+    for (method, path) in [
+        ("GET", "/admin/operators"),
+        ("POST", "/admin/operators"),
+        ("GET", "/admin/entities"),
+        ("GET", "/metrics"),
+        ("GET", "/api/entities/User"),
+        ("DELETE", "/api/entities/User/none"),
+    ] {
+        let (status, body) = http(port, method, path, Some(STUDIO_TOKEN), Some(&payload));
+        assert!(
+            [401, 403].contains(&status),
+            "{method} {path}: {status} {body}"
+        );
+    }
 }

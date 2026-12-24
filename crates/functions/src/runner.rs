@@ -899,6 +899,7 @@ impl FnRunner {
             // adds each instance's own token to the requests it makes.
             // App code gets neither.
             .env_remove("PYLON_SERVICES_TOKEN")
+            .env_remove("PYLON_STUDIO_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
