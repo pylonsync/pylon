@@ -863,7 +863,7 @@ fn read_request_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
         head.extend_from_slice(&chunk[..n]);
         if let Some(end) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
             head.truncate(from + end + 4);
-            return Some(head);
+            return (head.len() <= MAX_REQUEST_HEAD).then_some(head);
         }
         if head.len() > MAX_REQUEST_HEAD {
             return None;

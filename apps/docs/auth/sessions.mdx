@@ -97,7 +97,7 @@ Useful when a user changes their password or you suspect account compromise.
 ### What ends with a session
 
 - Requests with the token get `401`, or run as an anonymous caller on public routes. Other servers on the same Postgres database follow within 5 seconds.
-- Open connections close: the sync WebSocket, the SSE port, shard connections, and streams of server functions.
+- Open connections close: the sync WebSocket, the SSE port, shard connections, and streams of server functions. Other servers do this at once when a cluster bus is set, and within 30 seconds without one.
 - [JWTs](/auth/jwt) issued from the session stop working on Pylon.
 
 If the session store cannot be written, sign-out answers `503 SESSION_STORE_FAILED` and the cookie stays, so the user can try again.

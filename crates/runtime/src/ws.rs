@@ -2028,6 +2028,11 @@ impl WsHub {
                     .ok()
                     .filter(|ctx| ctx.user_id.as_deref() == Some(user_id));
                 let Some(resolved) = resolved else {
+                    // A key or JWT whose lookup failed is checked again by
+                    // the next pass.
+                    if !resolver.has_ended(token, || false) {
+                        continue;
+                    }
                     self.end_client(id, &handle);
                     refreshed.ended.push(id);
                     continue;

@@ -119,6 +119,13 @@ pub fn new_binding() -> (String, String) {
     (value, hash)
 }
 
+/// The binding of a browser that already has one, `value`, so flows started in
+/// several tabs can each finish. `None` when it is not one of ours.
+pub fn reuse_binding(value: &str) -> Option<(String, String)> {
+    let ours = value.len() == new_code().len() && value.bytes().all(|b| b.is_ascii_graphic());
+    ours.then(|| (value.to_string(), key_for(value)))
+}
+
 /// Whether `value`, a binding cookie, is the one whose hash was kept.
 pub fn binding_matches(value: &str, hash: &str) -> bool {
     constant_time_eq(key_for(value).as_bytes(), hash.as_bytes())

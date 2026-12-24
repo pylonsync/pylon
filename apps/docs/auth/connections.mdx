@@ -122,7 +122,7 @@ The person who starts a connection must also finish it. At the callback Pylon ch
 
 In a native app, open a web page of your app where the user is signed in, and start the connection there. The callback runs on the host in `PYLON_PUBLIC_URL`, so start the connection on that host.
 
-With `PYLON_COOKIE_SAME_SITE=strict` or bearer tokens instead of cookies, the callback carries no session cookie. Start the connection from the browser with `ConnectAccount` or `POST /api/connections/<name>/auth-url`, not with `ctx.connections.authorizeUrl` in a server function.
+With `PYLON_COOKIE_SAME_SITE=strict`, or with bearer tokens instead of cookies, the callback carries no session cookie. Start the connection from the browser with `POST /api/connections/<name>/auth-url`, not with `ctx.connections.authorizeUrl` in a server function. `ConnectAccount` makes that request with the cookie; with a bearer token, send the request yourself with the `Authorization` header.
 
 Store keys with `ctx.connections.setCredentials(name, { ...fields })`. Remove a connection with `ctx.connections.disconnect(name)`.
 

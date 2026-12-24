@@ -193,17 +193,54 @@ pub struct LiveConnections {
     ws: Arc<WsHub>,
     reactive: Arc<ReactiveRegistry>,
     auth: Arc<AuthResolver>,
+    ended: Mutex<EndedUsers>,
+}
+
+/// Users whose connections are still to be checked. A check can find more
+/// ended sessions, which are added here and not checked inside it.
+#[derive(Default)]
+struct EndedUsers {
+    waiting: Vec<String>,
+    /// One thread is working through `waiting`.
+    in_progress: bool,
 }
 
 impl LiveConnections {
     pub fn new(ws: Arc<WsHub>, reactive: Arc<ReactiveRegistry>, auth: Arc<AuthResolver>) -> Self {
-        Self { ws, reactive, auth }
+        Self {
+            ws,
+            reactive,
+            auth,
+            ended: Mutex::default(),
+        }
     }
 
     /// Sessions of these users ended on this server.
     pub fn sessions_ended(&self, users: &[String]) {
-        self.drop_queries(self.ws.revalidate_users(users));
-        self.auth.watched.revalidate(Some(users), &self.auth);
+        {
+            let mut ended = self.ended.lock().unwrap();
+            for user in users {
+                if !ended.waiting.contains(user) {
+                    ended.waiting.push(user.clone());
+                }
+            }
+            if ended.in_progress {
+                return;
+            }
+            ended.in_progress = true;
+        }
+        loop {
+            let users = {
+                let mut ended = self.ended.lock().unwrap();
+                if ended.waiting.is_empty() {
+                    ended.in_progress = false;
+                    return;
+                }
+                std::mem::take(&mut ended.waiting)
+            };
+            self.drop_queries(self.ws.revalidate_users(&users));
+            self.auth.watched.revalidate(Some(&users), &self.auth);
+        }
     }
 
     /// Another server ended sessions of these users.

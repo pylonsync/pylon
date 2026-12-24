@@ -261,7 +261,10 @@ pub(super) fn try_handle(
         let caller = auth_ctx.user_id.as_deref().filter(|_| !auth_ctx.is_guest);
         // The callback finishes only in this browser, or in one signed in
         // as this user.
-        let (binding, binding_hash) = pylon_auth::session_handoff::new_binding();
+        let cookie = connect_cookie(ctx, &request);
+        let (binding, binding_hash) = request_cookie(&request, &cookie.name)
+            .and_then(|value| pylon_auth::session_handoff::reuse_binding(&value))
+            .unwrap_or_else(pylon_auth::session_handoff::new_binding);
         let result = mgr
             .owner_for(name, caller, auth_ctx.is_admin, true)
             .and_then(|owner| {
@@ -306,7 +309,6 @@ pub(super) fn try_handle(
                 ),
         );
         if status == 200 {
-            let cookie = connect_cookie(ctx, &request);
             response.add_header(
                 Header::from_bytes(
                     "Set-Cookie",
@@ -446,9 +448,6 @@ pub(super) fn try_handle(
         if let Some(loc) = location.as_deref() {
             resp = resp.with_header(Header::from_bytes("Location", loc.as_bytes()).unwrap());
         }
-        resp = resp.with_header(
-            Header::from_bytes("Set-Cookie", cookie.clear_value_for(&cookie.name)).unwrap(),
-        );
         resp = resp.with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
         let response = with_security_headers(resp);
         let _ = request.respond(response);

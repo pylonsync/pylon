@@ -174,6 +174,24 @@ impl SessionBackend for SqliteSessionBackend {
         .map(|n| n > 0)
     }
 
+    fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
+        self.execute(
+            &format!(
+                "UPDATE {TABLE} SET token = ?2, expires_at = ?3, created_at = ?4,
+                     session_id = ?5
+                 WHERE token = ?1"
+            ),
+            rusqlite::params![
+                old_token,
+                new.token,
+                new.expires_at as i64,
+                new.created_at as i64,
+                new.id,
+            ],
+        )
+        .map(|n| n > 0)
+    }
+
     fn remove(&self, token: &str) -> Result<bool, String> {
         self.execute(&format!("DELETE FROM {TABLE} WHERE token = ?1"), [token])
             .map(|n| n > 0)
@@ -346,6 +364,26 @@ mod pg {
             .map(|n| n > 0)
         }
 
+        fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
+            let replaced = self.execute(
+                &format!(
+                    "UPDATE {PG_TABLE} SET token = $2, expires_at = $3, created_at = $4,
+                         session_id = $5
+                     WHERE token = $1"
+                ),
+                &[
+                    &old_token,
+                    &new.token,
+                    &(new.expires_at as i64),
+                    &(new.created_at as i64),
+                    &new.id,
+                ],
+            )?;
+            // The pool sends the statement again after a lost connection, and
+            // the second run finds the old row gone.
+            Ok(replaced > 0 || self.load(&new.token)?.is_some())
+        }
+
         fn remove(&self, token: &str) -> Result<bool, String> {
             self.execute(
                 &format!("DELETE FROM {PG_TABLE} WHERE token = $1"),
@@ -413,6 +451,22 @@ mod tests {
         assert_eq!(backend.remove(&session.token), Ok(true));
         assert_eq!(backend.remove(&session.token), Ok(false));
         assert!(backend.load_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rotated_session_replaces_its_row() {
+        let backend = SqliteSessionBackend::in_memory().unwrap();
+        let old = Session::new("u".to_string());
+        backend.insert(&old).unwrap();
+        let new = Session {
+            id: old.id.clone(),
+            ..Session::new("u".to_string())
+        };
+        assert_eq!(backend.rotate(&old.token, &new), Ok(true));
+        assert_eq!(backend.load_all().unwrap(), vec![new.clone()]);
+        let late = Session::new("u".to_string());
+        assert_eq!(backend.rotate(&old.token, &late), Ok(false));
+        assert_eq!(backend.load_all().unwrap(), vec![new]);
     }
 
     #[test]

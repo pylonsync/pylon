@@ -1719,8 +1719,10 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
 }
 
 /// The most ops one push applies. The rest are answered `pending`, which
-/// clients keep queued and send again.
-const MAX_PUSH_OPS: usize = 1_000;
+/// clients keep queued and send again. High, because a client does not rebase
+/// a `pending` edit: one that follows another edit of the same row across the
+/// limit is answered with a conflict.
+const MAX_PUSH_OPS: usize = 10_000;
 
 fn change_kind_label(kind: &ChangeKind) -> &'static str {
     match kind {

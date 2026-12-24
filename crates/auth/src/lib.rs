@@ -2770,6 +2770,11 @@ pub trait SessionBackend: Send + Sync {
     /// Write a changed session over its stored row. `false` when the row is
     /// gone: the session was revoked, and MUST NOT be stored again.
     fn update(&self, session: &Session) -> Result<bool, String>;
+    /// Replace the row of `old_token` with `new` in one step: at no time do
+    /// both, or neither, exist. `false` when the old row is gone. `true` when
+    /// `new` is stored, also when the statement ran twice because its first
+    /// answer was lost.
+    fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String>;
     /// Remove a session. `true` when this call removed the row.
     fn remove(&self, token: &str) -> Result<bool, String>;
     /// Remove several sessions. Backends override it with one statement;
@@ -3265,19 +3270,11 @@ impl SessionStore {
             is_guest: old.is_guest,
             ..Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs)
         };
-        // Only the caller that removes the old session keeps the new one.
-        // When another request or server removed it first, it was revoked or
-        // refreshed there. The new row goes in before the old one goes, so a
-        // sign-out everywhere that runs in between removes both.
+        // Only the caller that replaces the old row keeps the new session.
+        // When another request or server did it first, the old session was
+        // revoked or refreshed there.
         let removed = match &self.backend {
-            Some(b) => {
-                b.insert(&new)?;
-                let removed = b.remove(old_token);
-                if !matches!(removed, Ok(true)) {
-                    b.remove(&new.token)?;
-                }
-                removed?
-            }
+            Some(b) => b.rotate(old_token, &new)?,
             None => true,
         };
         let removed = {
@@ -3333,41 +3330,38 @@ impl SessionStore {
             .collect()
     }
 
-    /// Revoke all sessions for a user. Returns the count removed. A backend
-    /// failure is logged; see [`Self::try_revoke_all_for_user`].
+    /// Revoke all sessions for a user. Returns the count removed. When the
+    /// backend keeps them, that is logged, and they stop working on this
+    /// server only; see [`Self::try_revoke_all_for_user`].
     pub fn revoke_all_for_user(&self, user_id: &str) -> usize {
-        let (n, stored) = self.revoke_all_for_user_inner(user_id);
-        if let Err(e) = stored {
+        self.try_revoke_all_for_user(user_id).unwrap_or_else(|e| {
             tracing::error!("[auth] removing the stored sessions of user {user_id} failed: {e}");
-        }
-        n
+            self.forget_revoked(user_id, 0)
+        })
     }
 
-    /// [`Self::revoke_all_for_user`] that fails when the backend keeps the
-    /// sessions: they still work, here and on other servers. Safe to call
-    /// again.
+    /// [`Self::revoke_all_for_user`] that fails, and changes nothing, when
+    /// the backend keeps the sessions. Safe to call again.
     pub fn try_revoke_all_for_user(&self, user_id: &str) -> Result<usize, String> {
-        let (n, stored) = self.revoke_all_for_user_inner(user_id);
-        stored.map(|()| n)
+        // The rows go first. A lookup that overlaps this call and read a row
+        // before it went is discarded, because the map removal counts as a
+        // removal.
+        let stored = match &self.backend {
+            Some(b) => b.remove_for_user(user_id)?,
+            None => 0,
+        };
+        Ok(self.forget_revoked(user_id, stored))
     }
 
-    fn revoke_all_for_user_inner(&self, user_id: &str) -> (usize, Result<(), String>) {
-        // The rows go first. A lookup that overlaps this call and read a row
-        // before it went is discarded, because the map removal below counts
-        // as a removal.
-        let stored = match &self.backend {
-            Some(b) => b.remove_for_user(user_id).map(Some),
-            None => Ok(None),
-        };
+    /// Drop a user's revoked sessions, `stored` of which had a row, from
+    /// memory. Returns how many ended.
+    fn forget_revoked(&self, user_id: &str, stored: usize) -> usize {
         let cached = self.sessions.lock().unwrap().remove_for_user(user_id);
-        let (removed, stored) = match stored {
-            Ok(n) => (n.unwrap_or(0).max(cached), Ok(())),
-            Err(e) => (cached, Err(e)),
-        };
+        let removed = stored.max(cached);
         if removed > 0 {
             self.sessions_ended([user_id], SessionEnd::Revoked);
         }
-        (removed, stored)
+        removed
     }
 
     /// Sweep expired sessions. Returns the count removed.
@@ -5073,6 +5067,9 @@ mod tests {
             fn update(&self, _: &Session) -> Result<bool, String> {
                 Err("disk full".into())
             }
+            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+                Err("disk full".into())
+            }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 Err("disk full".into())
             }
@@ -5086,12 +5083,12 @@ mod tests {
         let failing = Arc::new(AtomicBool::new(true));
         let store = SessionStore::with_backend(Box::new(Backend(Arc::clone(&failing))));
         let session = store.create("u1".into());
+        // Nothing changed, so the user can try again with this session.
         assert!(store.try_revoke_all_for_user("u1").is_err());
-        assert!(store.get(&session.token).is_none());
-        // Nothing is left in memory, and the stored copy still counts.
+        assert_eq!(store.get(&session.token), Some(session));
         assert!(store.try_revoke_all_for_user("u1").is_err());
         failing.store(false, Ordering::Relaxed);
-        assert_eq!(store.try_revoke_all_for_user("u1"), Ok(0));
+        assert_eq!(store.try_revoke_all_for_user("u1"), Ok(1));
         // One session: a failed sign-out is reported, and changes nothing.
         let session = store.create("u1".into());
         assert!(store.try_revoke(&session.token).is_err());
@@ -5142,6 +5139,14 @@ mod tests {
             }
             fn update(&self, s: &Session) -> Result<bool, String> {
                 Ok(self.0.rows()?.insert(s.token.clone(), s.clone()).is_some())
+            }
+            fn rotate(&self, old: &str, new: &Session) -> Result<bool, String> {
+                let mut rows = self.0.rows()?;
+                let found = rows.remove(old).is_some();
+                if found {
+                    rows.insert(new.token.clone(), new.clone());
+                }
+                Ok(found)
             }
             fn remove(&self, token: &str) -> Result<bool, String> {
                 Ok(self.0.rows()?.remove(token).is_some())
@@ -5203,6 +5208,9 @@ mod tests {
             }
             fn update(&self, _: &Session) -> Result<bool, String> {
                 Ok(true)
+            }
+            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+                Err("disk full".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 self.0.batches.lock().unwrap().push((1, false));

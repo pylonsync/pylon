@@ -647,15 +647,13 @@ impl FnRunner {
 
     /// Whether a call that started at `start_ms` timed out on a blocked
     /// event loop (a busy synchronous loop) and not on a slow await. No call
-    /// got a frame out in all that time, and the child has not answered a
-    /// ping lately: the supervisor pings a busy child every 2 seconds. Such a
-    /// child cannot read a `cancel` frame either, so the caller kills it and
-    /// the supervisor respawns it.
+    /// got a frame out after the millisecond it started in, and the child does
+    /// not answer a ping now. Such a child cannot read a `cancel` frame either,
+    /// so the caller kills it and the supervisor respawns it.
     fn event_loop_blocked_since(&self, start_ms: u64) -> bool {
-        const PING_SILENCE_MS: u64 = 5_000;
-        self.heard.call_frame_at.load(Ordering::Relaxed) < start_ms
-            && self.heard.any_at.load(Ordering::Relaxed)
-                < start_ms.max(now_millis().saturating_sub(PING_SILENCE_MS))
+        const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+        self.heard.call_frame_at.load(Ordering::Relaxed) <= start_ms
+            && self.health_probe(ANSWER_WITHIN).is_err()
     }
 
     /// Workflows declared by the live TS runtime's ready handshake.
@@ -3126,7 +3124,6 @@ pub(crate) fn probe_any<R: std::ops::Deref<Target = FnRunner>>(
     const RECENT: Duration = Duration::from_millis(250);
     const POLL: Duration = Duration::from_millis(5);
     let deadline = Instant::now() + timeout;
-    let mut pinged = false;
     loop {
         let mut errors = Vec::with_capacity(runners.len());
         for runner in runners {
@@ -3139,10 +3136,8 @@ pub(crate) fn probe_any<R: std::ops::Deref<Target = FnRunner>>(
         if left.is_zero() || !runners.iter().any(|runner| runner.is_alive()) {
             return Err(errors);
         }
-        if !pinged {
-            runners.iter().for_each(|runner| runner.ping());
-            pinged = true;
-        }
+        // Sends nothing to a child that has a ping to answer.
+        runners.iter().for_each(|runner| runner.ping());
         std::thread::sleep(POLL.min(left));
     }
 }

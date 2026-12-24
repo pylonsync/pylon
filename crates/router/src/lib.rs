@@ -5628,6 +5628,9 @@ mod auth_gate_tests {
             fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
                 Ok(true)
             }
+            fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
+                Ok(false)
+            }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 Ok(true)
             }
@@ -6493,6 +6496,9 @@ mod auth_gate_tests {
             }
             fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
                 Err("connection closed".into())
+            }
+            fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
+                Err("unavailable".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 Err("connection closed".into())
@@ -12722,7 +12728,7 @@ mod privileged_user_write_tests {
                 response_headers: RefCell::new(Vec::new()),
                 ..*base
             };
-            let changes: Vec<_> = (0..1_003)
+            let changes: Vec<_> = (0..10_003)
                 .map(|n| {
                     serde_json::json!({
                         "op_id": format!("op{n}"),
@@ -12741,15 +12747,15 @@ mod privileged_user_write_tests {
 
             let first = push(&changes);
             let results = first["results"].as_array().unwrap();
-            assert_eq!(first["applied"], 1_000);
-            assert_eq!(results.len(), 1_003);
+            assert_eq!(first["applied"], 10_000);
+            assert_eq!(results.len(), 10_003);
             for (n, result) in results.iter().enumerate() {
-                let status = if n < 1_000 { "applied" } else { "pending" };
+                let status = if n < 10_000 { "applied" } else { "pending" };
                 assert_eq!(result["op_id"], format!("op{n}"));
                 assert_eq!(result["status"], status, "{result}");
             }
 
-            let second = push(&changes[1_000..]);
+            let second = push(&changes[10_000..]);
             assert_eq!(second["applied"], 3);
         });
     }

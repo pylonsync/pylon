@@ -160,6 +160,21 @@ impl Stream {
         false
     }
 
+    /// Block until a shard socket has received a snapshot: the server has then
+    /// resolved its token.
+    fn wait_for_data(&mut self) {
+        let Self::Socket(_, socket) = self else {
+            panic!("only for sockets");
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(socket.read(), Ok(m) if m.is_text() || m.is_binary()) {
+                return;
+            }
+        }
+        panic!("the shard sent nothing");
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Events(name, _) | Self::Socket(name, _) => name,
@@ -214,6 +229,7 @@ fn signing_out_ends_every_connection_of_the_session() {
 fn a_shard_connection_follows_a_refreshed_session() {
     let old = sign_in("carol");
     let mut shard = open_all("carol", &old).pop().unwrap();
+    shard.wait_for_data();
     let (status, session) = http("POST", "/api/auth/refresh", &old, "");
     assert_eq!(status, 200, "{session}");
     assert!(!shard.ends_within(Duration::from_secs(1)));

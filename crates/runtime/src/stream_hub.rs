@@ -107,12 +107,23 @@ pub struct StreamEntry {
     cond: Condvar,
 }
 
+impl StreamEntry {
+    /// Make the readers waiting in [`StreamHub::wait_frames`] look at their
+    /// `stop` again.
+    pub fn wake(&self) {
+        let _state = self.state.lock().unwrap();
+        self.cond.notify_all();
+    }
+}
+
 /// Result of one blocking wait for frames past a cursor.
 #[derive(Debug)]
 pub enum WaitOutcome {
     /// Frames after the cursor, in order. May include the terminal
     /// frame; check `ended`.
     Frames(Vec<StreamFrame>, /* ended: */ bool),
+    /// The caller's `stop` said so.
+    Stopped,
     /// Timed out with nothing new and the stream still live — emit a
     /// heartbeat and wait again.
     Heartbeat,
@@ -434,10 +445,14 @@ impl StreamHub {
         entry: &StreamEntry,
         after_seq: u64,
         timeout: Duration,
+        stop: impl Fn() -> bool,
     ) -> WaitOutcome {
         let mut st = entry.state.lock().unwrap();
         st.last_read_at = Instant::now();
         loop {
+            if stop() {
+                return WaitOutcome::Stopped;
+            }
             // Cursor below the retention window? (after_seq must be
             // >= oldest_seq - 1 to serve contiguously from the ring.)
             if after_seq + 1 < st.oldest_seq {
@@ -501,7 +516,7 @@ mod tests {
         h.complete(&e, "{\"ok\":true}");
 
         // Full replay from 0.
-        let (f, ended) = frames(h.wait_frames(&e, 0, Duration::from_millis(10)));
+        let (f, ended) = frames(h.wait_frames(&e, 0, Duration::from_millis(10), || false));
         assert_eq!(f.len(), 3);
         assert_eq!(f[0].data, "hello");
         assert_eq!(f[1].event.as_deref(), Some("tick"));
@@ -509,20 +524,20 @@ mod tests {
         assert!(ended);
 
         // Mid-cursor resume.
-        let (f, ended) = frames(h.wait_frames(&e, 1, Duration::from_millis(10)));
+        let (f, ended) = frames(h.wait_frames(&e, 1, Duration::from_millis(10), || false));
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].seq, 2);
         assert!(ended);
 
         // At-tip resume on a terminal stream.
         assert!(matches!(
-            h.wait_frames(&e, 3, Duration::from_millis(10)),
+            h.wait_frames(&e, 3, Duration::from_millis(10), || false),
             WaitOutcome::Ended
         ));
 
         // A second terminal is ignored — first outcome wins.
         h.fail(&e, "{\"code\":\"X\"}");
-        let (f, _) = frames(h.wait_frames(&e, 0, Duration::from_millis(10)));
+        let (f, _) = frames(h.wait_frames(&e, 0, Duration::from_millis(10), || false));
         assert_eq!(f.len(), 3);
         assert_eq!(h.meta(&e).status, StreamStatus::Done);
     }
@@ -532,7 +547,7 @@ mod tests {
         let h = Arc::new(hub());
         let e = h.create("s1".into(), "chat", None, None).unwrap();
         assert!(matches!(
-            h.wait_frames(&e, 0, Duration::from_millis(20)),
+            h.wait_frames(&e, 0, Duration::from_millis(20), || false),
             WaitOutcome::Heartbeat
         ));
         let h2 = Arc::clone(&h);
@@ -541,7 +556,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             h2.append(&e2, None, "late");
         });
-        let (f, ended) = frames(h.wait_frames(&e, 0, Duration::from_secs(5)));
+        let (f, ended) = frames(h.wait_frames(&e, 0, Duration::from_secs(5), || false));
         assert_eq!(f[0].data, "late");
         assert!(!ended);
         t.join().unwrap();
@@ -556,12 +571,12 @@ mod tests {
             h.append(&e, None, &format!("{:030}", i));
         }
         // Cursor 0 fell off retention.
-        match h.wait_frames(&e, 0, Duration::from_millis(10)) {
+        match h.wait_frames(&e, 0, Duration::from_millis(10), || false) {
             WaitOutcome::Gone(oldest) => assert!(oldest > 1),
             other => panic!("expected Gone, got {other:?}"),
         }
         // A recent cursor still works.
-        let (f, _) = frames(h.wait_frames(&e, 9, Duration::from_millis(10)));
+        let (f, _) = frames(h.wait_frames(&e, 9, Duration::from_millis(10), || false));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].seq, 10);
     }

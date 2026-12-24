@@ -488,7 +488,9 @@ impl ConflictHistory {
                     if self.events_read >= allowance {
                         return Err(Uncovered::Unknown);
                     }
-                    let Ok(rows) = store.pull_changed_rows(needed - 1, Self::PAGE_SIZE) else {
+                    let page_size = usize::try_from(last - needed + 1)
+                        .map_or(Self::PAGE_SIZE, |left| left.min(Self::PAGE_SIZE));
+                    let Ok(rows) = store.pull_changed_rows(needed - 1, page_size) else {
                         self.failed = true;
                         return Err(Uncovered::Failed);
                     };

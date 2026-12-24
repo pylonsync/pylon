@@ -27,12 +27,13 @@ pub(super) fn try_handle(
     let peer_ip = &authed.peer_ip;
     let auth_ctx = &authed.auth_ctx;
     let ws_auth = &ctx.ws_auth;
-    let watch_stream = || {
+    let watch_stream = |stream: &Arc<crate::stream_hub::StreamEntry>| {
         StreamWatch::new(
             ws_auth,
             authed.auth_token.as_deref(),
             authed.surface,
             auth_ctx,
+            stream,
         )
     };
 
@@ -440,6 +441,7 @@ pub(super) fn try_handle(
             return None;
         }
 
+        let watch = watch_stream(&entry);
         if let Err(request) = spawn_hub_sse(
             request,
             Arc::clone(stream_hub),
@@ -447,7 +449,7 @@ pub(super) fn try_handle(
             stream_id,
             since,
             false, // resume connections are cursor-aware by definition
-            watch_stream(),
+            watch,
             "GET",
             &stream_limiter,
             dispatch_peer_ip,
@@ -721,6 +723,9 @@ pub(super) fn try_handle(
                 return None;
             };
 
+            // Before the handler runs: it can take long to stream, and the
+            // client can refresh its session meanwhile.
+            let watch = watch_stream(&stream_entry);
             let (ev_tx, ev_rx) =
                 std::sync::mpsc::sync_channel::<FnEvent>(FINITE_STREAM_BUFFER_CAPACITY);
 
@@ -890,7 +895,7 @@ pub(super) fn try_handle(
                         stream_id,
                         0,
                         true, // legacy_quiet: old clients read this path
-                        watch_stream(),
+                        watch,
                         "POST",
                         &stream_limiter,
                         dispatch_peer_ip,
