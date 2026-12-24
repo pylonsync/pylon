@@ -47,7 +47,7 @@ const ENV_VARS: &[EnvVarDef] = &[
     },
     EnvVarDef {
         name: "PYLON_OPENAPI_PUBLIC",
-        description: "Serve GET /api/openapi.json to anonymous callers (set 1/true), so hosted docs can render from the live URL. Off by default — the spec enumerates every entity and callable function.",
+        description: "Serve GET /api/openapi.json and GET /api/manifest to anonymous callers (set 1/true), so hosted docs can render from the live URL. Off by default — they list every entity and callable function.",
         default: None,
         sensitive: false,
     },

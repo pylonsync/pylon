@@ -2466,6 +2466,16 @@ export type AuthConfig = {
       claims?: string[];
     };
   };
+  password?: {
+    /**
+     * Whether `POST /api/auth/password/register` creates accounts. Default
+     * `true`. That route creates the account before the person proves the
+     * email address. Set `false` in an app that signs people up with an
+     * emailed code or a provider. Accounts that have a password still sign
+     * in with it.
+     */
+    signUp?: boolean;
+  };
   /**
    * Org / OrgMember / OrgInvite entity configuration. Apps that use
    * the framework's `/api/auth/orgs/*` surface declare these entities
@@ -2786,6 +2796,7 @@ export type ManifestAuthConfig = {
       claims: string[];
     };
   };
+  password?: { sign_up_disabled: boolean };
   org: {
     entity: string;
     member_entity: string;
@@ -2851,6 +2862,7 @@ export function auth(cfg: AuthConfig = {}): ManifestAuthConfig {
         claims: cfg.session?.cookieCache?.claims ?? ["is_admin", "tenant_id"],
       },
     },
+    ...(cfg.password?.signUp === false ? { password: { sign_up_disabled: true } } : {}),
     org: {
       entity: cfg.org?.entity ?? "Org",
       member_entity: cfg.org?.memberEntity ?? "OrgMember",

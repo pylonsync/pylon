@@ -149,7 +149,7 @@ fi
 # list, never from `git add -A`: other sessions work in this tree at the
 # same time and their half-written files must not ride along.
 release_files() {
-	echo Cargo.toml Cargo.lock bun.lock docker/framework-deps/package.json docker/framework-deps/bun.lock .release-please-manifest.json
+	echo Cargo.toml Cargo.lock bun.lock docker/framework-deps/package.json docker/framework-deps/bun.lock .release-please-manifest.json crates/auth/src/disposable_domains.txt
 	find crates -maxdepth 2 -name Cargo.toml
 	find packages -maxdepth 3 -name package.json -not -path '*/node_modules/*'
 }
@@ -276,6 +276,10 @@ done < <(find packages/cli -maxdepth 2 -name package.json -print0)
 # packages and the manifest disagreed for months). Now: any well-formed
 # semver in that slot gets rewritten to $target.
 perl -pi -e "s/(\"\.\"\s*:\s*\")[0-9]+\.[0-9]+\.[0-9]+(\")/\${1}$target\${2}/" .release-please-manifest.json
+
+# 5. The bundled list of throwaway email domains. A failed download keeps the
+# list of the last release.
+node tools/update-disposable-domains.mjs || true
 
 # --- validate -------------------------------------------------------------
 #

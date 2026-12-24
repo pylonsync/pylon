@@ -103,6 +103,14 @@ describe("custom organization roles", () => {
   });
 });
 
+describe("auth() password sign-up", () => {
+  test("is in the manifest only when it is off", () => {
+    expect(auth({ password: { signUp: false } }).password).toEqual({ sign_up_disabled: true });
+    expect("password" in auth({ password: { signUp: true } })).toBe(false);
+    expect("password" in auth({})).toBe(false);
+  });
+});
+
 describe("auth() account deletion hook", () => {
   test("names the function in the manifest only when configured", () => {
     expect(auth({ onDeleteAccount: "purgeMyData" }).on_delete_account).toBe("purgeMyData");
