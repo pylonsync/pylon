@@ -103,6 +103,18 @@ pub struct SearchQuery {
     pub page_size: usize,
 }
 
+impl SearchQuery {
+    /// The declared facets to count, each once whatever the caller lists:
+    /// a count reads every value of its facet.
+    pub fn wanted_facets<'a>(&self, config: &'a SearchConfig) -> Vec<&'a String> {
+        config
+            .facets
+            .iter()
+            .filter(|declared| self.facets.is_empty() || self.facets.contains(declared))
+            .collect()
+    }
+}
+
 fn default_page_size() -> usize {
     20
 }
@@ -365,5 +377,27 @@ mod tests {
 
         let and = &matches & &brand_nike;
         assert_eq!(and.len(), brand_nike.len());
+    }
+
+    // Both databases count what this returns.
+    #[test]
+    fn each_declared_facet_is_counted_once() {
+        let cfg = SearchConfig {
+            text: vec![],
+            facets: vec!["brand".into(), "category".into()],
+            sortable: vec![],
+            language: None,
+        };
+        let wanted = |facets: &[&str]| -> Vec<String> {
+            let query: SearchQuery =
+                serde_json::from_value(serde_json::json!({ "facets": facets })).unwrap();
+            query.wanted_facets(&cfg).into_iter().cloned().collect()
+        };
+        assert_eq!(wanted(&["brand"; 1_000]), ["brand"]);
+        assert_eq!(
+            wanted(&["category", "secret", "brand"]),
+            ["brand", "category"]
+        );
+        assert_eq!(wanted(&[]), ["brand", "category"]);
     }
 }

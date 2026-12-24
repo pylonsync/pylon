@@ -241,37 +241,28 @@ impl ReactiveRegistry {
         })
     }
 
-    /// Refresh `tenant_id` on every active reactive subscription whose
-    /// captured `auth.user_id` matches. Called by the runtime's
-    /// session-changed hook so re-runs after a /api/auth/select-org
-    /// don't keep executing handlers under the user's pre-flip
-    /// tenant.
-    ///
-    /// Without this, the codex Wave-3 review caught a real security
-    /// gap: `handle_reactive_control` snapshots `AuthInfo` into the
-    /// Subscription struct at subscribe time; the re-runner re-uses
-    /// that snapshot indefinitely. A user who switched orgs would
-    /// keep receiving reactive results computed against the OLD
-    /// tenant — leaking rows from the org they left.
-    ///
-    /// Also dirties every touched sub so the re-runner re-evaluates
-    /// the handler under the new identity on the next tick — without
-    /// the explicit dirty, the cached `last_hash` would short-circuit
-    /// the next change-driven re-run if the result happened to hash
-    /// the same as before.
-    pub fn update_tenant_for_user(&self, user_id: &str, new_tenant: Option<&str>) -> usize {
+    /// Run the subscriptions of these WebSocket clients as their identity
+    /// now, and run them again. A subscription keeps the identity it was
+    /// made with for its re-runs; after an org switch those results would
+    /// come from the org the user left, or carry the role held there.
+    pub fn update_identity(&self, clients: &[(u64, pylon_auth::AuthContext)]) -> usize {
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let new_tenant = new_tenant.map(|s| s.to_string());
         let mut updated_keys: Vec<SubKey> = Vec::new();
-        for (key, sub) in inner.subs.iter_mut() {
-            if sub.auth.user_id.as_deref() != Some(user_id) {
-                continue;
+        for (client_id, auth) in clients {
+            let keys: Vec<SubKey> = inner
+                .by_client
+                .get(client_id)
+                .map(|keys| keys.iter().cloned().collect())
+                .unwrap_or_default();
+            for key in keys {
+                if let Some(sub) = inner.subs.get_mut(&key) {
+                    sub.auth = auth_info(auth);
+                    updated_keys.push(key);
+                }
             }
-            sub.auth.tenant_id = new_tenant.clone();
-            updated_keys.push(key.clone());
         }
         let count = updated_keys.len();
         let mut enqueued = 0usize;
@@ -905,6 +896,18 @@ fn fn_gate(
     Ok(())
 }
 
+/// The identity a subscription runs under. Carries the roles, so role-based
+/// policies answer the same on a re-run as on the first run.
+pub(crate) fn auth_info(auth: &pylon_auth::AuthContext) -> AuthInfo {
+    AuthInfo {
+        user_id: auth.user_id.clone(),
+        is_admin: auth.is_admin,
+        tenant_id: auth.tenant_id.clone(),
+        roles: auth.roles.clone(),
+        is_guest: auth.is_guest,
+    }
+}
+
 /// The identity a subscription runs under, as an `AuthContext` for the
 /// function gate.
 fn auth_context(info: &AuthInfo) -> pylon_auth::AuthContext {
@@ -917,6 +920,7 @@ fn auth_context(info: &AuthInfo) -> pylon_auth::AuthContext {
         api_key_id: None,
         api_key_scopes: None,
         is_trusted_device: false,
+        is_jwt: false,
     }
 }
 

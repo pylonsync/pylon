@@ -8,6 +8,36 @@ use pylon_plugin::builtin::ai_proxy::{AiMessage, AiProxyPlugin};
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
 
+/// The cookie that ties a connect flow to the browser that started it. It
+/// is on this host alone, and reaches the callback, which is a navigation
+/// from the provider's site: `SameSite=Strict` would hold it back.
+fn connect_cookie(
+    ctx: &ServerContext,
+    request: &crate::http_transport::Request,
+) -> pylon_auth::CookieConfig {
+    let host = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str().to_string());
+    let mut cookie = ctx.cookie_config.for_request_host(host.as_deref());
+    cookie.name = format!("{}_connect", ctx.cookie_config.name);
+    cookie.domain = None;
+    if cookie.same_site == pylon_auth::SameSite::Strict {
+        cookie.same_site = pylon_auth::SameSite::Lax;
+    }
+    cookie
+}
+
+fn request_cookie(request: &crate::http_transport::Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Cookie"))
+        .find_map(|h| pylon_auth::extract_session_cookie(h.value.as_str(), name))
+        .filter(|value| !value.is_empty())
+}
+
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
@@ -229,9 +259,24 @@ pub(super) fn try_handle(
             }
         };
         let caller = auth_ctx.user_id.as_deref().filter(|_| !auth_ctx.is_guest);
+        // The callback finishes only in this browser, or in one signed in
+        // as this user.
+        let (binding, binding_hash) = pylon_auth::session_handoff::new_binding();
         let result = mgr
             .owner_for(name, caller, auth_ctx.is_admin, true)
-            .and_then(|owner| mgr.build_auth_url(name, &owner, post_redirect.as_deref()));
+            .and_then(|owner| {
+                let started_by = crate::connections::Initiator {
+                    user_id: caller.map(str::to_string),
+                    session_id: authed
+                        .auth_token
+                        .as_deref()
+                        .and_then(|token| ctx.ws_auth.sessions.get(token))
+                        .map(|session| session.id),
+                    binding: Some(binding_hash),
+                    as_admin: owner == crate::connections::APP_OWNER,
+                };
+                mgr.build_auth_url(name, &owner, started_by, post_redirect.as_deref())
+            });
         let (status, body) = match result {
             Ok(u) => (200u16, serde_json::json!({"url": u}).to_string()),
             Err(e) => {
@@ -248,7 +293,7 @@ pub(super) fn try_handle(
                 (status, json_error(code, &e.to_string()))
             }
         };
-        let response = with_security_headers(
+        let mut response = with_security_headers(
             Response::from_string(&body)
                 .with_status_code(status)
                 .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
@@ -260,6 +305,20 @@ pub(super) fn try_handle(
                     .unwrap(),
                 ),
         );
+        if status == 200 {
+            let cookie = connect_cookie(ctx, &request);
+            response.add_header(
+                Header::from_bytes(
+                    "Set-Cookie",
+                    cookie.set_value_for(
+                        &cookie.name,
+                        &binding,
+                        Some(pylon_auth::session_handoff::BINDING_COOKIE_MAX_AGE_SECS),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
         let _ = request.respond(response);
         mt.record_request("POST", status);
         return None;
@@ -267,12 +326,10 @@ pub(super) fn try_handle(
 
     // --- GET /api/connections/<name>/callback?code=...&state=... ---
     //
-    // Called by the OAuth provider after consent. No prior auth
-    // session — the user might land here in an unauth'd
-    // incognito window — so the state token serves as the only
-    // identity binding (mapped back to user_id via the state
-    // payload). On success: stores the row + redirects to the
-    // app-supplied post-callback URL or `/`.
+    // The provider sends the browser here after consent. The state token
+    // names the flow; `Flow::may_finish` checks that this browser is the
+    // one that started it, or is signed in as the user who did. On success:
+    // stores the row + redirects to the app-supplied post-callback URL or `/`.
     if method == Method::Get && url.starts_with("/api/connections/") && url.contains("/callback") {
         let path_no_query = url.split('?').next().unwrap_or(&url);
         let name = path_no_query
@@ -327,38 +384,56 @@ pub(super) fn try_handle(
             }
         };
         let runtime_for_store = Arc::clone(runtime);
-        let outcome = mgr.complete_callback(&code, &state, &params, move |row| {
-            crate::datastore::save_connection_row(&runtime_for_store, &row.user_id, &row.name, row)
-        });
-        // The state names the connection; a callback path naming a
-        // different one is a forged or crossed link.
-        let outcome = outcome.and_then(|o| {
-            if o.connection_name == name {
-                Ok(o)
-            } else {
-                Err(crate::connections::ConnectionError::AuthFailed(
+        let cookie = connect_cookie(ctx, &request);
+        let binding = request_cookie(&request, &cookie.name);
+        let browser = crate::connections::FinishingBrowser {
+            user_id: auth_ctx.user_id.as_deref().filter(|_| !auth_ctx.is_guest),
+            is_admin: auth_ctx.is_admin,
+            binding: binding.as_deref(),
+        };
+        let outcome = mgr.take_flow(&state).and_then(|flow| {
+            // The state names the connection; a callback path naming a
+            // different one is a forged or crossed link.
+            if flow.connection != name {
+                return Err(crate::connections::ConnectionError::AuthFailed(
                     "callback path does not match the state".into(),
-                ))
+                ));
             }
+            flow.may_finish(&browser, |user_id, session_id| {
+                let session = ctx.ws_auth.sessions.get_by_id(user_id, session_id)?;
+                ctx.ws_auth
+                    .current_identity(&session.token, authed.surface)
+                    .ok()
+                    .filter(|now| now.user_id.as_deref() == Some(user_id))
+                    .map(|now| now.is_admin)
+            })?;
+            mgr.complete_flow(&flow, &code, &params, move |row| {
+                crate::datastore::save_connection_row(
+                    &runtime_for_store,
+                    &row.user_id,
+                    &row.name,
+                    row,
+                )
+            })?;
+            Ok(flow.post_redirect)
         });
         let (status, location, body): (u16, Option<String>, String) = match outcome {
-            Ok(o) => {
+            Ok(post_redirect) => {
                 // Defense-in-depth: even though build_auth_url
                 // validated post_redirect before minting state,
                 // re-validate here. If the state row was tampered,
                 // refuse to honor a foreign-origin redirect.
-                let redirect = if o.post_redirect.is_empty()
-                    || !crate::connections::is_safe_relative_redirect(&o.post_redirect)
-                {
-                    "/".to_string()
+                let redirect = if crate::connections::is_safe_relative_redirect(&post_redirect) {
+                    post_redirect
                 } else {
-                    o.post_redirect.clone()
+                    "/".to_string()
                 };
                 (302, Some(redirect), String::new())
             }
             Err(e) => {
                 let status = match e.code() {
                     "AUTH_FAILED" => 400,
+                    "CONNECTION_OTHER_BROWSER" | "CONNECTION_FORBIDDEN" => 403,
                     "CONNECTION_UNKNOWN" => 404,
                     "PROVIDER_NOT_CONFIGURED" => 503,
                     "ENCRYPTION_REQUIRED" => 503,
@@ -371,6 +446,9 @@ pub(super) fn try_handle(
         if let Some(loc) = location.as_deref() {
             resp = resp.with_header(Header::from_bytes("Location", loc.as_bytes()).unwrap());
         }
+        resp = resp.with_header(
+            Header::from_bytes("Set-Cookie", cookie.clear_value_for(&cookie.name)).unwrap(),
+        );
         resp = resp.with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
         let response = with_security_headers(resp);
         let _ = request.respond(response);

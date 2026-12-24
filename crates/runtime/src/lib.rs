@@ -33,6 +33,7 @@ pub mod job_store;
 pub mod jobs;
 pub mod leader;
 pub mod listen;
+pub mod live_connections;
 pub mod live_dispatch;
 pub mod llm;
 pub mod log;
@@ -1670,6 +1671,42 @@ impl Runtime {
         })
     }
 
+    /// Which rows the logged events after `since` changed. See
+    /// [`pylon_sync::ChangeLogStore::pull_changed_rows`].
+    pub fn pg_change_log_changed_rows(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<pylon_sync::ChangedRow>, pylon_sync::StoreReadError> {
+        let RuntimeBackend::Postgres(pg) = &self.backend else {
+            return Err(pylon_sync::StoreReadError::Unavailable);
+        };
+        let result: Result<_, pylon_http::DataError> = pg.store.with_client(|c| {
+            let rows = c
+                .query(
+                    "SELECT seq, entity, row_id FROM pylon_change_log \
+                     WHERE seq > $1 ORDER BY seq ASC LIMIT $2",
+                    &[&(since as i64), &(limit as i64)],
+                )
+                .map_err(|e| pylon_http::DataError {
+                    code: "PG_CHANGE_LOG_PULL_FAILED".into(),
+                    message: e.to_string(),
+                })?;
+            Ok(rows
+                .iter()
+                .map(|r| pylon_sync::ChangedRow {
+                    seq: r.get::<_, i64>(0) as u64,
+                    entity: r.get(1),
+                    row_id: r.get(2),
+                })
+                .collect())
+        });
+        result.map_err(|e| {
+            tracing::error!("[change_log] range read failed: {}", e.message);
+            pylon_sync::StoreReadError::Unavailable
+        })
+    }
+
     /// The last number any server committed to `pylon_change_log`.
     /// `None` on a backend mismatch or a failed read. See
     /// [`pylon_sync::ChangeLogStore::head`].
@@ -1990,6 +2027,36 @@ impl Runtime {
             out.push(event);
         }
         Ok(out)
+    }
+
+    /// Which rows the logged events after `since` changed. See
+    /// [`pylon_sync::ChangeLogStore::pull_changed_rows`].
+    pub fn sqlite_change_log_changed_rows(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<pylon_sync::ChangedRow>, pylon_sync::StoreReadError> {
+        let unavailable = |e: &dyn std::fmt::Display| {
+            tracing::error!("[change_log] range read failed: {e}");
+            pylon_sync::StoreReadError::Unavailable
+        };
+        let conn = self.lock_read_conn().map_err(|e| unavailable(&e.message))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, entity, row_id FROM _pylon_change_log \
+                 WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            )
+            .map_err(|e| unavailable(&e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![since as i64, limit as i64], |r| {
+                Ok(pylon_sync::ChangedRow {
+                    seq: r.get::<_, i64>(0)? as u64,
+                    entity: r.get(1)?,
+                    row_id: r.get(2)?,
+                })
+            })
+            .map_err(|e| unavailable(&e))?;
+        rows.collect::<Result<_, _>>().map_err(|e| unavailable(&e))
     }
 
     /// Filesystem path to the SQLite database, if this runtime is file-backed.
@@ -6287,7 +6354,7 @@ impl Runtime {
     /// Acquire a read connection. Checks out any idle connection from the read
     /// pool if available (file-backed databases), otherwise falls back to the
     /// write connection (in-memory). SQLite-only.
-    fn lock_read_conn(&self) -> Result<ReadConnGuard<'_>, RuntimeError> {
+    pub(crate) fn lock_read_conn(&self) -> Result<ReadConnGuard<'_>, RuntimeError> {
         let sb = self.sqlite_backend()?;
         if let Some(pool) = &sb.read_pool {
             let guard = pool
@@ -11907,6 +11974,56 @@ mod search_secret_field_tests {
             |_| Ok(()),
         )
         .is_ok()
+    }
+
+    /// A sorted search keeps its matches in a temporary table on a
+    /// read-only connection, and runs while a writer holds the database.
+    #[test]
+    fn a_sorted_search_runs_beside_an_open_write_transaction() {
+        use pylon_http::DataStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.db");
+        let mut manifest = envelope_manifest(false, false);
+        manifest.entities[0].search = Some(
+            serde_json::from_value(serde_json::json!({
+                "text": ["body"],
+                "facets": ["subject"],
+                "sortable": ["subject"],
+            }))
+            .unwrap(),
+        );
+        let rt = Runtime::open(path.to_str().unwrap(), manifest).unwrap();
+        rt.ensure_search_indexes().unwrap();
+        for subject in ["b", "c", "a"] {
+            rt.insert(
+                "Envelope",
+                &serde_json::json!({ "subject": subject, "body": "letter" }),
+            )
+            .unwrap();
+        }
+
+        let writer = rt.lock_conn_pub().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for direction in ["asc", "desc"] {
+            let found = DataStore::search(
+                &rt,
+                "Envelope",
+                &serde_json::json!({ "query": "letter", "sort": ["subject", direction] }),
+            )
+            .unwrap();
+            let mut subjects: Vec<_> = found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["subject"].as_str().unwrap().to_string())
+                .collect();
+            if direction == "desc" {
+                subjects.reverse();
+            }
+            assert_eq!(subjects, ["a", "b", "c"], "{direction}");
+        }
+        writer.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use pylon_sync::{ChangeEvent, ChangeLogStore};
+use pylon_sync::{ChangeEvent, ChangeLogStore, ChangedRow};
 
 use crate::change_log_pruner::ChangeLogPruner;
 use crate::Runtime;
@@ -45,6 +45,13 @@ impl ChangeLogStore for SqliteChangeLogStore {
     ) -> Result<Vec<ChangeEvent>, pylon_sync::StoreReadError> {
         self.runtime.sqlite_change_log_pull_range(since, limit)
     }
+    fn pull_changed_rows(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<ChangedRow>, pylon_sync::StoreReadError> {
+        self.runtime.sqlite_change_log_changed_rows(since, limit)
+    }
 }
 
 /// Reads `pylon_change_log`.
@@ -79,6 +86,13 @@ impl ChangeLogStore for PgChangeLogStore {
         limit: usize,
     ) -> Result<Vec<ChangeEvent>, pylon_sync::StoreReadError> {
         self.runtime.pg_change_log_pull_range(since, limit)
+    }
+    fn pull_changed_rows(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<ChangedRow>, pylon_sync::StoreReadError> {
+        self.runtime.pg_change_log_changed_rows(since, limit)
     }
     fn head(&self) -> pylon_sync::StoreHead {
         match self.runtime.pg_change_log_head() {

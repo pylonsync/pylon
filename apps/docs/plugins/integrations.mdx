@@ -38,7 +38,7 @@ The server validates these at boot. It fails at boot if a provider is selected w
 
 The `stack0` backend keeps public files on the Stack0 CDN and private files in Stack0's private storage, which has no public URL. A private file's id starts with `private_`, and `GET /api/files/<id>` checks the owner and then redirects to a presigned URL that lasts an hour. Pylon keeps each file's owner in its Stack0 metadata. Files uploaded before the Stack0 backend kept private files are public CDN assets with no recorded owner: anyone can read them, and only an unscoped admin or server code can delete them.
 
-The `s3` backend uses SigV4 presigned URLs for every operation. Clients PUT/GET bytes straight to the bucket (never through pylon's memory). For a private bucket, pylon tracks per-file ownership. `GET /api/files/<id>` then enforces the same owner check as local disk before it 302-redirects to a short-lived presigned URL. Set `PYLON_S3_PUBLIC_URL` to serve from a public bucket/CDN instead. Credentials come from env only (no automatic IAM-role discovery). Pass `PYLON_S3_SESSION_TOKEN` alongside temporary credentials.
+The `s3` backend uses SigV4 presigned URLs for every operation. Clients PUT/GET bytes straight to the bucket (never through pylon's memory). For a private bucket, pylon tracks per-file ownership. `GET /api/files/<id>` then enforces the same owner check as local disk before it 302-redirects to a short-lived presigned URL. Set `PYLON_S3_PUBLIC_URL` to serve from a public bucket/CDN instead: anyone can read a file, and only its uploader can delete it. For each upload pylon writes a small `<key>.owner` object to the bucket. In a public bucket it holds a salted hash, not the user's id. A file that Pylon 0.22.100 or older put in a public bucket has no such object, so only an unscoped admin or server code can delete it. Credentials come from env only (no automatic IAM-role discovery). Pass `PYLON_S3_SESSION_TOKEN` alongside temporary credentials.
 
 Uploads use a 3-step direct-to-storage flow so large files never transit the server's memory:
 
@@ -81,7 +81,7 @@ const stored = await fetch("/api/files/confirm", {
 The shape is identical for every backend. Clients do not special-case Stack0 vs local. Persist both `stored.url` (display) and `stored.id` (so you can `DELETE /api/files/<id>` later).
 
 - `GET /api/files/<id>` serves the bytes. On Stack0 and S3, pylon 302-redirects to the CDN URL or a presigned URL; on local disk it streams the file.
-- `DELETE /api/files/<id>` removes the asset. Owner-gated: only the user who confirmed the upload (or an admin).
+- `DELETE /api/files/<id>` removes the asset. Only the user who uploaded the file can delete it, in the org they uploaded it from, or an admin with no active org. A file that Pylon has no owner for answers `404`, except to that admin.
 
 From the browser, `uploadFile` in `@pylonsync/react` runs all three steps, and `<FileUpload>` in `@pylonsync/client` wraps it:
 

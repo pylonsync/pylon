@@ -538,6 +538,7 @@ fn run_middleware_and_auth(
         request,
         AuthedRequest {
             peer_ip,
+            surface,
             auth_token,
             bearer_rejected,
             auth_ctx,

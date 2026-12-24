@@ -236,7 +236,8 @@ fn build_sqlite_app(dir: &std::path::Path) -> (SqliteSource, Vec<Value>, Vec<Val
     let session = Session::new("user_1".into());
     pylon_runtime::session_backend::SqliteSessionBackend::open(sessions_path)
         .unwrap()
-        .save(&session);
+        .insert(&session)
+        .unwrap();
     pylon_runtime::account_backend::SqliteAccountBackend::open(sessions_path)
         .unwrap()
         .upsert(&account());
@@ -464,10 +465,11 @@ fn sqlite_app_copies_into_postgres() {
         pylon_storage::pg_datastore::PgPool::connect(&db.url, 2, Duration::from_secs(10)).unwrap();
     let sessions = pylon_runtime::session_backend::PostgresSessionBackend::with_pool(pool.clone())
         .unwrap()
-        .load_all();
+        .load_all()
+        .unwrap();
     assert!(sessions
         .iter()
-        .any(|s| s.token == session.token && s.user_id == "user_1"));
+        .any(|s| s.token == session.token && s.id == session.id && s.user_id == "user_1"));
     let linked = pylon_runtime::account_backend::PostgresAccountBackend::with_pool(pool.clone())
         .unwrap()
         .find_by_provider("google", "sub_1")

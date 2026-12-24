@@ -273,28 +273,25 @@ pub(super) fn file_read_authorized(
     matches!(owner, Ok(Some(o)) if file_owner_matches(o, caller_user_id, caller_tenant_id))
 }
 
-pub(super) fn file_owner_matches(
+fn file_owner_matches(
     owner: &pylon_storage::files::FileOwner,
     caller_user_id: Option<&str>,
     caller_tenant_id: Option<&str>,
 ) -> bool {
-    Some(owner.user_id.as_str()) == caller_user_id && owner.tenant_id.as_deref() == caller_tenant_id
+    caller_user_id.is_some_and(|user_id| owner.is(user_id, caller_tenant_id))
 }
 
-/// Authorization decision for `POST /api/files/confirm` on an ownership-
-/// tracking backend. Confirmation is stricter than ordinary file access: the
-/// caller must be the exact user + tenant that initialized the upload. There
-/// is deliberately no admin bypass because confirmation must never double as
-/// an implicit ownership-transfer operation.
-pub(super) fn file_confirm_authorized(
-    owner: &Result<Option<pylon_storage::files::FileOwner>, pylon_storage::files::FileStorageError>,
-    caller_user_id: Option<&str>,
-    caller_tenant_id: Option<&str>,
-) -> bool {
-    matches!(
-        owner,
-        Ok(Some(o)) if file_owner_matches(o, caller_user_id, caller_tenant_id)
-    )
+/// Whether the caller, in their active org, is the recorded owner of the
+/// file: the rule for confirming an upload and deleting a file.
+pub(super) fn caller_owns_file(
+    storage: &dyn pylon_storage::files::FileStorage,
+    asset_id: &str,
+    auth: &pylon_auth::AuthContext,
+) -> Result<bool, pylon_storage::files::FileStorageError> {
+    match auth.user_id.as_deref() {
+        Some(user_id) => storage.is_owner(asset_id, user_id, auth.tenant_id.as_deref()),
+        None => Ok(false),
+    }
 }
 
 /// True when the owner lookup failed because the storage backend could not
@@ -400,9 +397,9 @@ pub(super) fn upload_size_allowed(actual: usize, maximum: usize) -> bool {
 mod file_auth_tests {
     use super::super::auth_stores::ephemeral_sessions_boot_check;
     use super::{
-        file_confirm_authorized, file_is_public, file_owner_unavailable, file_read_authorized,
-        local_put_owned_by_other, parse_file_visibility, upload_max_bytes_from,
-        upload_size_allowed, DEFAULT_UPLOAD_MAX_BYTES,
+        file_is_public, file_owner_unavailable, file_read_authorized, local_put_owned_by_other,
+        parse_file_visibility, upload_max_bytes_from, upload_size_allowed,
+        DEFAULT_UPLOAD_MAX_BYTES,
     };
     use pylon_storage::files::{FileOwner, FileStorageError};
 
@@ -489,44 +486,6 @@ mod file_auth_tests {
         })
         .unwrap();
         assert_eq!(written, r#"{"user_id":"u1"}"#);
-    }
-
-    #[test]
-    fn file_confirm_authorized_requires_exact_initiator() {
-        assert!(file_confirm_authorized(
-            &tenant_owner("u1", Some("t1")),
-            Some("u1"),
-            Some("t1")
-        ));
-        assert!(file_confirm_authorized(
-            &tenant_owner("u1", None),
-            Some("u1"),
-            None
-        ));
-        assert!(!file_confirm_authorized(
-            &tenant_owner("u2", Some("t1")),
-            Some("u1"),
-            Some("t1")
-        ));
-        assert!(!file_confirm_authorized(
-            &tenant_owner("u1", Some("t2")),
-            Some("u1"),
-            Some("t1")
-        ));
-        assert!(!file_confirm_authorized(
-            &tenant_owner("u1", None),
-            None,
-            None
-        ));
-        assert!(!file_confirm_authorized(&Ok(None), Some("u1"), None));
-        assert!(!file_confirm_authorized(
-            &Err(FileStorageError {
-                code: "IO".into(),
-                message: "boom".into(),
-            }),
-            Some("u1"),
-            None,
-        ));
     }
 
     #[test]

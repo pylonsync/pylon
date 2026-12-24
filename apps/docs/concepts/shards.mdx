@@ -132,6 +132,12 @@ The trait has these methods:
 `auth` carries `user_id`, `is_admin`, `roles`, `tenant_id`, and the verified
 ticket. Read ticket claims with `auth.claim("realm")`.
 
+A client that reads a shard over server-sent events sends its inputs with
+`POST /api/shards/<id>/input` and `{ "input": ..., "client_seq"?: ... }`. The
+input goes in as the caller's own subscriber. A client that joined with a
+ticket sends it in the `X-Pylon-Shard-Ticket` header each time. Naming another
+player in `subscriber_id` answers `403`, except for an admin.
+
 The module has no clock, no random source, and no I/O. Put a seed in
 `params` when the game needs random numbers. The same inputs then give the
 same state, which a replay needs. `pylon_shard_guest::log(Level::Info, "…")`

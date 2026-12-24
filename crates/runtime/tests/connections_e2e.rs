@@ -158,14 +158,18 @@ fn build_auth_url_rejects_external_post_redirect() {
         Some(key),
         backend,
     );
+    let by_user = || connections::Initiator {
+        user_id: Some("user-1".into()),
+        ..Default::default()
+    };
     let err = mgr
-        .build_auth_url("google", "user-1", Some("https://evil.com/cb"))
+        .build_auth_url("google", "user-1", by_user(), Some("https://evil.com/cb"))
         .unwrap_err();
     assert!(format!("{err}").contains("post_redirect"));
 
     // Relative redirect is accepted.
     let url = mgr
-        .build_auth_url("google", "user-1", Some("/dashboard"))
+        .build_auth_url("google", "user-1", by_user(), Some("/dashboard"))
         .unwrap();
     assert!(url.starts_with("https://accounts.google.com/"));
     assert!(url.contains("state="));

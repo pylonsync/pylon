@@ -2,34 +2,26 @@
 //!
 //! One pylon process owns N independent `FnRunner` instances — N
 //! separate bun child processes, each with its own stdin/stdout
-//! pipes and io_lock. Top-level function calls round-robin across
+//! pipes. Top-level function calls round-robin across
 //! the pool; nested calls (`ctx.runQuery` / `ctx.runMutation` /
 //! `ctx.runAction` from inside a handler) MUST stay on the same
 //! runner as the parent because the protocol message correlation
 //! (call_id ↔ stdio) is per-process.
 //!
-//! # Why this exists
+//! # Why a pool
 //!
-//! The single-runner model serialized every function call through
-//! one bun process's io_lock. A single slow handler (today's case:
-//! `getProjectMetrics` blocked on a 30s `fetch` against a dead
-//! customer machine) held the lock long enough for the framework's
-//! kill-timeout to fire — taking ALL N registered functions
-//! offline during the respawn. Health probes flapped, requests
-//! cascaded into rate-limit territory, and the whole control plane
-//! went unreliable for minutes.
-//!
-//! With a pool, that same slow handler only wedges ONE runner.
-//! Other runners keep serving requests. The respawn (when it
-//! happens) only affects calls already dispatched to that runner.
+//! Calls to one runner run at the same time on its event loop, so a
+//! handler that waits holds nobody up. A handler that computes for
+//! long, or never yields, holds up every call on its runner. With a
+//! pool the other runners keep serving, and a respawn affects only the
+//! calls on the runner that was replaced.
 //!
 //! # Configuration
 //!
 //! - `PYLON_FN_POOL_SIZE` — number of bun processes to spawn.
 //!   Unset → `default_pool_size()`: CPU/2 clamped to [2, 4]. A floor of
-//!   2 because SSR + functions are I/O-bound (renders await DB fetches)
-//!   and each runner serializes one request at a time — a single runner
-//!   serializes ALL of them, so one slow render head-of-lines the rest.
+//!   2 so one render that blocks its runner's event loop does not hold
+//!   up every request.
 //!   Capped at 4 so a big box doesn't multiply the per-runner memory
 //!   baseline without bound. Explicit N or "auto" overrides.
 //! - Each runner ~80-120MB resident baseline plus the user's app
@@ -144,65 +136,48 @@ impl FnRunnerPool {
         self.runners.iter().any(|r| r.is_alive())
     }
 
-    /// Probe pool responsiveness. Succeeds if ANY runner is
-    /// responsive within `timeout`. The budget is split across the
-    /// pool — each runner gets `timeout / N`. The first success
-    /// short-circuits.
+    /// Ok when ANY runner can serve a call within `timeout`. The runners are
+    /// probed at the same time, so each one gets the whole `timeout`.
     ///
-    /// "Any responsive = healthy" is intentional. A single wedged
-    /// runner (slow handler holding io_lock) shouldn't flap the
-    /// proxy's health check because the OTHER runners can still
-    /// serve. All-wedged means traffic genuinely has nowhere to
-    /// go, and 503 from /health/deep is correct.
+    /// One runner with a blocked event loop must not fail the machine's
+    /// health check while the others can still serve. When none can,
+    /// traffic has nowhere to go and a 503 from /health/deep is correct.
     pub fn health_probe(&self, timeout: Duration) -> Result<(), String> {
-        if self.runners.is_empty() {
-            return Err("pool is empty".into());
-        }
-        // Split the budget so total wall-time is bounded. usize→u32
-        // saturating cast — runner counts in the thousands are
-        // implausible.
-        let n = u32::try_from(self.runners.len()).unwrap_or(u32::MAX);
-        let per = timeout / n.max(1);
-        let mut errs: Vec<String> = Vec::with_capacity(self.runners.len());
-        for (i, r) in self.runners.iter().enumerate() {
-            match r.health_probe(per) {
-                Ok(()) => return Ok(()),
-                Err(e) => errs.push(format!("runner[{i}]: {e}")),
-            }
-        }
-        Err(format!(
-            "all {} runners unresponsive within {}ms: {}",
-            self.runners.len(),
-            timeout.as_millis(),
-            errs.join("; ")
-        ))
+        crate::runner::probe_any(&self.runners, timeout).map_err(|errors| {
+            let reasons: Vec<String> = errors
+                .iter()
+                .enumerate()
+                .map(|(i, reason)| format!("runner[{i}]: {reason}"))
+                .collect();
+            format!(
+                "no runner of {} answered within {}ms: {}",
+                self.runners.len(),
+                timeout.as_millis(),
+                reasons.join("; ")
+            )
+        })
     }
 
-    /// Block up to `timeout` for the pool to have a live, responsive runner.
-    /// Returns `true` as soon as one answers a health probe; `false` if the
-    /// timeout elapses with none alive.
+    /// Block up to `timeout` for a runner that finished its startup
+    /// handshake. `false` when none did.
     ///
-    /// Unlike `health_probe` (a single round-trip that fails immediately when
-    /// no child has spawned yet), this POLLS — so it bridges the cold-boot
-    /// window where the Rust listener is up but `bun` is still spawning +
-    /// loading the app bundle. `any_alive()` is the cheap liveness gate; only
-    /// once a child exists do we spend a short probe confirming it answers.
-    /// Used by user-facing HTML render paths so a cold request waits for a
-    /// warm runner instead of failing with `RUNNER_NOT_STARTED`.
-    pub fn wait_until_responsive(&self, timeout: Duration) -> bool {
+    /// Bridges the cold-boot window where the Rust listener is up but `bun`
+    /// is still spawning and loading the app bundle, so a request for a page
+    /// waits for a runner instead of failing with `RUNNER_NOT_STARTED`. A
+    /// busy runner is ready: a new call joins the ones in flight, and its own
+    /// timeout limits the wait.
+    pub fn wait_until_ready(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            // A runner's process is published after its handshake.
             if self.any_alive() {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let probe = remaining.min(Duration::from_millis(500));
-                if !probe.is_zero() && self.health_probe(probe).is_ok() {
-                    return true;
-                }
+                return true;
             }
-            if std::time::Instant::now() >= deadline {
-                return self.any_alive() && self.health_probe(Duration::from_millis(50)).is_ok();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(left.min(Duration::from_millis(50)));
         }
     }
 
@@ -334,17 +309,17 @@ mod tests {
         assert!(Arc::as_ptr(&b) as usize != 0);
     }
 
-    // Cold-start robustness: with no live runner, `wait_until_responsive`
+    // Cold-start robustness: with no live runner, `wait_until_ready`
     // must return false AFTER ~the timeout (bounded), never hang and never
     // return true. This is the safety net that turns a wedged pool into a
     // retryable 503 instead of an infinite request hang; the happy path
     // (a live runner returns true fast) needs a real bun child so it's
     // covered by integration, not here.
     #[test]
-    fn wait_until_responsive_times_out_with_no_live_runner() {
+    fn wait_until_ready_times_out_with_no_live_runner() {
         let pool = FnRunnerPool::new(vec![dummy_runner(), dummy_runner()]);
         let start = std::time::Instant::now();
-        let ready = pool.wait_until_responsive(Duration::from_millis(150));
+        let ready = pool.wait_until_ready(Duration::from_millis(150));
         let elapsed = start.elapsed();
         assert!(!ready, "an all-dead pool must report not-ready");
         assert!(

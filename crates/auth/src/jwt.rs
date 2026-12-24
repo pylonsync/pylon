@@ -1,19 +1,13 @@
-//! Stateless JWT sessions — alternative to opaque session tokens.
+//! JWT projections of a session, for services that share the secret.
 //!
 //! By default Pylon mints opaque random `pylon_…` tokens that must
-//! be looked up in the session store on every request. For deploys
-//! that can't tolerate that round-trip (edge runtimes, CDN-backed
-//! routes, multi-region read replicas), Pylon can mint **JWT-shaped**
-//! sessions instead — verified by the local secret with no DB hit.
+//! be looked up in the session store. Another service (an edge runtime, a
+//! microservice) cannot do that lookup, so a session can be exchanged for a
+//! short-lived JWT that the service verifies with the shared secret.
 //!
-//! Trade-offs:
-//!   - **Pro**: stateless verification (no DB read on every request)
-//!   - **Pro**: clients can decode their own claims (without verifying)
-//!     for UI personalization without a `/me` round-trip
-//!   - **Con**: revocation requires either a denylist or a short TTL —
-//!     a leaked JWT stays valid until its `exp`
-//!   - **Con**: secret rotation needs both old + new keys to coexist
-//!     for at least one session lifetime
+//! The JWT names the session it came from (`sid`). Pylon itself accepts the
+//! JWT only while that session is live, so signing out ends it here at once.
+//! Another service that checks only the signature accepts it until `exp`.
 //!
 //! Pylon uses HS256 (HMAC-SHA256) — symmetric, no key distribution.
 //! Apps that need RS256 / asymmetric verification across services
@@ -53,6 +47,9 @@ pub struct JwtClaims {
     pub tenant_id: Option<String>,
     /// Optional roles array.
     pub roles: Vec<String>,
+    /// The id of the session this was minted from (claim `sid`). Not a
+    /// credential. `None` for a JWT signed by another system.
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +104,9 @@ pub fn mint(secret: &[u8], claims: &JwtClaims) -> String {
     claims_obj.insert("iss".into(), claims.iss.clone().into());
     if let Some(t) = &claims.tenant_id {
         claims_obj.insert("https://www.pylonsync.com/tenant".into(), t.clone().into());
+    }
+    if let Some(sid) = &claims.session_id {
+        claims_obj.insert("sid".into(), sid.clone().into());
     }
     if !claims.roles.is_empty() {
         claims_obj.insert(
@@ -204,6 +204,11 @@ pub fn verify(
                 .collect()
         })
         .unwrap_or_default();
+    // A `sid` that is not a string must not read as "names no session".
+    let session_id = match claims.get("sid") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or(JwtError::BadEncoding)?.to_string()),
+    };
 
     Ok(JwtClaims {
         sub,
@@ -212,6 +217,7 @@ pub fn verify(
         iss,
         tenant_id,
         roles,
+        session_id,
     })
 }
 
@@ -243,6 +249,7 @@ mod tests {
             iss: "pylon-test".into(),
             tenant_id: None,
             roles: vec![],
+            session_id: None,
         }
     }
 

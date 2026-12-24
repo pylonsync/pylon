@@ -5,12 +5,10 @@
 //! - `POST /api/shards/<id>/stop`: stop a shard (admin).
 //! - `POST /api/shards/<id>/kick` `{ "subscriber": id }`: close a
 //!   subscriber's connections (admin).
-//! - `POST /api/shards/<id>/input`: send an input.
+//! - `POST /api/shards/<id>/input` `{ "input": …, "subscriber_id"?, "client_seq"? }`:
+//!   send an input as the caller's own subscriber, or as the ticket's.
 
-use crate::{
-    json_error, parse_json, query_decode, query_param, require_global_admin, RouterContext,
-    ShardOps,
-};
+use crate::{json_error, parse_json, query_decode, require_global_admin, RouterContext, ShardOps};
 use pylon_http::HttpMethod;
 
 /// One shard as the admin routes report it.
@@ -156,12 +154,6 @@ pub(crate) fn handle(
                     Ok(v) => v,
                     Err((s, b)) => return Some((s, b)),
                 };
-                let subscriber_id = envelope
-                    .get("subscriber_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| ctx.auth_ctx.user_id.clone())
-                    .unwrap_or_else(|| format!("anon_{}", query_param(url, "sid").unwrap_or("0")));
                 let client_seq = envelope.get("client_seq").and_then(|v| v.as_u64());
                 let input = envelope
                     .get("input")
@@ -183,9 +175,25 @@ pub(crate) fn handle(
                     }
                     None => None,
                 };
+                // The shard checks that the sender may act as this
+                // subscriber (`Shard::authorize_sender`).
+                let subscriber_id = match envelope
+                    .get("subscriber_id")
+                    .and_then(|v| v.as_str())
+                    .or(ticket.as_ref().map(|t| t.sid.as_str()))
+                    .or(ctx.auth_ctx.user_id.as_deref())
+                {
+                    Some(id) => id.to_string(),
+                    None => {
+                        return Some((
+                            401,
+                            json_error("AUTH_REQUIRED", "Sign in, or send a shard ticket"),
+                        ))
+                    }
+                };
                 let shard_auth = pylon_realtime::ShardAuth {
                     user_id: ctx.auth_ctx.user_id.clone(),
-                    is_admin: ctx.auth_ctx.is_admin,
+                    is_admin: ctx.auth_ctx.is_unscoped_admin(),
                     roles: ctx.auth_ctx.roles.clone(),
                     tenant_id: ctx.auth_ctx.tenant_id.clone(),
                     ticket,

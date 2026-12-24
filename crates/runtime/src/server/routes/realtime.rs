@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::http_transport::{Header, Method, Response};
 
+use crate::live_connections::EndsWith;
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
 
@@ -25,6 +26,15 @@ pub(super) fn try_handle(
     let dispatch_peer_ip = meta.dispatch_peer_ip;
     let peer_ip = &authed.peer_ip;
     let auth_ctx = &authed.auth_ctx;
+    let ws_auth = &ctx.ws_auth;
+    let watch_stream = || {
+        StreamWatch::new(
+            ws_auth,
+            authed.auth_token.as_deref(),
+            authed.surface,
+            auth_ctx,
+        )
+    };
 
     // --- GET /api/shards/:id/connect — SSE snapshot stream ---
     if method == Method::Get {
@@ -235,7 +245,21 @@ pub(super) fn try_handle(
                 // cutting the stream.
                 {
                     let shard_cleanup = Arc::clone(&shard);
+                    // Closing the queue wakes the pump, which then stops.
+                    let watch = {
+                        let (shard, queue) = (Arc::clone(&shard), Arc::clone(&queue));
+                        ws_auth.watch(
+                            authed.auth_token.as_deref(),
+                            authed.surface,
+                            auth_ctx,
+                            EndsWith::Identity,
+                            move || {
+                                shard.remove_queued_subscriber(&queue);
+                            },
+                        )
+                    };
                     std::thread::spawn(move || {
+                        let _watch = watch;
                         'pump: loop {
                             let chunk = match queue.pop_blocking(std::time::Duration::from_secs(30))
                             {
@@ -423,6 +447,7 @@ pub(super) fn try_handle(
             stream_id,
             since,
             false, // resume connections are cursor-aware by definition
+            watch_stream(),
             "GET",
             &stream_limiter,
             dispatch_peer_ip,
@@ -865,6 +890,7 @@ pub(super) fn try_handle(
                         stream_id,
                         0,
                         true, // legacy_quiet: old clients read this path
+                        watch_stream(),
                         "POST",
                         &stream_limiter,
                         dispatch_peer_ip,

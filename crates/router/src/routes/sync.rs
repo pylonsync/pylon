@@ -1296,9 +1296,15 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     let mut transiently_blocked_rows: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
 
+    // What the conflict checks of this push have read of the durable log.
+    let mut conflict_history = pylon_sync::ConflictHistory::default();
+
     let manifest = ctx.store.manifest();
 
-    for change in &push_req.changes {
+    let (now, later) = push_req
+        .changes
+        .split_at(push_req.changes.len().min(MAX_PUSH_OPS));
+    for change in now {
         // SECURITY: gate framework-internal `_`-prefixed entities
         // (_Connection, _PylonJobs, _PylonWorkflows, _PylonSchemaVersion, …)
         // to admins. Apps register no policy for them, so the policy gate's
@@ -1519,12 +1525,34 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                             ),
                             None => (base_seq, &empty_own),
                         };
-                    let conflict_check = ctx.change_log.check_row_conflict_excluding(
+                    // The policy runs before the history is read. A row that
+                    // no longer exists has no policy to run yet, so checks of
+                    // such rows read only a limited part of the log.
+                    let row = match ctx.store.get_by_id(&change.entity, &change.row_id) {
+                        Ok(row) => row,
+                        Err(e) => {
+                            return StepOutcome::Error(MutationError::Store {
+                                code: e.code,
+                                message: e.message,
+                            })
+                        }
+                    };
+                    let allowance = if row.is_some() {
+                        if let Err(denied) = check_write_policy(ctx, change, row.as_ref()) {
+                            return StepOutcome::Error(denied);
+                        }
+                        usize::MAX
+                    } else {
+                        delta_scan_budget()
+                    };
+                    let conflict_check = ctx.change_log.check_row_conflict_in(
                         &change.entity,
                         &change.row_id,
                         effective_base,
                         change.base_epoch.as_deref(),
                         own_seqs,
+                        &mut conflict_history,
+                        allowance,
                     );
                     if !matches!(conflict_check, pylon_sync::RowConflictCheck::Clean) {
                         match evaluate_push_conflict(
@@ -1656,6 +1684,16 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         }
     }
 
+    for change in later {
+        op_results.push(serde_json::json!({
+            "op_id": change.op_id,
+            "entity": change.entity,
+            "row_id": change.row_id,
+            "kind": change_kind_label(&change.kind),
+            "status": "pending",
+        }));
+    }
+
     // `current_seq()` is the authoritative position even when retention
     // has evicted older entries; `len()` would drift below the real
     // cursor as events scroll off the tail.
@@ -1679,6 +1717,10 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         .to_string(),
     )
 }
+
+/// The most ops one push applies. The rest are answered `pending`, which
+/// clients keep queued and send again.
+const MAX_PUSH_OPS: usize = 1_000;
 
 fn change_kind_label(kind: &ChangeKind) -> &'static str {
     match kind {
@@ -1825,32 +1867,11 @@ fn evaluate_push_conflict(
         }
         None => None,
     };
-    let write_policy = match change.kind {
-        ChangeKind::Update => ctx.policy_engine.check_entity_update(
-            &change.entity,
-            ctx.auth_ctx,
-            auth_target.as_ref(),
-            change.data.as_ref(),
-        ),
-        ChangeKind::Delete => ctx.policy_engine.check_entity_delete(
-            &change.entity,
-            ctx.auth_ctx,
-            auth_target.as_ref(),
-        ),
-        ChangeKind::Insert => unreachable!("insert never enters conflict evaluation"),
-    };
-    if let pylon_policy::PolicyResult::Denied {
-        policy_name,
-        reason,
-    } = write_policy
-    {
+    if let Err(denied) = check_write_policy(ctx, change, auth_target.as_ref()) {
         if current_row.is_none() && matches!(change.kind, ChangeKind::Update) {
             return PushConflictDisposition::Error(MutationError::NotFound);
         }
-        return PushConflictDisposition::Error(MutationError::PolicyDenied {
-            policy: policy_name,
-            reason,
-        });
+        return PushConflictDisposition::Error(denied);
     }
 
     let mut entry = serde_json::json!({
@@ -1891,6 +1912,37 @@ fn evaluate_push_conflict(
     }
 
     PushConflictDisposition::Conflict(entry)
+}
+
+/// Whether the caller's update or delete policy allows `change` on `row`.
+fn check_write_policy(
+    ctx: &RouterContext,
+    change: &pylon_sync::ClientChange,
+    row: Option<&serde_json::Value>,
+) -> Result<(), MutationError> {
+    let result = match change.kind {
+        ChangeKind::Update => ctx.policy_engine.check_entity_update(
+            &change.entity,
+            ctx.auth_ctx,
+            row,
+            change.data.as_ref(),
+        ),
+        ChangeKind::Delete => {
+            ctx.policy_engine
+                .check_entity_delete(&change.entity, ctx.auth_ctx, row)
+        }
+        ChangeKind::Insert => unreachable!("an insert has no conflict check"),
+    };
+    match result {
+        pylon_policy::PolicyResult::Allowed => Ok(()),
+        pylon_policy::PolicyResult::Denied {
+            policy_name,
+            reason,
+        } => Err(MutationError::PolicyDenied {
+            policy: policy_name,
+            reason,
+        }),
+    }
 }
 
 fn run_push_op(

@@ -46,11 +46,13 @@ pub trait DynShard: Send + Sync {
         auth: &ShardAuth,
     ) -> Result<u64, InputRejection>;
 
-    /// Parse a JSON body as an input and queue it after authorization.
+    /// Parse a JSON body as an input and queue it, for a request that is not
+    /// the subscriber's own connection: `auth` must be able to act as
+    /// `subscriber_id` ([`Shard::authorize_sender`]).
     ///
-    /// Always runs `SimState::authorize_input` — there is no
-    /// non-authorized variant on purpose. Callers that trust the input
-    /// entirely should pass `ShardAuth::admin()` or a custom auth context.
+    /// Always runs `SimState::authorize_input` too. There is no
+    /// non-authorized variant on purpose; trusted code passes an admin's
+    /// `ShardAuth`.
     ///
     /// Returns the assigned server-side sequence number.
     fn push_input_json(
@@ -170,6 +172,7 @@ impl<S: SimState> DynShard for Shard<S> {
         client_seq: Option<u64>,
         auth: &ShardAuth,
     ) -> Result<u64, ShardError> {
+        self.authorize_sender(&subscriber_id, auth)?;
         let input = S::Input::decode_json(body, self.config().snapshot_format)
             .map_err(ShardError::Other)?;
         Shard::push_input_authorized(self, subscriber_id, input, client_seq, auth)
@@ -383,5 +386,90 @@ mod tests {
             ShardError::Other(msg) => assert!(msg.contains("invalid input")),
             _ => panic!("expected Other error"),
         }
+    }
+
+    #[test]
+    fn a_request_sends_inputs_only_as_its_own_subscriber() {
+        use crate::ShardTicket;
+        /// Admits any subscriber id.
+        struct Open;
+        impl SimState for Open {
+            type Input = i64;
+            type Snapshot = u64;
+            type Error = String;
+            fn apply_input(&mut self, _: &SubscriberId, _: i64, _: Instant) -> Result<(), String> {
+                Ok(())
+            }
+            fn tick(&mut self, _: Duration) {}
+            fn snapshot(&self) -> u64 {
+                0
+            }
+            fn authorize_subscribe(&self, _: &SubscriberId, _: &ShardAuth) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let shard: Arc<dyn DynShard> = Shard::new("arena", Open, ShardConfig::default());
+        let user = |id: &str| ShardAuth {
+            user_id: Some(id.into()),
+            ..Default::default()
+        };
+        let ticket = |shard: &str, sid: &str, exp: u64| ShardAuth {
+            ticket: Some(ShardTicket {
+                shard: shard.into(),
+                sid: sid.into(),
+                user_id: None,
+                exp,
+                iat: 0,
+                claims: serde_json::Value::Null,
+            }),
+            ..Default::default()
+        };
+        let forever = u64::MAX;
+        for (id, auth) in [
+            ("alice", user("alice")),
+            ("alices-hero", user("alice")),
+            ("spectator", ticket("arena", "spectator", forever)),
+            ("visitor", ShardAuth::default()),
+        ] {
+            shard
+                .add_queued_subscriber(SubscriberId::new(id), &auth)
+                .unwrap();
+        }
+        let sends = |id: &str, auth: &ShardAuth| {
+            shard
+                .push_input_json(SubscriberId::new(id), "1", None, auth)
+                .is_ok()
+        };
+
+        assert!(sends("alice", &user("alice")));
+        assert!(sends("alices-hero", &user("alice")));
+        assert!(sends("spectator", &ticket("arena", "spectator", forever)));
+        let admin = ShardAuth {
+            is_admin: true,
+            ..Default::default()
+        };
+        assert!(sends("alice", &admin));
+
+        assert!(!sends("alice", &user("bob")));
+        assert!(!sends("alices-hero", &user("bob")));
+        assert!(!sends("alice", &ShardAuth::default()));
+        assert!(!sends("visitor", &ShardAuth::default()));
+        assert!(
+            !sends("spectator", &user("spectator")),
+            "left the ticket out"
+        );
+        for wrong in [
+            ticket("arena-2", "spectator", forever),
+            ticket("arena", "alice", forever),
+            ticket("arena", "spectator", 1),
+        ] {
+            assert!(!sends("spectator", &wrong));
+        }
+        // A ticket for one id is not covered by the user holding another.
+        let mixed = ShardAuth {
+            user_id: Some("alice".into()),
+            ..ticket("arena", "spectator", forever)
+        };
+        assert!(!sends("alice", &mixed));
     }
 }

@@ -997,9 +997,15 @@ impl DataStore for Runtime {
             });
         }
 
-        let conn = self.lock_conn_pub().map_err(into_data_error)?;
+        // One read transaction, so the index and the rows are of the same
+        // commit. Writers do not wait for it.
+        let conn = self.lock_read_conn().map_err(into_data_error)?;
+        let read = conn.unchecked_transaction().map_err(|e| DataError {
+            code: "SEARCH_READ_FAILED".into(),
+            message: e.to_string(),
+        })?;
         let result =
-            pylon_storage::search_query::run_search(&conn, entity, cfg, &parsed).map_err(|e| {
+            pylon_storage::search_query::run_search(&read, entity, cfg, &parsed).map_err(|e| {
                 DataError {
                     code: e.code,
                     message: e.message,
@@ -1891,6 +1897,9 @@ pub struct WsSseNotifier {
     /// None means the notifier degrades to the legacy "trust subscribe-
     /// time check" behavior.
     pub policy: Option<Arc<pylon_policy::PolicyEngine>>,
+    /// The open connections, told when a user's session changes. Set via
+    /// [`Self::with_live_connections`] on the notifier the routes use.
+    pub live: Option<Arc<crate::live_connections::LiveConnections>>,
 }
 
 impl WsSseNotifier {
@@ -1909,6 +1918,7 @@ impl WsSseNotifier {
             cluster_bus: Arc::new(pylon_cluster::NoopBus::new()),
             reactive: None,
             policy: None,
+            live: None,
         }
     }
 
@@ -1927,6 +1937,7 @@ impl WsSseNotifier {
             cluster_bus,
             reactive: None,
             policy: None,
+            live: None,
         }
     }
 
@@ -1934,6 +1945,15 @@ impl WsSseNotifier {
     /// default; `start_server` wires it once the registry is built.
     pub fn with_reactive(mut self, reactive: Arc<crate::reactive::ReactiveRegistry>) -> Self {
         self.reactive = Some(reactive);
+        self
+    }
+
+    /// Attach the open connections, so a session change reaches them.
+    pub fn with_live_connections(
+        mut self,
+        live: Arc<crate::live_connections::LiveConnections>,
+    ) -> Self {
+        self.live = Some(live);
         self
     }
 
@@ -2121,45 +2141,20 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
         }
     }
 
-    /// Push a `session-changed` envelope to every WS client connected
-    /// as this user. Fires when the auth surface mutates the session
-    /// (POST /api/auth/select-org, DELETE /api/auth/session, etc.).
+    /// A user's session changed (POST /api/auth/select-org, DELETE
+    /// /api/auth/session, ...). In order:
     ///
-    /// Two things happen, in order:
-    ///   1. Refresh the per-WS `AuthContext.tenant_id` on every open
-    ///      socket for this user. Without this, the hub keeps
-    ///      evaluating policies against the auth captured at
-    ///      handshake time and the user sees no rows from the org
-    ///      they just selected (or worse, leaks rows from the org
-    ///      they switched away from).
-    ///   2. Push the `session-changed` envelope to the client SDK so
-    ///      it refreshes its locally-cached `/api/auth/me` view +
-    ///      resets the replica on a tenant flip.
-    ///
-    /// Order matters: the auth refresh must land before the client
-    /// gets the envelope, otherwise the SDK's immediate
-    /// re-subscription can race ahead of the server-side auth flip
-    /// and run against the stale tenant once more.
-    ///
-    /// Cluster: also published over the bus so a session mutation on
-    /// machine A reaches the same user's WS connections on machine B.
-    /// Without this, a user with two tabs landed on different machines
-    /// would only see one tab refresh after a tenant switch. The
-    /// cluster subscriber on the peer machine performs the same
-    /// auth-refresh-then-envelope dance locally.
+    ///   1. The open connections move to the identity their token stands for
+    ///      now, or end (see `LiveConnections::session_changed`).
+    ///   2. Every WS client of the user gets a `session-changed` envelope. The
+    ///      SDK reads `/api/auth/me` again and resets the replica on a tenant
+    ///      flip. (1) comes first, so the client's new subscriptions run
+    ///      under the new identity.
+    ///   3. The other machines do the same for the connections they hold.
     fn notify_session_changed(&self, user_id: &str, tenant_id: Option<&str>) {
-        // (1) Local WS auth refresh — see method-level docs for why
-        // this has to happen before the envelope.
-        self.ws.update_tenant_for_user(user_id, tenant_id);
-        // (2) Reactive subscriptions — they snapshot AuthInfo at
-        // subscribe time and the re-runner reuses that snapshot.
-        // Without this refresh, the codex Wave-3 review caught that
-        // post-flip re-runs keep computing under the OLD tenant
-        // (silently surfacing rows from the org the user just left).
-        if let Some(reactive) = self.reactive.as_ref() {
-            reactive.update_tenant_for_user(user_id, tenant_id);
+        if let Some(live) = &self.live {
+            live.session_changed(user_id);
         }
-        // (3) Client-facing envelope.
         let envelope = serde_json::json!({
             "type": "session-changed",
             "tenant_id": tenant_id,
@@ -2200,6 +2195,7 @@ pub fn install_cluster_bus_subscriber(
     manifest: Arc<pylon_kernel::AppManifest>,
     reactive: Option<Arc<crate::reactive::ReactiveRegistry>>,
     policy: Option<Arc<pylon_policy::PolicyEngine>>,
+    live: Option<Arc<crate::live_connections::LiveConnections>>,
 ) {
     use std::sync::Arc as StdArc;
     let ws_handler = StdArc::clone(&ws);
@@ -2311,26 +2307,18 @@ pub fn install_cluster_bus_subscriber(
             }
             return;
         }
-        // Session-changed: a peer mutated a user's session (select-org,
-        // clear-org, revoke). Fan to that user's local WS connections
-        // so their tabs landed on this machine refresh in step with
-        // tabs landed on the originating machine. The local-mutation
-        // path goes through `notify_session_changed` directly; this
-        // closes the cross-machine leg of the same surface.
-        //
-        // Mirrors the same two-step `notify_session_changed` does on
-        // the origin: refresh per-WS auth FIRST, then push the
-        // client envelope. Skipping (1) here would mean cross-machine
-        // tabs receive the envelope but keep running policy checks
-        // against the stale handshake-time tenant.
+        if let Some(user_ids) = envelope.as_sessions_ended() {
+            if let Some(live) = &live {
+                live.peer_sessions_ended(&user_ids);
+            }
+            return;
+        }
+        // A peer changed a user's session. The same steps, in the same
+        // order, as `notify_session_changed` on the peer: the connections
+        // first, then the envelope to the clients.
         if let Some((user_id, tenant_id)) = envelope.as_session_changed() {
-            ws_handler.update_tenant_for_user(&user_id, tenant_id.as_deref());
-            // Mirror local-path step (2): reactive subs on this
-            // machine carrying the affected user need their captured
-            // AuthInfo refreshed too. See `notify_session_changed`'s
-            // call site for the security rationale.
-            if let Some(reactive) = reactive_handler.as_ref() {
-                reactive.update_tenant_for_user(&user_id, tenant_id.as_deref());
+            if let Some(live) = &live {
+                live.session_changed(&user_id);
             }
             let payload = serde_json::json!({
                 "type": "session-changed",
@@ -6237,9 +6225,9 @@ impl pylon_router::FnOps for FnOpsImpl {
     fn wait_for_runner_ready(&self, timeout: std::time::Duration) -> bool {
         // Bridge the cold-boot window where the Rust listener is up but the
         // Bun runner hasn't finished spawning — see
-        // `FnRunnerPool::wait_until_responsive`. Without this, a render
+        // `FnRunnerPool::wait_until_ready`. Without this, a render
         // landing in that window fails with `RUNNER_NOT_STARTED` → a 500.
-        self.pool.wait_until_responsive(timeout)
+        self.pool.wait_until_ready(timeout)
     }
 
     fn call(
@@ -6617,6 +6605,7 @@ fn policy_auth_ctx(auth: &pylon_functions::protocol::AuthInfo) -> pylon_auth::Au
         api_key_id: None,
         api_key_scopes: None,
         is_trusted_device: false,
+        is_jwt: false,
     }
 }
 
@@ -7697,8 +7686,14 @@ fn install_connection_hook(
                         .owner_for(&name, caller, auth.is_admin, true)
                         .map_err(err)?;
                     let post_redirect = payload.get("post_redirect").and_then(|v| v.as_str());
+                    // The function decided that this user may connect the
+                    // account, so finishing needs that user, not an admin.
+                    let started_by = crate::connections::Initiator {
+                        user_id: caller.map(str::to_string),
+                        ..Default::default()
+                    };
                     let url = mgr
-                        .build_auth_url(&name, &owner, post_redirect)
+                        .build_auth_url(&name, &owner, started_by, post_redirect)
                         .map_err(err)?;
                     Ok(serde_json::json!({ "url": url }))
                 }
@@ -8929,7 +8924,7 @@ fn spawn_runtime_supervisor(ops: Arc<FnOpsImpl>) {
 
 /// Default wedge-probe window (seconds) when `PYLON_FN_WEDGE_PROBE_SECS` is
 /// unset. The supervisor force-respawns a runner after `strikes` consecutive
-/// failed io_lock probes (≈ `probe_secs * strikes`). That coarse backstop must
+/// failed probes (≈ `probe_secs * strikes`). That coarse backstop must
 /// never fire BEFORE a single call's own deadline: a function the operator
 /// allows `call_timeout_secs` (PYLON_FN_CALL_TIMEOUT, default 30s — e.g. a
 /// cloud deploy that cold-pulls a builder image and legitimately runs ~20s) is
@@ -8946,7 +8941,7 @@ fn default_wedge_probe_secs(call_timeout_secs: u64, strikes: u32) -> u64 {
 }
 
 /// Silence (seconds) a runner must accumulate before strike `prior_strikes+1`
-/// lands. `health_probe` measures silence-since-last-message, not
+/// lands. `check_silence` measures silence-since-last-message, not
 /// silence-since-last-probe, so the demanded window has to grow with each
 /// strike for "N strikes" to mean N full probe-windows of silence.
 fn wedge_strike_window_secs(probe_secs: u64, prior_strikes: u32) -> u64 {
@@ -8966,15 +8961,13 @@ fn spawn_runner_supervisor(
     } else {
         format!("pylon-fn-supervisor-{idx}")
     };
-    // Wedge detection knobs. A Bun runtime can be ALIVE but WEDGED — a single
-    // function call / SSR render stuck holding the runner's `io_lock`, so every
-    // subsequent call (every SSR render, every serverData read) blocks behind
-    // it. `is_alive()` can't see this (the OS process is fine); this is the
-    // failure mode that took notbehind's homepage down for minutes while static
-    // assets kept serving. `health_probe(probe)` tries to grab the io_lock
-    // within `probe` — a stuck call makes it fail. We respawn only after
-    // `strikes` CONSECUTIVE failures so a merely-busy runtime (sub-`probe`
-    // calls that briefly hold the lock) never trips a needless restart.
+    // Wedge detection knobs. A Bun runtime can be ALIVE but WEDGED — one call
+    // or render runs a synchronous loop that never ends, so the event loop
+    // serves nothing else. `is_alive()` can't see this (the OS process is
+    // fine). The supervisor pings a busy runner on every look, and a blocked
+    // event loop answers none of them. We respawn only after `strikes`
+    // CONSECUTIVE failures so a runtime that blocks for a while (a large
+    // bundle build) never trips a needless restart.
     let wedge_strikes: u32 = std::env::var("PYLON_FN_WEDGE_STRIKES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -9028,8 +9021,8 @@ fn spawn_runner_supervisor(
                 let probe_secs = explicit_probe_secs
                     .unwrap_or(0)
                     .max(default_wedge_probe_secs(effective_timeout, wedge_strikes));
-                // Alive — but is it WEDGED? Probe the io_lock. `health_probe`
-                // measures ACCUMULATED silence since the last runtime message,
+                // Alive — but is it WEDGED? `check_silence` measures
+                // ACCUMULATED silence since the last runtime message or pong,
                 // so each successive strike must demand a proportionally
                 // longer window — strike n fires only after n probe-windows of
                 // total silence. A flat window would let strikes 2..N fire on
@@ -9039,7 +9032,11 @@ fn spawn_runner_supervisor(
                 // probe_secs * strikes total before a kill).
                 let window =
                     Duration::from_secs(wedge_strike_window_secs(probe_secs, strikes));
-                if runner.health_probe(window).is_ok() {
+                let silence = runner.check_silence(window);
+                // Answered well before the next look, unless the event loop
+                // is blocked.
+                runner.ping();
+                if silence.is_ok() {
                     strikes = 0;
                     backoff = Duration::from_secs(1);
                     continue;
@@ -9048,20 +9045,19 @@ fn spawn_runner_supervisor(
                 if strikes < wedge_strikes {
                     tracing::warn!(
                         "[functions] Bun runtime [{idx}/{pool_size}] unresponsive \
-                         (io_lock held >{probe_secs}s) — strike {strikes}/{wedge_strikes}"
+                         (silent for more than {probe_secs}s) — strike {strikes}/{wedge_strikes}"
                     );
                     continue;
                 }
-                // Sustained wedge: a single call has held the io_lock across
-                // every probe (~{strikes * probe_secs}s) — alive but not
-                // processing. Respawn forcibly kills the stuck child (which
+                // Sustained wedge: no frame and no answer to a ping across every
+                // look (~{strikes * probe_secs}s) — alive but not processing. Respawn forcibly kills the stuck child (which
                 // unblocks the wedged call via EOF) and brings up a fresh
                 // runner — the same recovery a manual machine restart gives,
                 // but automatic, on one machine, in tens of seconds instead of
                 // a multi-minute outage.
                 let msg = format!(
-                    "Bun runtime [{idx}/{pool_size}] wedged — io_lock held across \
-                     {strikes} probes (~{}s); respawning",
+                    "Bun runtime [{idx}/{pool_size}] wedged — its event loop gave no \
+                     answer across {strikes} probes (~{}s); respawning",
                     strikes as u64 * probe_secs
                 );
                 tracing::error!("[functions] {msg}");
@@ -9163,7 +9159,7 @@ mod wedge_probe_tests {
 
     #[test]
     fn strike_windows_scale_so_the_kill_needs_full_probe_times_strikes() {
-        // health_probe measures ACCUMULATED silence, so with a flat window
+        // check_silence measures ACCUMULATED silence, so with a flat window
         // strikes 2..N land on consecutive 2s supervisor ticks and the kill
         // fires at ~probe+4s — inside a legitimate call's own 30s budget
         // (observed as a cold container's SSR bundle warm being force-killed

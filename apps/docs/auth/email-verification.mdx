@@ -123,7 +123,7 @@ Nothing is removed when:
 
 A user who registers with a password, does not verify, and later signs in with a code or with Google sets a new password with a [password reset](/auth/password).
 
-A [JWT](/auth/jwt) issued before the proof works until it expires.
+A [JWT](/auth/jwt) issued before the proof ends with its session. A service that checks only its signature accepts it until it expires.
 
 ## Gating handlers on `emailVerified`
 

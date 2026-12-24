@@ -1093,6 +1093,9 @@ export interface Connections {
    * `postRedirect` (optional, a relative path) is where the browser
    * lands after a successful callback — defaults to `/`.
    *
+   * Only a browser signed in as the user who called this function can
+   * finish the flow, so a caller with no user gets `CONNECTION_FORBIDDEN`.
+   *
    * Throws `CONNECTIONS_NOT_CONFIGURED`, `CONNECTION_UNKNOWN`,
    * `CONNECTION_FORBIDDEN`, `CONNECTION_WRONG_KIND`,
    * `CONNECTION_MANAGED` (the hosting platform runs this app

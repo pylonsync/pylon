@@ -612,11 +612,7 @@ pub fn run_search<C: PgConn>(
     };
 
     // ---- Facet counts --------------------------------------------------
-    let wanted_facets: Vec<&String> = if query.facets.is_empty() {
-        config.facets.iter().collect()
-    } else {
-        query.facets.iter().filter(|f| valid_facet(f)).collect()
-    };
+    let wanted_facets = query.wanted_facets(config);
 
     let mut facet_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for facet in wanted_facets {

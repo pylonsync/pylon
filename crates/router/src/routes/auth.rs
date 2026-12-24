@@ -672,7 +672,7 @@ fn refuse_operator_session(ctx: &RouterContext, user_id: &str) -> Option<(u16, S
             403,
             json_error(
                 "OPERATOR_SESSION",
-                "A Studio operator session cannot create or select organizations",
+                "A Studio operator session is not a user of this app",
             ),
         )
     })
@@ -1323,6 +1323,7 @@ pub(crate) fn claim_account_by_email_proof(
 
     let holds_session = ctx.auth_ctx.is_authenticated()
         && !ctx.auth_ctx.is_api_key_auth()
+        && !ctx.auth_ctx.is_jwt_auth()
         && ctx.auth_ctx.user_id.as_deref() == Some(user_id);
     if !holds_session {
         remove_credentials(ctx, &row, user_id, fields)?;
@@ -1508,13 +1509,74 @@ fn siwe_domain_is_trusted(
             || (is_dev && crate::public_url::is_loopback_host(&domain)))
 }
 
-/// The 403 for a caller that authenticated with an API key, on a route that
-/// issues or manages credentials. An API key can be scoped and revoked; a
-/// credential obtained through it would escape both.
-fn refuse_api_key(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
-    ctx.auth_ctx
-        .is_api_key_auth()
-        .then(|| (403, json_error("API_KEY_AUTH_FORBIDDEN", message)))
+/// The 403 for a caller that authenticated with an API key or a JWT, on a
+/// route that issues or manages credentials. An API key can be scoped and
+/// revoked, and a JWT ends with its session; a credential obtained through
+/// one of them would escape that.
+fn refuse_delegated(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
+    if ctx.auth_ctx.is_api_key_auth() {
+        Some((403, json_error("API_KEY_AUTH_FORBIDDEN", message)))
+    } else if ctx.auth_ctx.is_jwt_auth() {
+        Some((403, json_error("JWT_AUTH_FORBIDDEN", message)))
+    } else {
+        None
+    }
+}
+
+/// The caller's session, for a route that issues another credential to its
+/// user: a second session, a JWT, an API key, a passkey, an OIDC code, an
+/// email change.
+///
+/// The request's identity was resolved before its body was read, which can
+/// take two minutes, and other servers can revoke a session. So the stored
+/// session is read again here: a credential must not come out of a session
+/// that ended in the meantime. Refuses API keys, JWTs, guests, the admin
+/// token and Studio operators, who are not users of the app.
+fn require_current_session(
+    ctx: &RouterContext,
+    auth_token: Option<&str>,
+    message: &str,
+) -> Result<pylon_auth::Session, (u16, String)> {
+    if let Some(refused) = refuse_delegated(ctx, message) {
+        return Err(refused);
+    }
+    let session = auth_token
+        .filter(|_| ctx.auth_ctx.is_authenticated())
+        .and_then(|token| ctx.session_store.get_current(token))
+        .filter(|s| Some(&s.user_id) == ctx.auth_ctx.user_id.as_ref())
+        .ok_or_else(|| (401, json_error("AUTH_REQUIRED", message)))?;
+    match refuse_operator_session(ctx, &session.user_id) {
+        Some(refused) => Err(refused),
+        None => Ok(session),
+    }
+}
+
+/// Store the caller's active org. `Some` is the error response.
+fn select_tenant(
+    ctx: &RouterContext,
+    token: &str,
+    tenant_id: Option<String>,
+) -> Option<(u16, String)> {
+    match ctx.session_store.try_set_tenant(token, tenant_id) {
+        Ok(true) => None,
+        Ok(false) => Some((
+            401,
+            json_error("AUTH_REQUIRED", "Selecting an org requires a session"),
+        )),
+        Err(e) => Some(session_store_failure(&e)),
+    }
+}
+
+/// The answer when a session change could not be stored.
+fn session_store_failure(e: &str) -> (u16, String) {
+    tracing::error!("[auth] session store: {e}");
+    (
+        503,
+        json_error(
+            "SESSION_STORE_FAILED",
+            "The session change was not saved. Try again.",
+        ),
+    )
 }
 
 /// The signed-in user's email when it is verified (`emailVerified` on the
@@ -1845,7 +1907,9 @@ pub(crate) fn handle(
         };
         if target.is_empty() {
             // Clear the active org — the user is dropping out of all tenants.
-            ctx.session_store.set_tenant(token, None);
+            if let Some(failed) = select_tenant(ctx, token, None) {
+                return Some(failed);
+            }
             // Push session-changed over WS so every tab connected as
             // this user refreshes immediately. App code calling
             // /api/auth/select-org via raw fetch no longer needs the
@@ -1859,7 +1923,9 @@ pub(crate) fn handle(
         // Resolve through OrgStore so renamed membership entities and the
         // manifest role allowlist are applied consistently.
         if ctx.orgs.role_of(&target, user_id).is_some() {
-            ctx.session_store.set_tenant(token, Some(target.clone()));
+            if let Some(failed) = select_tenant(ctx, token, Some(target.clone())) {
+                return Some(failed);
+            }
             ctx.notifier.notify_session_changed(user_id, Some(&target));
             return Some((200, serde_json::json!({"tenantId": target}).to_string()));
         }
@@ -3101,7 +3167,10 @@ pub(crate) fn handle(
         // next pull cycle.
         let user_id = ctx.auth_ctx.user_id.clone();
         if let Some(token) = auth_token {
-            ctx.session_store.revoke(token);
+            // On a failure the cookie stays, so the user can sign out again.
+            if let Err(e) = ctx.session_store.try_revoke(token) {
+                return Some(session_store_failure(&e));
+            }
         }
         ctx.add_response_header("Set-Cookie", ctx.response_cookie_config().clear_value());
         if let Some(uid) = user_id.as_deref() {
@@ -3636,34 +3705,14 @@ pub(crate) fn handle(
         if !ctx.auth_ctx.is_authenticated() {
             return Some((401, json_error("AUTH_REQUIRED", "Login required")));
         }
-        // Reject API-key-authed callers. The endpoint mints a real
-        // SessionStore entry that works on every cookie-or-session
-        // surface — including session-only routes like
-        // /api/auth/upgrade and org management. Without this gate a
-        // leaked / scoped `pk.*` API key for some user could escalate
-        // into a full session, bypassing routes that explicitly
-        // refuse API-key auth. Caught in the 2026-05-09 codex
-        // security audit.
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Cannot mint a session token from an API-key context. \
-                     Use a cookie-authenticated session.",
-                ),
-            ));
-        }
-        let user_id = match ctx.auth_ctx.user_id.clone() {
-            Some(id) if !id.is_empty() => id,
-            _ => {
-                return Some((
-                    401,
-                    json_error("AUTH_REQUIRED", "No user_id in current session"),
-                ));
-            }
+        const MESSAGE: &str = "A new session token requires a signed-in session";
+        let parent = match require_current_session(ctx, auth_token, MESSAGE) {
+            Ok(session) => session,
+            Err(refused) => return Some(refused),
         };
-        let session = ctx.session_store.create(user_id);
+        let Some(session) = ctx.session_store.create_from(&parent.token) else {
+            return Some((401, json_error("AUTH_REQUIRED", MESSAGE)));
+        };
         return Some((
             201,
             serde_json::json!({
@@ -4028,11 +4077,10 @@ pub(crate) fn handle(
         if !ctx.auth_ctx.is_authenticated() {
             return Some((401, json_error("AUTH_REQUIRED", "Login required")));
         }
-        if let Some(refused) =
-            refuse_api_key(ctx, "Cannot exchange an API key for a JWT. Use a session.")
-        {
-            return Some(refused);
-        }
+        let session = match require_current_session(ctx, auth_token, "A JWT requires a session") {
+            Ok(session) => session,
+            Err(refused) => return Some(refused),
+        };
         let secret = match std::env::var("PYLON_JWT_SECRET").ok() {
             Some(s) if !s.is_empty() => s,
             _ => {
@@ -4056,12 +4104,13 @@ pub(crate) fn handle(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(60 * 60); // 1 hour default
         let claims = pylon_auth::jwt::JwtClaims {
-            sub: ctx.auth_ctx.user_id.clone().unwrap_or_default(),
+            sub: session.user_id,
             iat: now,
             exp: now + lifetime,
             iss: issuer,
             tenant_id: ctx.auth_ctx.tenant_id.clone(),
             roles: ctx.auth_ctx.roles.clone(),
+            session_id: Some(session.id),
         };
         let token = pylon_auth::jwt::mint(secret.as_bytes(), &claims);
         return Some((
@@ -4077,7 +4126,8 @@ pub(crate) fn handle(
             None => return Some((401, json_error("AUTH_REQUIRED", "No session to refresh"))),
         };
         match ctx.session_store.refresh(old) {
-            Some(session) => {
+            Err(e) => return Some(session_store_failure(&e)),
+            Ok(Some(session)) => {
                 return Some((
                     200,
                     serde_json::json!({
@@ -4088,7 +4138,7 @@ pub(crate) fn handle(
                     .to_string(),
                 ));
             }
-            None => {
+            Ok(None) => {
                 return Some((
                     401,
                     json_error("SESSION_EXPIRED", "Session is expired or invalid"),
@@ -4117,9 +4167,13 @@ pub(crate) fn handle(
             // check before auth) leaked nothing exploitable but
             // violated the principle that anonymous callers shouldn't
             // be able to discriminate routes via 400 vs 401.
-            let user_id = match ctx.auth_ctx.user_id.as_deref() {
-                Some(u) => u.to_string(),
-                None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
+            let user_id = match require_current_session(
+                ctx,
+                auth_token,
+                "A provider access token requires a signed-in session",
+            ) {
+                Ok(session) => session.user_id,
+                Err(refused) => return Some(refused),
             };
             let provider = provider_raw.split('?').next().unwrap_or(provider_raw);
             if provider.is_empty() {
@@ -4215,7 +4269,10 @@ pub(crate) fn handle(
             Some(u) => u,
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        let n = ctx.session_store.revoke_all_for_user(user_id);
+        let n = match ctx.session_store.try_revoke_all_for_user(user_id) {
+            Ok(n) => n,
+            Err(e) => return Some(session_store_failure(&e)),
+        };
         // Signing out everywhere also signs out of the apps that use this
         // app as their identity provider.
         let oidc_grants = revoke_oidc_grants_for_user(user_id);
@@ -4231,25 +4288,26 @@ pub(crate) fn handle(
     //                                     plaintext exactly once)
     // GET  /api/auth/api-keys           — list (no plaintext, prefix only)
     // DELETE /api/auth/api-keys/:id     — revoke
+    const API_KEYS_NEED_SESSION: &str =
+        "API key management requires a session, not an API key or a JWT";
     if url == "/api/auth/api-keys" {
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u,
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        // P2 fix (codex Wave-2): API-key-authenticated requests cannot
-        // create / list / revoke API keys. Same posture as Stripe
-        // restricted keys — the user must hold a real session to manage
-        // their keys. Admin tokens (server-issued) bypass.
-        if ctx.auth_ctx.is_api_key_auth() && !ctx.auth_ctx.is_unscoped_admin() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "API key management requires a session, not an API key",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, API_KEYS_NEED_SESSION) {
+            return Some(refused);
         }
         if method == HttpMethod::Post {
+            // The admin token has no session; it stands for the operator of
+            // the deployment.
+            if !ctx.auth_ctx.is_admin_token() {
+                if let Err(refused) =
+                    require_current_session(ctx, auth_token, API_KEYS_NEED_SESSION)
+                {
+                    return Some(refused);
+                }
+            }
             let data: serde_json::Value = match serde_json::from_str(body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -4337,9 +4395,11 @@ pub(crate) fn handle(
             Some(u) => u,
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
+        if let Some(refused) = refuse_delegated(ctx, API_KEYS_NEED_SESSION) {
+            return Some(refused);
+        }
         if method == HttpMethod::Delete {
-            // Verify ownership before revoking — a compromised api-key
-            // shouldn't let an attacker revoke arbitrary other users' keys.
+            // Only the caller's own keys.
             match ctx
                 .api_keys
                 .list_for_user(user_id)
@@ -4364,14 +4424,10 @@ pub(crate) fn handle(
         // P2 fix (codex Wave-2): API key auth cannot change passwords —
         // a leaked key shouldn't be able to lock the user out by
         // changing the password. Real session required.
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Password change requires a session, not an API key",
-                ),
-            ));
+        if let Some(refused) =
+            refuse_delegated(ctx, "Password change requires a session, not an API key")
+        {
+            return Some(refused);
         }
         let data: serde_json::Value = match serde_json::from_str(body) {
             Ok(v) => v,
@@ -4479,14 +4535,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "TOTP enrollment requires a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "TOTP enrollment requires a session") {
+            return Some(refused);
         }
         // Fetch user row to derive the QR account label (their email).
         let row = match ctx
@@ -4573,6 +4623,9 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
+        if let Some(refused) = refuse_delegated(ctx, "TOTP verification requires a session") {
+            return Some(refused);
+        }
         let data: serde_json::Value = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => {
@@ -4778,14 +4831,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Trusted devices require a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Trusted devices require a session") {
+            return Some(refused);
         }
         let devices = ctx.trusted_devices.list_for_user(&user_id);
         return Some((
@@ -4817,14 +4864,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Trusted devices require a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Trusted devices require a session") {
+            return Some(refused);
         }
         let removed = match ctx.trusted_devices.revoke_all_for_user(&user_id) {
             Ok(n) => n,
@@ -4860,14 +4901,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Trusted devices require a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Trusted devices require a session") {
+            return Some(refused);
         }
         let id = &url["/api/auth/trusted-devices/".len()..];
         if id.is_empty() {
@@ -4895,11 +4930,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error("API_KEY_AUTH_FORBIDDEN", "TOTP disable requires a session"),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "TOTP disable requires a session") {
+            return Some(refused);
         }
         // Require a current code to disable — defends against a
         // session-cookie-only attacker silently turning off 2FA.
@@ -5080,14 +5112,8 @@ pub(crate) fn handle(
         // Wave-4 codex P1: block API-key auth from org management.
         // A leaked API key shouldn't be able to create/delete orgs or
         // manage members. Real session required.
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Org management requires a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Org management requires a session") {
+            return Some(refused);
         }
         if method == HttpMethod::Post {
             if let Some(refused) = refuse_operator_session(ctx, &user_id) {
@@ -5171,14 +5197,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Org management requires a session",
-                ),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Org management requires a session") {
+            return Some(refused);
         }
         let parts: Vec<&str> = rest.splitn(4, '/').collect();
         let org_id = parts[0];
@@ -5999,6 +6019,9 @@ pub(crate) fn handle(
 
     if let Some(rest) = url.strip_prefix("/api/auth/invites/") {
         if let Some(token) = rest.strip_suffix("/accept") {
+            if let Some(refused) = refuse_delegated(ctx, "Accepting an invite requires a session") {
+                return Some(refused);
+            }
             if method == HttpMethod::Get {
                 let base = auth_link_base(ctx);
                 let redirect = |ctx: &RouterContext, target: String| {
@@ -6418,7 +6441,7 @@ pub(crate) fn handle(
     }
 
     if url == "/api/auth/passkey/register/begin" && method == HttpMethod::Post {
-        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+        if let Some(refused) = refuse_delegated(ctx, "Passkey management requires a session") {
             return Some(refused);
         }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
@@ -6465,7 +6488,9 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/register/finish" && method == HttpMethod::Post {
-        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+        if let Err(refused) =
+            require_current_session(ctx, auth_token, "Passkey management requires a session")
+        {
             return Some(refused);
         }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
@@ -6709,7 +6734,7 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/keys" && method == HttpMethod::Get {
-        if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+        if let Some(refused) = refuse_delegated(ctx, "Passkey management requires a session") {
             return Some(refused);
         }
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
@@ -6734,7 +6759,7 @@ pub(crate) fn handle(
     }
     if let Some(id) = url.strip_prefix("/api/auth/passkey/keys/") {
         if method == HttpMethod::Delete {
-            if let Some(refused) = refuse_api_key(ctx, "Passkey management requires a session") {
+            if let Some(refused) = refuse_delegated(ctx, "Passkey management requires a session") {
                 return Some(refused);
             }
             let user_id = match ctx.auth_ctx.user_id.as_deref() {
@@ -7263,12 +7288,12 @@ pub(crate) fn handle(
                 "PKCE S256 (code_challenge + code_challenge_method=S256) is required",
             );
         }
-        // Phase 3: caller's session. If not logged in, 302 to the
-        // app's login page with `next` set so the browser comes
-        // back here after auth.
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => {
+        // Phase 3: caller's session. Without a signed-in session (also for
+        // a guest, an API key or a JWT), 302 to the app's login page with
+        // `next` set so the browser comes back here after auth.
+        let user_id = match require_current_session(ctx, auth_token, "Login required") {
+            Ok(session) => session.user_id,
+            Err(_) => {
                 let login_base =
                     std::env::var("PYLON_LOGIN_URL").unwrap_or_else(|_| "/login".to_string());
                 let next = format!("/oidc/authorize?{}", query.trim_start_matches('?'));
@@ -8132,11 +8157,10 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error("API_KEY_AUTH_FORBIDDEN", "Email change requires a session"),
-            ));
+        if let Err(refused) =
+            require_current_session(ctx, auth_token, "Email change requires a session")
+        {
+            return Some(refused);
         }
         // Wave-6 codex P2: rate limit email-change-request so an
         // authenticated user can't email-bomb arbitrary addresses
@@ -8282,11 +8306,8 @@ pub(crate) fn handle(
             Some(u) => u.to_string(),
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error("API_KEY_AUTH_FORBIDDEN", "Backup codes require a session"),
-            ));
+        if let Some(refused) = refuse_delegated(ctx, "Backup codes require a session") {
+            return Some(refused);
         }
         // A session alone must not authorize replacement of the second factor.
         let row = match ctx
@@ -8418,14 +8439,10 @@ pub(crate) fn handle(
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
         // P2 fix: API key auth cannot delete the account.
-        if ctx.auth_ctx.is_api_key_auth() {
-            return Some((
-                403,
-                json_error(
-                    "API_KEY_AUTH_FORBIDDEN",
-                    "Account deletion requires a session, not an API key",
-                ),
-            ));
+        if let Some(refused) =
+            refuse_delegated(ctx, "Account deletion requires a session, not an API key")
+        {
+            return Some(refused);
         }
         // App data first. The manifest can name a function that purges
         // the user's rows in app-owned tables; it runs as the user while
@@ -8567,14 +8584,8 @@ fn handle_org_refresh(ctx: &RouterContext) -> (u16, String) {
         Some(u) if !ctx.auth_ctx.is_guest => u,
         _ => return (401, json_error("AUTH_REQUIRED", "Login required")),
     };
-    if ctx.auth_ctx.is_api_key_auth() {
-        return (
-            403,
-            json_error(
-                "API_KEY_AUTH_FORBIDDEN",
-                "Org management requires a session",
-            ),
-        );
+    if let Some(refused) = refuse_delegated(ctx, "Org management requires a session") {
+        return refused;
     }
     if ctx.orgs.federation().is_none() {
         return (

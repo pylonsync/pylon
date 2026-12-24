@@ -5430,8 +5430,11 @@ mod auth_gate_tests {
     fn auth_native_session_mints_for_cookie_user_in_prod() {
         let user = AuthContext::authenticated("alice".to_string());
         with_ctx(false, &user, |ctx| {
-            let (status, body, _ct) =
-                route(ctx, HttpMethod::Post, "/api/auth/native-session", "", None);
+            let mint = |token: Option<&str>| {
+                route(ctx, HttpMethod::Post, "/api/auth/native-session", "", token)
+            };
+            let cookie = ctx.session_store.create("alice".into());
+            let (status, body, _ct) = mint(Some(&cookie.token));
             assert_eq!(status, 201);
             // Body shape: { token, user_id, expires_at }
             assert!(body.contains("\"token\""));
@@ -5448,6 +5451,91 @@ mod auth_gate_tests {
                 "minted token must resolve via SessionStore"
             );
             assert_eq!(resolved.unwrap().user_id, "alice");
+            // The identity was resolved when the request arrived. A session
+            // that ended since then, or somebody else's, mints nothing.
+            ctx.session_store.revoke(&cookie.token);
+            let bob = ctx.session_store.create("bob".into());
+            for token in [Some(cookie.token.as_str()), Some(bob.token.as_str()), None] {
+                assert_eq!(mint(token).0, 401);
+            }
+        });
+    }
+
+    /// Every route that issues or manages a credential refuses a JWT and an
+    /// API key, whichever session or account it stands for.
+    #[test]
+    fn a_jwt_or_an_api_key_gets_no_other_credential() {
+        const ROUTES: &[(HttpMethod, &str)] = &[
+            (HttpMethod::Post, "/api/auth/native-session"),
+            (HttpMethod::Post, "/api/auth/jwt"),
+            (HttpMethod::Post, "/api/auth/api-keys"),
+            (HttpMethod::Get, "/api/auth/api-keys"),
+            (HttpMethod::Delete, "/api/auth/api-keys/key_1"),
+            (HttpMethod::Post, "/api/auth/password/change"),
+            (HttpMethod::Post, "/api/auth/totp/enroll"),
+            (HttpMethod::Post, "/api/auth/totp/verify"),
+            (HttpMethod::Post, "/api/auth/totp/disable"),
+            (HttpMethod::Post, "/api/auth/totp/backup-codes/regenerate"),
+            (HttpMethod::Get, "/api/auth/trusted-devices"),
+            (HttpMethod::Delete, "/api/auth/trusted-devices"),
+            (HttpMethod::Delete, "/api/auth/trusted-devices/d1"),
+            (HttpMethod::Post, "/api/auth/passkey/register/begin"),
+            (HttpMethod::Post, "/api/auth/passkey/register/finish"),
+            (HttpMethod::Get, "/api/auth/passkey/keys"),
+            (HttpMethod::Delete, "/api/auth/passkey/keys/k1"),
+            (HttpMethod::Post, "/api/auth/email/change/request"),
+            (HttpMethod::Post, "/api/auth/orgs"),
+            (HttpMethod::Post, "/api/auth/orgs/o1/invites"),
+            (HttpMethod::Post, "/api/auth/orgs/refresh"),
+            (HttpMethod::Delete, "/api/auth/account"),
+            (HttpMethod::Post, "/api/auth/oauth/refresh/google"),
+            (HttpMethod::Post, "/api/auth/invites/t1/accept"),
+            (HttpMethod::Get, "/api/auth/invites/t1/accept"),
+        ];
+        let mut jwt = AuthContext::authenticated("u1".into());
+        jwt.is_jwt = true;
+        let api_key = AuthContext::from_api_key("u1".into(), "key_1".into(), None);
+        for (caller, code) in [
+            (jwt, "JWT_AUTH_FORBIDDEN"),
+            (api_key, "API_KEY_AUTH_FORBIDDEN"),
+        ] {
+            with_ctx(false, &caller, |ctx| {
+                // Holding the session token too changes nothing.
+                let session = ctx.session_store.create("u1".into());
+                for (method, url) in ROUTES {
+                    let (status, body, _) = route(ctx, *method, url, "{}", Some(&session.token));
+                    assert_eq!(status, 403, "{method:?} {url}: {body}");
+                    assert!(body.contains(code), "{method:?} {url}: {body}");
+                }
+            });
+        }
+    }
+
+    /// The mint routes read the session again: it can end while the request's
+    /// body is still arriving.
+    #[test]
+    fn a_session_that_has_ended_issues_no_credential() {
+        let user = AuthContext::authenticated("u1".into());
+        with_ctx(false, &user, |ctx| {
+            let session = ctx.session_store.create("u1".into());
+            ctx.session_store.revoke(&session.token);
+            for url in [
+                "/api/auth/native-session",
+                "/api/auth/jwt",
+                "/api/auth/api-keys",
+                "/api/auth/passkey/register/finish",
+                "/api/auth/email/change/request",
+            ] {
+                let (status, body, _) = route(
+                    ctx,
+                    HttpMethod::Post,
+                    url,
+                    r#"{"name":"k","newEmail":"new@example.com"}"#,
+                    Some(&session.token),
+                );
+                assert_eq!(status, 401, "{url}: {body}");
+            }
+            assert!(ctx.api_keys.list_for_user("u1").is_empty());
         });
     }
 
@@ -5525,13 +5613,26 @@ mod auth_gate_tests {
     fn auth_admin_sessions_never_exposes_raw_token() {
         struct PreloadedSessionBackend(pylon_auth::Session);
         impl pylon_auth::SessionBackend for PreloadedSessionBackend {
-            fn load_all(&self) -> Vec<pylon_auth::Session> {
-                vec![self.0.clone()]
+            fn load_all(&self) -> Result<Vec<pylon_auth::Session>, String> {
+                Ok(vec![self.0.clone()])
             }
-            fn save(&self, _session: &pylon_auth::Session) {}
-            fn remove(&self, _token: &str) {}
-            fn remove_for_user(&self, _user_id: &str) -> Result<(), String> {
+            fn load(&self, _: &str) -> Result<Option<pylon_auth::Session>, String> {
+                Ok(Some(self.0.clone()))
+            }
+            fn load_for_user(&self, _: &str) -> Result<Vec<pylon_auth::Session>, String> {
+                self.load_all()
+            }
+            fn insert(&self, _: &pylon_auth::Session) -> Result<(), String> {
                 Ok(())
+            }
+            fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn remove(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn remove_for_user(&self, _: &str) -> Result<usize, String> {
+                Ok(0)
             }
         }
 
@@ -5789,6 +5890,7 @@ mod auth_gate_tests {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         };
         let admin = AuthContext::admin();
         let anon = AuthContext::anonymous();
@@ -6377,12 +6479,25 @@ mod auth_gate_tests {
             }
         }
         impl pylon_auth::SessionBackend for Broken {
-            fn load_all(&self) -> Vec<pylon_auth::Session> {
-                vec![]
+            fn load_all(&self) -> Result<Vec<pylon_auth::Session>, String> {
+                Err("connection closed".into())
             }
-            fn save(&self, _: &pylon_auth::Session) {}
-            fn remove(&self, _: &str) {}
-            fn remove_for_user(&self, _: &str) -> Result<(), String> {
+            fn load(&self, _: &str) -> Result<Option<pylon_auth::Session>, String> {
+                Err("connection closed".into())
+            }
+            fn load_for_user(&self, _: &str) -> Result<Vec<pylon_auth::Session>, String> {
+                Err("connection closed".into())
+            }
+            fn insert(&self, _: &pylon_auth::Session) -> Result<(), String> {
+                Err("connection closed".into())
+            }
+            fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn remove(&self, _: &str) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn remove_for_user(&self, _: &str) -> Result<usize, String> {
                 Err("connection closed".into())
             }
         }
@@ -9246,34 +9361,34 @@ mod auth_gate_tests {
 
     #[test]
     fn oauth_refresh_endpoint_requires_auth() {
-        // Anon: 401 AUTH_REQUIRED.
-        // Guest: has a guest user_id, no linked OAuth account → 404
-        //   ACCOUNT_NOT_FOUND. The endpoint doesn't reject guests
-        //   explicitly because guests literally cannot have linked
-        //   accounts; the 404 is the more honest answer.
-        // Authed: same → 404 ACCOUNT_NOT_FOUND.
+        // The matrix sends no session token, so nobody gets through.
         matrix_check(
             HttpMethod::Post,
             "/api/auth/oauth/refresh/google",
             "",
             Expect::Rejected,
-            Expect::Eq(404),
-            Expect::Eq(404),
+            Expect::Rejected,
+            Expect::Rejected,
         );
+        assert_eq!(oauth_refresh_with_session("google").0, 404);
+    }
+
+    fn oauth_refresh_with_session(provider: &str) -> (u16, String) {
+        let mut answer = None;
+        with_ctx(false, &AuthContext::authenticated("u1".into()), |ctx| {
+            let session = ctx.session_store.create("u1".into());
+            let url = format!("/api/auth/oauth/refresh/{provider}");
+            let (status, body, _) = route(ctx, HttpMethod::Post, &url, "", Some(&session.token));
+            answer = Some((status, body));
+        });
+        answer.unwrap()
     }
 
     #[test]
     fn oauth_refresh_rejects_empty_provider_segment() {
-        matrix_check(
-            HttpMethod::Post,
-            "/api/auth/oauth/refresh/",
-            "",
-            // Anon: hits auth check first → 401.
-            Expect::Rejected,
-            // Guest + Authed: 400 MISSING_PROVIDER (empty segment).
-            Expect::Eq(400),
-            Expect::Eq(400),
-        );
+        let (status, body) = oauth_refresh_with_session("");
+        assert_eq!(status, 400);
+        assert!(body.contains("MISSING_PROVIDER"), "{body}");
     }
 
     #[test]
@@ -9700,6 +9815,7 @@ mod auth_gate_tests {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         };
         with_ctx_store(
             false,
@@ -9762,6 +9878,7 @@ mod auth_gate_tests {
                 api_key_id: None,
                 api_key_scopes: None,
                 is_trusted_device: false,
+                is_jwt: false,
             };
             let mut merged = false;
             with_ctx_store(
@@ -9871,6 +9988,7 @@ mod auth_gate_tests {
             api_key_id: None,
             api_key_scopes: None,
             is_trusted_device: false,
+            is_jwt: false,
         };
         with_ctx_notifier(false, &auth, recorder, |ctx| {
             let (status, _body, _ct) = route(
@@ -12473,6 +12591,166 @@ mod privileged_user_write_tests {
             assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
             assert_eq!(v["results"][0]["server_seq"], seq3, "{resp}");
             assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+        });
+    }
+
+    /// A durable log that counts its reads.
+    #[derive(Debug, Default)]
+    struct CountedLog {
+        events: Mutex<Vec<pylon_sync::ChangeEvent>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl pylon_sync::ChangeLogStore for CountedLog {
+        fn load_recent(&self, _: usize, _: usize) -> Vec<pylon_sync::ChangeEvent> {
+            Vec::new()
+        }
+        fn pull_range(
+            &self,
+            since: u64,
+            limit: usize,
+        ) -> Result<Vec<pylon_sync::ChangeEvent>, pylon_sync::StoreReadError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.seq > since)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+    }
+
+    /// 300 logged changes of other rows, of which memory holds the last.
+    fn log_with_history() -> (ChangeLog, std::sync::Arc<CountedLog>) {
+        let store = std::sync::Arc::new(CountedLog::default());
+        let events: Vec<_> = (1..=300u64)
+            .map(|seq| pylon_sync::ChangeEvent {
+                seq,
+                entity: "Note".into(),
+                row_id: format!("other{seq}"),
+                kind: pylon_sync::ChangeKind::Insert,
+                data: Some(serde_json::json!({ "id": format!("other{seq}") })),
+                prev_data: None,
+                timestamp: "2026-12-11T00:00:00Z".into(),
+            })
+            .collect();
+        let log = ChangeLog::new().with_store(store.clone());
+        log.append_committed(vec![events[299].clone()]);
+        *store.events.lock().unwrap() = events;
+        (log, store)
+    }
+
+    fn push_updates(ctx: &RouterContext, entity: &str, rows: &[&str]) -> serde_json::Value {
+        let changes: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(n, row)| {
+                serde_json::json!({
+                    "op_id": format!("op{n}"),
+                    "entity": entity,
+                    "row_id": row,
+                    "kind": "update",
+                    "data": { "name": "changed" },
+                    "base_seq": 1,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "changes": changes }).to_string();
+        let (status, resp, _) = route(ctx, HttpMethod::Post, "/api/sync/push", &body, None);
+        assert_eq!(status, 200, "{resp}");
+        serde_json::from_str(&resp).unwrap()
+    }
+
+    #[test]
+    fn a_refused_push_op_reads_no_history_and_allowed_ones_read_it_once() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        for (entity, id) in [
+            ("User", "u2"),
+            ("Note", "n1"),
+            ("Note", "n2"),
+            ("Note", "n3"),
+        ] {
+            store.rows.lock().unwrap().insert(
+                (entity.into(), id.into()),
+                serde_json::json!({ "id": id, "name": "v1" }),
+            );
+        }
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let (log, reads) = log_with_history();
+        let reads = || reads.reads.load(std::sync::atomic::Ordering::SeqCst);
+
+        with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                change_log: &log,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let refused = push_updates(&ctx, "User", &["u2"; 50]);
+            for result in refused["results"].as_array().unwrap() {
+                assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+            }
+            assert_eq!(reads(), 0);
+
+            let allowed = push_updates(&ctx, "Note", &["n1", "n2", "n3"]);
+            for result in allowed["results"].as_array().unwrap() {
+                // Past the conflict check: the test's row store cannot
+                // write to a durable log.
+                assert_eq!(
+                    result["error"]["code"], "CHANGE_LOG_NEEDS_TRANSACTION",
+                    "{result}"
+                );
+            }
+            assert_eq!(reads(), 1);
+        });
+    }
+
+    #[test]
+    fn a_push_applies_a_limited_number_of_ops_and_leaves_the_rest_pending() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let changes: Vec<_> = (0..1_003)
+                .map(|n| {
+                    serde_json::json!({
+                        "op_id": format!("op{n}"),
+                        "entity": "Note",
+                        "row_id": format!("n{n}"),
+                        "kind": "insert",
+                        "data": { "id": format!("n{n}"), "name": "v1" },
+                    })
+                })
+                .collect();
+            let push = |changes: &[serde_json::Value]| -> serde_json::Value {
+                let body = serde_json::json!({ "changes": changes }).to_string();
+                let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &body, None);
+                serde_json::from_str(&resp).unwrap()
+            };
+
+            let first = push(&changes);
+            let results = first["results"].as_array().unwrap();
+            assert_eq!(first["applied"], 1_000);
+            assert_eq!(results.len(), 1_003);
+            for (n, result) in results.iter().enumerate() {
+                let status = if n < 1_000 { "applied" } else { "pending" };
+                assert_eq!(result["op_id"], format!("op{n}"));
+                assert_eq!(result["status"], status, "{result}");
+            }
+
+            let second = push(&changes[1_000..]);
+            assert_eq!(second["applied"], 3);
         });
     }
 

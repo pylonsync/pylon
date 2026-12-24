@@ -41,19 +41,21 @@ fn session_backend_roundtrip() {
     };
     let b = PostgresSessionBackend::with_pool(pool(&url)).expect("with_pool");
     let s = Session::new("user_pg_session".into());
-    b.save(&s);
-    let all = b.load_all();
+    b.insert(&s).unwrap();
+    let all = b.load_all().unwrap();
     assert!(all.iter().any(|x| x.token == s.token));
-    b.remove(&s.token);
-    let all = b.load_all();
+    assert_eq!(b.load(&s.token), Ok(Some(s.clone())));
+    assert_eq!(b.remove(&s.token), Ok(true));
+    assert_eq!(b.load(&s.token), Ok(None));
+    let all = b.load_all().unwrap();
     assert!(!all.iter().any(|x| x.token == s.token));
     // A batched remove takes several at once.
     let a = Session::new("user_pg_a".into());
     let c = Session::new("user_pg_b".into());
-    b.save(&a);
-    b.save(&c);
-    b.remove_many(&[a.token.clone(), c.token.clone()]);
-    let all = b.load_all();
+    b.insert(&a).unwrap();
+    b.insert(&c).unwrap();
+    b.remove_many(&[a.token.clone(), c.token.clone()]).unwrap();
+    let all = b.load_all().unwrap();
     assert!(!all.iter().any(|x| x.token == a.token || x.token == c.token));
 }
 
@@ -477,7 +479,7 @@ fn clears_one_user(
     let run = format!("{:x}", rand::random::<u64>());
     let (user, other) = (format!("u-1-{run}"), format!("u-2-{run}"));
     for (owner, n) in [(&user, 1), (&user, 2), (&other, 3)] {
-        sessions.save(&Session::new(owner.clone()));
+        sessions.insert(&Session::new(owner.clone())).unwrap();
         api_keys
             .put(&ApiKey {
                 id: format!("key_{n}_{run}"),
@@ -510,13 +512,10 @@ fn clears_one_user(
         });
         devices.create(TrustedDevice::mint(owner.clone(), None, 60));
     }
-    let stored_sessions = |owner: &str| {
-        let all = sessions.load_all();
-        all.iter().filter(|s| s.user_id == owner).count()
-    };
+    let stored_sessions = |owner: &str| sessions.load_for_user(owner).unwrap().len();
     assert_eq!(stored_sessions(&user), 2);
 
-    assert_eq!(sessions.remove_for_user(&user), Ok(()));
+    assert_eq!(sessions.remove_for_user(&user), Ok(2));
     assert_eq!(api_keys.delete_for_user(&user), Ok(2));
     assert_eq!(accounts.delete_for_user(&user), Ok(2));
     assert_eq!(devices.revoke_all_for_user(&user), Ok(2));

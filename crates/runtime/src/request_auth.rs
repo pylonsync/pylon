@@ -159,6 +159,46 @@ pub struct AuthResolver {
     /// See [`AuthResolver::enrich`]. `None` leaves the resolved identity as
     /// it is, with no active-org role.
     pub enrich: Option<AuthEnricher>,
+    /// The open connections to end with their credential. See
+    /// [`AuthResolver::watch`].
+    pub watched: Arc<crate::live_connections::CredentialWatch>,
+    /// See [`AuthResolver::has_ended`].
+    pub database: DatabaseProbe,
+}
+
+/// Whether the database that holds accounts, orgs and API keys answers now.
+/// After a failure it answers `false` for a few seconds without asking, so a
+/// pass over many connections does not wait for each one.
+#[derive(Default)]
+pub struct DatabaseProbe {
+    probe: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl DatabaseProbe {
+    pub fn new(probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            probe: Some(Box::new(probe)),
+            failed_at: Default::default(),
+        }
+    }
+
+    fn answers(&self) -> bool {
+        const TRUST_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
+        let Some(probe) = &self.probe else {
+            return true;
+        };
+        let mut failed_at = self
+            .failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed_at.is_some_and(|at| at.elapsed() < TRUST_FAILURE) {
+            return false;
+        }
+        let answers = probe();
+        *failed_at = (!answers).then(std::time::Instant::now);
+        answers
+    }
 }
 
 impl AuthResolver {
@@ -173,7 +213,24 @@ impl AuthResolver {
             jwt_issuer: None,
             accounts: None,
             enrich: None,
+            watched: Arc::default(),
+            database: DatabaseProbe::default(),
         })
+    }
+
+    /// Whether an open connection's credential, now `token`, has ended.
+    /// `holds` resolves it and says whether it stands for the same identity.
+    ///
+    /// A lookup that fails reads as "not a member", "no role" or "no such
+    /// key". So an identity that differs counts only while the database
+    /// answers, before and after a second look. A session known to be over
+    /// ends the connection either way.
+    pub(crate) fn has_ended(&self, token: &str, holds: impl Fn() -> bool) -> bool {
+        if holds() {
+            return false;
+        }
+        self.sessions.is_known_ended(token)
+            || (self.database.answers() && !holds() && self.database.answers())
     }
 
     /// Resolve one token: the admin token, a `pk.` API key, a JWT (when
@@ -230,6 +287,24 @@ impl AuthResolver {
         if let Some(enrich) = &self.enrich {
             enrich(ctx);
         }
+    }
+
+    /// The complete identity `token` stands for now, for a connection that is
+    /// already open: the same steps a request goes through on `surface`. Does
+    /// not count as a use of an API key.
+    pub fn current_identity(
+        &self,
+        token: &str,
+        surface: Surface,
+    ) -> Result<AuthContext, &'static str> {
+        let mut ctx = self.recheck_token(Some(token), surface)?;
+        if surface == Surface::Studio {
+            if let Some(accounts) = &self.accounts {
+                crate::server::lift_operator(accounts, &mut ctx);
+            }
+        }
+        self.enrich(&mut ctx);
+        Ok(ctx)
     }
 
     /// [`identify`](Self::identify) with no cookie, then [`enrich`](Self::enrich):

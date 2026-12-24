@@ -1,12 +1,10 @@
-//! SQLite-backed session persistence.
+//! Session persistence in SQLite and Postgres.
 //!
-//! Stores sessions in a dedicated `_pylon_sessions` table so users don't
-//! get logged out when the server restarts.
-//!
-//! The schema is intentionally minimal and under-engineered: every session
-//! mutation is a single UPSERT/DELETE. Reads happen only at startup via
-//! `load_all`. If session-churn ever outgrows this, sharding/indexing can
-//! come later without changing the trait contract.
+//! Sessions live in a dedicated `_pylon_sessions` table. They survive a
+//! restart, and servers that share the database share the sessions: the
+//! row decides whether a session is live (see [`pylon_auth::SessionStore`]).
+//! A new session is an INSERT, a change is an UPDATE that touches nothing
+//! when the row is gone, and a revocation is a DELETE.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,11 +13,15 @@ use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_sessions";
 
+/// The columns every read selects, in the order the row mappers use.
+const COLUMNS: &str =
+    "token, user_id, expires_at, created_at, device, tenant_id, is_guest, session_id";
+
 /// Persistent session backend backed by a SQLite connection.
 ///
 /// Holds the connection behind a `Mutex` because SQLite's `Connection`
-/// isn't `Sync`. Sessions are low-frequency compared to CRUD — this lock
-/// is not a hot path.
+/// isn't `Sync`. The session store reads a live session from here only every
+/// few seconds, so the lock is not a hot path.
 pub struct SqliteSessionBackend {
     conn: Arc<Mutex<Connection>>,
 }
@@ -53,7 +55,8 @@ impl SqliteSessionBackend {
                 created_at INTEGER NOT NULL,
                 device TEXT,
                 tenant_id TEXT,
-                is_guest INTEGER NOT NULL DEFAULT 0
+                is_guest INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT
             );
             CREATE INDEX IF NOT EXISTS {TABLE}_user_idx ON {TABLE}(user_id);
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
@@ -69,105 +72,133 @@ impl SqliteSessionBackend {
             &format!("ALTER TABLE {TABLE} ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0"),
             [],
         );
+        let _ = conn.execute(
+            &format!("ALTER TABLE {TABLE} ADD COLUMN session_id TEXT"),
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 }
 
-impl SessionBackend for SqliteSessionBackend {
-    fn load_all(&self) -> Vec<Session> {
-        let guard = match self.conn.lock() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
-        };
-        let mut stmt = match guard.prepare(&format!(
-            "SELECT token, user_id, expires_at, created_at, device, tenant_id, is_guest FROM {TABLE}"
-        )) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let iter = match stmt.query_map([], |row| {
-            Ok(Session {
-                token: row.get(0)?,
-                user_id: row.get(1)?,
-                expires_at: row.get::<_, i64>(2)? as u64,
-                created_at: row.get::<_, i64>(3)? as u64,
-                device: row.get::<_, Option<String>>(4)?,
-                tenant_id: row.get::<_, Option<String>>(5)?,
-                is_guest: row.get::<_, i64>(6).unwrap_or(0) != 0,
-            })
-        }) {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
-        iter.flatten().collect()
-    }
-
-    fn save(&self, session: &Session) {
-        if let Ok(guard) = self.conn.lock() {
-            let _ = guard.execute(
-                &format!(
-                    "INSERT INTO {TABLE} (token, user_id, expires_at, created_at, device, tenant_id, is_guest)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(token) DO UPDATE SET
-                       user_id=excluded.user_id,
-                       expires_at=excluded.expires_at,
-                       device=excluded.device,
-                       tenant_id=excluded.tenant_id,
-                       is_guest=excluded.is_guest"
-                ),
-                rusqlite::params![
-                    session.token,
-                    session.user_id,
-                    session.expires_at as i64,
-                    session.created_at as i64,
-                    session.device,
-                    session.tenant_id,
-                    session.is_guest as i64,
-                ],
-            );
-        }
-    }
-
-    fn remove(&self, token: &str) {
-        if let Ok(guard) = self.conn.lock() {
-            let _ = guard.execute(
-                &format!("DELETE FROM {TABLE} WHERE token = ?1"),
-                rusqlite::params![token],
-            );
-        }
-    }
-
-    fn remove_for_user(&self, user_id: &str) -> Result<(), String> {
-        let guard = self
-            .conn
+impl SqliteSessionBackend {
+    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn
             .lock()
-            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
-        guard
-            .execute(
-                &format!("DELETE FROM {TABLE} WHERE user_id = ?1"),
-                rusqlite::params![user_id],
-            )
-            .map(|_| ())
-            .map_err(|e| format!("sqlite remove_for_user failed: {e}"))
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))
     }
 
-    fn remove_many(&self, tokens: &[String]) {
-        let Ok(mut guard) = self.conn.lock() else {
-            return;
+    /// Every session the `filter` clause selects.
+    fn query(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Session>, String> {
+        let conn = self.conn()?;
+        let read = || -> rusqlite::Result<Vec<Session>> {
+            conn.prepare_cached(&format!("SELECT {COLUMNS} FROM {TABLE} {filter}"))?
+                .query_map(params, session_from_row)?
+                .collect()
         };
-        let Ok(tx) = guard.transaction() else {
-            return;
-        };
-        if let Ok(mut stmt) = tx.prepare(&format!("DELETE FROM {TABLE} WHERE token = ?1")) {
-            for token in tokens {
-                let _ = stmt.execute(rusqlite::params![token]);
+        read().map_err(|e| format!("sqlite session read failed: {e}"))
+    }
+
+    fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize, String> {
+        self.conn()?
+            .execute(sql, params)
+            .map_err(|e| format!("sqlite session write failed: {e}"))
+    }
+}
+
+fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
+    let token: String = row.get(0)?;
+    let id = row.get::<_, Option<String>>(7)?;
+    Ok(Session {
+        id: id.unwrap_or_else(|| Session::id_for_token(&token)),
+        token,
+        user_id: row.get(1)?,
+        expires_at: row.get::<_, i64>(2)? as u64,
+        created_at: row.get::<_, i64>(3)? as u64,
+        device: row.get(4)?,
+        tenant_id: row.get(5)?,
+        is_guest: row.get::<_, i64>(6)? != 0,
+    })
+}
+
+impl SessionBackend for SqliteSessionBackend {
+    fn load_all(&self) -> Result<Vec<Session>, String> {
+        self.query("", [])
+    }
+
+    fn load(&self, token: &str) -> Result<Option<Session>, String> {
+        Ok(self.query("WHERE token = ?1", [token])?.pop())
+    }
+
+    fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String> {
+        self.query("WHERE user_id = ?1", [user_id])
+    }
+
+    fn insert(&self, session: &Session) -> Result<(), String> {
+        self.execute(
+            &format!(
+                "INSERT INTO {TABLE} ({COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            ),
+            rusqlite::params![
+                session.token,
+                session.user_id,
+                session.expires_at as i64,
+                session.created_at as i64,
+                session.device,
+                session.tenant_id,
+                session.is_guest as i64,
+                session.id,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    fn update(&self, session: &Session) -> Result<bool, String> {
+        self.execute(
+            &format!(
+                "UPDATE {TABLE} SET user_id = ?2, expires_at = ?3, device = ?4,
+                     tenant_id = ?5, is_guest = ?6
+                 WHERE token = ?1"
+            ),
+            rusqlite::params![
+                session.token,
+                session.user_id,
+                session.expires_at as i64,
+                session.device,
+                session.tenant_id,
+                session.is_guest as i64,
+            ],
+        )
+        .map(|n| n > 0)
+    }
+
+    fn remove(&self, token: &str) -> Result<bool, String> {
+        self.execute(&format!("DELETE FROM {TABLE} WHERE token = ?1"), [token])
+            .map(|n| n > 0)
+    }
+
+    fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.execute(
+            &format!("DELETE FROM {TABLE} WHERE user_id = ?1"),
+            [user_id],
+        )
+    }
+
+    fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
+        let mut conn = self.conn()?;
+        let mut remove = || -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(&format!("DELETE FROM {TABLE} WHERE token = ?1"))?;
+                for token in tokens {
+                    stmt.execute([token])?;
+                }
             }
-        }
-        if let Err(e) = tx.commit() {
-            tracing::warn!("[sqlite] session remove_many failed: {e}");
-        }
+            tx.commit()
+        };
+        remove().map_err(|e| format!("sqlite session remove_many failed: {e}"))
     }
 }
 
@@ -202,9 +233,11 @@ mod pg {
                         created_at BIGINT NOT NULL,
                         device TEXT,
                         tenant_id TEXT,
-                        is_guest BOOLEAN NOT NULL DEFAULT FALSE
+                        is_guest BOOLEAN NOT NULL DEFAULT FALSE,
+                        session_id TEXT
                     );
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS session_id TEXT;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
                 ))
@@ -214,96 +247,127 @@ mod pg {
         }
     }
 
-    impl SessionBackend for PostgresSessionBackend {
-        fn load_all(&self) -> Vec<Session> {
-            let rows = match self.conn.with_client(|c| {
-                c.query(
-                    &format!(
-                        "SELECT token, user_id, expires_at, created_at, device, tenant_id, is_guest
-                         FROM {PG_TABLE}"
-                    ),
-                    &[],
-                )
-            }) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::warn!("[pg] session load_all failed: {e}");
-                    return Vec::new();
-                }
-            };
-            rows.iter()
-                .map(|row| Session {
-                    token: row.get(0),
-                    user_id: row.get(1),
-                    expires_at: row.get::<_, i64>(2) as u64,
-                    created_at: row.get::<_, i64>(3) as u64,
-                    device: row.get::<_, Option<String>>(4),
-                    tenant_id: row.get::<_, Option<String>>(5),
-                    is_guest: row.try_get::<_, bool>(6).unwrap_or(false),
-                })
-                .collect()
-        }
-
-        fn save(&self, session: &Session) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "INSERT INTO {PG_TABLE} (token, user_id, expires_at, created_at, device, tenant_id, is_guest)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)
-                         ON CONFLICT (token) DO UPDATE SET
-                           user_id = EXCLUDED.user_id,
-                           expires_at = EXCLUDED.expires_at,
-                           device = EXCLUDED.device,
-                           tenant_id = EXCLUDED.tenant_id,
-                           is_guest = EXCLUDED.is_guest"
-                    ),
-                    &[
-                        &session.token,
-                        &session.user_id,
-                        &(session.expires_at as i64),
-                        &(session.created_at as i64),
-                        &session.device,
-                        &session.tenant_id,
-                        &session.is_guest,
-                    ],
-                )
-            }) {
-                tracing::warn!("[pg] session save failed: {e}");
-            }
-        }
-
-        fn remove(&self, token: &str) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!("DELETE FROM {PG_TABLE} WHERE token = $1"),
-                    &[&token],
-                )
-            }) {
-                tracing::warn!("[pg] session remove failed: {e}");
-            }
-        }
-
-        fn remove_for_user(&self, user_id: &str) -> Result<(), String> {
+    impl PostgresSessionBackend {
+        /// Every session the `filter` clause selects.
+        fn query(
+            &self,
+            filter: &str,
+            params: &[&(dyn postgres::types::ToSql + Sync)],
+        ) -> Result<Vec<Session>, String> {
             self.conn
                 .with_client(|c| {
-                    c.execute(
-                        &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
-                        &[&user_id],
+                    c.query(
+                        &format!("SELECT {COLUMNS} FROM {PG_TABLE} {filter}"),
+                        params,
                     )
                 })
-                .map(|_| ())
-                .map_err(|e| format!("pg remove_for_user failed: {e}"))
+                .map(|rows| rows.iter().map(session_from_row).collect())
+                .map_err(|e| format!("pg session read failed: {e}"))
         }
 
-        fn remove_many(&self, tokens: &[String]) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!("DELETE FROM {PG_TABLE} WHERE token = ANY($1)"),
-                    &[&tokens],
-                )
-            }) {
-                tracing::warn!("[pg] session remove_many failed: {e}");
-            }
+        fn execute(
+            &self,
+            sql: &str,
+            params: &[&(dyn postgres::types::ToSql + Sync)],
+        ) -> Result<u64, String> {
+            self.conn
+                .with_client(|c| c.execute(sql, params))
+                .map_err(|e| format!("pg session write failed: {e}"))
+        }
+    }
+
+    fn session_from_row(row: &postgres::Row) -> Session {
+        let token: String = row.get(0);
+        let id: Option<String> = row.get(7);
+        Session {
+            id: id.unwrap_or_else(|| Session::id_for_token(&token)),
+            token,
+            user_id: row.get(1),
+            expires_at: row.get::<_, i64>(2) as u64,
+            created_at: row.get::<_, i64>(3) as u64,
+            device: row.get(4),
+            tenant_id: row.get(5),
+            is_guest: row.get(6),
+        }
+    }
+
+    impl SessionBackend for PostgresSessionBackend {
+        fn load_all(&self) -> Result<Vec<Session>, String> {
+            self.query("", &[])
+        }
+
+        fn load(&self, token: &str) -> Result<Option<Session>, String> {
+            Ok(self.query("WHERE token = $1", &[&token])?.pop())
+        }
+
+        fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String> {
+            self.query("WHERE user_id = $1", &[&user_id])
+        }
+
+        fn insert(&self, session: &Session) -> Result<(), String> {
+            self.execute(
+                // DO NOTHING: the pool can send the statement again after a
+                // lost connection.
+                &format!(
+                    "INSERT INTO {PG_TABLE} ({COLUMNS})
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     ON CONFLICT (token) DO NOTHING"
+                ),
+                &[
+                    &session.token,
+                    &session.user_id,
+                    &(session.expires_at as i64),
+                    &(session.created_at as i64),
+                    &session.device,
+                    &session.tenant_id,
+                    &session.is_guest,
+                    &session.id,
+                ],
+            )
+            .map(|_| ())
+        }
+
+        fn update(&self, session: &Session) -> Result<bool, String> {
+            self.execute(
+                &format!(
+                    "UPDATE {PG_TABLE} SET user_id = $2, expires_at = $3, device = $4,
+                         tenant_id = $5, is_guest = $6
+                     WHERE token = $1"
+                ),
+                &[
+                    &session.token,
+                    &session.user_id,
+                    &(session.expires_at as i64),
+                    &session.device,
+                    &session.tenant_id,
+                    &session.is_guest,
+                ],
+            )
+            .map(|n| n > 0)
+        }
+
+        fn remove(&self, token: &str) -> Result<bool, String> {
+            self.execute(
+                &format!("DELETE FROM {PG_TABLE} WHERE token = $1"),
+                &[&token],
+            )
+            .map(|n| n > 0)
+        }
+
+        fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
+            self.execute(
+                &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
+                &[&user_id],
+            )
+            .map(|n| n as usize)
+        }
+
+        fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
+            self.execute(
+                &format!("DELETE FROM {PG_TABLE} WHERE token = ANY($1)"),
+                &[&tokens],
+            )
+            .map(|_| ())
         }
     }
 }
@@ -317,8 +381,8 @@ mod tests {
     fn roundtrip_save_load() {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let session = Session::new("user_1".to_string());
-        backend.save(&session);
-        let loaded = backend.load_all();
+        backend.insert(&session).unwrap();
+        let loaded = backend.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].user_id, "user_1");
         assert_eq!(loaded[0].token, session.token);
@@ -333,8 +397,8 @@ mod tests {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let mut session = Session::new("guest_abc".to_string());
         session.is_guest = true;
-        backend.save(&session);
-        let loaded = backend.load_all();
+        backend.insert(&session).unwrap();
+        let loaded = backend.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].is_guest, "guest flag must persist through SQLite");
         // And the resolved auth context must be a non-authenticated guest.
@@ -345,20 +409,24 @@ mod tests {
     fn remove_takes_effect() {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let session = Session::new("u".to_string());
-        backend.save(&session);
-        backend.remove(&session.token);
-        assert!(backend.load_all().is_empty());
+        backend.insert(&session).unwrap();
+        assert_eq!(backend.remove(&session.token), Ok(true));
+        assert_eq!(backend.remove(&session.token), Ok(false));
+        assert!(backend.load_all().unwrap().is_empty());
     }
 
     #[test]
-    fn upsert_on_save_twice() {
+    fn a_change_is_stored_and_never_restores_a_removed_row() {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let mut session = Session::new("u".to_string());
-        backend.save(&session);
+        backend.insert(&session).unwrap();
         session.device = Some("Safari on Mac".into());
-        backend.save(&session);
-        let loaded = backend.load_all();
+        assert_eq!(backend.update(&session), Ok(true));
+        let loaded = backend.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].device.as_deref(), Some("Safari on Mac"));
+        assert_eq!(loaded[0], session);
+        backend.remove(&session.token).unwrap();
+        assert_eq!(backend.update(&session), Ok(false));
+        assert!(backend.load_all().unwrap().is_empty());
     }
 }

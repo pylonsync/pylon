@@ -119,6 +119,11 @@ pub fn new_binding() -> (String, String) {
     (value, hash)
 }
 
+/// Whether `value`, a binding cookie, is the one whose hash was kept.
+pub fn binding_matches(value: &str, hash: &str) -> bool {
+    constant_time_eq(key_for(value).as_bytes(), hash.as_bytes())
+}
+
 pub struct SessionHandoffStore {
     backend: Box<dyn SessionHandoffBackend>,
 }

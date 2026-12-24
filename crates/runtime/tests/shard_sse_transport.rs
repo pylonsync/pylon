@@ -223,6 +223,24 @@ fn http_inputs_over_the_subscriber_limit_get_429() {
     );
 }
 
+#[test]
+fn an_http_input_cannot_name_another_players_subscriber() {
+    let (port, _registry) = start(ShardConfig {
+        tick_rate_hz: 20,
+        idle_ticks_before_shutdown: 0,
+        ..Default::default()
+    });
+    let (victim_token, victim) = guest(port);
+    let (other_token, _) = guest(port);
+    let _stream = open_stream(port, &victim_token, &victim);
+    std::thread::sleep(Duration::from_millis(300));
+    let body = format!(r#"{{"subscriber_id":"{victim}","input":1}}"#);
+    let send = |token: Option<&str>| http(port, "POST", "/api/shards/zone/input", token, &body).0;
+    assert_eq!(send(Some(&other_token)), 403);
+    assert_eq!(send(None), 403);
+    assert_eq!(send(Some(&victim_token)), 200);
+}
+
 /// Open a shard WebSocket on the MAIN port at `/shard`.
 fn main_port_ws(port: u16, token: &str, sid: &str) -> tungstenite::WebSocket<TcpStream> {
     use tungstenite::client::IntoClientRequest;

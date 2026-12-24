@@ -24,6 +24,13 @@ pub struct FileOwner {
     pub public: bool,
 }
 
+impl FileOwner {
+    /// Whether this is `user_id` acting in `tenant_id`.
+    pub fn is(&self, user_id: &str, tenant_id: Option<&str>) -> bool {
+        self.user_id == user_id && self.tenant_id.as_deref() == tenant_id
+    }
+}
+
 /// Who may read a stored file. A backend with separate public and private
 /// storage (Stack0) picks where the bytes go from this, so it is given
 /// when the file is created, not only to [`FileStorage::record_owner`].
@@ -233,6 +240,28 @@ pub trait FileStorage: Send + Sync {
     /// bucket: no (every object is on its public URL).
     fn requires_owner_check(&self) -> bool {
         false
+    }
+
+    /// Whether this backend keeps the owner of every file made through
+    /// `/api/files/init` or `ctx.files`. Confirm and delete go by it, and
+    /// without it only an unscoped admin deletes over HTTP. Separate from
+    /// [`FileStorage::requires_owner_check`], which is about reads: anyone
+    /// may read a public bucket, and only the uploader deletes from it.
+    fn tracks_owners(&self) -> bool {
+        self.requires_owner_check()
+    }
+
+    /// Whether `user_id`, acting in `tenant_id`, owns the file. `false` for
+    /// a file with no owner record.
+    fn is_owner(
+        &self,
+        id: &str,
+        user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<bool, FileStorageError> {
+        Ok(self
+            .owner_of(id)?
+            .is_some_and(|owner| owner.is(user_id, tenant_id)))
     }
 
     /// Whether `PUT /api/files/local-put/<id>` writes this backend's

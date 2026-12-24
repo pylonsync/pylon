@@ -518,14 +518,11 @@ pub struct FnRunner {
     routes: Mutex<Option<Arc<RouteTable>>>,
     /// Number of calls currently in flight on this runner. Shared with each
     /// call's `CallRoute` guard. Feeds the health probe: an idle runner
-    /// (in_flight == 0) is healthy; a busy one is healthy only while messages
-    /// keep flowing (`last_msg_at`).
+    /// (in_flight == 0) is healthy; a busy one is healthy while its child
+    /// sends messages or answers pings (`heard`).
     in_flight: Arc<AtomicUsize>,
-    /// Epoch-millis of the last message the reader received from the child.
-    /// Shared with the reader thread. With multiplexing there's no held lock to
-    /// probe for "wedged", so the health signal is "are messages still flowing
-    /// while calls are in flight?".
-    last_msg_at: Arc<AtomicU64>,
+    /// When the child was last heard from. Shared with the reader thread.
+    heard: Arc<Heard>,
     call_counter: AtomicU64,
     pub trace_log: TraceLog,
     schedule_hook: Mutex<Option<ScheduleHook>>,
@@ -602,7 +599,7 @@ pub struct FnRunner {
     /// host registers them with the WorkflowEngine.
     workflows: Mutex<Vec<crate::protocol::WorkflowInfo>>,
     /// When the runner last went from idle to busy (ms epoch). Paired with
-    /// `last_msg_at` in the health probe: silence is measured from
+    /// `heard` in the health probe: silence is measured from
     /// max(last frame from the child, start of the current busy period),
     /// so an idle stretch before a call never counts as wedge silence.
     busy_since: Arc<AtomicU64>,
@@ -616,7 +613,7 @@ impl FnRunner {
             stdin: Arc::new(Mutex::new(None)),
             routes: Mutex::new(None),
             in_flight: Arc::new(AtomicUsize::new(0)),
-            last_msg_at: Arc::new(AtomicU64::new(0)),
+            heard: Arc::new(Heard::default()),
             call_counter: AtomicU64::new(0),
             trace_log: TraceLog::new(trace_capacity),
             schedule_hook: Mutex::new(None),
@@ -648,15 +645,17 @@ impl FnRunner {
         }
     }
 
-    /// True when the child has emitted ANY frame since `start_ms`. The
-    /// per-call wedge test: a call that times out while this is false was
-    /// running on a child that produced nothing the whole time — an
-    /// event-loop wedge (busy sync loop), not a slow await. That child
-    /// can't even read a `cancel` frame; killing it (supervisor respawns)
-    /// is the only recovery, and doing it here restores the old code's
-    /// property that a wedge is cleared within one call timeout.
-    fn child_emitted_since(&self, start_ms: u64) -> bool {
-        self.last_msg_at.load(Ordering::Relaxed) >= start_ms
+    /// Whether a call that started at `start_ms` timed out on a blocked
+    /// event loop (a busy synchronous loop) and not on a slow await. No call
+    /// got a frame out in all that time, and the child has not answered a
+    /// ping lately: the supervisor pings a busy child every 2 seconds. Such a
+    /// child cannot read a `cancel` frame either, so the caller kills it and
+    /// the supervisor respawns it.
+    fn event_loop_blocked_since(&self, start_ms: u64) -> bool {
+        const PING_SILENCE_MS: u64 = 5_000;
+        self.heard.call_frame_at.load(Ordering::Relaxed) < start_ms
+            && self.heard.any_at.load(Ordering::Relaxed)
+                < start_ms.max(now_millis().saturating_sub(PING_SILENCE_MS))
     }
 
     /// Workflows declared by the live TS runtime's ready handshake.
@@ -922,7 +921,10 @@ impl FnRunner {
         let routes: Arc<RouteTable> = Arc::new(Mutex::new(HashMap::new()));
         let (ready_tx, ready_rx): (Sender<TsMessage>, Receiver<TsMessage>) = mpsc::channel();
         let routes_for_reader = Arc::clone(&routes);
-        let last_msg_for_reader = Arc::clone(&self.last_msg_at);
+        // A ping the previous child left unanswered must not stop pings to
+        // this one.
+        self.heard.ping_unanswered.store(false, Ordering::Relaxed);
+        let heard_for_reader = Arc::clone(&self.heard);
         std::thread::Builder::new()
             .name("pylon-fn-reader".into())
             .spawn(move || {
@@ -930,7 +932,7 @@ impl FnRunner {
                     BufReader::new(stdout),
                     routes_for_reader,
                     ready_tx,
-                    last_msg_for_reader,
+                    heard_for_reader,
                 )
             })
             .map_err(|e| kill_and_msg(&mut child, format!("Failed to spawn reader thread: {e}")))?;
@@ -1013,48 +1015,61 @@ impl FnRunner {
         }
     }
 
-    /// Deeper "is the runtime responsive?" probe — distinct from
-    /// `is_alive` which only checks the OS process. This tries to
-    /// derive responsiveness from the MESSAGE FLOW (not a held lock — with
-    /// multiplexing no lock is held during a call). An idle runner (no calls in
-    /// flight) is healthy by definition. A busy runner is healthy only if the
-    /// reader has received SOME message within `timeout`: a runtime that's
-    /// genuinely making progress streams render chunks / db round-trips / a
-    /// return, so silence-while-busy is the "wedged" signal.
-    ///
-    /// Used by /health/deep so Fly's health check fails when the bun runtime is
-    /// thrashing, even though the HTTP listener itself is still up and answering
-    /// /health 200. This is the failure mode that caused the runtime-kill cycle
-    /// during a past incident: /health stayed green while every function call
-    /// took 30s + got killed, taking all functions offline during respawn.
-    ///
-    /// Returns Ok(()) when the runtime is responsive within timeout,
-    /// Err(reason) when it isn't.
-    pub fn health_probe(&self, timeout: Duration) -> Result<(), String> {
+    /// Ask the child whether its event loop still turns. Its answer counts as
+    /// a sign of life in [`Self::check_silence`]. Never waits for a writer
+    /// that holds the child's stdin.
+    pub fn ping(&self) {
+        if self.heard.ping_unanswered.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let sent = match self.stdin.try_lock() {
+            Ok(mut stdin) => {
+                write_frame_to(&mut stdin, &crate::protocol::PingMessage::default()).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !sent {
+            self.heard.ping_unanswered.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Ok when the child is alive and either has no call in flight or sent a
+    /// frame within `window`. A handler can wait on the network for longer
+    /// than `window` without a frame, so call [`Self::ping`] first and allow
+    /// the child time to answer.
+    pub fn check_silence(&self, window: Duration) -> Result<(), String> {
         if !self.is_alive() {
             return Err("runtime process not alive".into());
         }
-        // No calls in flight → nothing could be wedged → healthy.
-        if self.in_flight.load(Ordering::Relaxed) == 0 {
+        let calls = self.in_flight.load(Ordering::Relaxed);
+        if calls == 0 {
             return Ok(());
         }
-        // Busy: healthy only while messages keep arriving. Silence is
-        // measured from max(last child frame, start of the current busy
-        // period) — see busy_since.
+        // Silence is measured from max(last child frame, start of the
+        // current busy period) — see busy_since.
         let last = self
-            .last_msg_at
+            .heard
+            .any_at
             .load(Ordering::Relaxed)
             .max(self.busy_since.load(Ordering::Relaxed));
-        let now = now_millis();
-        let silent_for = now.saturating_sub(last);
-        if silent_for <= timeout.as_millis() as u64 {
+        let silent_for = now_millis().saturating_sub(last);
+        if silent_for <= window.as_millis() as u64 {
             Ok(())
         } else {
             Err(format!(
-                "no runtime message for {silent_for}ms with {} call(s) in flight — wedged",
-                self.in_flight.load(Ordering::Relaxed)
+                "no answer from the runtime for {silent_for}ms with {calls} call(s) in flight"
             ))
         }
+    }
+
+    /// Whether the runtime can serve a call now. A busy child that has been
+    /// silent gets a ping and up to `timeout` to answer it, so a child whose
+    /// handlers all wait on the network passes, and one whose event loop is
+    /// blocked fails. `/health/deep` uses this: the HTTP listener answers
+    /// `/health` in both cases.
+    pub fn health_probe(&self, timeout: Duration) -> Result<(), String> {
+        probe_any(std::slice::from_ref(&self), timeout)
+            .map_err(|mut errors| errors.pop().unwrap_or_default())
     }
 
     /// Restart the underlying process using the command/args from the original
@@ -1862,7 +1877,7 @@ impl FnRunner {
                     // call would burn its timeout too. Kill it — the
                     // supervisor respawns — restoring the old guarantee
                     // that a wedge clears within one call timeout.
-                    if !self.child_emitted_since(call_started_ms) {
+                    if self.event_loop_blocked_since(call_started_ms) {
                         tracing::warn!(
                             "[functions] Killing TS runtime: call \"{}\" timed out with ZERO frames from the child since it started — event loop wedged",
                             fn_name
@@ -2871,18 +2886,14 @@ impl FnRunner {
             })?;
         let (tx, rx) = mpsc::channel();
         table.lock().unwrap().insert(call_id.to_string(), tx);
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        // Stamp busy_since (NOT last_msg_at). The probe measures silence
-        // from max(last_msg_at, busy_since), so a runner that sat idle past
-        // the probe window and then takes a call doesn't read as wedged on
-        // the first probe — while last_msg_at itself stays a truthful
-        // "last frame FROM the child" signal. Resetting last_msg_at here
-        // (the old code) let a steady stream of NEW calls keep a fully
-        // wedged child looking alive forever: every arrival reset the
-        // silence clock the probe reads, `pick()` kept routing into the
-        // wedge, and every call burned its timeout — the homepage-outage
-        // pattern.
-        self.busy_since.store(now_millis(), Ordering::Relaxed);
+        let was_idle = self.in_flight.fetch_add(1, Ordering::Relaxed) == 0;
+        // Silence counts from here, so a runner that sat idle past the probe
+        // window and then takes a call doesn't read as wedged on the first
+        // probe. Only the first call of a busy period moves it: if every new
+        // call did, steady traffic would keep a blocked child looking alive.
+        if was_idle {
+            self.busy_since.store(now_millis(), Ordering::Relaxed);
+        }
         Ok((
             CallRoute {
                 table,
@@ -2917,7 +2928,7 @@ impl FnRunner {
         match recv_on(rx, deadline) {
             Ok(m) => Ok(m),
             Err(e) if e.code == "FN_TIMEOUT" => {
-                if !self.child_emitted_since(started_ms) {
+                if self.event_loop_blocked_since(started_ms) {
                     tracing::warn!(
                         "[functions] Killing TS runtime: {label} (call_id {call_id}) timed out with ZERO frames from the child — event loop wedged"
                     );
@@ -3105,11 +3116,49 @@ fn run_agent_auth(
     })
 }
 
+/// Ok as soon as one runner proves it can serve: idle, or heard from in the
+/// last moments, or in answer to a ping sent now. All runners share the
+/// `timeout`. On failure, one reason per runner.
+pub(crate) fn probe_any<R: std::ops::Deref<Target = FnRunner>>(
+    runners: &[R],
+    timeout: Duration,
+) -> Result<(), Vec<String>> {
+    const RECENT: Duration = Duration::from_millis(250);
+    const POLL: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + timeout;
+    let mut pinged = false;
+    loop {
+        let mut errors = Vec::with_capacity(runners.len());
+        for runner in runners {
+            match runner.check_silence(RECENT) {
+                Ok(()) => return Ok(()),
+                Err(reason) => errors.push(reason),
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !runners.iter().any(|runner| runner.is_alive()) {
+            return Err(errors);
+        }
+        if !pinged {
+            runners.iter().for_each(|runner| runner.ping());
+            pinged = true;
+        }
+        std::thread::sleep(POLL.min(left));
+    }
+}
+
 /// Serialize `msg` as one NDJSON line and write it to the child's stdin.
 /// The lock keeps concurrent writers (call loops, stream threads) from
 /// interleaving bytes within a frame.
 fn write_frame<T: serde::Serialize>(
     stdin: &Mutex<Option<std::process::ChildStdin>>,
+    msg: &T,
+) -> Result<(), FnCallError> {
+    write_frame_to(&mut stdin.lock().unwrap(), msg)
+}
+
+fn write_frame_to<T: serde::Serialize>(
+    stdin: &mut Option<std::process::ChildStdin>,
     msg: &T,
 ) -> Result<(), FnCallError> {
     let mut line = serde_json::to_string(msg).map_err(|e| FnCallError {
@@ -3118,8 +3167,7 @@ fn write_frame<T: serde::Serialize>(
     })?;
     line.push('\n');
 
-    let mut stdin_guard = stdin.lock().unwrap();
-    let stdin = stdin_guard.as_mut().ok_or_else(|| FnCallError {
+    let stdin = stdin.as_mut().ok_or_else(|| FnCallError {
         code: "RUNNER_NOT_STARTED".into(),
         message: "TypeScript function runner is not running".into(),
     })?;
@@ -3297,7 +3345,7 @@ fn reader_loop(
     mut stdout: BufReader<std::process::ChildStdout>,
     routes: Arc<RouteTable>,
     ready_tx: Sender<TsMessage>,
-    last_msg_at: Arc<AtomicU64>,
+    heard: Arc<Heard>,
 ) {
     loop {
         let buf = match read_frame(&mut stdout, MAX_FRAME_BYTES) {
@@ -3315,10 +3363,10 @@ fn reader_loop(
         // String, so a non-UTF-8 frame is a parse error we skip — not a panic.
         match serde_json::from_slice::<TsMessage>(&buf) {
             Ok(msg) => {
-                // Liveness: a message just arrived, so the runtime is
-                // responsive. Feeds the health probe (busy-but-flowing = OK).
-                last_msg_at.store(now_millis(), Ordering::Relaxed);
-                route_message(&routes, &ready_tx, msg);
+                heard.record(&msg);
+                if !matches!(msg, TsMessage::Pong) {
+                    route_message(&routes, &ready_tx, msg);
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -3333,6 +3381,30 @@ fn reader_loop(
     // call timeout.
     if let Ok(mut g) = routes.lock() {
         g.clear();
+    }
+}
+
+/// When the reader last received something from the child.
+#[derive(Default)]
+struct Heard {
+    /// Any frame, a pong included (epoch ms).
+    any_at: AtomicU64,
+    /// A frame that belongs to a call (epoch ms).
+    call_frame_at: AtomicU64,
+    /// A ping is on its way and has no answer yet. At most one is, so the
+    /// pings to a blocked child cannot fill its stdin.
+    ping_unanswered: AtomicBool,
+}
+
+impl Heard {
+    fn record(&self, msg: &TsMessage) {
+        let now = now_millis();
+        self.any_at.store(now, Ordering::Relaxed);
+        if matches!(msg, TsMessage::Pong) {
+            self.ping_unanswered.store(false, Ordering::Relaxed);
+        } else {
+            self.call_frame_at.store(now, Ordering::Relaxed);
+        }
     }
 }
 

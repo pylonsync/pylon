@@ -235,6 +235,9 @@ pub enum ConnectionError {
     },
     /// The caller may not act on this connection.
     Forbidden(String),
+    /// The browser at the callback is not the one that started the flow,
+    /// or its session has ended.
+    OtherBrowser,
     /// The submitted key fields have the wrong shape.
     InvalidCredentials(String),
     /// The provider rejected the key.
@@ -274,6 +277,10 @@ impl std::fmt::Display for ConnectionError {
                 "Connection \"{name}\" is connected through the platform that hosts this app"
             ),
             Self::Forbidden(msg) => write!(f, "{msg}"),
+            Self::OtherBrowser => write!(
+                f,
+                "This browser did not start the connection. Sign in to the app in this browser and connect again."
+            ),
             Self::InvalidCredentials(msg) => write!(f, "Invalid credentials: {msg}"),
             Self::CheckFailed(msg) => write!(f, "{msg}"),
         }
@@ -296,6 +303,7 @@ impl ConnectionError {
             Self::WrongKind { .. } => "CONNECTION_WRONG_KIND",
             Self::Managed { .. } => "CONNECTION_MANAGED",
             Self::Forbidden(_) => "CONNECTION_FORBIDDEN",
+            Self::OtherBrowser => "CONNECTION_OTHER_BROWSER",
             Self::InvalidCredentials(_) => "INVALID_CREDENTIALS",
             Self::CheckFailed(_) => "CREDENTIAL_CHECK_FAILED",
         }
@@ -546,12 +554,13 @@ impl ConnectionManager {
     /// redirect the browser to this URL; the browser returns to
     /// `/api/connections/<name>/callback` after consent.
     ///
-    /// The state token is persisted to the OAuth state backend so the
-    /// callback can verify it.
+    /// The state token is persisted to the OAuth state backend with
+    /// `started_by`, which the callback checks ([`Flow::may_finish`]).
     pub fn build_auth_url(
         &self,
         connection_name: &str,
         owner_id: &str,
+        started_by: Initiator,
         post_callback_redirect: Option<&str>,
     ) -> Result<String, ConnectionError> {
         if !self.encryption_configured() {
@@ -559,6 +568,11 @@ impl ConnectionManager {
             // we send the user through consent so the operator sees
             // the gap immediately, not after a 30-second OAuth dance.
             return Err(ConnectionError::EncryptionRequired);
+        }
+        if started_by.user_id.is_none() && started_by.binding.is_none() {
+            return Err(ConnectionError::Forbidden(format!(
+                "Connecting \"{connection_name}\" needs a signed-in person: only they can finish it"
+            )));
         }
         // Codex P1: validate post_redirect is a relative path. The
         // callback handler 302s here after success — without
@@ -591,8 +605,14 @@ impl ConnectionManager {
         // backend tracks expiry + single-use semantics.
         let state_token = mint_random_token();
         let callback = callback_url(connection_name)?;
-        let post_redirect = post_callback_redirect.unwrap_or("");
-        let payload = encode_state_payload(owner_id, connection_name, post_redirect);
+        let flow = Flow {
+            owner_id: owner_id.into(),
+            connection: connection_name.into(),
+            post_redirect: post_callback_redirect.unwrap_or("").into(),
+            started_by,
+            provider_redirect: callback.clone(),
+            pkce_verifier: None,
+        };
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -644,18 +664,15 @@ impl ConnectionManager {
             (url, None)
         };
 
-        // The payload rides in the state row's `callback_url` slot (the
-        // OAuthStateBackend already persists that field for the
-        // framework auth flow); `error_callback_url` carries the
-        // provider redirect URI. The callback handler decodes both.
+        // `Flow::decode` reads this back at the callback.
         self.state_backend.put(
             &state_token,
             &pylon_auth::OAuthState {
                 provider: def.provider.clone(),
-                callback_url: payload,
+                callback_url: flow.encode(),
                 error_callback_url: callback,
                 pkce_verifier,
-                handoff_binding: None,
+                handoff_binding: flow.started_by.binding.clone(),
                 guest_binding: None,
                 expires_at,
             },
@@ -663,50 +680,54 @@ impl ConnectionManager {
         Ok(url)
     }
 
-    /// Exchange the callback code for a token set. Caller is the
-    /// HTTP route handler; it consumes the state from the backend
-    /// (single-use), validates expiry, then stores the resulting
-    /// `StoredConnection` via the provided store callback.
+    /// Take the flow that `state_token` names. Single use: a flow is gone
+    /// after this, whether or not it finishes.
+    pub fn take_flow(&self, state_token: &str) -> Result<Flow, ConnectionError> {
+        let state = self
+            .state_backend
+            .take(state_token, now_secs())
+            .ok_or_else(|| ConnectionError::AuthFailed("invalid or expired state".into()))?;
+        Flow::decode(&state).ok_or_else(|| {
+            ConnectionError::AuthFailed(
+                "this connect request is not valid any more; start it again".into(),
+            )
+        })
+    }
+
+    /// Exchange the callback code for a token set and store the resulting
+    /// `StoredConnection` via the provided store callback. The caller is the
+    /// HTTP route handler; it has checked [`Flow::may_finish`].
     /// `callback_params` is the callback URL's whole query (Clover
     /// puts the merchant id there).
     ///
     /// `store_fn` writes the row to the `_Connection` entity. The
     /// manager doesn't take a `DataStore` directly to avoid a cycle
     /// with the runtime crate.
-    pub fn complete_callback<F>(
+    pub fn complete_flow<F>(
         &self,
+        flow: &Flow,
         code: &str,
-        state_token: &str,
         callback_params: &HashMap<String, String>,
         store_fn: F,
-    ) -> Result<CallbackOutcome, ConnectionError>
+    ) -> Result<(), ConnectionError>
     where
         F: FnOnce(&StoredConnection) -> Result<(), String>,
     {
-        // Defense-in-depth (codex P2): even though build_auth_url
-        // refused without a key, the env could have been rotated
-        // off between the auth-url request and the callback. Fail
-        // here too so the OAuth code never gets exchanged into a
-        // row we can't encrypt.
+        // The env could have been rotated off between the auth-url request
+        // and the callback. Fail here too so the OAuth code never gets
+        // exchanged into a row we can't encrypt.
         if !self.encryption_configured() {
             return Err(ConnectionError::EncryptionRequired);
         }
         let now = now_secs();
-        let state = self
-            .state_backend
-            .take(state_token, now)
-            .ok_or_else(|| ConnectionError::AuthFailed("invalid or expired state".into()))?;
-        let (user_id, connection_name, post_redirect) =
-            decode_state_payload(&state.callback_url)
-                .ok_or_else(|| ConnectionError::AuthFailed("state payload malformed".into()))?;
-        let def = self.def_or_unknown(&connection_name)?;
+        let def = self.def_or_unknown(&flow.connection)?;
         // The owner in the state must still match the declaration: a
         // definition switched from user to app (or back) between the
         // two halves of the flow must not file a user's token as the
         // app's.
         let owner_matches = match def.owner {
-            ConnectionOwner::App => user_id == APP_OWNER,
-            ConnectionOwner::User => user_id != APP_OWNER,
+            ConnectionOwner::App => flow.owner_id == APP_OWNER,
+            ConnectionOwner::User => flow.owner_id != APP_OWNER,
         };
         if !owner_matches || def.kind != ConnectionKind::Oauth {
             return Err(ConnectionError::AuthFailed(
@@ -714,9 +735,9 @@ impl ConnectionManager {
             ));
         }
         let mut stored = StoredConnection {
-            id: stable_id(&user_id, &connection_name),
-            user_id: user_id.clone(),
-            name: connection_name.clone(),
+            id: stable_id(&flow.owner_id, &flow.connection),
+            user_id: flow.owner_id.clone(),
+            name: flow.connection.clone(),
             provider: def.provider.clone(),
             updated_at: now,
             ..Default::default()
@@ -726,13 +747,13 @@ impl ConnectionManager {
             let client = pylon_auth::integrations::Client {
                 client_id: &client_id,
                 client_secret: &client_secret,
-                redirect_uri: &state.error_callback_url,
+                redirect_uri: &flow.provider_redirect,
             };
             let tokens = pylon_auth::integrations::exchange_code(
                 spec,
                 &client,
                 code,
-                state.pkce_verifier.as_deref(),
+                flow.pkce_verifier.as_deref(),
                 callback_params,
             )
             .map_err(ConnectionError::AuthFailed)?;
@@ -753,11 +774,7 @@ impl ConnectionManager {
             stored.scope = tokens.scope;
         }
         store_fn(&stored).map_err(ConnectionError::StorageFailed)?;
-        Ok(CallbackOutcome {
-            user_id,
-            connection_name,
-            post_redirect,
-        })
+        Ok(())
     }
 
     /// Build the row for an app connection's tokens handed over by the
@@ -1174,16 +1191,110 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Returned by [`ConnectionManager::complete_callback`] so the
-/// HTTP handler can issue the post-link redirect.
-#[derive(Debug, Clone)]
-pub struct CallbackOutcome {
-    pub user_id: String,
-    pub connection_name: String,
-    /// App-supplied destination for the browser after a successful
-    /// link. May be empty when the caller of `authorizeUrl` didn't
-    /// supply one — handler should fall back to a sane default.
+/// Who started a connect flow, and with which browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Initiator {
+    /// The signed-in user. `None` for the admin token.
+    pub user_id: Option<String>,
+    /// Their session. `None` when they used another credential, or when a
+    /// server function started the flow.
+    pub session_id: Option<String>,
+    /// SHA-256 of the cookie given to the browser that started the flow
+    /// (`pylon_auth::session_handoff::new_binding`). `None` for a server
+    /// function, which has no response to set a cookie on.
+    #[serde(skip)]
+    pub binding: Option<String>,
+    /// The flow was allowed because the caller was an admin, so whoever
+    /// finishes it must be one still.
+    pub as_admin: bool,
+}
+
+/// The browser that came back from the provider.
+pub struct FinishingBrowser<'a> {
+    /// The signed-in account, not a guest.
+    pub user_id: Option<&'a str>,
+    pub is_admin: bool,
+    /// The cookie set when a flow started in this browser.
+    pub binding: Option<&'a str>,
+}
+
+/// A connect flow between the redirect to the provider and the callback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Flow {
+    pub owner_id: String,
+    pub connection: String,
+    /// App-supplied destination for the browser after a successful link. May
+    /// be empty; the handler then falls back to `/`.
     pub post_redirect: String,
+    pub started_by: Initiator,
+    #[serde(skip)]
+    provider_redirect: String,
+    #[serde(skip)]
+    pkce_verifier: Option<String>,
+}
+
+const FLOW_PREFIX: &str = "pylon-conn-v2:";
+
+impl Flow {
+    /// The part of the flow that rides in the OAuth state's `callback_url`
+    /// slot. The rest has a column of its own.
+    fn encode(&self) -> String {
+        let json = serde_json::to_string(self).expect("a flow is plain strings");
+        format!("{FLOW_PREFIX}{json}")
+    }
+
+    fn decode(state: &pylon_auth::OAuthState) -> Option<Self> {
+        let json = state.callback_url.strip_prefix(FLOW_PREFIX)?;
+        let mut flow: Self = serde_json::from_str(json).ok()?;
+        flow.started_by.binding = state.handoff_binding.clone();
+        flow.provider_redirect = state.error_callback_url.clone();
+        flow.pkce_verifier = state.pkce_verifier.clone();
+        Some(flow)
+    }
+
+    /// Whether `browser` may finish this flow: it is signed in as the user
+    /// who started it, or it holds the cookie set at the start and the
+    /// session that started it is still live. Without this, someone could
+    /// send their own authorization URL to another person and receive that
+    /// person's account.
+    ///
+    /// `session_is_admin(user_id, session_id)` looks the session up: `None`
+    /// when it has ended, else whether it acts as an admin.
+    pub fn may_finish(
+        &self,
+        browser: &FinishingBrowser<'_>,
+        session_is_admin: impl FnOnce(&str, &str) -> Option<bool>,
+    ) -> Result<(), ConnectionError> {
+        let started = &self.started_by;
+        let is_admin = if started.user_id.is_some() && started.user_id.as_deref() == browser.user_id
+        {
+            browser.is_admin
+        } else {
+            let same_browser = match (browser.binding, started.binding.as_deref()) {
+                (Some(cookie), Some(hash)) => {
+                    pylon_auth::session_handoff::binding_matches(cookie, hash)
+                }
+                _ => false,
+            };
+            if !same_browser {
+                return Err(ConnectionError::OtherBrowser);
+            }
+            match (started.user_id.as_deref(), started.session_id.as_deref()) {
+                (Some(user), Some(session)) => {
+                    session_is_admin(user, session).ok_or(ConnectionError::OtherBrowser)?
+                }
+                // The admin token, or an API key: no session that can end.
+                _ => started.as_admin,
+            }
+        };
+        if started.as_admin && !is_admin {
+            return Err(ConnectionError::Forbidden(format!(
+                "Connection \"{}\" belongs to the app; only an admin can change it",
+                self.connection
+            )));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,35 +1378,6 @@ fn mint_random_token() -> String {
         write!(out, "{byte:02x}").unwrap();
     }
     out
-}
-
-/// Encode (user_id, connection_name, post_redirect) into the
-/// state's `callback_url` slot. Format:
-/// `pylon-conn-v1:<user_id_b64>:<conn_b64>:<redirect_b64>`. URL-safe
-/// base64 so we don't accidentally have `:` collide with the
-/// separator inside the data.
-fn encode_state_payload(user_id: &str, connection_name: &str, post_redirect: &str) -> String {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let a = URL_SAFE_NO_PAD.encode(user_id.as_bytes());
-    let b = URL_SAFE_NO_PAD.encode(connection_name.as_bytes());
-    let c = URL_SAFE_NO_PAD.encode(post_redirect.as_bytes());
-    format!("pylon-conn-v1:{a}:{b}:{c}")
-}
-
-fn decode_state_payload(payload: &str) -> Option<(String, String, String)> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let rest = payload.strip_prefix("pylon-conn-v1:")?;
-    let mut parts = rest.split(':');
-    let a = parts.next()?;
-    let b = parts.next()?;
-    let c = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let user_id = String::from_utf8(URL_SAFE_NO_PAD.decode(a).ok()?).ok()?;
-    let name = String::from_utf8(URL_SAFE_NO_PAD.decode(b).ok()?).ok()?;
-    let redirect = String::from_utf8(URL_SAFE_NO_PAD.decode(c).ok()?).ok()?;
-    Some((user_id, name, redirect))
 }
 
 // ---------------------------------------------------------------------------
@@ -1519,28 +1601,114 @@ mod tests {
         assert_ne!(a, d);
     }
 
-    #[test]
-    fn state_payload_round_trips() {
-        let p = encode_state_payload("user-1", "google", "/dashboard?ok=1");
-        assert!(p.starts_with("pylon-conn-v1:"));
-        let (u, n, r) = decode_state_payload(&p).unwrap();
-        assert_eq!(u, "user-1");
-        assert_eq!(n, "google");
-        assert_eq!(r, "/dashboard?ok=1");
+    fn by_user() -> Initiator {
+        Initiator {
+            user_id: Some("user-1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn flow(started_by: Initiator) -> Flow {
+        Flow {
+            owner_id: "user-1".into(),
+            connection: "google".into(),
+            post_redirect: "/dashboard?ok=1".into(),
+            started_by,
+            provider_redirect: "https://app.example/cb".into(),
+            pkce_verifier: Some("v".into()),
+        }
     }
 
     #[test]
-    fn state_payload_rejects_extra_segments() {
-        // Adversarial: caller supplies a payload with too many
-        // segments (attacker tries to wedge extra fields). Reject.
-        let bad = "pylon-conn-v1:dXNlcg:Z29vZ2xl:Lw:extra";
-        assert!(decode_state_payload(bad).is_none());
+    fn a_flow_survives_the_state_row() {
+        let started = Initiator {
+            user_id: Some("user-1".into()),
+            session_id: Some("s1".into()),
+            binding: Some("hash".into()),
+            as_admin: true,
+        };
+        let flow = flow(started);
+        let mut state = pylon_auth::OAuthState {
+            provider: "google".into(),
+            callback_url: flow.encode(),
+            error_callback_url: flow.provider_redirect.clone(),
+            pkce_verifier: flow.pkce_verifier.clone(),
+            handoff_binding: flow.started_by.binding.clone(),
+            guest_binding: None,
+            expires_at: 0,
+        };
+        let back = Flow::decode(&state).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{flow:?}"));
+        state.callback_url = "/dashboard".into();
+        assert!(Flow::decode(&state).is_none(), "a sign-in's state");
     }
 
     #[test]
-    fn state_payload_rejects_wrong_prefix() {
-        let bad = encode_state_payload("u", "g", "/").replace("pylon-conn-v1:", "wrong:");
-        assert!(decode_state_payload(&bad).is_none());
+    fn only_the_browser_or_user_that_started_a_flow_finishes_it() {
+        let (cookie, hash) = pylon_auth::session_handoff::new_binding();
+        let started = Initiator {
+            user_id: Some("user-1".into()),
+            session_id: Some("s1".into()),
+            binding: Some(hash),
+            as_admin: false,
+        };
+        let finish = |started: &Initiator, user_id, is_admin, binding, session| {
+            flow(started.clone())
+                .may_finish(
+                    &FinishingBrowser {
+                        user_id,
+                        is_admin,
+                        binding,
+                    },
+                    |user, id| {
+                        assert_eq!((user, id), ("user-1", "s1"));
+                        session
+                    },
+                )
+                .map_err(|e| e.code())
+        };
+        let cookie = Some(cookie.as_str());
+        let (live, live_admin, ended) = (Some(false), Some(true), None);
+        assert_eq!(finish(&started, Some("user-1"), false, None, ended), Ok(()));
+        assert_eq!(finish(&started, None, false, cookie, live), Ok(()));
+        for (user, binding, session) in [
+            (Some("user-2"), None, live),
+            (None, None, live),
+            (None, Some("guess"), live),
+            (None, cookie, ended),
+        ] {
+            assert_eq!(
+                finish(&started, user, true, binding, session),
+                Err("CONNECTION_OTHER_BROWSER")
+            );
+        }
+        // An app connection, started by an admin who is one no longer.
+        let admin = Initiator {
+            as_admin: true,
+            ..started.clone()
+        };
+        assert_eq!(finish(&admin, Some("user-1"), true, None, ended), Ok(()));
+        assert_eq!(finish(&admin, None, false, cookie, live_admin), Ok(()));
+        for (user, binding) in [(Some("user-1"), None), (None, cookie)] {
+            assert_eq!(
+                finish(&admin, user, false, binding, live),
+                Err("CONNECTION_FORBIDDEN")
+            );
+        }
+        // Started by a server function: there is no cookie to match.
+        let function = Initiator {
+            session_id: None,
+            binding: None,
+            ..started
+        };
+        assert_eq!(
+            finish(&function, Some("user-1"), false, None, ended),
+            Ok(())
+        );
+        assert_eq!(
+            finish(&function, None, false, cookie, live),
+            Err("CONNECTION_OTHER_BROWSER")
+        );
     }
 
     #[test]
@@ -1858,11 +2026,11 @@ mod tests {
             Some(broker),
         );
         assert!(matches!(
-            m.build_auth_url("square", APP_OWNER, None),
+            m.build_auth_url("square", APP_OWNER, by_user(), None),
             Err(ConnectionError::Managed { .. })
         ));
         assert!(matches!(
-            m.build_auth_url("toast", APP_OWNER, None),
+            m.build_auth_url("toast", APP_OWNER, by_user(), None),
             Err(ConnectionError::WrongKind { .. })
         ));
     }
@@ -1886,7 +2054,7 @@ mod tests {
             None,
         );
         let url = m
-            .build_auth_url("calendly", APP_OWNER, Some("/admin"))
+            .build_auth_url("calendly", APP_OWNER, by_user(), Some("/admin"))
             .unwrap();
         std::env::remove_var("PYLON_OAUTH_CALENDLY_CLIENT_ID");
         std::env::remove_var("PYLON_OAUTH_CALENDLY_CLIENT_SECRET");
@@ -1901,9 +2069,13 @@ mod tests {
             .find_map(|p| p.strip_prefix("state="))
             .unwrap();
         let row = pylon_auth::OAuthStateBackend::take(backend.as_ref(), state, 0).unwrap();
-        let (owner, name, redirect) = decode_state_payload(&row.callback_url).unwrap();
+        let flow = Flow::decode(&row).unwrap();
         assert_eq!(
-            (owner.as_str(), name.as_str(), redirect.as_str()),
+            (
+                flow.owner_id.as_str(),
+                flow.connection.as_str(),
+                flow.post_redirect.as_str()
+            ),
             (APP_OWNER, "calendly", "/admin")
         );
         assert!(

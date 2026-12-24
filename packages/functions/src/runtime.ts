@@ -312,6 +312,9 @@ function dispatch(line: string): void {
           error: err?.message || String(err),
         });
       });
+  } else if (msg.type === "ping") {
+    // The host asks whether this event loop still turns.
+    send({ type: "pong" });
   } else if (msg.type === "cancel") {
     // Host cancelled one call (idle timeout). See cancelledCalls above.
     const c = msg as unknown as { call_id: string; reason?: string };

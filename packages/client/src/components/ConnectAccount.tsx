@@ -59,7 +59,9 @@ export function ConnectAccount({
 		try {
 			const redirect =
 				postRedirect ??
-				(typeof window !== "undefined" ? window.location.href : undefined);
+				(typeof window !== "undefined"
+					? `${window.location.pathname}${window.location.search}${window.location.hash}`
+					: undefined);
 			const { url } = await connectionAuthUrl(name, redirect);
 			if (typeof window !== "undefined") {
 				window.location.assign(url);

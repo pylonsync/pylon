@@ -1714,7 +1714,7 @@ fn delta_pull_refills_pages_dropped_by_the_policy_fence() {
     );
 
     // 1100 events the puller can never see (owned by someone else) —
-    // more than one raw change-log page — pushed as one batch through
+    // more than one raw change-log page — pushed in two batches through
     // the real wire path (only the mutation pipeline appends to the
     // change log), then 3 visible notes.
     let ops: Vec<String> = (0..1100)
@@ -1724,9 +1724,11 @@ fn delta_pull_refills_pages_dropped_by_the_policy_fence() {
             )
         })
         .collect();
-    let body = format!(r#"{{"changes":[{}]}}"#, ops.join(","));
-    let (sp, bp) = http(port, "POST", "/api/sync/push", Some(&token), Some(&body));
-    assert_eq!(sp, 200, "batch push failed: {bp}");
+    for batch in ops.chunks(550) {
+        let body = format!(r#"{{"changes":[{}]}}"#, batch.join(","));
+        let (sp, bp) = http(port, "POST", "/api/sync/push", Some(&token), Some(&body));
+        assert_eq!(sp, 200, "batch push failed: {bp}");
+    }
     for title in ["v1", "v2", "v3"] {
         insert_note(port, &token, title);
     }

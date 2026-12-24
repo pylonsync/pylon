@@ -23,9 +23,10 @@
 //! *then* 302 to the short-lived presigned URL.
 //!
 //! When `PYLON_S3_PUBLIC_URL` is set the bucket is declared public (objects
-//! are served straight from a CDN / public endpoint), so ownership tracking
-//! is skipped — the operator has opted every object into public reads, matching
-//! Stack0's "the CDN mediates access" posture.
+//! are served straight from a CDN / public endpoint), so reads have no owner
+//! check. Confirm and delete still do. The sidecar is as public as the file,
+//! so it holds a salted hash of the owner ([`SealedOwner`]) instead of their
+//! user and org ids.
 //!
 //! The bucket endpoint is operator-configured (`PYLON_S3_ENDPOINT`), never
 //! request-derived, so there is no SSRF surface here — unlike the image
@@ -70,7 +71,7 @@ const MAX_SERVER_GET_BYTES: u64 = 512 * 1024 * 1024;
 /// - `PYLON_S3_ENDPOINT` (optional; set for R2/Tigris/MinIO — switches to
 ///   path-style addressing `<endpoint>/<bucket>/<key>`)
 /// - `PYLON_S3_PUBLIC_URL` (optional; a public/CDN base URL. When set, the
-///   bucket is treated as public and ownership tracking is skipped)
+///   bucket is treated as public: anyone reads, the uploader deletes)
 /// - `PYLON_S3_FOLDER` (optional key prefix)
 /// - `PYLON_S3_SESSION_TOKEN` (optional; STS/temporary-credential token —
 ///   set alongside temporary access/secret keys, e.g. an assumed role)
@@ -252,6 +253,43 @@ fn owner_key(key: &str) -> String {
     format!("{key}.owner")
 }
 
+/// The owner sidecar of a file in a public bucket: it can confirm a user and
+/// org, and does not name them.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SealedOwner {
+    salt: String,
+    sha256: String,
+}
+
+impl SealedOwner {
+    fn seal(user_id: &str, tenant_id: Option<&str>) -> Self {
+        let salt = hex_lower(&rand::random::<[u8; 16]>());
+        Self {
+            sha256: Self::digest(&salt, user_id, tenant_id),
+            salt,
+        }
+    }
+
+    fn is(&self, user_id: &str, tenant_id: Option<&str>) -> bool {
+        self.sha256 == Self::digest(&self.salt, user_id, tenant_id)
+    }
+
+    fn digest(salt: &str, user_id: &str, tenant_id: Option<&str>) -> String {
+        // JSON keeps the three apart whatever they contain.
+        let input = serde_json::json!([salt, user_id, tenant_id]).to_string();
+        sha256_hex(input.as_bytes())
+    }
+}
+
+/// What an owner sidecar can hold. A bucket can change between private and
+/// public, so either form is read in both.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OwnerRecord {
+    Named(FileOwner),
+    Sealed(SealedOwner),
+}
+
 fn parse_content_length(value: Option<&str>) -> Result<usize, FileStorageError> {
     let value = value.ok_or_else(|| FileStorageError {
         code: "S3_INVALID_CONTENT_LENGTH".into(),
@@ -261,6 +299,26 @@ fn parse_content_length(value: Option<&str>) -> Result<usize, FileStorageError> 
         code: "S3_INVALID_CONTENT_LENGTH".into(),
         message: format!("S3 HEAD returned invalid Content-Length {value:?}"),
     })
+}
+
+impl S3FileStorage {
+    fn owner_record(&self, id: &str) -> Result<Option<OwnerRecord>, FileStorageError> {
+        let url = self.presign("GET", &owner_key(id), OP_URL_EXPIRES);
+        match self.agent().get(&url).call() {
+            Ok(resp) => {
+                let mut buf = Vec::new();
+                resp.into_reader()
+                    .take(64 * 1024)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| s3_err("S3_OWNER_READ", e))?;
+                serde_json::from_slice(&buf)
+                    .map(Some)
+                    .map_err(|e| s3_err("OWNERSHIP_DECODE_FAILED", e))
+            }
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(e) => Err(s3_err("S3_OWNER_READ_FAILED", e)),
+        }
+    }
 }
 
 impl FileStorage for S3FileStorage {
@@ -397,18 +455,16 @@ impl FileStorage for S3FileStorage {
     fn delete(&self, id: &str) -> Result<bool, FileStorageError> {
         // S3 DeleteObject is idempotent (204 whether or not the key existed),
         // so we can't distinguish absent from removed. The router owner-checks
-        // (via `owner_of`) before calling us on private buckets, so reaching
-        // here means the object existed — report `true`. Best-effort tear down
+        // before calling us, so reaching here means the object existed —
+        // report `true`. Best-effort tear down
         // the owner sidecar so it can't outlive the object.
         let url = self.presign("DELETE", id, OP_URL_EXPIRES);
         self.agent()
             .request("DELETE", &url)
             .call()
             .map_err(|e| s3_err("S3_DELETE_FAILED", e))?;
-        if !self.is_public() {
-            let owner_url = self.presign("DELETE", &owner_key(id), OP_URL_EXPIRES);
-            let _ = self.agent().request("DELETE", &owner_url).call();
-        }
+        let owner_url = self.presign("DELETE", &owner_key(id), OP_URL_EXPIRES);
+        let _ = self.agent().request("DELETE", &owner_url).call();
         Ok(true)
     }
 
@@ -435,12 +491,15 @@ impl FileStorage for S3FileStorage {
     }
 
     fn record_owner(&self, id: &str, owner: &FileOwner) -> Result<(), FileStorageError> {
-        // Public buckets don't enforce ownership (see module docs), so skip the
-        // sidecar write entirely — nothing reads it.
-        if self.is_public() {
-            return Ok(());
+        let body = if self.is_public() {
+            serde_json::to_vec(&SealedOwner::seal(
+                &owner.user_id,
+                owner.tenant_id.as_deref(),
+            ))
+        } else {
+            serde_json::to_vec(owner)
         }
-        let body = serde_json::to_vec(owner).map_err(|e| s3_err("OWNERSHIP_ENCODE_FAILED", e))?;
+        .map_err(|e| s3_err("OWNERSHIP_ENCODE_FAILED", e))?;
         let url = self.presign("PUT", &owner_key(id), OP_URL_EXPIRES);
         self.agent()
             .put(&url)
@@ -454,28 +513,35 @@ impl FileStorage for S3FileStorage {
         if self.is_public() {
             return Ok(None);
         }
-        let url = self.presign("GET", &owner_key(id), OP_URL_EXPIRES);
-        match self.agent().get(&url).call() {
-            Ok(resp) => {
-                let mut buf = Vec::new();
-                resp.into_reader()
-                    .take(64 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| s3_err("S3_OWNER_READ", e))?;
-                let owner: FileOwner = serde_json::from_slice(&buf)
-                    .map_err(|e| s3_err("OWNERSHIP_DECODE_FAILED", e))?;
-                Ok(Some(owner))
-            }
-            Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(e) => Err(s3_err("S3_OWNER_READ_FAILED", e)),
-        }
+        // A sealed record cannot say who the owner is: no known owner.
+        Ok(match self.owner_record(id)? {
+            Some(OwnerRecord::Named(owner)) => Some(owner),
+            Some(OwnerRecord::Sealed(_)) | None => None,
+        })
+    }
+
+    fn is_owner(
+        &self,
+        id: &str,
+        user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<bool, FileStorageError> {
+        Ok(match self.owner_record(id)? {
+            Some(OwnerRecord::Named(owner)) => owner.is(user_id, tenant_id),
+            Some(OwnerRecord::Sealed(owner)) => owner.is(user_id, tenant_id),
+            None => false,
+        })
     }
 
     fn requires_owner_check(&self) -> bool {
         // Private buckets: pylon is the only access gate, so enforce ownership.
-        // Public buckets: objects are served straight from the CDN, so the
-        // check would be theatre (anyone with the URL reads it anyway).
+        // Public buckets: objects are served straight from the CDN, so a read
+        // check would stop nobody.
         !self.is_public()
+    }
+
+    fn tracks_owners(&self) -> bool {
+        true
     }
 }
 
@@ -894,13 +960,14 @@ mod tests {
     }
 
     #[test]
-    fn private_bucket_enforces_ownership_public_does_not() {
+    fn a_public_bucket_has_no_read_check_and_still_tracks_owners() {
         let private = S3FileStorage::new(cfg(None, None));
         assert!(private.requires_owner_check());
-        // Public bucket: ownership is skipped; owner_of is a no-op None, and
-        // direct_url is the plain public URL (no signing round-trip).
+        // Public bucket: reads have no owner check, and direct_url is the
+        // plain public URL (no signing round-trip).
         let public = S3FileStorage::new(cfg(None, Some("https://cdn.example.com")));
         assert!(!public.requires_owner_check());
+        assert!(public.tracks_owners());
         assert!(public.owner_of("file_x").unwrap().is_none());
         assert_eq!(
             public.direct_url("file_x").unwrap(),
@@ -952,6 +1019,31 @@ mod tests {
     fn sanitize_name_strips_path_separators() {
         assert_eq!(sanitize_name("../../etc/passwd"), ".._.._etc_passwd");
         assert_eq!(sanitize_name("ok-name_1.png"), "ok-name_1.png");
+    }
+
+    #[test]
+    fn a_sealed_owner_confirms_its_user_and_does_not_name_them() {
+        let sealed = SealedOwner::seal("user_1", Some("org_1"));
+        assert!(sealed.is("user_1", Some("org_1")));
+        assert!(!sealed.is("user_1", None));
+        assert!(!sealed.is("user_2", Some("org_1")));
+        let text = serde_json::to_string(&sealed).unwrap();
+        assert!(
+            !text.contains("user_1") && !text.contains("org_1"),
+            "{text}"
+        );
+        assert_ne!(text, {
+            let again = SealedOwner::seal("user_1", Some("org_1"));
+            serde_json::to_string(&again).unwrap()
+        });
+        assert!(matches!(
+            serde_json::from_str(&text).unwrap(),
+            OwnerRecord::Sealed(_)
+        ));
+        assert!(matches!(
+            serde_json::from_str(r#"{"user_id":"u1"}"#).unwrap(),
+            OwnerRecord::Named(_)
+        ));
     }
 
     #[test]

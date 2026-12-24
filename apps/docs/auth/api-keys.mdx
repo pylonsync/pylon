@@ -174,7 +174,7 @@ After `expires_at`, Pylon rejects the key as `401 INVALID_API_KEY`. The `last_us
 - **Hashed with HMAC-SHA256** server-side. Unlike passwords (Argon2id), API-key secrets are full-entropy random, so a fast keyed hash is safe here and adds no per-request latency. A slow KDF adds no benefit.
 - **Constant-time comparison** — no timing leak on key resolution.
 - **Shown once** — the plaintext key never touches the database; only the hash is stored.
-- **Owner-scoped management** — creating, listing, and revoking keys all require a real session, never an API key.
+- **Owner-scoped management** — creating, listing, and revoking keys all require a real session, never an API key or a JWT.
 
 ## Common patterns
 
