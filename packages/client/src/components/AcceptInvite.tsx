@@ -143,6 +143,8 @@ function messageFromError(err: unknown): string {
 				return "This invite link is no longer valid.";
 			case "INVITE_EXPIRED":
 				return "This invite has expired. Ask for a fresh one.";
+			case "INVITE_WITHDRAWN":
+				return "This invite is no longer valid. Ask an owner or an admin for a new one.";
 			case "ALREADY_ACCEPTED":
 				return "You've already accepted this invite.";
 			case "WRONG_EMAIL":

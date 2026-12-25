@@ -253,9 +253,10 @@ const orgMemberPolicy = policy({
   name: "org_member_access",
   entity: "OrgMember",
   allowRead: "auth.userId == data.userId || auth.tenantId == data.orgId",
-  allowInsert: "auth.userId != null",
-  allowUpdate: "auth.tenantId == data.orgId",
-  allowDelete: "auth.tenantId == data.orgId",
+  // Server functions write memberships, after they check the caller's role.
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
 });
 
 const manifest = buildManifest({

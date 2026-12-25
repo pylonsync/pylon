@@ -244,12 +244,12 @@ pub fn mirror_external_orgs(
                 report.joined += 1;
             }
             MirrorStep::SetRole { org_id, role } => {
-                if orgs.set_role(&org_id, user_id, role) {
+                if orgs.mirror_role(&org_id, user_id, role) {
                     report.role_changed += 1;
                 }
             }
             MirrorStep::Remove { org_id } => {
-                if orgs.remove_member(&org_id, user_id) {
+                if orgs.mirror_removal(&org_id, user_id) {
                     report.removed += 1;
                 }
             }

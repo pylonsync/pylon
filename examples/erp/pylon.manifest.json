@@ -1021,16 +1021,17 @@
     {
       "name": "org_member_access",
       "allowRead": "auth.userId == data.userId || auth.tenantId == data.orgId",
-      "allowInsert": "auth.userId != null",
-      "allowUpdate": "auth.tenantId == data.orgId",
-      "allowDelete": "auth.tenantId == data.orgId",
+      "allowInsert": "false",
+      "allowUpdate": "false",
+      "allowDelete": "false",
       "entity": "OrgMember"
     },
     {
       "name": "org_invite_access",
       "allowRead": "auth.tenantId == data.orgId",
-      "allowInsert": "auth.tenantId == data.orgId",
-      "allowDelete": "auth.tenantId == data.orgId",
+      "allowInsert": "false",
+      "allowUpdate": "false",
+      "allowDelete": "false",
       "entity": "OrgInvite"
     },
     {

@@ -122,8 +122,8 @@ All endpoints are under `/api/auth/`. Org management requires a session. API-key
 | `/orgs/:id` | GET | any member | Org details + caller's role |
 | `/orgs/:id` | DELETE | Owner | Delete the org |
 | `/orgs/:id/members` | GET | any member | List members |
-| `/orgs/:id/members/:user_id` | PUT | Owner/Admin | Change role |
-| `/orgs/:id/members/:user_id` | DELETE | Owner/Admin (or self) | Remove member |
+| `/orgs/:id/members/:user_id` | PUT | Owner/Admin | Change role (see [Owners](#owners)) |
+| `/orgs/:id/members/:user_id` | DELETE | Owner/Admin (or self) | Remove member (see [Owners](#owners)) |
 | `/orgs/:id/invites` | POST | Owner/Admin | Send email invite |
 | `/orgs/:id/invites` | GET | Owner/Admin | List pending invites |
 | `/orgs/:id/invites/:invite_id` | DELETE | Owner/Admin | Revoke pending invite |
@@ -133,6 +133,16 @@ All endpoints are under `/api/auth/`. Org management requires a session. API-key
 | `/select-org` | POST | any session | Switch the session's active tenant |
 
 Non-member callers get `404 ORG_NOT_FOUND` on `/orgs/:id/*`. This is by design, so probing cannot enumerate org ids.
+
+## Owners
+
+An admin manages members and other admins, but not owners. Only an owner can:
+
+- make a member an owner, or invite someone as an owner,
+- change an owner's role,
+- remove another owner.
+
+An admin who tries gets `403 FORBIDDEN`. An owner can leave the org or lower their own role while another owner exists. The last owner gets `400 LAST_OWNER`. Pylon makes these checks and the write in one transaction, so two owners cannot remove each other at the same time.
 
 ## Creating an org
 
@@ -223,6 +233,7 @@ Invites are:
 - **Single-use:** an accept locks the invite and the org, then stamps `accepted_at` and creates the membership in one transaction. Of two parallel accepts, on any machines, one succeeds and the other returns `ALREADY_ACCEPTED`. A failed accept writes nothing, and the invite stays pending.
 - **Email-bound:** the accepting user's account email must match the invite's `email` (case-insensitive). Signing in with the wrong account returns `400 WRONG_EMAIL`.
 - **7-day TTL:** `created_at + 7 * 24 * 60 * 60`. Expired invites return `400 INVITE_EXPIRED` on accept.
+- **Tied to the sender's role:** on accept, the person in `invitedBy` must still be a member whose role can grant the invited role. If not, the accept returns `400 INVITE_WITHDRAWN`. When a member is removed or gets a lower role, Pylon also deletes the pending invites they can no longer send, and pending invites to their own address. If your server code writes invite rows itself, set `invitedBy` to a member who may grant the role, or to an empty string for an invite that no person sent.
 
 ## Accepting an invite
 
@@ -246,6 +257,7 @@ Error cases (`400` unless noted; `401` when the caller is not signed in):
 | `INVITE_NOT_FOUND` | Token doesn't match any invite |
 | `INVITE_EXPIRED` | TTL passed |
 | `ALREADY_ACCEPTED` | Token was already burned |
+| `INVITE_WITHDRAWN` | The sender left the org, or their role can no longer grant the invited role |
 | `WRONG_EMAIL` | Signed-in account's email doesn't match the invite |
 | `ALREADY_MEMBER` | Caller is already a member of the org |
 | A store error code | The database refused a write. `503` when a retry can succeed (a busy database or lost connection), else `500`. Nothing was written. |

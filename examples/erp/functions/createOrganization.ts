@@ -40,7 +40,8 @@ export default mutation<{ name: string; slug: string; billingEmail?: string }, {
       });
 
       // The creator is automatically the owner.
-      await ctx.db.insert("OrgMember", {
+      // `unsafe`: the policy refuses every client write to memberships.
+      await ctx.db.unsafe.insert("OrgMember", {
         userId: ctx.auth.userId,
         orgId,
         role: "owner",
