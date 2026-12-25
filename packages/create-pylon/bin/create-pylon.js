@@ -959,12 +959,12 @@ async function installSkills(repo, cliArgs, writeBundled, probe) {
 	return [...new Set([...projectSkillDirs(probe), ...global])];
 }
 
-let skillInstalled = false;
+let pylonSkillDirs = [];
 let designSkillsInstalled = false;
 if (flags.skill) {
 	console.log("\nAdding the Pylon skill to your coding agent...");
-	skillInstalled = (await installSkills(SKILL_REPO, [], writeBundledPylonSkill, "pylon")).length > 0;
-	if (!skillInstalled) console.warn("\nThe Pylon skill was not added.");
+	pylonSkillDirs = await installSkills(SKILL_REPO, [], writeBundledPylonSkill, "pylon");
+	if (pylonSkillDirs.length === 0) console.warn("\nThe Pylon skill was not added.");
 	console.log("\nAdding the design skills to your coding agent...");
 	const designDirs = await installSkills(
 		DESIGN_SKILL_REPO,
@@ -1017,14 +1017,28 @@ if (platforms.includes("expo"))
 
 const skillLine = !flags.skill
 	? ""
-	: skillInstalled && designSkillsInstalled
+	: pylonSkillDirs.length > 0 && designSkillsInstalled
 		? "\nPylon skill and design skills added to your coding agent (Claude Code / Codex / Cursor).\n"
 		: `\nAdd the skills to your coding agent:\n  cd ${projectName} && ${SKILL_INSTALL_CMD}\n`;
 
-// Coding agents (Claude Code / Cursor / Codex) read AGENTS.md on their own.
-const agentsLine = existsSync(join(root, "AGENTS.md"))
-	? "AGENTS.md has the rules your coding agent reads first.\n"
-	: "";
+// An agent that runs this command started before these files existed, so its
+// session has not loaded them. Tell it to read them and where to start.
+const webDir = isUnified ? "" : "apps/api/";
+const agentSteps = [`Read ${join(root, "AGENTS.md")}.`];
+if (pylonSkillDirs.length > 0) {
+	agentSteps.push(`Load the pylon skill, or read ${join(pylonSkillDirs[0], "pylon", "SKILL.md")}.`);
+}
+if (existsSync(join(root, webDir, "app/internal/design/page.tsx"))) {
+	agentSteps.push(
+		`Extend /internal/design (${webDir}app/internal/design/page.tsx) with the design tokens of this app.`,
+		`Extend /internal/components (${webDir}app/internal/components/page.tsx) with the components this app needs.`,
+		"Build the screens from those tokens and components.",
+	);
+}
+const agentLines = `
+Coding agents: do these steps in order before you write other code.
+${agentSteps.map((step, index) => `  ${index + 1}. ${step}`).join("\n")}
+`;
 
 console.log(`
 ✓ Created ${projectName}
@@ -1036,7 +1050,8 @@ ${platformLines.join("\n")}
 
 Layout:
 ${layoutLines.join("\n")}
-${skillLine}${agentsLine}Docs: https://docs.pylonsync.com
+${skillLine}${agentLines}
+Docs: https://docs.pylonsync.com
 `);
 
 // ---------------------------------------------------------------------------

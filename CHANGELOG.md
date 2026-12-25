@@ -4,6 +4,7 @@
 
 ### Features
 
+* **create-pylon:** the output ends with steps for a coding agent: read `AGENTS.md`, load the `pylon` skill, extend `/internal/design` and `/internal/components`, then build the screens. An agent that ran the command did not load those files, because its session started before they existed. `AGENTS.md` has the same start steps.
 * **auth:** an org admin can no longer change an owner's role or remove an owner; only an owner can. `PUT` and `DELETE /api/auth/orgs/:id/members/:user_id` answer 403 `FORBIDDEN`. The check, the last-owner check and the write are one transaction, so two owners cannot remove each other at the same time.
 * **auth:** an org invite stops working when its sender leaves the org or can no longer grant the invited role. The accept answers 400 `INVITE_WITHDRAWN`. Removing a member or lowering their role also deletes the pending invites they can no longer send and the pending invites to their own address. Server code that writes invite rows sets `invitedBy` to a member who may grant the role, or to an empty string.
 * **auth:** in `pylon_auth`, `OrgStore::change_role` and `OrgStore::remove_member` take the acting user and check their role, and `OrgStore::create_invite` checks the inviter's role and returns a `Result`. `OrgStore::set_role` is gone.

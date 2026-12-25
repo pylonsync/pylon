@@ -116,6 +116,28 @@ test("every scaffold gets the one canonical AGENTS.md and a CLAUDE.md that impor
 	}
 });
 
+test("the output tells a coding agent what to read and where to start", () => {
+	for (const [template, platforms, web] of [
+		["saas", undefined, ""],
+		["mobile", "expo", "apps/api/"],
+	]) {
+		const dir = mkdtempSync(join(tmpdir(), "cp-steps-"));
+		const res = runScaffold({ name: "myapp", template, cwd: dir, platforms });
+		assert.equal(res.status, 0, res.stderr);
+		const root = join(dir, "myapp");
+		const steps = res.stdout.slice(res.stdout.indexOf("Coding agents:"));
+		const rules = /1\. Read (.+AGENTS\.md)\.$/m.exec(steps);
+		assert.ok(rules && existsSync(rules[1]), steps);
+		const skill = /2\. Load the pylon skill, or read (.+SKILL\.md)\.$/m.exec(steps);
+		assert.ok(skill && existsSync(skill[1]), steps);
+		for (const page of ["design", "components"]) {
+			const file = `${web}app/internal/${page}/page.tsx`;
+			assert.ok(steps.includes(`Extend /internal/${page} (${file})`), steps);
+			assert.ok(existsSync(join(root, file)), file);
+		}
+	}
+});
+
 test("non-interactive run with NO optional flags completes on defaults (never hangs)", () => {
 	// #360: the name/template/platforms/pm/skill prompts must not block on a
 	// non-TTY stdin. spawnSync gives the child a piped (non-TTY) stdin, so this
@@ -511,7 +533,8 @@ test("--no-skill adds no skill", () => {
 	assert.equal(res.status, 0, res.stderr);
 	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
 	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
-	assert.doesNotMatch(res.stdout, /Pylon skill/);
+	assert.doesNotMatch(res.stdout, /Pylon skill/i);
+	assert.match(res.stdout, /1\. Read .+AGENTS\.md\.\n  2\. Extend \/internal\/design/);
 });
 
 // Templates put no colored text on a tinted background (pastel avatars,
