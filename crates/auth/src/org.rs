@@ -685,14 +685,7 @@ impl OrgStore {
             if is_owner && *role != OrgRole::Owner {
                 self.require_other_owner(tx, org_id, target)?;
             }
-            for row in &rows {
-                tx.update(
-                    &self.cfg.member_entity,
-                    row_id(row)?,
-                    &serde_json::json!({ "role": role.as_str() }),
-                )?;
-            }
-            self.withdraw_invites(tx, org_id, target, Some(role))
+            self.write_membership(tx, org_id, target, &rows, Some(role))
         })
     }
 
@@ -729,10 +722,7 @@ impl OrgStore {
                 }
                 self.require_other_owner(tx, org_id, target)?;
             }
-            for row in &rows {
-                tx.delete(&self.cfg.member_entity, row_id(row)?)?;
-            }
-            self.withdraw_invites(tx, org_id, target, None)?;
+            self.write_membership(tx, org_id, target, &rows, None)?;
             Ok(!rows.is_empty())
         })
     }
@@ -780,25 +770,52 @@ impl OrgStore {
             None
         };
         let email = user.and_then(|user| user.get("email")?.as_str().map(str::to_lowercase));
-        let invites = tx.query_filtered(
-            &self.cfg.invite_entity,
-            &serde_json::json!({ "orgId": org_id }),
-        )?;
-        for row in &invites {
-            // A role that is no longer declared cannot be accepted.
-            let Some(invite) = row_to_invite(row, &self.declared_roles) else {
-                continue;
-            };
-            let sent_without_right =
-                invite.invited_by == user_id && !role.is_some_and(|r| r.can_grant(&invite.role));
-            let to_self = email
-                .as_deref()
-                .is_some_and(|email| invite.email.to_lowercase() == email);
-            if invite.accepted_at.is_none() && (sent_without_right || to_self) {
+        for invite in self.pending_in(tx, org_id, "invitedBy", user_id)? {
+            if !role.is_some_and(|r| r.can_grant(&invite.role)) {
+                tx.delete(&self.cfg.invite_entity, &invite.id)?;
+            }
+        }
+        if let Some(email) = email {
+            for invite in self.pending_in(tx, org_id, "email", &email)? {
                 tx.delete(&self.cfg.invite_entity, &invite.id)?;
             }
         }
         Ok(())
+    }
+
+    /// Every invite of the org not yet accepted whose `field` is `value`.
+    /// Read in pages: one query returns at most `PYLON_QUERY_MAX_LIMIT` rows.
+    fn pending_in(
+        &self,
+        tx: &dyn DataStore,
+        org_id: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<Invite>, DataError> {
+        let mut pending = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = tx.query_filtered(
+                &self.cfg.invite_entity,
+                &serde_json::json!({
+                    "orgId": org_id,
+                    field: value,
+                    "id": { "$gt": after },
+                    "$order": { "id": "asc" },
+                }),
+            )?;
+            let Some(last) = page.last().and_then(|row| row.get("id")?.as_str()) else {
+                return Ok(pending);
+            };
+            after = last.to_string();
+            // An invite to a role that is no longer declared cannot be
+            // accepted.
+            pending.extend(
+                page.iter()
+                    .filter_map(|row| row_to_invite(row, &self.declared_roles))
+                    .filter(|invite| invite.accepted_at.is_none()),
+            );
+        }
     }
 
     /// Run `f` in one write transaction. An error from `f` rolls it back and
@@ -838,22 +855,55 @@ impl OrgStore {
     /// for the federation mirror only. A request goes through
     /// [`change_role`](Self::change_role).
     pub(crate) fn mirror_role(&self, org_id: &str, user_id: &str, role: OrgRole) -> bool {
+        self.mirror(org_id, user_id, Some(&role))
+    }
+
+    /// Remove a member the identity provider no longer reports. Checks
+    /// nobody's rights: for the federation mirror only. A request goes
+    /// through [`remove_member`](Self::remove_member).
+    pub(crate) fn mirror_removal(&self, org_id: &str, user_id: &str) -> bool {
+        self.mirror(org_id, user_id, None)
+    }
+
+    /// Give a member `role`, or remove them when it is `None`. Returns true
+    /// when they were a member. Holds the org row, so the checks of
+    /// `change_role` and `remove_member` never read a role that changes
+    /// under them.
+    fn mirror(&self, org_id: &str, user_id: &str, role: Option<&OrgRole>) -> bool {
         if self.is_disabled() {
             return false;
         }
-        let Some(row) = self.find_member_row(org_id, user_id) else {
-            return false;
-        };
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-            return false;
-        };
-        self.store
-            .update(
-                &self.cfg.member_entity,
-                id,
-                &serde_json::json!({ "role": role.as_str() }),
-            )
-            .unwrap_or(false)
+        self.atomically(MemberChangeError::Store, |tx| {
+            self.lock_org(tx, org_id)?;
+            let rows = self.member_rows_in(tx, org_id, user_id)?;
+            self.write_membership(tx, org_id, user_id, &rows, role)?;
+            Ok(!rows.is_empty())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Give the member's `rows` a new role, or delete them when `role` is
+    /// `None`, and withdraw the invites that end with the old role.
+    fn write_membership(
+        &self,
+        tx: &dyn DataStore,
+        org_id: &str,
+        user_id: &str,
+        rows: &[serde_json::Value],
+        role: Option<&OrgRole>,
+    ) -> Result<(), MemberChangeError> {
+        for row in rows {
+            let id = row_id(row)?;
+            match role {
+                Some(role) => tx.update(
+                    &self.cfg.member_entity,
+                    id,
+                    &serde_json::json!({ "role": role.as_str() }),
+                )?,
+                None => tx.delete(&self.cfg.member_entity, id)?,
+            };
+        }
+        self.withdraw_invites(tx, org_id, user_id, role)
     }
 
     /// Idempotent membership creation. If the user is already a member,
@@ -875,24 +925,6 @@ impl OrgStore {
             }),
         );
         role
-    }
-
-    /// Remove a member the identity provider no longer reports. Checks
-    /// nobody's rights: for the federation mirror only. A request goes
-    /// through [`remove_member`](Self::remove_member).
-    pub(crate) fn mirror_removal(&self, org_id: &str, user_id: &str) -> bool {
-        if self.is_disabled() {
-            return false;
-        }
-        let Some(row) = self.find_member_row(org_id, user_id) else {
-            return false;
-        };
-        let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from) else {
-            return false;
-        };
-        self.store
-            .delete(&self.cfg.member_entity, &id)
-            .unwrap_or(false)
     }
 
     fn find_member_row(&self, org_id: &str, user_id: &str) -> Option<serde_json::Value> {
@@ -966,13 +998,6 @@ impl OrgStore {
         if self.is_disabled() {
             return Err(MemberChangeError::Forbidden);
         }
-        let inviter = self.role_in(self.store.as_ref(), org_id, invited_by)?;
-        if !inviter.is_some_and(|r| r.can_grant(&role)) {
-            return Err(match role {
-                OrgRole::Owner => MemberChangeError::OwnerOnly,
-                _ => MemberChangeError::Forbidden,
-            });
-        }
         let token = random_token(24);
         let token_hash = crate::password::hash_password(&token);
         let token_prefix: String = token.chars().take(8).collect();
@@ -988,7 +1013,17 @@ impl OrgStore {
             "createdAt": iso(created_at),
             "expiresAt": iso(expires_at),
         });
-        let id = self.store.insert(&self.cfg.invite_entity, &payload)?;
+        let id = self.atomically(MemberChangeError::Store, |tx| {
+            self.lock_org(tx, org_id)?;
+            let inviter = self.role_in(tx, org_id, invited_by)?;
+            if !inviter.is_some_and(|r| r.can_grant(&role)) {
+                return Err(match role {
+                    OrgRole::Owner => MemberChangeError::OwnerOnly,
+                    _ => MemberChangeError::Forbidden,
+                });
+            }
+            Ok(tx.insert(&self.cfg.invite_entity, &payload)?)
+        })?;
         Ok(InviteWithToken {
             invite: Invite {
                 id,
@@ -1609,27 +1644,40 @@ mod tests {
         fn unlink(&self, _entity: &str, _id: &str, _relation: &str) -> Result<bool, DataError> {
             Ok(true)
         }
+        /// Equality, `$gt` on a string and an order by `id`, two rows at
+        /// most when the filter asks for an order.
         fn query_filtered(
             &self,
             entity: &str,
             filter: &serde_json::Value,
         ) -> Result<Vec<serde_json::Value>, DataError> {
             let obj = filter.as_object();
-            Ok(self
+            let matches = |row: &serde_json::Value, key: &str, want: &serde_json::Value| {
+                if key == "$order" {
+                    return true;
+                }
+                match want.get("$gt") {
+                    Some(low) => row[key].as_str() > low.as_str(),
+                    None => row.get(key) == Some(want),
+                }
+            };
+            let mut rows: Vec<_> = self
                 .rows
                 .lock()
                 .unwrap()
                 .get(entity)
                 .map(|m| {
                     m.values()
-                        .filter(|row| match (obj, row.as_object()) {
-                            (Some(f), Some(r)) => f.iter().all(|(k, v)| r.get(k) == Some(v)),
-                            _ => true,
-                        })
+                        .filter(|row| obj.is_none_or(|f| f.iter().all(|(k, v)| matches(row, k, v))))
                         .cloned()
                         .collect()
                 })
-                .unwrap_or_default())
+                .unwrap_or_default();
+            if filter.get("$order").is_some() {
+                rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                rows.truncate(2);
+            }
+            Ok(rows)
         }
         fn query_graph(&self, _query: &serde_json::Value) -> Result<serde_json::Value, DataError> {
             Ok(serde_json::json!({}))
@@ -2126,14 +2174,18 @@ mod tests {
             .unwrap();
         s.add_member(&org, &user, OrgRole::Owner);
         let invite = |email: &str, role, by: &str| s.create_invite(&org, email, role, by).unwrap();
+        // More invites than one page holds, some accepted.
+        for i in 0..3 {
+            let (email, by) = (format!("used{i}@example.com"), &user);
+            let used = invite(&email, OrgRole::Member, by);
+            s.accept_invite(&used.token, &format!("u-used{i}"), &email)
+                .unwrap();
+        }
         invite("new-owner@example.com", OrgRole::Owner, &user);
         invite("new-admin@example.com", OrgRole::Admin, &user);
         // An invite to the member's own address, sent by someone else.
         invite("omar@example.com", OrgRole::Admin, "u-alice");
         invite("other@example.com", OrgRole::Member, "u-alice");
-        let used = invite("used@example.com", OrgRole::Member, &user);
-        s.accept_invite(&used.token, "u-used", "used@example.com")
-            .unwrap();
         let pending = || {
             let mut emails: Vec<_> = s
                 .pending_invites(&org)
@@ -2149,12 +2201,26 @@ mod tests {
         assert_eq!(pending(), ["new-admin@example.com", "other@example.com"]);
         s.remove_member(&org, "u-alice", &user).unwrap();
         assert_eq!(pending(), ["other@example.com"]);
-        // The accepted invite stays as a record.
-        assert_eq!(s.list_invites(&org).len(), 2);
+        // The accepted invites stay as a record.
+        assert_eq!(s.list_invites(&org).len(), 4);
     }
 
-    /// The identity provider's mirror does not delete invites, so the accept
-    /// checks the inviter too.
+    #[test]
+    fn a_member_the_identity_provider_demotes_or_removes_loses_their_invites() {
+        let (_, s, org) = staffed();
+        s.create_invite(&org, "bob@example.com", OrgRole::Owner, "u-olive")
+            .unwrap();
+        s.create_invite(&org, "carol@example.com", OrgRole::Member, "u-olive")
+            .unwrap();
+        assert!(s.mirror_role(&org, "u-olive", OrgRole::Admin));
+        assert_eq!(s.pending_invites(&org).len(), 1);
+        assert!(s.mirror_removal(&org, "u-olive"));
+        assert!(s.pending_invites(&org).is_empty());
+        assert!(!s.mirror_removal(&org, "u-olive"));
+    }
+
+    /// Server code can change member rows itself, so the accept checks the
+    /// inviter too.
     #[test]
     fn an_invite_ends_with_its_senders_right_to_send_it() {
         let (mem, s, org) = staffed();
@@ -2164,8 +2230,15 @@ mod tests {
         let by_adam = s
             .create_invite(&org, "carol@example.com", OrgRole::Member, "u-adam")
             .unwrap();
-        s.mirror_role(&org, "u-olive", OrgRole::Admin);
-        s.mirror_removal(&org, "u-adam");
+        let row_of = |user: &str| s.find_member_row(&org, user).unwrap()["id"].clone();
+        mem.update(
+            "OrgMember",
+            row_of("u-olive").as_str().unwrap(),
+            &serde_json::json!({ "role": "admin" }),
+        )
+        .unwrap();
+        mem.delete("OrgMember", row_of("u-adam").as_str().unwrap())
+            .unwrap();
         assert_eq!(
             s.accept_invite(&by_olive.token, "u-bob", "bob@example.com"),
             Err(AcceptError::Withdrawn)

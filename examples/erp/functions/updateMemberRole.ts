@@ -51,7 +51,8 @@ export default mutation<{ memberId: string; role: string }, { memberId: string; 
       throw ctx.error("FORBIDDEN", "only owners/admins can change roles");
     }
 
-    await ctx.db.update("OrgMember", args.memberId, { role: args.role });
+    // `unsafe`: the policy refuses client writes. The caller was checked above.
+    await ctx.db.unsafe.update("OrgMember", args.memberId, { role: args.role });
     return { memberId: args.memberId, role: args.role };
   },
 });

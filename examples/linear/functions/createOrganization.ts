@@ -18,7 +18,8 @@ export default mutation({
       const orgId = await ctx.db.insert("Organization", {
         name, slug, createdBy: ctx.auth.userId, createdAt: now,
       });
-      await ctx.db.insert("OrgMember", {
+      // `unsafe`: the policy refuses every client write to memberships.
+      await ctx.db.unsafe.insert("OrgMember", {
         userId: ctx.auth.userId, orgId, role: "owner", joinedAt: now,
       });
       // Default team — every org starts with one so users can file issues

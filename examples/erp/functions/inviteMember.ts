@@ -51,14 +51,15 @@ export default mutation<{ email: string; role: string }, { inviteId: string; rei
     });
     const pending = existing.find((i) => !(i as { acceptedAt?: string | null }).acceptedAt);
     if (pending) {
-      await ctx.db.update("OrgInvite", (pending as { id: string }).id, {
+      // `unsafe`: the policy refuses client writes. The caller was checked above.
+      await ctx.db.unsafe.update("OrgInvite", (pending as { id: string }).id, {
         role: args.role,
         invitedBy: ctx.auth.userId,
       });
       return { inviteId: (pending as { id: string }).id, reinvited: true };
     }
 
-    const id = await ctx.db.insert("OrgInvite", {
+    const id = await ctx.db.unsafe.insert("OrgInvite", {
       orgId: ctx.auth.tenantId,
       email,
       role: args.role,
