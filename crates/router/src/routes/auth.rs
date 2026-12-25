@@ -5715,80 +5715,23 @@ pub(crate) fn handle(
                         ))
                     }
                 };
-                // Wave-4 codex P1: only OWNERS can promote members
-                // to owner. Without this an admin can self-promote
-                // (PUT members/<self>/role: owner) and then delete
-                // the org. Owner-promotion is the privilege boundary.
-                if role == pylon_auth::org::OrgRole::Owner && !caller_role.can_transfer_ownership()
-                {
-                    return Some((
-                        403,
-                        json_error("FORBIDDEN", "Only owners can promote a member to owner"),
-                    ));
-                }
-                // Wave-4 codex P1: prevent demoting the last owner.
-                // Same rule as remove-member; without it an owner
-                // can demote themselves and orphan the org.
-                if let Some(target_role) = ctx.orgs.role_of(org_id, target_user) {
-                    if target_role == pylon_auth::org::OrgRole::Owner
-                        && role != pylon_auth::org::OrgRole::Owner
-                    {
-                        let owners = ctx
-                            .orgs
-                            .list_members(org_id)
-                            .into_iter()
-                            .filter(|m| m.role == pylon_auth::org::OrgRole::Owner)
-                            .count();
-                        if owners <= 1 {
-                            return Some((
-                                400,
-                                json_error(
-                                    "LAST_OWNER",
-                                    "Cannot demote the last owner — promote someone else first",
-                                ),
-                            ));
-                        }
-                    }
-                }
-                let returned_role = role.as_str().to_string();
-                let updated = ctx.orgs.set_role(org_id, target_user, role);
-                if !updated {
-                    return Some((
-                        404,
-                        json_error("NOT_A_MEMBER", "Target user is not a member"),
-                    ));
-                }
-                return Some((
-                    200,
-                    serde_json::json!({"updated": true, "role": returned_role}).to_string(),
-                ));
+                return Some(
+                    match ctx.orgs.change_role(org_id, &user_id, target_user, &role) {
+                        Ok(()) => (
+                            200,
+                            serde_json::json!({"updated": true, "role": role.as_str()}).to_string(),
+                        ),
+                        Err(e) => member_change_failure(&e),
+                    },
+                );
             }
             [_id, "members", target_user] if method == HttpMethod::Delete => {
-                if !caller_role.can_manage_members() && target_user != &user_id.as_str() {
-                    return Some((403, json_error("FORBIDDEN", "Insufficient role")));
-                }
-                // Prevent removing the LAST owner — would orphan the org.
-                if let Some(target_role) = ctx.orgs.role_of(org_id, target_user) {
-                    if target_role == pylon_auth::org::OrgRole::Owner {
-                        let owners = ctx
-                            .orgs
-                            .list_members(org_id)
-                            .into_iter()
-                            .filter(|m| m.role == pylon_auth::org::OrgRole::Owner)
-                            .count();
-                        if owners <= 1 {
-                            return Some((
-                                400,
-                                json_error(
-                                    "LAST_OWNER",
-                                    "Cannot remove the last owner — promote someone else first",
-                                ),
-                            ));
-                        }
-                    }
-                }
-                let removed = ctx.orgs.remove_member(org_id, target_user);
-                return Some((200, serde_json::json!({"removed": removed}).to_string()));
+                return Some(
+                    match ctx.orgs.remove_member(org_id, &user_id, target_user) {
+                        Ok(removed) => (200, serde_json::json!({"removed": removed}).to_string()),
+                        Err(e) => member_change_failure(&e),
+                    },
+                );
             }
             // /api/auth/orgs/:id/invites
             [_id, "invites"] if method == HttpMethod::Post => {
@@ -5835,21 +5778,9 @@ pub(crate) fn handle(
                         ))
                     }
                 };
-                if role == pylon_auth::org::OrgRole::Owner && !caller_role.can_transfer_ownership()
-                {
-                    return Some((
-                        403,
-                        json_error("FORBIDDEN", "Only owners can invite an owner"),
-                    ));
-                }
                 let invited = match ctx.orgs.create_invite(org_id, email, role, &user_id) {
-                    Some(inv) => inv,
-                    None => {
-                        return Some((
-                            500,
-                            json_error("INVITE_CREATE_FAILED", "Could not persist invite"),
-                        ));
-                    }
+                    Ok(inv) => inv,
+                    Err(e) => return Some(member_change_failure(&e)),
                 };
                 // Best-effort email — failure to send still returns
                 // success because the inviter can copy the link from
@@ -6021,18 +5952,10 @@ pub(crate) fn handle(
                             .to_string(),
                     )
                 }
-                Err(e) => {
-                    let code = match &e {
-                        pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
-                        pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
-                        pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
-                        pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
-                        pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
-                        pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
-                        pylon_auth::org::AcceptError::Store(code) => code.as_str(),
-                    };
-                    (accept_error_status(&e), json_error(code, &e.to_string()))
-                }
+                Err(e) => (
+                    accept_error_status(&e),
+                    json_error(e.code(), &e.to_string()),
+                ),
             },
         );
     }
@@ -6077,19 +6000,7 @@ pub(crate) fn handle(
                     Err(pylon_auth::org::AcceptError::AlreadyAccepted) => {
                         redirect(ctx, format!("{base}/?invite=already_accepted"))
                     }
-                    Err(e) => {
-                        let code = match &e {
-                            pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
-                            pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
-                            pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
-                            pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
-                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
-                            // Handled above; kept for exhaustiveness.
-                            pylon_auth::org::AcceptError::AlreadyAccepted
-                            | pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_ACCEPTED",
-                        };
-                        redirect(ctx, format!("{base}/login?invite_error={code}"))
-                    }
+                    Err(e) => redirect(ctx, format!("{base}/login?invite_error={}", e.code())),
                 };
             }
             if method == HttpMethod::Post {
@@ -6127,16 +6038,10 @@ pub(crate) fn handle(
                         ));
                     }
                     Err(e) => {
-                        let code = match &e {
-                            pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
-                            pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
-                            pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
-                            pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
-                            pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
-                            pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
-                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
-                        };
-                        return Some((accept_error_status(&e), json_error(code, &e.to_string())));
+                        return Some((
+                            accept_error_status(&e),
+                            json_error(e.code(), &e.to_string()),
+                        ));
                     }
                 }
             }
@@ -9350,6 +9255,18 @@ fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
         crate::store_failure_status(&e.code),
         json_error(&e.code, &e.message),
     )
+}
+
+/// The response for a refused role change, removal or invite.
+fn member_change_failure(e: &pylon_auth::org::MemberChangeError) -> (u16, String) {
+    use pylon_auth::org::MemberChangeError;
+    let status = match e {
+        MemberChangeError::Forbidden | MemberChangeError::OwnerOnly => 403,
+        MemberChangeError::LastOwner => 400,
+        MemberChangeError::NotAMember => 404,
+        MemberChangeError::Store(code) => crate::store_failure_status(code),
+    };
+    (status, json_error(e.code(), &e.to_string()))
 }
 
 /// A refused accept is 400; a store failure is classified by its code

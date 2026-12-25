@@ -414,6 +414,15 @@ fn orgs(server: &Server, postgres: bool, mut at: u64) {
     assert!(seats.create("Broken", "u-alice").is_none());
     assert_eq!(rt.list("Org").unwrap().len(), 1, "the org rolled back");
     at = server.expect(at, postgres, &[]);
+    rt.insert(
+        "SeatMember",
+        &json!({
+            "orgId": org.id, "userId": "u-alice", "role": "owner",
+            "joinedAt": "2026-09-28T00:00:00Z", "seat": "1",
+        }),
+    )
+    .unwrap();
+    at = server.expect(at, postgres, &[("SeatMember", ChangeKind::Insert)]);
     let invited = seats
         .create_invite(&org.id, "carol@example.com", OrgRole::Member, "u-alice")
         .unwrap();
@@ -490,6 +499,54 @@ fn postgres_concurrent_accepts_on_two_servers_create_one_membership() {
         .query_filtered("OrgMember", &json!({ "userId": "u-bob" }))
         .unwrap();
     assert_eq!(bob.len(), 1);
+}
+
+/// Two owners remove each other at once, each on their own server and one
+/// Postgres database: one removal wins, and the org keeps an owner.
+#[test]
+fn postgres_owners_who_remove_each_other_on_two_servers_leave_one() {
+    use pylon_auth::org::OrgRole;
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for table in ["Org", "OrgMember", "OrgInvite"] {
+        adapter
+            .exec_raw(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
+            .unwrap();
+    }
+    let plan = adapter.plan_from_live(&manifest()).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let servers: Vec<Server> = (0..2)
+        .map(|_| {
+            Server::start(
+                Arc::new(Runtime::open_postgres(&url, manifest()).unwrap()),
+                true,
+            )
+        })
+        .collect();
+    let first = org_store(&servers[0].rt, "OrgMember");
+    for round in 0..10 {
+        let org = first.create(&format!("Acme {round}"), "u-alice").unwrap();
+        first.add_member(&org.id, "u-olive", OrgRole::Owner);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (i, (actor, target)) in [("u-alice", "u-olive"), ("u-olive", "u-alice")]
+                .into_iter()
+                .enumerate()
+            {
+                let orgs = org_store(&servers[i].rt, "OrgMember");
+                let (barrier, org) = (&barrier, &org.id);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let _ = orgs.remove_member(org, actor, target);
+                });
+            }
+        });
+        let members = first.list_members(&org.id);
+        assert_eq!(members.len(), 1, "round {round}: {members:?}");
+        assert_eq!(members[0].role, OrgRole::Owner);
+    }
 }
 
 /// When the server that set the capture is gone, a write fails instead of

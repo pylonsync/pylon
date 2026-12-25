@@ -6,6 +6,8 @@
 //! - A passkey stops working when its account is deleted.
 //! - A wallet signature made for another site's domain is refused.
 //! - An org admin cannot invite an owner.
+//! - An org admin cannot demote or remove an owner.
+//! - An invite stops working when its sender loses the right to send it.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -638,4 +640,127 @@ fn an_org_admin_cannot_invite_an_owner() {
     assert!(status == 200 || status == 201, "{reply}");
     let (status, reply) = invite(&owner, "owner");
     assert!(status == 200 || status == 201, "{reply}");
+}
+
+/// An admin takes no owner's role away, and an invite sent before a
+/// demotion or a removal gives nothing back.
+#[test]
+fn an_org_admin_cannot_take_over_from_an_owner() {
+    let (port, rt) = start();
+    let owner = register(port, "founder@dealer.test");
+    let owner_id = user_of(port, &owner).unwrap();
+    let admin = register(port, "manager@dealer.test");
+    let admin_id = user_of(port, &admin).unwrap();
+    let (_, org) = post(
+        port,
+        "/api/auth/orgs",
+        Some(&owner),
+        serde_json::json!({ "name": "Plaza Motors" }),
+    );
+    let org_id = org["id"].as_str().unwrap();
+    let add = |user_id: &str, role: &str| {
+        rt.insert(
+            "OrgMember",
+            &serde_json::json!({
+                "orgId": org_id, "userId": user_id, "role": role,
+                "joinedAt": "2026-09-28T00:00:00Z",
+            }),
+        )
+        .unwrap()
+    };
+    add(&admin_id, "admin");
+    let second = register(port, "partner@dealer.test");
+    let second_id = user_of(port, &second).unwrap();
+    add(&second_id, "owner");
+    let role_of = |user_id: &str| {
+        rt.query_filtered(
+            "OrgMember",
+            &serde_json::json!({ "orgId": org_id, "userId": user_id }),
+        )
+        .unwrap()
+        .first()
+        .map(|row| row["role"].as_str().unwrap().to_string())
+    };
+    let member = |method: &str, token: &str, user_id: &str, role: &str| {
+        call(
+            port,
+            method,
+            &format!("/api/auth/orgs/{org_id}/members/{user_id}"),
+            Some(token),
+            &serde_json::json!({ "role": role }).to_string(),
+        )
+    };
+
+    for role in ["member", "admin"] {
+        let (status, reply) = member("PUT", &admin, &owner_id, role);
+        assert_eq!(status, 403, "{reply}");
+    }
+    let (status, reply) = member("DELETE", &admin, &owner_id, "");
+    assert_eq!(status, 403, "{reply}");
+    let (status, reply) = member("PUT", &admin, &admin_id, "owner");
+    assert_eq!(status, 403, "{reply}");
+    assert_eq!(role_of(&owner_id).as_deref(), Some("owner"));
+    assert_eq!(role_of(&admin_id).as_deref(), Some("admin"));
+
+    // The admin invites a second account of theirs, then is removed.
+    let spare = register(port, "spare@dealer.test");
+    let (status, invite) = post(
+        port,
+        &format!("/api/auth/orgs/{org_id}/invites"),
+        Some(&admin),
+        serde_json::json!({ "email": "spare@dealer.test", "role": "admin" }),
+    );
+    assert_eq!(status, 200, "{invite}");
+    let accept_path = |invite: &serde_json::Value| {
+        let url = invite["accept_url"].as_str().unwrap();
+        url[url.find("/api/auth/").unwrap()..].to_string()
+    };
+    let (status, reply) = member("DELETE", &owner, &admin_id, "");
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = post(
+        port,
+        &accept_path(&invite),
+        Some(&spare),
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "INVITE_NOT_FOUND", "{reply}");
+
+    // An invite whose sender lost the role outside these routes.
+    let (status, invite) = post(
+        port,
+        &format!("/api/auth/orgs/{org_id}/invites"),
+        Some(&second),
+        serde_json::json!({ "email": "spare@dealer.test", "role": "owner" }),
+    );
+    assert_eq!(status, 200, "{invite}");
+    let row = rt
+        .query_filtered("OrgMember", &serde_json::json!({ "userId": second_id }))
+        .unwrap();
+    rt.update(
+        "OrgMember",
+        row[0]["id"].as_str().unwrap(),
+        &serde_json::json!({ "role": "admin" }),
+    )
+    .unwrap();
+    let (status, reply) = post(
+        port,
+        &accept_path(&invite),
+        Some(&spare),
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "INVITE_WITHDRAWN", "{reply}");
+
+    // The one owner left can neither leave nor step down.
+    let (status, reply) = member("DELETE", &owner, &owner_id, "");
+    assert_eq!(
+        (status, &reply["error"]["code"]),
+        (400, &"LAST_OWNER".into())
+    );
+    let (status, reply) = member("PUT", &owner, &owner_id, "admin");
+    assert_eq!(
+        (status, &reply["error"]["code"]),
+        (400, &"LAST_OWNER".into())
+    );
 }

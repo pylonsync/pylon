@@ -46,6 +46,19 @@ export default mutation<{ inviteId: string }, { orgId: string; alreadyMember: bo
       return { orgId: inviteOrgId, alreadyMember: true };
     }
 
+    // The person who sent the invite must still be allowed to invite.
+    const inviters = await ctx.db.query("OrgMember", {
+      userId: inviteInvitedBy,
+      orgId: inviteOrgId,
+    });
+    const inviterRole = (inviters[0] as { role: string } | undefined)?.role;
+    if (!inviteInvitedBy || (inviterRole !== "owner" && inviterRole !== "admin")) {
+      throw ctx.error(
+        "INVITE_WITHDRAWN",
+        "the person who sent this invite can no longer invite members",
+      );
+    }
+
     const now = new Date().toISOString();
     await ctx.db.insert("OrgMember", {
       userId: ctx.auth.userId,

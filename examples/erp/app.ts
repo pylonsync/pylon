@@ -382,9 +382,10 @@ const orgMemberPolicy = policy({
   // switcher at login) and members of the org they're currently in.
   allowRead:
     "auth.userId == data.userId || auth.tenantId == data.orgId",
-  allowInsert: "auth.userId != null",
-  allowUpdate: "auth.tenantId == data.orgId",
-  allowDelete: "auth.tenantId == data.orgId",
+  // Server functions write memberships, after they check the caller's role.
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
 });
 
 const orgInvitePolicy = policy({
@@ -393,8 +394,10 @@ const orgInvitePolicy = policy({
   // Invitees need to see invites addressed to them; org admins see all
   // invites for their org.
   allowRead: "auth.tenantId == data.orgId",
-  allowInsert: "auth.tenantId == data.orgId",
-  allowDelete: "auth.tenantId == data.orgId",
+  // inviteMember and acceptInvite write invites.
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
 });
 
 // ---------------------------------------------------------------------------

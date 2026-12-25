@@ -4,6 +4,10 @@
 
 ### Features
 
+* **auth:** an org admin can no longer change an owner's role or remove an owner; only an owner can. `PUT` and `DELETE /api/auth/orgs/:id/members/:user_id` answer 403 `FORBIDDEN`. The check, the last-owner check and the write are one transaction, so two owners cannot remove each other at the same time.
+* **auth:** an org invite stops working when its sender leaves the org or can no longer grant the invited role. The accept answers 400 `INVITE_WITHDRAWN`. Removing a member or lowering their role also deletes the pending invites they can no longer send and the pending invites to their own address. Server code that writes invite rows sets `invitedBy` to a member who may grant the role, or to an empty string.
+* **auth:** in `pylon_auth`, `OrgStore::change_role` and `OrgStore::remove_member` take the acting user and check their role, and `OrgStore::create_invite` checks the inviter's role and returns a `Result`. `OrgStore::set_role` is gone.
+* **examples:** `erp` and `linear` refuse direct client writes to `OrgMember` and `OrgInvite`. Their server functions write those rows. An app copied from them should make the same change to its policies.
 * **llm:** `POST /api/llm/complete` and `POST /api/ai/stream` are off for clients by default and answer 403 `LLM_CLIENT_ACCESS_DISABLED`. `llm({ clientAccess: true })` opens them to signed-in users with a verified email. A guest session gets 401. Admins and `ctx.llm` in server functions work as before.
 * **auth:** `auth({ password: { signUp: false } })` turns off `POST /api/auth/password/register`, for an app where people sign up with an emailed code or a provider. The route answers 403 `PASSWORD_SIGN_UP_DISABLED`. Accounts that have a password still sign in with it.
 * **auth:** a throwaway email address is checked against the public disposable-email-domains list (about 12,000 domains, before: 80), which each release refreshes. A subdomain of a listed domain counts too. `POST /api/auth/magic/send` makes the check as well. An account that exists keeps signing in with its address.
