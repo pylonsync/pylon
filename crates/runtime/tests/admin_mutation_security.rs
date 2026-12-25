@@ -31,7 +31,30 @@ fn user_field(name: &str, ty: &str) -> ManifestField {
     }
 }
 
+/// The environment all tests share. Runtimes read it when they are built.
+fn set_env() {
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| unsafe {
+        std::env::set_var("PYLON_DEV_MODE", "0");
+        std::env::set_var("PYLON_JOBS_IN_MEMORY", "1");
+        std::env::set_var("PYLON_SESSION_IN_MEMORY", "1");
+        let functions = std::env::temp_dir().join(format!(
+            "pylon-admin-security-functions-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&functions).unwrap();
+        std::env::set_var("PYLON_FUNCTIONS_DIR", functions);
+        std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
+        std::env::set_var("PYLON_METRICS_TOKEN", "review-metrics-token");
+        std::env::set_var("PYLON_STUDIO_TOKEN", STUDIO_TOKEN);
+        std::env::set_var("PYLON_CORS_ORIGIN", "https://app.example.test");
+        std::env::remove_var("PYLON_ADMIN_EMAILS");
+        std::env::set_var("PYLON_AUTH_LOGIN_IP_PER_MIN", "1000");
+    });
+}
+
 fn test_runtime() -> Arc<Runtime> {
+    set_env();
     let mut manifest = AppManifest {
         manifest_version: 1,
         name: "studio-access-e2e".into(),
@@ -71,24 +94,6 @@ fn available_port() -> u16 {
 
 fn start_server(rt: Arc<Runtime>) -> u16 {
     let port = available_port();
-    static ENV: std::sync::Once = std::sync::Once::new();
-    ENV.call_once(|| unsafe {
-        std::env::set_var("PYLON_DEV_MODE", "0");
-        std::env::set_var("PYLON_JOBS_IN_MEMORY", "1");
-        std::env::set_var("PYLON_SESSION_IN_MEMORY", "1");
-        let functions = std::env::temp_dir().join(format!(
-            "pylon-admin-security-functions-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&functions).unwrap();
-        std::env::set_var("PYLON_FUNCTIONS_DIR", functions);
-        std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
-        std::env::set_var("PYLON_METRICS_TOKEN", "review-metrics-token");
-        std::env::set_var("PYLON_STUDIO_TOKEN", STUDIO_TOKEN);
-        std::env::set_var("PYLON_CORS_ORIGIN", "https://app.example.test");
-        std::env::remove_var("PYLON_ADMIN_EMAILS");
-        std::env::set_var("PYLON_AUTH_LOGIN_IP_PER_MIN", "1000");
-    });
     let rt2 = Arc::clone(&rt);
     let boot_err: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));

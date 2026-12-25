@@ -105,7 +105,7 @@
 
 ### Bug Fixes
 
-* **studio:** `POST /admin/studio-ticket` accepts `PYLON_STUDIO_TOKEN` (32 characters or more), a key that a hosting platform holds to sign an app's owner in to Studio. The key opens no other route, and function code does not see it. `pylon studio` answered 401 because Stack0 Cloud sent the read-only metrics token, which cannot open Studio.
+* **studio:** `POST /admin/studio-ticket` accepts `PYLON_STUDIO_TOKEN` (32 characters or more), a key that a hosting platform holds to sign an app's owner in to Studio. The key opens no other route, and the environment of function code does not hold it. `pylon studio` answered 401 because Stack0 Cloud sent the read-only metrics token, which cannot open Studio.
 * **auth:** with `PYLON_REQUIRE_EMAIL_VERIFICATION=1`, a user whose email is not verified cannot create an API key.
 * **auth:** `DELETE /api/admin/users/<id>/purge` removes the user's API keys, passkeys, linked accounts and trusted devices too, and reports `api_keys_revoked`. Before, an API key of a purged user kept working.
 * **router:** `GET /api/manifest` answers 404 outside dev mode unless the caller is an admin, as `GET /api/openapi.json` does. `PYLON_OPENAPI_PUBLIC=true` makes both public.
