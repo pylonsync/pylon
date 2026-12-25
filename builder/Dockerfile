@@ -31,10 +31,10 @@
 # the mismatch the runtime Dockerfile already warns about, which fails at dlopen
 # time rather than at install time. Keep this base in step with the runtime
 # image's `debian:trixie-slim`.
-FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS bun
 
 # Pinned by digest; Renovate opens the PRs that move it.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # apt-get upgrade installs the security fixes published after the pinned
 # base image was built.
