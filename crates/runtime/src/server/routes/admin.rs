@@ -368,17 +368,22 @@ pub(super) fn try_handle(
     }
 
     // Operator management and ticket issuance require administration access.
+    // PYLON_STUDIO_TOKEN issues tickets and nothing else.
     let operator_route = url == "/admin/operators" || url.starts_with("/admin/operators/");
     let ticket_route = url == "/admin/studio-ticket" && method == Method::Post;
     if operator_route || ticket_route {
-        let credential = verify_admin_auth(
-            &request,
-            admin_token.as_deref(),
-            &cookie_config,
-            &session_store,
-            &account_store,
-            runtime.as_ref(),
-        );
+        let credential = if ticket_route && bears_studio_token(&request) {
+            Some(AdminCredential::Explicit)
+        } else {
+            verify_admin_auth(
+                &request,
+                admin_token.as_deref(),
+                &cookie_config,
+                &session_store,
+                &account_store,
+                runtime.as_ref(),
+            )
+        };
         let denial = if !dev_admin_open && credential.is_none() {
             Some((
                 401,
