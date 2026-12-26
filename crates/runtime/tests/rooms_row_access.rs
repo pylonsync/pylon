@@ -617,3 +617,134 @@ fn an_idle_room_still_removes_a_member_who_lost_access() {
         .collect();
     assert_eq!(members, vec![owner.as_str()], "{body}");
 }
+
+/// The room list names a free room to its members and to a server admin
+/// only: anyone who knows the name may join it.
+#[test]
+fn the_room_list_names_a_free_room_to_its_members_only() {
+    let (port, _rt) = start_server();
+    let base = format!("http://127.0.0.1:{port}");
+    let (member_token, _) = guest_session(&base);
+    let (other_token, _) = guest_session(&base);
+    let (status, body) = post(
+        &base,
+        "/api/rooms/join",
+        r#"{"room":"doc:private-name"}"#,
+        &member_token,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    assert_eq!(listed(&base, &member_token), ["doc:private-name"]);
+    assert!(listed(&base, &other_token).is_empty());
+    assert_eq!(listed(&base, TEST_ADMIN_TOKEN), ["doc:private-name"]);
+}
+
+#[test]
+fn rooms_limit_presence_data_messages_names_and_rooms_per_user() {
+    let (port, _rt) = start_server();
+    let base = format!("http://127.0.0.1:{port}");
+    let (token, _) = guest_session(&base);
+    let send = |path: &str, body: serde_json::Value| post(&base, path, &body.to_string(), &token);
+    let code = |body: &serde_json::Value| body["error"]["code"].as_str().unwrap_or("").to_string();
+    let big = "x".repeat(16 * 1024);
+
+    let (status, body) = send(
+        "/api/rooms/join",
+        serde_json::json!({ "room": "r0", "data": { "v": big } }),
+    );
+    assert_eq!((status, code(&body).as_str()), (413, "ROOM_DATA_TOO_LARGE"));
+    let (status, body) = send(
+        "/api/rooms/join",
+        serde_json::json!({ "room": "r".repeat(513) }),
+    );
+    assert_eq!((status, code(&body).as_str()), (400, "INVALID_ROOM"));
+
+    for i in 0..100 {
+        let (status, body) = send(
+            "/api/rooms/join",
+            serde_json::json!({ "room": format!("r{i}"), "data": { "n": i } }),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, body) = send("/api/rooms/join", serde_json::json!({ "room": "one-more" }));
+    assert_eq!((status, code(&body).as_str()), (429, "TOO_MANY_ROOMS"));
+    // Joining a room again is not another room.
+    let (status, body) = send("/api/rooms/join", serde_json::json!({ "room": "r0" }));
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = send(
+        "/api/rooms/presence",
+        serde_json::json!({ "room": "r0", "data": { "v": big } }),
+    );
+    assert_eq!((status, code(&body).as_str()), (413, "ROOM_DATA_TOO_LARGE"));
+    let (status, body) = send(
+        "/api/rooms/broadcast",
+        serde_json::json!({ "room": "r0", "topic": "t", "data": big.repeat(4) }),
+    );
+    assert_eq!((status, code(&body).as_str()), (413, "ROOM_DATA_TOO_LARGE"));
+    let (status, body) = send(
+        "/api/rooms/broadcast",
+        serde_json::json!({ "room": "r0", "topic": "t", "data": big }),
+    );
+    assert_eq!(
+        (status, &body["broadcasted"]),
+        (200, &serde_json::json!(true))
+    );
+
+    let (status, _) = send("/api/rooms/leave", serde_json::json!({ "room": "r1" }));
+    assert_eq!(status, 200);
+    let (status, body) = send("/api/rooms/join", serde_json::json!({ "room": "one-more" }));
+    assert_eq!(status, 200, "{body}");
+}
+
+/// `presence` and `topic` frames on the WebSocket: one over 64 KB is not
+/// relayed, frames over the rate are dropped, and the sender is told.
+#[test]
+fn relayed_socket_frames_have_a_size_and_a_rate_limit() {
+    let (port, _rt) = start_server();
+    let base = format!("http://127.0.0.1:{port}");
+    let (sender_token, _) = guest_session(&base);
+    let (reader_token, _) = guest_session(&base);
+    for token in [&sender_token, &reader_token] {
+        let (status, body) = post(&base, "/api/rooms/join", r#"{"room":"board"}"#, token);
+        assert_eq!(status, 200, "{body}");
+    }
+    let mut reader = connect_ws_token(port, &reader_token);
+    subscribe_room(&mut reader, "board");
+    let mut sender = connect_ws_token(port, &sender_token);
+    let send = |ws: &mut tungstenite::WebSocket<_>, data: String| {
+        ws.send(Message::Text(
+            serde_json::json!({ "type": "topic", "room": "board", "topic": "t", "data": data })
+                .to_string(),
+        ))
+        .unwrap();
+    };
+    let refusal = |ws: &mut _, code: &str| {
+        wait_for_frame(ws, Duration::from_secs(5), |v| v["code"] == code)
+            .unwrap_or_else(|| panic!("no {code} frame"))
+    };
+
+    send(&mut sender, "x".repeat(64 * 1024));
+    refusal(&mut sender, "ROOM_DATA_TOO_LARGE");
+    send(&mut sender, "small".into());
+    let first = wait_for_frame(&mut reader, Duration::from_secs(5), |v| {
+        v["type"] == "topic"
+    })
+    .expect("the small frame arrives");
+    assert_eq!(first["data"], "small", "the large frame was not relayed");
+
+    // The connection's bucket holds 240 frames.
+    for i in 0..2_000 {
+        send(&mut sender, format!("n{i}"));
+    }
+    refusal(&mut sender, "RATE_LIMITED");
+    let mut relayed = 0;
+    while wait_for_frame(&mut reader, Duration::from_secs(1), |v| {
+        v["type"] == "topic"
+    })
+    .is_some()
+    {
+        relayed += 1;
+    }
+    assert!((100..1_500).contains(&relayed), "{relayed} of 2000 relayed");
+}

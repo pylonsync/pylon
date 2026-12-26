@@ -338,6 +338,12 @@ impl<E: D1Executor> DataStore for D1DataStore<E> {
                     self.validate_column(ent, k)?;
                     let qk = quote_ident(k);
                     if let Some(op_obj) = v.as_object() {
+                        pylon_kernel::util::check_filter_operators(k, op_obj).map_err(
+                            |message| DataError {
+                                code: "INVALID_FILTER".into(),
+                                message,
+                            },
+                        )?;
                         for (op, op_val) in op_obj {
                             match op.as_str() {
                                 // `{ $not: null }` is "has a value".
@@ -386,13 +392,21 @@ impl<E: D1Executor> DataStore for D1DataStore<E> {
                                                 p
                                             })
                                             .collect();
-                                        if !ph.is_empty() {
-                                            where_clauses
-                                                .push(format!("{qk} IN ({})", ph.join(", ")));
-                                        }
+                                        where_clauses.push(if ph.is_empty() {
+                                            "0".into()
+                                        } else {
+                                            format!("{qk} IN ({})", ph.join(", "))
+                                        });
                                     }
                                 }
-                                _ => {}
+                                _ => {
+                                    return Err(DataError {
+                                        code: "INVALID_FILTER".into(),
+                                        message: format!(
+                                            "the operator \"{op}\" is not available on D1"
+                                        ),
+                                    })
+                                }
                             }
                         }
                     } else if v.is_null() {

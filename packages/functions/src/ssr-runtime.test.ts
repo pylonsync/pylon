@@ -925,6 +925,11 @@ describe("isSafeRedirect — open-redirect guard for response.redirect()", () =>
 
   test("rejects the classic open-redirect vectors", () => {
     expect(isSafeRedirect("//evil.com", trusted)).toBe(false); // protocol-relative
+    // Browsers drop tabs and newlines before they read the URL.
+    for (const c of ["\t", "\n", "\r", "\0"]) {
+      expect(isSafeRedirect(`/${c}/evil.com`, trusted)).toBe(false);
+      expect(isSafeRedirect(`/${c}\\evil.com`, trusted)).toBe(false);
+    }
     expect(isSafeRedirect("/\\evil.com", trusted)).toBe(false); // backslash trick
     expect(isSafeRedirect("\\/evil.com", trusted)).toBe(false);
     expect(isSafeRedirect("https://evil.com", trusted)).toBe(false); // other origin

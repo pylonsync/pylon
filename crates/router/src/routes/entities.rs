@@ -626,7 +626,7 @@ pub(crate) fn handle(
                     ctx.auth_ctx,
                     method == HttpMethod::Patch,
                 ) {
-                    let status = if code == "READONLY_FIELD" { 400 } else { 403 };
+                    let status = if code == "FORBIDDEN_FIELD" { 403 } else { 400 };
                     return Some((status, crate::json_error(code, &message)));
                 }
             }

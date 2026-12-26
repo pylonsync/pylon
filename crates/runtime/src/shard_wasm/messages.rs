@@ -24,7 +24,7 @@ use std::sync::Arc;
 use base64::Engine;
 use pylon_realtime::ShardMessage;
 
-use super::WasmShardHost;
+use super::{WasmShardHost, MAX_INPUT};
 use crate::shard_cluster::{self, RemoteOp};
 
 /// Envelope kind on the cluster bus.
@@ -163,9 +163,6 @@ pub(super) enum Outgoing {
         input: serde_json::Value,
     },
 }
-
-/// The largest server input, as JSON.
-const MAX_INPUT: usize = 64 * 1024;
 
 /// One message for other machines.
 #[derive(Debug, Clone)]

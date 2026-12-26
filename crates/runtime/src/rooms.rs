@@ -143,16 +143,42 @@ impl RoomManager {
         }
     }
 
-    /// Join a room. Creates the room if it doesn't exist.
-    /// Returns a snapshot of current peers (before this join) and the join event,
-    /// or an error if the room limit has been reached and this would create a new room.
+    /// [`RoomManager::join_limited`] with no limit on the user's rooms, for
+    /// joins the server makes itself.
     pub fn join(
         &self,
         room: &str,
         user_id: &str,
         data: Option<serde_json::Value>,
     ) -> Result<(RoomEvent, RoomEvent), RoomError> {
+        self.join_limited(room, user_id, data, None)
+    }
+
+    /// Join a room. Creates the room if it doesn't exist. A user who is
+    /// already in `max_rooms` other rooms gets `TOO_MANY_ROOMS`.
+    /// Returns a snapshot of current peers (before this join) and the join event,
+    /// or an error if the room limit has been reached and this would create a new room.
+    pub fn join_limited(
+        &self,
+        room: &str,
+        user_id: &str,
+        data: Option<serde_json::Value>,
+        max_rooms: Option<usize>,
+    ) -> Result<(RoomEvent, RoomEvent), RoomError> {
         let mut rooms = self.rooms.lock().unwrap();
+
+        if let Some(max) = max_rooms {
+            let others = rooms
+                .iter()
+                .filter(|(name, state)| *name != room && state.members.contains_key(user_id))
+                .count();
+            if others >= max {
+                return Err(RoomError {
+                    code: "TOO_MANY_ROOMS".to_string(),
+                    message: format!("You are in {max} rooms. Leave a room before you join one."),
+                });
+            }
+        }
 
         // Check if this join would create a new room and if we're at the limit.
         let room_exists = rooms.contains_key(room);

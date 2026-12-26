@@ -42,7 +42,7 @@ export const User = entity("User", {
 });
 ```
 
-`scimActive=false` is the soft-delete signal. Your app code should refuse sign-in or hide the user when this flag is false. Pylon does not auto-revoke sessions on SCIM deactivate. If you want that behavior, watch the User entity for updates and revoke matching sessions in a plugin or scheduled job.
+`scimActive=false` is the soft-delete signal. Clients cannot write `scimActive`, `scimId` or `scimExternalId` on the User entity. Your app code should refuse sign-in or hide the user when this flag is false. Pylon does not auto-revoke sessions on SCIM deactivate. If you want that behavior, watch the User entity for updates and revoke matching sessions in a plugin or scheduled job.
 
 ## Authentication
 

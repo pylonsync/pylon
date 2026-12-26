@@ -2277,7 +2277,20 @@ pub mod live {
                     field => {
                         validate(field)?;
                         match val {
+                            // A JSON field compared to a whole object: the
+                            // column holds its text.
+                            serde_json::Value::Object(o)
+                                if !o.is_empty() && !o.keys().any(|k| k.starts_with('$')) =>
+                            {
+                                planned.push((field.into(), "=".into(), value_to_pg(val)))
+                            }
                             serde_json::Value::Object(ops) => {
+                                pylon_kernel::util::check_filter_operators(field, ops).map_err(
+                                    |message| StorageError {
+                                        code: "INVALID_FILTER".into(),
+                                        message,
+                                    },
+                                )?;
                                 for (op, v) in ops {
                                     match op.as_str() {
                                         "$not" if v.is_null() => where_clauses

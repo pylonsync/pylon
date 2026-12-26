@@ -58,6 +58,7 @@ impl SqliteOAuthBackend {
                 pkce_verifier TEXT,
                 handoff_binding TEXT,
                 guest_binding TEXT,
+                client_binding TEXT,
                 expires_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
@@ -87,6 +88,11 @@ impl SqliteOAuthBackend {
             &format!("ALTER TABLE {TABLE} ADD COLUMN guest_binding TEXT"),
             [],
         );
+        // The JSON client that started the flow (OAuthState::client_binding).
+        let _ = conn.execute(
+            &format!("ALTER TABLE {TABLE} ADD COLUMN client_binding TEXT"),
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -113,8 +119,8 @@ impl OAuthStateBackend for SqliteOAuthBackend {
         };
         if let Err(e) = guard.execute(
             &format!(
-                "INSERT INTO {TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO {TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(token) DO UPDATE SET
                    provider = excluded.provider,
                    callback_url = excluded.callback_url,
@@ -122,6 +128,7 @@ impl OAuthStateBackend for SqliteOAuthBackend {
                    pkce_verifier = excluded.pkce_verifier,
                    handoff_binding = excluded.handoff_binding,
                    guest_binding = excluded.guest_binding,
+                   client_binding = excluded.client_binding,
                    expires_at = excluded.expires_at"
             ),
             rusqlite::params![
@@ -133,6 +140,7 @@ impl OAuthStateBackend for SqliteOAuthBackend {
                 state.handoff_binding,
                 state.expires_at as i64,
                 state.guest_binding,
+                state.client_binding,
             ],
         ) {
             tracing::error!(
@@ -157,10 +165,11 @@ impl OAuthStateBackend for SqliteOAuthBackend {
             Option<String>,
             i64,
             Option<String>,
+            Option<String>,
         )> = tx
             .query_row(
                 &format!(
-                    "SELECT provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding
+                    "SELECT provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding
                      FROM {TABLE} WHERE token = ?1"
                 ),
                 rusqlite::params![token],
@@ -173,6 +182,7 @@ impl OAuthStateBackend for SqliteOAuthBackend {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
@@ -194,6 +204,7 @@ impl OAuthStateBackend for SqliteOAuthBackend {
             handoff_binding,
             expires_at,
             guest_binding,
+            client_binding,
         ) = row?;
         if (expires_at as u64) <= now_unix_secs {
             return None;
@@ -204,6 +215,7 @@ impl OAuthStateBackend for SqliteOAuthBackend {
             error_callback_url,
             pkce_verifier,
             handoff_binding,
+            client_binding,
             guest_binding,
             expires_at: expires_at as u64,
         })
@@ -242,6 +254,7 @@ mod pg {
                         pkce_verifier TEXT,
                         handoff_binding TEXT,
                         guest_binding TEXT,
+                        client_binding TEXT,
                         expires_at BIGINT NOT NULL
                     );
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS callback_url TEXT NOT NULL DEFAULT '';
@@ -249,6 +262,7 @@ mod pg {
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS pkce_verifier TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS handoff_binding TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS guest_binding TEXT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS client_binding TEXT;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
                 ))
             })
@@ -295,8 +309,8 @@ mod pg {
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
-                        "INSERT INTO {PG_TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                        "INSERT INTO {PG_TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                          ON CONFLICT (token) DO UPDATE SET
                            provider = EXCLUDED.provider,
                            callback_url = EXCLUDED.callback_url,
@@ -304,6 +318,7 @@ mod pg {
                            pkce_verifier = EXCLUDED.pkce_verifier,
                            handoff_binding = EXCLUDED.handoff_binding,
                            guest_binding = EXCLUDED.guest_binding,
+                           client_binding = EXCLUDED.client_binding,
                            expires_at = EXCLUDED.expires_at"
                     ),
                     &[
@@ -315,6 +330,7 @@ mod pg {
                         &state.handoff_binding,
                         &(state.expires_at as i64),
                         &state.guest_binding,
+                        &state.client_binding,
                     ],
                 )
             }) {
@@ -336,7 +352,7 @@ mod pg {
                 c.query_opt(
                     &format!(
                         "DELETE FROM {PG_TABLE} WHERE token = $1
-                         RETURNING provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding"
+                         RETURNING provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding"
                     ),
                     &[&token],
                 )
@@ -371,6 +387,7 @@ mod pg {
             let handoff_binding: Option<String> = row.get(4);
             let expires_at: i64 = row.get(5);
             let guest_binding: Option<String> = row.get(6);
+            let client_binding: Option<String> = row.get(7);
             if (expires_at as u64) <= now_unix_secs {
                 return None;
             }
@@ -380,6 +397,7 @@ mod pg {
                 error_callback_url,
                 pkce_verifier,
                 handoff_binding,
+                client_binding,
                 guest_binding,
                 expires_at: expires_at as u64,
             })
@@ -398,6 +416,7 @@ mod tests {
             error_callback_url: callback.to_string(),
             pkce_verifier: None,
             handoff_binding: Some("b1".into()),
+            client_binding: Some("c1".into()),
             guest_binding: Some("guest_g1".into()),
             expires_at: 9_999_999_999,
         }
@@ -414,6 +433,7 @@ mod tests {
         assert_eq!(got.error_callback_url, "http://localhost:3000/dashboard");
         assert_eq!(got.handoff_binding.as_deref(), Some("b1"));
         assert_eq!(got.guest_binding.as_deref(), Some("guest_g1"));
+        assert_eq!(got.client_binding.as_deref(), Some("c1"));
     }
 
     #[test]
@@ -435,6 +455,7 @@ mod tests {
         let got = b.take("tok", 100).unwrap();
         assert_eq!(got.handoff_binding.as_deref(), Some("b1"));
         assert_eq!(got.guest_binding.as_deref(), Some("guest_g1"));
+        assert_eq!(got.client_binding.as_deref(), Some("c1"));
     }
 
     #[test]

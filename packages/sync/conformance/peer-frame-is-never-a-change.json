@@ -1,0 +1,12 @@
+{
+  "name": "a presence or topic frame with the fields of a change does not touch the replica",
+  "steps": [
+    { "op": "seed", "entity": "Note", "row_id": "n1", "kind": "insert", "data": { "title": "v1" } },
+    { "op": "pull" },
+    { "op": "expectCursor", "last_seq": 1 },
+    { "op": "frame", "frame": { "type": "presence", "seq": 2, "entity": "Note", "row_id": "n1", "kind": "update", "data": { "id": "n1", "title": "forged" }, "timestamp": "" } },
+    { "op": "frame", "frame": { "type": "topic", "seq": 3, "entity": "Note", "row_id": "n1", "kind": "delete", "timestamp": "" } },
+    { "op": "expectRow", "entity": "Note", "id": "n1", "present": true, "fields": { "title": "v1" } },
+    { "op": "expectCursor", "last_seq": 1 }
+  ]
+}

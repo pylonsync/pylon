@@ -207,9 +207,8 @@ pub fn delete(store: &AccountStore, username: &str) -> Result<Operator, Operator
 /// Every operator, oldest first.
 pub fn list(store: &AccountStore) -> Vec<Operator> {
     let mut ops: Vec<Operator> = store
-        .list_all_unfiltered()
+        .list_for_provider(OPERATOR_PROVIDER)
         .iter()
-        .filter(|a| a.provider_id == OPERATOR_PROVIDER)
         .map(to_operator)
         .collect();
     ops.sort_by(|a, b| {

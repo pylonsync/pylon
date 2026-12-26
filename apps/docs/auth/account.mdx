@@ -3,7 +3,7 @@ title: Account deletion
 description: "Delete an account and revoke its sessions, API keys, passkeys, OAuth links, and trusted devices in one call."
 ---
 
-`DELETE /api/auth/account` deletes a user account. It clears the user's auth state in every system Pylon owns: sessions, API keys, passkeys, linked OAuth accounts, trusted-device records, and the User row. If a store fails part way, the call returns `503` and keeps the User row. Call it again to finish. App-owned tables that reference the user are not deleted (see below). The host schema decides what gets purged.
+`DELETE /api/auth/account` deletes a user account. It clears the user's auth state in every system Pylon owns: sessions, API keys, passkeys, linked OAuth accounts, connected third-party accounts, trusted-device records, and the User row. If a store fails part way, the call returns `503` and keeps the User row. Call it again to finish. App-owned tables that reference the user are not deleted (see below). The host schema decides what gets purged.
 
 ## Endpoint
 
@@ -15,11 +15,11 @@ description: "Delete an account and revoke its sessions, API keys, passkeys, OAu
 
 Pylon performs the following in order:
 
-1. **Revoke all API keys** owned by the user (`pk.*` bearer tokens).
-2. **Delete all passkeys** of the user, and the unused links and codes emailed to them.
+1. **Revoke the user's other sessions**, then all their API keys (`pk.*` bearer tokens).
+2. **Delete all passkeys** of the user, the accounts they connected (`defineConnection`), and the unused links and codes emailed to them.
 3. **Unlink all OAuth accounts** — Google, GitHub, Apple, etc. credentials that were linked to this user.
 4. **Revoke all trusted devices** — the `pylon_trusted_device` records for this user.
-5. **Revoke all sessions**, and the tokens and codes this app's identity provider issued to other apps. Sessions go last, so the same session can retry. If step 1 to 5 fails, the call stops with `503 CREDENTIAL_STORE_FAILED` and the User row stays.
+5. **Revoke the caller's session**, and the tokens and codes this app's identity provider issued to other apps. This session goes last, so the same session can retry. If step 1 to 5 fails, the call stops with `503 CREDENTIAL_STORE_FAILED` and the User row stays.
 6. **Delete the User row** itself from the entity backing the auth user.
 7. **Clear the session cookie** on the response so the browser drops it.
 8. **Audit log** an `AccountDelete` event with counts of each category.
@@ -47,6 +47,8 @@ Errors:
 | 401 | `AUTH_REQUIRED` | No session |
 | 403 | `API_KEY_AUTH_FORBIDDEN` | API-key auth can't delete the account — real session required |
 | 400 | (storage error code) | The User row delete failed (storage layer rejection) |
+
+A delete of a User row by an admin removes the same credentials. That covers `DELETE /api/entities/User/<id>`, `/api/batch`, `/api/transact` and `/api/sync/push`. A `ctx.db.delete` in a server function removes the row only.
 
 ## App-owned tables don't cascade
 

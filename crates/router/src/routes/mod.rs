@@ -32,6 +32,8 @@ pub mod queries;
 pub mod rooms;
 pub mod search;
 pub mod shards;
+#[cfg(not(target_arch = "wasm32"))]
+mod sign_in_browser;
 pub mod sync;
 pub mod vector;
 pub mod workflows;

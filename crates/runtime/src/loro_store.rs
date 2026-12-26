@@ -178,7 +178,7 @@ pub(crate) fn doc_from_stored(
 ) -> Result<LoroDoc, LoroStoreError> {
     let doc = doc_from_snapshot(snapshot, peers)?;
     for delta in log {
-        crdt_apply_update(&doc, delta).map_err(LoroStoreError::Decode)?;
+        crdt_apply_update(&doc, delta)?;
     }
     Ok(doc)
 }
@@ -356,6 +356,28 @@ pub enum LoroStoreError {
     /// sent an invalid binary update. The owning code should surface this
     /// to the client (for remote updates) or fail loud (for stored snapshots).
     Decode(String),
+    /// A peer's update builds on edits the stored doc does not hold.
+    MissingEdits,
+}
+
+impl LoroStoreError {
+    /// The error code of a refused or failed client push.
+    pub fn push_code(&self) -> &'static str {
+        match self {
+            Self::Decode(_) => "CRDT_DECODE_FAILED",
+            Self::MissingEdits => "CRDT_MISSING_EDITS",
+            Self::Apply(_) | Self::Storage(_) => "CRDT_APPLY_FAILED",
+        }
+    }
+}
+
+impl From<pylon_crdt::UpdateError> for LoroStoreError {
+    fn from(e: pylon_crdt::UpdateError) -> Self {
+        match e {
+            pylon_crdt::UpdateError::Decode(m) => Self::Decode(m),
+            pylon_crdt::UpdateError::MissingEdits => Self::MissingEdits,
+        }
+    }
 }
 
 impl std::fmt::Display for LoroStoreError {
@@ -364,6 +386,7 @@ impl std::fmt::Display for LoroStoreError {
             Self::Apply(m) => write!(f, "apply: {m}"),
             Self::Storage(m) => write!(f, "storage: {m}"),
             Self::Decode(m) => write!(f, "decode: {m}"),
+            Self::MissingEdits => pylon_crdt::UpdateError::MissingEdits.fmt(f),
         }
     }
 }
@@ -457,7 +480,7 @@ pub(crate) fn doc_from_snapshot(
 ) -> Result<LoroDoc, LoroStoreError> {
     let doc = LoroDoc::new();
     if let Some(bytes) = snapshot {
-        crdt_apply_update(&doc, bytes).map_err(LoroStoreError::Decode)?;
+        crdt_apply_update(&doc, bytes)?;
     }
     doc.set_peer_id(peers.server())
         .map_err(|e| LoroStoreError::Apply(format!("set the server peer: {e}")))?;
@@ -664,7 +687,7 @@ pub(crate) fn merge_client_update(
     let before = project_doc_to_json(doc, fields);
     let held_before = doc.oplog_vv();
     let prior = pylon_crdt::merge::holders(doc, fields);
-    crdt_apply_update(doc, update).map_err(LoroStoreError::Decode)?;
+    crdt_apply_update(doc, update)?;
     if doc.oplog_vv() == held_before {
         return Ok((before, None));
     }
@@ -1176,7 +1199,7 @@ impl LoroStore {
         let projected = {
             let doc = handle.lock().unwrap();
             note_changed(entity, row_id);
-            crdt_apply_update(&doc, update).map_err(LoroStoreError::Decode)?;
+            crdt_apply_update(&doc, update)?;
             self.persist_snapshot(conn, entity, row_id, &doc)?;
             project_doc_to_json(&doc, fields)
         };

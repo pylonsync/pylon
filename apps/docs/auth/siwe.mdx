@@ -33,7 +33,7 @@ export const User = entity("User", {
 });
 ```
 
-The `unique` constraint stops two accounts from claiming the same address.
+The `unique` constraint stops two accounts from claiming the same address. Clients cannot write `walletAddress`, because its value signs a person in. Set it in a server function after you check the signature.
 
 ## Sign-in flow
 

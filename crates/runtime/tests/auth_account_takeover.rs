@@ -8,6 +8,10 @@
 //! - An org admin cannot invite an owner.
 //! - An org admin cannot demote or remove an owner.
 //! - An invite stops working when its sender loses the right to send it.
+//! - A proof of the address, and a delete of the account, remove the
+//!   third-party accounts the user connected.
+//! - A password change does not undo one that ran at the same time.
+//! - A phone number nobody proved signs nobody in to the account that has it.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -104,6 +108,11 @@ fn manifest() -> AppManifest {
                 ],
             ),
         ],
+        connections: vec![ManifestConnection {
+            name: "github".into(),
+            provider: "github".into(),
+            ..Default::default()
+        }],
         ..Default::default()
     }
 }
@@ -119,6 +128,15 @@ fn start() -> (u16, Arc<Runtime>) {
         std::env::set_var("PYLON_DEV_MODE", "1");
         std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
         std::env::set_var("PYLON_TRUSTED_SECRET", MINT_SECRET);
+        // Every test signs up from this machine.
+        std::env::set_var("PYLON_AUTH_SIGN_UP_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_SEND_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_VERIFY_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_LOGIN_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_INVITE_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR", "5");
+        std::env::set_var("PYLON_ENCRYPTION_KEY", "5".repeat(64));
+        std::env::set_var("PYLON_DISABLE_HIBP", "1");
     });
     let port = loop {
         let base = 20_000 + rand::random::<u16>() % 8_000;
@@ -441,6 +459,7 @@ fn proving_an_address_removes_the_credentials_of_whoever_registered_it() {
         let passkey = Passkey::new();
         let (status, reply) = passkey.register(port, &attacker);
         assert_eq!(status, 200, "{name}: {reply}");
+        connect(&rt, &user_id);
         rt.update(
             "User",
             &user_id,
@@ -460,6 +479,7 @@ fn proving_an_address_removes_the_credentials_of_whoever_registered_it() {
         assert_eq!(user_of(port, &key), None, "{name}: API key");
         assert!(!password_works(port, &email), "{name}: password");
         assert_eq!(passkey.sign_in(port).0, 401, "{name}: passkey");
+        assert_eq!(connections(&rt, &user_id), 0, "{name}: connection");
         let row = rt.get_by_id("User", &user_id).unwrap().unwrap();
         for field in ["passwordHash", "phone", "walletAddress"] {
             assert!(
@@ -470,10 +490,197 @@ fn proving_an_address_removes_the_credentials_of_whoever_registered_it() {
         assert!(row["emailVerified"].is_string(), "{name}: {row}");
 
         // The address is proven now, so later sign-ins remove nothing.
+        connect(&rt, &user_id);
         let (status, reply) = trusted_mint(port, &email);
         assert_eq!(status, 200, "{name}: {reply}");
         assert!(user_of(port, &victim).is_some(), "{name}: second sign-in");
+        assert_eq!(connections(&rt, &user_id), 1, "{name}: own connection");
     }
+}
+
+/// Store a third-party account `user_id` connected.
+fn connect(rt: &Runtime, user_id: &str) {
+    rt.insert(
+        "_Connection",
+        &serde_json::json!({
+            "userId": user_id, "name": "github", "provider": "github",
+            "accessToken": "at", "refreshToken": "rt", "updatedAt": 1,
+        }),
+    )
+    .unwrap();
+}
+
+fn connections(rt: &Runtime, user_id: &str) -> usize {
+    rt.query_filtered("_Connection", &serde_json::json!({ "userId": user_id }))
+        .unwrap()
+        .len()
+}
+
+/// Whatever route deletes the User row, nothing of the account signs in or
+/// stays connected.
+#[test]
+fn every_delete_of_a_user_removes_their_credentials() {
+    let (port, rt) = start();
+    let routes: [(&str, fn(&str) -> serde_json::Value); 5] = [
+        ("/api/auth/account", |_| serde_json::Value::Null),
+        ("/api/entities/User/", |_| serde_json::Value::Null),
+        (
+            "/api/batch",
+            |id| serde_json::json!({ "operations": [{ "op": "delete", "entity": "User", "id": id }] }),
+        ),
+        (
+            "/api/transact",
+            |id| serde_json::json!([{ "op": "delete", "entity": "User", "id": id }]),
+        ),
+        ("/api/sync/push", |id| {
+            serde_json::json!({
+                "changes": [{ "entity": "User", "row_id": id, "kind": "delete" }],
+                "client_id": "c1",
+            })
+        }),
+    ];
+    for (n, (path, body)) in routes.into_iter().enumerate() {
+        let session = register(port, &format!("gone-{n}@corp.test"));
+        let id = user_of(port, &session).unwrap();
+        let key = api_key(port, &session);
+        connect(&rt, &id);
+        let (status, reply) = match path {
+            "/api/auth/account" => call(port, "DELETE", path, Some(&session), ""),
+            "/api/entities/User/" => call(
+                port,
+                "DELETE",
+                &format!("{path}{id}"),
+                Some(ADMIN_TOKEN),
+                "",
+            ),
+            _ => post(port, path, Some(ADMIN_TOKEN), body(&id)),
+        };
+        assert_eq!(status, 200, "{path}: {reply}");
+        assert!(
+            rt.get_by_id("User", &id).unwrap().is_none(),
+            "{path}: {reply}"
+        );
+        assert_eq!(user_of(port, &session), None, "{path}: session");
+        assert_eq!(user_of(port, &key), None, "{path}: API key");
+        assert_eq!(connections(&rt, &id), 0, "{path}: connection");
+    }
+}
+
+/// Another change of the password, a reset for example, that finishes while
+/// this one is still hashing wins.
+#[test]
+fn a_password_change_does_not_undo_a_later_one() {
+    let (port, rt) = start();
+    let email = "racer@corp.test";
+    let session = register(port, email);
+    let id = user_of(port, &session).unwrap();
+    let start = std::time::Instant::now();
+    assert!(password_works(port, email));
+    let one_hash = start.elapsed();
+    let meanwhile = pylon_auth::password::hash_password("set-by-the-owner-71");
+    // The change verifies the old password, then hashes the new one.
+    let change = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            post(
+                port,
+                "/api/auth/password/change",
+                Some(&session),
+                serde_json::json!({
+                    "currentPassword": PASSWORD, "newPassword": "set-by-the-intruder-9",
+                }),
+            )
+        }
+    });
+    std::thread::sleep(one_hash / 2);
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "passwordHash": meanwhile }),
+    )
+    .unwrap();
+    let (status, reply) = change.join().unwrap();
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(reply["error"]["code"], "PASSWORD_CHANGED");
+    let row = rt.get_by_id("User", &id).unwrap().unwrap();
+    assert_eq!(row["passwordHash"], meanwhile.as_str());
+
+    // Without one, the change works and signs this tab in again.
+    let other = register(port, "calm@corp.test");
+    let (status, reply) = post(
+        port,
+        "/api/auth/password/change",
+        Some(&other),
+        serde_json::json!({
+            "currentPassword": PASSWORD, "newPassword": "a-quite-unusual-one-3",
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(user_of(port, &other), None);
+    assert!(user_of(port, &token_of(&reply)).is_some());
+    assert!(!password_works(port, "calm@corp.test"));
+}
+
+fn phone_sign_in(port: u16, phone: &str, session: Option<&str>) -> String {
+    let (status, sent) = post(
+        port,
+        "/api/auth/phone/send-code",
+        None,
+        serde_json::json!({ "phone": phone }),
+    );
+    assert_eq!(status, 200, "{sent}");
+    let (status, reply) = post(
+        port,
+        "/api/auth/phone/verify",
+        session,
+        serde_json::json!({ "phone": phone, "code": sent["dev_code"] }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    user_of(port, &token_of(&reply)).unwrap()
+}
+
+#[test]
+fn a_phone_number_nobody_proved_signs_nobody_in() {
+    let (port, rt) = start();
+    let set = |id: &str, row: serde_json::Value| {
+        rt.update("User", id, &row).unwrap();
+    };
+    let get = |id: &str| rt.get_by_id("User", id).unwrap().unwrap();
+
+    // Somebody else's account has the number: it is taken off, and the
+    // holder of the phone gets their own.
+    let planter = register(port, "planter@corp.test");
+    let planter_id = user_of(port, &planter).unwrap();
+    set(&planter_id, serde_json::json!({ "phone": "+15550100001" }));
+    let holder = phone_sign_in(port, "+15550100001", None);
+    assert_ne!(holder, planter_id);
+    assert!(get(&planter_id)["phone"].is_null());
+    assert!(user_of(port, &planter).is_some());
+    assert!(get(&holder)["phoneVerified"].is_string());
+    // The number is proven now.
+    assert_eq!(phone_sign_in(port, "+15550100001", None), holder);
+
+    // Their own session proves the number for their account.
+    set(&planter_id, serde_json::json!({ "phone": "+15550100002" }));
+    assert_eq!(
+        phone_sign_in(port, "+15550100002", Some(&planter)),
+        planter_id
+    );
+    assert!(get(&planter_id)["phoneVerified"].is_string());
+
+    // An account made for the number alone goes to whoever proves it, without
+    // the credentials it had.
+    let blank = register(port, "blank@corp.test");
+    let blank_id = user_of(port, &blank).unwrap();
+    let key = api_key(port, &blank);
+    set(
+        &blank_id,
+        serde_json::json!({ "phone": "+15550100003", "email": null }),
+    );
+    assert_eq!(phone_sign_in(port, "+15550100003", None), blank_id);
+    assert_eq!(user_of(port, &blank), None);
+    assert_eq!(user_of(port, &key), None);
+    assert!(get(&blank_id)["passwordHash"].is_null());
 }
 
 #[test]
@@ -640,6 +847,31 @@ fn an_org_admin_cannot_invite_an_owner() {
     assert!(status == 200 || status == 201, "{reply}");
     let (status, reply) = invite(&owner, "owner");
     assert!(status == 200 || status == 201, "{reply}");
+}
+
+/// An invite mails an address the sender chose.
+#[test]
+fn one_user_cannot_send_invites_without_end() {
+    let (port, _rt) = start();
+    let owner = register(port, "host@party.test");
+    let (_, org) = post(
+        port,
+        "/api/auth/orgs",
+        Some(&owner),
+        serde_json::json!({ "name": "Party" }),
+    );
+    let path = format!("/api/auth/orgs/{}/invites", org["id"].as_str().unwrap());
+    let invite = |n: u32| {
+        let body = serde_json::json!({ "email": format!("g{n}@else.test"), "role": "member" });
+        post(port, &path, Some(&owner), body)
+    };
+    for n in 0..5 {
+        let (status, reply) = invite(n);
+        assert_eq!(status, 200, "{reply}");
+    }
+    let (status, reply) = invite(5);
+    assert_eq!(status, 429, "{reply}");
+    assert_eq!(reply["error"]["code"], "RATE_LIMITED");
 }
 
 /// An admin takes no owner's role away, and an invite sent before a

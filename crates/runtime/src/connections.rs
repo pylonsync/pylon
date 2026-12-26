@@ -673,6 +673,7 @@ impl ConnectionManager {
                 error_callback_url: callback,
                 pkce_verifier,
                 handoff_binding: flow.started_by.binding.clone(),
+                client_binding: None,
                 guest_binding: None,
                 expires_at,
             },
@@ -898,7 +899,10 @@ impl ConnectionManager {
     /// new refresh token (when the provider sends one) replaces the old.
     ///
     /// `load_fn` reads the current stored row; the manager doesn't
-    /// touch DataStore directly to dodge the dep cycle.
+    /// touch DataStore directly to dodge the dep cycle. `store_fn` gets the
+    /// row that was read and the new one. It replaces the stored row only
+    /// while that is still the one read, and returns whether it did: a
+    /// connection removed during the refresh, on any server, stays removed.
     pub fn ensure_fresh_token<L, S>(
         &self,
         user_id: &str,
@@ -908,7 +912,7 @@ impl ConnectionManager {
     ) -> Result<StoredConnection, ConnectionError>
     where
         L: Fn() -> Result<Option<StoredConnection>, String>,
-        S: FnOnce(&StoredConnection) -> Result<(), String>,
+        S: FnOnce(&StoredConnection, &StoredConnection) -> Result<bool, String>,
     {
         let def = self.def_or_unknown(connection_name)?;
         // Fast path: read first WITHOUT taking the refresh lock.
@@ -1009,6 +1013,7 @@ impl ConnectionManager {
                 metadata: None,
             }
         };
+        let read = row.clone();
         row.access_token = fresh.access_token;
         if let Some(rt) = fresh.refresh_token.filter(|s| !s.is_empty()) {
             row.refresh_token = Some(rt);
@@ -1027,7 +1032,17 @@ impl ConnectionManager {
         // structured data so an operator can ask for a re-link;
         // return a distinct error so callers can distinguish
         // "provider rejected" from "we lost the rotated token".
-        if let Err(e) = store_fn(&row) {
+        let stored = store_fn(&read, &row);
+        if let Ok(false) = stored {
+            // Removed, connected again, or refreshed by another server.
+            return load_fn()
+                .map_err(ConnectionError::StorageFailed)?
+                .filter(|row| !needs_refresh(row, now_secs()))
+                .ok_or_else(|| ConnectionError::NotConnected {
+                    name: connection_name.into(),
+                });
+        }
+        if let Err(e) = stored {
             tracing::error!(
                 user_id = %user_id,
                 connection = %connection_name,
@@ -1207,6 +1222,35 @@ pub struct Initiator {
     /// The flow was allowed because the caller was an admin, so whoever
     /// finishes it must be one still.
     pub as_admin: bool,
+    /// The user's account when the flow started.
+    #[serde(default)]
+    pub account: Option<AccountState>,
+}
+
+/// What an account's User row says about who holds it. The first proof of an
+/// account's address removes its connections, and deleting the account does
+/// too; an operation that began before either must not store one afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    /// Nobody proved the account's email address yet.
+    Unproven,
+    /// The address is proven, or the app records no proof.
+    Settled,
+    /// There is no User row.
+    Missing,
+}
+
+impl AccountState {
+    /// Whether an operation that began in this state may still store a
+    /// connection, given the state `now`.
+    pub fn allows(self, now: Self) -> bool {
+        match now {
+            Self::Settled => self != Self::Unproven,
+            Self::Missing => self == Self::Missing,
+            Self::Unproven => true,
+        }
+    }
 }
 
 /// The browser that came back from the provider.
@@ -1560,7 +1604,7 @@ mod tests {
             "user-1",
             "google",
             || Ok(None),
-            |_| panic!("deleted row must not be saved"),
+            |_, _| panic!("deleted row must not be saved"),
         );
         assert!(matches!(result, Err(ConnectionError::NotConnected { .. })));
         assert!(matches!(
@@ -1626,6 +1670,7 @@ mod tests {
             session_id: Some("s1".into()),
             binding: Some("hash".into()),
             as_admin: true,
+            account: Some(AccountState::Unproven),
         };
         let flow = flow(started);
         let mut state = pylon_auth::OAuthState {
@@ -1634,6 +1679,7 @@ mod tests {
             error_callback_url: flow.provider_redirect.clone(),
             pkce_verifier: flow.pkce_verifier.clone(),
             handoff_binding: flow.started_by.binding.clone(),
+            client_binding: None,
             guest_binding: None,
             expires_at: 0,
         };
@@ -1651,6 +1697,7 @@ mod tests {
             session_id: Some("s1".into()),
             binding: Some(hash),
             as_admin: false,
+            account: None,
         };
         let finish = |started: &Initiator, user_id, is_admin, binding, session| {
             flow(started.clone())
@@ -1709,6 +1756,76 @@ mod tests {
             finish(&function, None, false, cookie, live),
             Err("CONNECTION_OTHER_BROWSER")
         );
+    }
+
+    #[test]
+    fn an_account_that_changed_hands_gets_no_connection_from_before() {
+        use AccountState::*;
+        for (began, now, allowed) in [
+            (Unproven, Unproven, true),
+            (Unproven, Settled, false),
+            (Unproven, Missing, false),
+            (Settled, Settled, true),
+            (Settled, Missing, false),
+            (Missing, Missing, true),
+            (Missing, Settled, true),
+        ] {
+            assert_eq!(began.allows(now), allowed, "{began:?} to {now:?}");
+        }
+    }
+
+    /// A refresh whose row went away hands out neither the old token nor the
+    /// new one.
+    #[test]
+    fn a_connection_removed_during_a_refresh_stays_removed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/refresh", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let reply = r#"{"accessToken":"new-access","expiresAt":4000000000}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        });
+        let m = manager(
+            vec![def(
+                "square",
+                "square",
+                ConnectionOwner::App,
+                ConnectionKind::Oauth,
+            )],
+            Some(Broker {
+                url,
+                token: "broker-token".into(),
+            }),
+        );
+        let removed = std::cell::Cell::new(false);
+        let result = m.ensure_fresh_token(
+            APP_OWNER,
+            "square",
+            || {
+                Ok((!removed.get()).then(|| StoredConnection {
+                    access_token: "old-access".into(),
+                    refresh_token: Some("old-refresh".into()),
+                    expires_at: Some(1),
+                    ..Default::default()
+                }))
+            },
+            |_, _| {
+                removed.set(true);
+                Ok(false)
+            },
+        );
+        assert!(
+            matches!(result, Err(ConnectionError::NotConnected { .. })),
+            "{result:?}"
+        );
+        assert!(removed.get());
     }
 
     #[test]
@@ -2146,9 +2263,10 @@ mod tests {
                 APP_OWNER,
                 "square",
                 || Ok(Some(stored.lock().unwrap().clone())),
-                |r| {
+                |read, r| {
+                    assert_eq!(read.refresh_token.as_deref(), Some("old-refresh"));
                     *stored.lock().unwrap() = r.clone();
-                    Ok(())
+                    Ok(true)
                 },
             )
             .unwrap();

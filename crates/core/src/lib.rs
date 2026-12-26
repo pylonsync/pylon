@@ -534,10 +534,6 @@ pub fn is_service_instance_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// How long after a write to a row of a `per` entity the host checks
-/// whether the row is gone, in seconds.
-pub const SERVICE_ROW_CHECK_SECS: u64 = 5;
-
 impl AppManifest {
     /// The services with one instance per row of `entity`.
     pub fn services_per(&self, entity: &str) -> impl Iterator<Item = &ManifestService> {
@@ -547,22 +543,23 @@ impl AppManifest {
             .filter(move |s| s.per.as_deref() == Some(entity.as_str()))
     }
 
-    /// When the outbox row of a write to `entity` at `now_secs` is due, or
-    /// `None` when writes to the entity note nothing: the end of the
-    /// `afterEdit` window, or a short wait for an entity that a service
-    /// with `per` names (the host deletes the instance of a deleted row).
+    /// The services whose instance for this row goes with the row. None for
+    /// an id that cannot be an instance key: such a row has no instance.
+    pub fn services_of_row(&self, entity: &str, row_id: &str) -> Vec<&str> {
+        if !is_service_instance_key(row_id) {
+            return Vec::new();
+        }
+        self.services_per(entity).map(|s| s.name.as_str()).collect()
+    }
+
+    /// When the outbox row of a write to `entity` at `now_secs` is due: the
+    /// end of the `afterEdit` window. `None` when the entity has no hook.
     pub fn outbox_due_at(&self, entity: &str, now_secs: u64) -> Option<u64> {
-        let hook = self
-            .entities
+        self.entities
             .iter()
             .find(|e| e.name == entity)
-            .and_then(|e| e.after_edit.as_ref());
-        if let Some(hook) = hook {
-            return Some(hook.due_at(now_secs));
-        }
-        self.services_per(entity)
-            .next()
-            .map(|_| (now_secs / SERVICE_ROW_CHECK_SECS + 1) * SERVICE_ROW_CHECK_SECS)
+            .and_then(|e| e.after_edit.as_ref())
+            .map(|hook| hook.due_at(now_secs))
     }
 
     /// Why the services with `per` cannot run, or `Ok`. The SDK checks the
@@ -1272,6 +1269,10 @@ fn default_after_edit_delay() -> u64 {
 /// written in the transaction of every write to an entity with a hook. A
 /// dispatcher turns due rows into jobs. Same name on SQLite and Postgres.
 pub const AFTER_EDIT_TABLE: &str = "_pylon_after_edit";
+
+/// The queue of service instances to delete: `(service, key)` of each
+/// deleted row of an entity that a service with `per` names.
+pub const SERVICE_DESTROY_TABLE: &str = "_pylon_service_destroy";
 
 impl ManifestAfterEdit {
     /// The end of the window a write at `now_secs` falls in, as epoch

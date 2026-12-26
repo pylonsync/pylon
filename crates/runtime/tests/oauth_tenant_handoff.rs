@@ -270,14 +270,17 @@ fn sign_in_until_handoff(env: &Env) -> (String, String) {
         "kickoff on the tenant host: {}",
         kickoff.body
     );
-    let binding_name = format!("{}_handoff", env.session_cookie);
+    let binding_name = format!("__Host-{}_signin", env.session_cookie);
     let binding = cookie_named(&kickoff.set_cookies, &binding_name)
         .unwrap_or_else(|| panic!("kickoff must set {binding_name}: {:?}", kickoff.set_cookies));
     assert!(
         !binding.contains("Domain="),
         "the binding cookie on the tenant host must be host-only: {binding}"
     );
-    assert!(binding.contains("HttpOnly"), "{binding}");
+    assert!(
+        binding.contains("HttpOnly") && binding.contains("; Secure; SameSite=None"),
+        "{binding}"
+    );
     let authorize_url = serde_json::from_str::<serde_json::Value>(&kickoff.body).unwrap()
         ["redirect"]
         .as_str()
@@ -482,12 +485,14 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
         !session.contains("Domain="),
         "host-only on the tenant host: {session}"
     );
-    let cleared = cookie_named(
-        &done.set_cookies,
-        &format!("{}_handoff", env.session_cookie),
-    )
-    .expect("the binding cookie is cleared");
-    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        cookie_named(
+            &done.set_cookies,
+            &format!("__Host-{}_signin", env.session_cookie)
+        )
+        .is_none(),
+        "the binding cookie stays, for a sign-in in another tab"
+    );
 
     let me = request(
         port,

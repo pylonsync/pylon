@@ -166,15 +166,32 @@ pub(super) fn resolve_client_ip(
     client_ip_from(
         socket_ip,
         |name| {
-            request
-                .headers()
-                .iter()
-                .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
-                .map(|h| h.value.as_str().to_string())
+            join_header_lines(
+                name,
+                request
+                    .headers()
+                    .iter()
+                    .filter(|h| h.field.as_str().eq_ignore_ascii_case(name))
+                    .map(|h| h.value.as_str()),
+            )
         },
         client_ip_headers(),
         trust_proxy_hops,
     )
+}
+
+/// The value of header `name` from its lines. A proxy may add its own
+/// `X-Forwarded-For` line below the one the client sent, so those lines are
+/// one list (RFC 9110 §5.3). Of any other header, the first line.
+pub(crate) fn join_header_lines<'a>(
+    name: &str,
+    mut lines: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let first = lines.next()?.to_string();
+    if !name.eq_ignore_ascii_case("x-forwarded-for") {
+        return Some(first);
+    }
+    Some(lines.fold(first, |list, line| list + "," + line))
 }
 
 /// `PYLON_TRUST_PROXY_HOPS`: how many trusted reverse proxies sit in front
@@ -362,7 +379,7 @@ pub(super) fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod client_ip_resolution_tests {
-    use super::{is_cloudflare_ip, resolve_client_ip_with};
+    use super::{forwarded_client_ip, is_cloudflare_ip, join_header_lines, resolve_client_ip_with};
 
     fn headers<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
@@ -467,6 +484,21 @@ mod client_ip_resolution_tests {
         assert_eq!(
             resolve_client_ip_with("2001:db8::1".into(), headers(&[]), &[], 0, false),
             "2001:db8::1"
+        );
+    }
+
+    #[test]
+    fn forwarded_for_lines_are_one_list() {
+        let lines = ["1.1.1.1", "203.0.113.9, 10.0.0.1"];
+        let joined = join_header_lines("X-Forwarded-For", lines.into_iter());
+        let header = |_: &str| joined.clone();
+        assert_eq!(
+            forwarded_client_ip(&header, 2).as_deref(),
+            Some("203.0.113.9")
+        );
+        assert_eq!(
+            join_header_lines("fly-client-ip", lines.into_iter()).as_deref(),
+            Some("1.1.1.1")
         );
     }
 

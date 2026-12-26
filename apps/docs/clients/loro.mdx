@@ -78,6 +78,7 @@ Every edit committed on a `useLoroDoc` doc goes to the server, whatever made it:
 - One request at a time, so edits arrive in order. Edits made while a request is in flight go out together in the next one.
 - Each request carries every edit of this tab the server has not confirmed, so a failed request loses nothing.
 - A network error, a 5xx, a 408 or a 429 retries with backoff (500 ms, doubling to 10 s), and at once when the browser comes back online. Any other 4xx stops the outbox, because the same edits would fail the same way: for example the person lost edit access (403).
+- The server refuses edits that build on edits it does not have (`409 CRDT_MISSING_EDITS`), and stores nothing. This applies to code that calls the endpoint itself: send all edits that the server has not confirmed, not only the last ones.
 - When the page is hidden for the last time, unsent edits go out with `keepalive`.
 
 `useLoroSendState(entity, id)` returns `"idle"`, `"sending"`, `"retrying"` or `"rejected"`, for a saving indicator or a notice that edits did not save:
@@ -86,6 +87,12 @@ Every edit committed on a `useLoroDoc` doc goes to the server, whatever made it:
 const state = useLoroSendState("Doc", docId);
 {state === "rejected" && <Notice>The server did not accept your changes.</Notice>}
 ```
+
+### Subscription limits
+
+One connection can have 2,000 open documents. A `crdt-subscribe` over the limit gets an `error` frame with the code `CRDT_SUBSCRIBE_LIMIT`. One user can open 1,000 documents at once, and then 50 each second. The server delays the subscriptions over this rate and does not refuse them.
+
+A client that reads its frames too slowly gets a close with the code 4410. It reconnects and gets the current documents.
 
 ## Container types
 

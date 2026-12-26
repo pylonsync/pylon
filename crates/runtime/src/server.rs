@@ -33,7 +33,9 @@ mod studio;
 pub use shutdown::request_shutdown;
 
 pub(crate) use auth_stores::create_pg_auth_tables;
-pub(crate) use client_ip::{client_ip_from, client_ip_headers, trust_proxy_hops_from_env};
+pub(crate) use client_ip::{
+    client_ip_from, client_ip_headers, join_header_lines, trust_proxy_hops_from_env,
+};
 pub(crate) use cluster_wiring::build_persistent_change_log;
 pub(crate) use http_security::upload_max_bytes;
 #[cfg(test)]
@@ -370,14 +372,16 @@ fn start_server(
     // A session's active org is checked against the membership table on
     // every lookup, so removing a member ends their access to the org at
     // once (on every machine), not when their session expires.
+    // A membership mirrored from an identity provider also needs the
+    // provider's recent word: `OrgResync` re-runs the mirror while users stay
+    // signed in.
+    let org_resync = pylon_router::OrgResync::new(Arc::clone(&orgs), Arc::clone(&account_store));
     if orgs.enabled() {
-        let orgs_for_check = Arc::clone(&orgs);
+        let members = org_resync.clone();
         session_store.set_tenant_membership_check(Arc::new(move |tenant: &str, user: &str| {
-            orgs_for_check.role_of(tenant, user).is_some()
+            members.is_member(tenant, user)
         }));
     }
-    // Re-runs the federated org mirror while users stay signed in.
-    let org_resync = pylon_router::OrgResync::new(Arc::clone(&orgs), Arc::clone(&account_store));
     let siwe = auth_stores.siwe;
     let phone_codes = auth_stores.phone_codes;
     let passkeys = auth_stores.passkeys;
@@ -952,13 +956,18 @@ fn start_server(
     let admin_token: Option<String> = std::env::var("PYLON_ADMIN_TOKEN").ok();
     // Completes a resolved identity as the HTTP handler does after it
     // resolves the token: admin designation, then the role in the active
-    // org. Without the role, a read policy that calls `auth.hasAnyRole(...)`
+    // org. A user who must still prove their email address is signed out
+    // here; HTTP requests refuse them with a 403 instead. Without the role, a read policy that calls `auth.hasAnyRole(...)`
     // denies every broadcast to a socket.
     let enrich_identity: crate::request_auth::AuthEnricher = {
         let rt = Arc::clone(&runtime);
         let orgs = Arc::clone(&orgs);
         Arc::new(move |ctx: &mut pylon_auth::AuthContext| {
             lift_admin(&rt, ctx);
+            if pylon_router::must_verify_email(&*rt, ctx) {
+                *ctx = pylon_auth::AuthContext::anonymous();
+                return;
+            }
             pylon_auth::org::enrich_active_org_role(&orgs, ctx);
         })
     };
@@ -1012,11 +1021,20 @@ fn start_server(
     {
         let live = Arc::downgrade(&live_connections);
         let sessions = Arc::downgrade(&session_store);
+        let verification = Arc::downgrade(&verification);
+        let mut last_token_purge = std::time::Instant::now();
         let _ = std::thread::Builder::new()
             .name("pylon-revalidate".into())
             .stack_size(256 * 1024)
             .spawn(move || loop {
                 std::thread::sleep(WS_REVALIDATE_INTERVAL);
+                if last_token_purge.elapsed() >= TOKEN_PURGE_INTERVAL {
+                    match verification.upgrade() {
+                        Some(verification) => verification.purge_expired(),
+                        None => return,
+                    }
+                    last_token_purge = std::time::Instant::now();
+                }
                 // Expired sessions end here; the listener above ends their
                 // connections.
                 match sessions.upgrade() {
@@ -1112,7 +1130,8 @@ fn start_server(
         runtime.manifest().auth.user.clone(),
         Arc::clone(&shared_manifest),
         Some(Arc::clone(&reactive_registry)),
-        Some(Arc::clone(&policy_engine)),
+        Arc::clone(&policy_engine),
+        Arc::downgrade(&runtime),
         Some(Arc::clone(&live_connections)),
     );
     // Live delivery: one dispatcher hands numbered changes, local and from

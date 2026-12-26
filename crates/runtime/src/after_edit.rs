@@ -17,10 +17,10 @@
 //! A streamed AI draft that commits many times a second runs the hook once
 //! per window.
 //!
-//! The same outbox finds deleted rows of an entity that a service with
-//! `per` names. A write to such a row (a delete too) notes it, and when the
-//! row is gone at dispatch, the instance with the row's id as its key is
-//! queued for deletion in the same step (see `service_rows.rs`).
+//! Runtimes up to 0.22.104 also note deleted rows of an entity that a
+//! service with `per` names here, and leave `deletes_queued` null. A deploy
+//! can leave such entries in the table, so for them the dispatcher queues the
+//! instance of a row that is gone (see `service_rows.rs`).
 
 use std::sync::Arc;
 
@@ -39,6 +39,7 @@ const CREATE_SQLITE: &str = "CREATE TABLE IF NOT EXISTS _pylon_after_edit (
     row_id TEXT NOT NULL,
     due_at INTEGER NOT NULL,
     gen INTEGER NOT NULL,
+    deletes_queued INTEGER,
     PRIMARY KEY (entity, row_id, due_at)
 );
 CREATE INDEX IF NOT EXISTS _pylon_after_edit_due ON _pylon_after_edit (due_at);
@@ -55,10 +56,12 @@ const CREATE_PG: &str = "CREATE TABLE IF NOT EXISTS _pylon_after_edit (
     row_id text NOT NULL,
     due_at bigint NOT NULL,
     gen bigint NOT NULL,
+    deletes_queued boolean,
     PRIMARY KEY (entity, row_id, due_at)
 );
 CREATE INDEX IF NOT EXISTS _pylon_after_edit_due ON _pylon_after_edit (due_at);
 ALTER TABLE _pylon_after_edit ADD COLUMN IF NOT EXISTS gen bigint NOT NULL DEFAULT 0;
+ALTER TABLE _pylon_after_edit ADD COLUMN IF NOT EXISTS deletes_queued boolean;
 CREATE TABLE IF NOT EXISTS _pylon_service_destroy (
     service text NOT NULL,
     key text NOT NULL,
@@ -72,23 +75,27 @@ CREATE TABLE IF NOT EXISTS _pylon_service_destroy (
 pub fn ensure_table_sqlite(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(CREATE_SQLITE)
         .map_err(|e| format!("create {}: {e}", pylon_kernel::AFTER_EDIT_TABLE))?;
-    // A table made before `gen` (an unreleased build) gets the column.
-    let has_gen: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('_pylon_after_edit') WHERE name = 'gen')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("read {} columns: {e}", pylon_kernel::AFTER_EDIT_TABLE))?;
-    if has_gen {
-        return Ok(());
+    // A table made by an older runtime gets the columns it lacks.
+    for (column, definition) in [
+        ("gen", "INTEGER NOT NULL DEFAULT 0"),
+        ("deletes_queued", "INTEGER"),
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('_pylon_after_edit') WHERE name = ?1)",
+                params![column],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("read {} columns: {e}", pylon_kernel::AFTER_EDIT_TABLE))?;
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE _pylon_after_edit ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(|e| format!("create {}: {e}", pylon_kernel::AFTER_EDIT_TABLE))?;
+        }
     }
-    conn.execute(
-        "ALTER TABLE _pylon_after_edit ADD COLUMN gen INTEGER NOT NULL DEFAULT 0",
-        [],
-    )
-    .map(|_| ())
-    .map_err(|e| format!("create {}: {e}", pylon_kernel::AFTER_EDIT_TABLE))
+    Ok(())
 }
 
 /// Create the outbox in a Postgres app database.
@@ -117,7 +124,7 @@ pub(crate) fn record_sqlite(
         return Ok(());
     };
     conn.prepare_cached(
-        "INSERT OR IGNORE INTO _pylon_after_edit (entity, row_id, due_at, gen) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR IGNORE INTO _pylon_after_edit (entity, row_id, due_at, gen, deletes_queued) VALUES (?1, ?2, ?3, ?4, 1)",
     )
     .and_then(|mut stmt| stmt.execute(params![entity, row_id, due_at as i64, new_gen()]))
     .map(|_| ())
@@ -182,23 +189,19 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
                 let mut tx = client.transaction().map_err(pg_err)?;
                 let rows = tx
                     .query(
-                        "SELECT entity, row_id, due_at, gen FROM _pylon_after_edit \
+                        "SELECT entity, row_id, due_at, gen, deletes_queued IS NOT NULL FROM _pylon_after_edit \
                          WHERE due_at <= $1 ORDER BY due_at LIMIT $2 FOR UPDATE SKIP LOCKED",
                         &[&now, &DISPATCH_BATCH],
                     )
                     .map_err(pg_err)?;
                 for row in &rows {
-                    let (entity, row_id, due_at, gen): (String, String, i64, i64) =
-                        (row.get(0), row.get(1), row.get(2), row.get(3));
+                    let (entity, row_id, due_at, gen, deletes_queued): OutboxRow =
+                        (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
                     if let Some(job) = due_job(jobs, manifest, &entity, &row_id, due_at, gen) {
                         crate::pg_job_store::insert_job(&mut tx, &job).map_err(pg_err)?;
                     }
-                    let services =
-                        crate::service_rows::services_of_deleted_row(manifest, &entity, &row_id);
-                    if !services.is_empty() {
-                        crate::service_rows::queue_if_deleted_pg(
-                            &mut tx, &entity, &row_id, &services, now,
-                        )?;
+                    if !deletes_queued {
+                        crate::service_rows::queue_if_gone_pg(&mut tx, manifest, &entity, &row_id)?;
                     }
                     tx.execute(
                         "DELETE FROM _pylon_after_edit \
@@ -213,25 +216,29 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
             .map_err(|e| e.message);
     }
     let due = due_rows(runtime, now)?;
-    for (entity, row_id, due_at, gen) in &due {
+    for (entity, row_id, due_at, gen, deletes_queued) in &due {
         // Enqueued (or already there) before the row goes: a crash between
         // the two enqueues the same id again, which the queue refuses.
         if let Some(job) = due_job(jobs, manifest, entity, row_id, *due_at, *gen) {
             jobs.try_enqueue_once(job)?;
         }
-        // Queued before the outbox row goes, like the job. Queueing twice
-        // is one row.
-        crate::service_rows::queue_if_deleted(runtime, entity, row_id, now)?;
+        // Before the outbox row goes, like the job. Queueing twice is one row.
+        if !deletes_queued {
+            crate::service_rows::queue_if_gone(runtime, entity, row_id)?;
+        }
         delete_row(runtime, entity, row_id, *due_at)?;
     }
     Ok(due.len())
 }
 
-type OutboxRow = (String, String, i64, i64);
+/// Entity, row id, due time, `gen`, and whether the delete of the row queued
+/// its service instances itself.
+type OutboxRow = (String, String, i64, i64, bool);
 
 /// Due outbox rows, oldest first.
 fn due_rows(runtime: &crate::Runtime, now: i64) -> Result<Vec<OutboxRow>, String> {
-    const SQL_PG: &str = "SELECT entity, row_id, due_at, gen FROM _pylon_after_edit \
+    const SQL_PG: &str =
+        "SELECT entity, row_id, due_at, gen, deletes_queued IS NOT NULL FROM _pylon_after_edit \
                           WHERE due_at <= $1 ORDER BY due_at LIMIT $2";
     if let Some(pg) = runtime.pg_data_store_pub() {
         return pg
@@ -239,7 +246,7 @@ fn due_rows(runtime: &crate::Runtime, now: i64) -> Result<Vec<OutboxRow>, String
                 Ok(c.query(SQL_PG, &[&now, &DISPATCH_BATCH])
                     .map_err(pylon_storage::pg_tx_store::pg_err_to_data)?
                     .iter()
-                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
                     .collect())
             })
             .map_err(|e| e.message);
@@ -247,13 +254,13 @@ fn due_rows(runtime: &crate::Runtime, now: i64) -> Result<Vec<OutboxRow>, String
     let conn = runtime.lock_conn_pub().map_err(|e| e.message)?;
     let mut stmt = conn
         .prepare(
-            "SELECT entity, row_id, due_at, gen FROM _pylon_after_edit \
+            "SELECT entity, row_id, due_at, gen, deletes_queued IS NOT NULL FROM _pylon_after_edit \
              WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![now, DISPATCH_BATCH], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()

@@ -141,29 +141,24 @@ pub fn is_trusted_host(host: &str) -> bool {
     }
 }
 
-/// Is `origin` (`scheme://host[:port]`) a trusted tenant origin? Extracts the
-/// host and checks the set. Non-http(s) or hostless origins are never trusted.
+/// Is `origin` a trusted tenant origin? Tenant hosts are served on https and
+/// its default port, so `http://` or another port on the same host is another
+/// site, and is not trusted.
 pub fn is_trusted_origin(origin: &str) -> bool {
     match host_of_origin(origin) {
-        Some(h) => is_trusted_host(h),
+        Some(h) => is_trusted_host(&h),
         None => false,
     }
 }
 
-/// Bare host from an origin string, or None if it isn't an http(s) origin.
-fn host_of_origin(origin: &str) -> Option<&str> {
-    let rest = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))?;
-    // Stop at the first '/' (there shouldn't be a path on an Origin, but be
-    // defensive) then strip an optional ':port'.
-    let host = rest.split('/').next().unwrap_or(rest);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+/// The host of an `https://host` origin on the default port.
+fn host_of_origin(origin: &str) -> Option<String> {
+    let url = url::Url::parse(origin).ok()?;
+    let plain = url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    plain.then(|| url.host_str().map(str::to_string)).flatten()
 }
 
 #[cfg(test)]
@@ -171,22 +166,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_of_origin_extracts_and_strips() {
-        assert_eq!(
-            host_of_origin("https://a.example.com"),
-            Some("a.example.com")
-        );
-        assert_eq!(
-            host_of_origin("https://a.example.com:8443"),
-            Some("a.example.com")
-        );
-        assert_eq!(
-            host_of_origin("http://a.example.com/"),
-            Some("a.example.com")
-        );
-        assert_eq!(host_of_origin("ftp://a.example.com"), None);
-        assert_eq!(host_of_origin("a.example.com"), None); // not an origin
-        assert_eq!(host_of_origin("https://"), None);
+    fn host_of_origin_takes_https_on_the_default_port_only() {
+        for origin in ["https://a.example.com", "https://A.example.com:443"] {
+            assert_eq!(host_of_origin(origin).as_deref(), Some("a.example.com"));
+        }
+        for origin in [
+            "http://a.example.com",
+            "https://a.example.com:8443",
+            "https://other.example@a.example.com",
+            "ftp://a.example.com",
+            "a.example.com",
+            "https://",
+        ] {
+            assert_eq!(host_of_origin(origin), None, "{origin}");
+        }
     }
 
     #[test]

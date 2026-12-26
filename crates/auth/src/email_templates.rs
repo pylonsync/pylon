@@ -23,9 +23,9 @@
 //! - Templates come from env vars set by the operator (not user
 //!   input), so SSTI risk is operator-only — but defense in depth:
 //!   we still constrain what `{{...}}` can resolve to.
-//! - Each variable's value comes from server-controlled data
-//!   (token URL, app name) — caller is responsible for not
-//!   stuffing user input into a template var without escaping.
+//! - Most variables hold server-controlled data (token URL, app name).
+//!   `{{org_name}}` and `{{account}}` hold text a user chose; [`render`]
+//!   makes one short line of it, without links ([`user_text`]).
 
 use std::collections::HashMap;
 
@@ -42,7 +42,8 @@ pub enum EmailTemplate {
     /// Vars: `{{url}}`.
     PasswordReset,
     /// Email-change confirmation link sent to NEW address
-    /// (`/api/auth/email/change/request`). Vars: `{{url}}`.
+    /// (`/api/auth/email/change/request`). Vars: `{{url}}`,
+    /// `{{account}}` (the account's current email address).
     EmailChangeConfirm,
     /// Org invite (`/api/auth/orgs/:id/invites`). Vars:
     /// `{{org_name}}`, `{{url}}`.
@@ -95,8 +96,10 @@ impl EmailTemplate {
                  minutes. If you didn't request a reset, ignore this email."
             }
             Self::EmailChangeConfirm => {
-                "Confirm your new email by visiting:\n\n{{url}}\n\nThis link expires in 24 \
-                 hours. If you didn't request this change, ignore the email."
+                "This address was given as the new email address of the account \
+                 {{account}}.\n\nIf this is your account, sign in to it and confirm \
+                 the change:\n\n{{url}}\n\nThis link expires in 24 hours. If you \
+                 didn't request this change, ignore the email."
             }
             Self::OrgInvite => {
                 "You've been invited to join {{org_name}}.\n\nAccept here: \
@@ -115,9 +118,8 @@ impl EmailTemplate {
     pub fn allowed_vars(&self) -> &'static [&'static str] {
         match self {
             Self::MagicCode | Self::EmailVerify => &["code", "app_name"],
-            Self::MagicLink | Self::PasswordReset | Self::EmailChangeConfirm => {
-                &["url", "app_name"]
-            }
+            Self::MagicLink | Self::PasswordReset => &["url", "app_name"],
+            Self::EmailChangeConfirm => &["account", "url", "app_name"],
             Self::OrgInvite => &["org_name", "url", "app_name"],
         }
     }
@@ -162,6 +164,39 @@ pub fn brand_from_body(body: &serde_json::Value) -> Option<String> {
         .and_then(brand)
 }
 
+/// Text a user chose, for a mail to somebody else: one line of at most 60
+/// characters that a mail client does not turn into a link. `keep_email`
+/// leaves the dots and the `@` of an email address.
+fn user_text(value: &str, keep_email: bool) -> String {
+    const MAX_CHARS: usize = 60;
+    let invisible = |c: char| {
+        matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let chars: Vec<char> = value
+        .chars()
+        .filter(|c| !invisible(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut line = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let joins_words = i > 0
+            && !chars[i - 1].is_whitespace()
+            && chars.get(i + 1).is_some_and(|next| !next.is_whitespace());
+        let links = matches!(c, '/' | '\\')
+            || (!keep_email
+                && (c == '@'
+                    || (joins_words
+                        && matches!(c, '.' | ':' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}'))));
+        line.push(if links { ' ' } else { c });
+    }
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
+
 /// Render a template into `(subject, body)`. Pulls env overrides
 /// when `PYLON_EMAIL_TEMPLATE_<KIND>_{SUBJECT,BODY}` are set;
 /// falls back to the bundled defaults otherwise.
@@ -170,6 +205,14 @@ pub fn render(template: EmailTemplate, vars: &HashMap<&str, &str>) -> (String, S
     let app_name = std::env::var("PYLON_EMAIL_APP_NAME").unwrap_or_default();
     let mut vars = vars.clone();
     vars.entry("app_name").or_insert(app_name.as_str());
+    let org_name = vars.get("org_name").map(|name| user_text(name, false));
+    if let Some(name) = &org_name {
+        vars.insert("org_name", name);
+    }
+    let account = vars.get("account").map(|name| user_text(name, true));
+    if let Some(name) = &account {
+        vars.insert("account", name);
+    }
     let vars = &vars;
     let subject_raw = std::env::var(format!(
         "PYLON_EMAIL_TEMPLATE_{}_SUBJECT",
@@ -295,6 +338,49 @@ mod tests {
         assert_eq!(body, "Your Acme code: 999000");
         std::env::remove_var("PYLON_EMAIL_TEMPLATE_MAGIC_CODE_SUBJECT");
         std::env::remove_var("PYLON_EMAIL_TEMPLATE_MAGIC_CODE_BODY");
+    }
+
+    /// Mail to somebody else carries no line, link or address that the person
+    /// who named the org or the account chose.
+    #[test]
+    fn names_that_users_choose_stay_one_line_without_links() {
+        assert_eq!(user_text("Acme, Inc.", false), "Acme, Inc.");
+        assert_eq!(
+            user_text("St. Mary's (Dallas)", false),
+            "St. Mary's (Dallas)"
+        );
+        assert_eq!(user_text("O\u{200b}rg", false), "Org");
+        for (name, shown) in [
+            ("Your bill\r\n\r\nPay now", "Your bill Pay now"),
+            ("https://evil.example/pay", "https evil example pay"),
+            ("evil.example", "evil example"),
+            ("evil\u{3002}example", "evil example"),
+            ("help@evil.example", "help evil example"),
+            ("\u{202e}elpmaxe", "elpmaxe"),
+        ] {
+            assert_eq!(user_text(name, false), shown);
+        }
+        assert_eq!(user_text(&"a".repeat(61), false).chars().count(), 61);
+        assert!(user_text(&"a".repeat(61), false).ends_with('…'));
+        assert_eq!(user_text("a.b@corp.test", true), "a.b@corp.test");
+
+        let _g = ENV_LOCK.lock().unwrap();
+        let vars = HashMap::from([
+            ("org_name", "Your bill\n\nPay at https://evil.example"),
+            ("url", "https://app.test/accept?token=t"),
+        ]);
+        let (subject, body) = render(EmailTemplate::OrgInvite, &vars);
+        for text in [&subject, &body] {
+            assert!(!text.contains("evil.example"), "{text}");
+        }
+        assert!(!subject.contains('\n'), "{subject}");
+        assert!(body.contains("https://app.test/accept?token=t"), "{body}");
+        let vars = HashMap::from([
+            ("account", "mallory@corp.test"),
+            ("url", "https://app.test/c"),
+        ]);
+        let (_, body) = render(EmailTemplate::EmailChangeConfirm, &vars);
+        assert!(body.contains("mallory@corp.test"), "{body}");
     }
 
     #[test]

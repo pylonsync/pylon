@@ -175,8 +175,8 @@ namespace Pylon.Tests
         [Fact]
         public void TheReadScenariosAreAllRun()
         {
-            // Four of the six shared scenarios are reads; the other two test optimistic writes.
-            Assert.Equal(4, Scenarios().Count());
+            // Five of the seven shared scenarios are reads; the other two test optimistic writes.
+            Assert.Equal(5, Scenarios().Count());
         }
 
         [Fact]

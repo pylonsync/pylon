@@ -90,6 +90,10 @@ pub struct OrgSsoStateRecord {
     /// victim cannot move the victim's guest rows into the attacker's
     /// account.
     pub guest_binding: Option<String>,
+    /// SHA-256 (hex) of the random cookie the start endpoint set. The
+    /// callback signs in only the browser holding that cookie, and refuses a
+    /// record without one.
+    pub browser_binding: Option<String>,
 }
 
 /// Persistence trait. Implemented in-memory below; SQLite/PG impls live
@@ -1161,6 +1165,7 @@ mod tests {
                 .unwrap()
                 .as_secs(),
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         };
         let token = record.state.clone();
         store.save_state(record);
@@ -1185,6 +1190,7 @@ mod tests {
                 .unwrap()
                 .as_secs(),
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         };
         store.save_state(record);
         // Cross-org replay attempt — record stays in place.

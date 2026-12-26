@@ -322,6 +322,43 @@ fn an_offline_edit_on_an_empty_doc_survives_a_seed() {
 
 /// A push that grows a text field past its `maxLength` is refused whole:
 /// the row, the doc, and the next reader keep the text from before.
+/// `exists(...)` in the update rule of a push reads through the push's own
+/// transaction. The engine here has no other way to read rows.
+#[test]
+fn the_update_rule_of_a_push_reads_in_its_transaction() {
+    on_both(|env| {
+        let mut manifest = manifest();
+        manifest.policies = vec![pylon_kernel::ManifestPolicy {
+            name: "doc".into(),
+            entity: Some("Doc".into()),
+            allow_update: Some("exists(Doc where done == data.done)".into()),
+            ..Default::default()
+        }];
+        let engine = pylon_policy::PolicyEngine::from_manifest(&manifest);
+        let auth = pylon_auth::AuthContext::authenticated("u1".into());
+        let id = env.rt.insert("Doc", &fresh_doc()).unwrap();
+        let doc = online_client(env, &id);
+        let since = doc.oplog_vv();
+        patch(&doc, json!({ "title": "Pushed" }));
+        let update = doc.export(ExportMode::updates(&since)).unwrap();
+        let allowed = |row: &Value| {
+            engine
+                .check_entity_update("Doc", &auth, Some(row), None)
+                .is_allowed()
+        };
+        assert!(!allowed(&env.row(&id)), "{}", env.name());
+        env.rt
+            .crdt_apply_update("Doc", &id, &update, &|row| {
+                allowed(row).then_some(()).ok_or(pylon_http::DataError {
+                    code: "POLICY_DENIED".into(),
+                    message: String::new(),
+                })
+            })
+            .unwrap();
+        assert_eq!(env.row(&id)["title"], "Pushed", "{}", env.name());
+    });
+}
+
 #[test]
 fn a_push_past_max_length_is_refused() {
     on_both(|env| {
@@ -972,6 +1009,46 @@ fn a_push_to_a_deleted_row_is_refused() {
             &id,
         );
         assert_eq!(snapshots, 0, "{}", env.name());
+    });
+}
+
+/// An update that builds on edits the server does not hold is refused, and
+/// leaves nothing behind. The same edits sent with the earlier ones are
+/// merged and stored.
+#[test]
+fn a_push_that_skips_earlier_edits_is_refused() {
+    on_both(|env| {
+        let id = env.rt.insert("Doc", &fresh_doc()).unwrap();
+        let client = online_client(env, &id);
+        let start = client.oplog_vv();
+        patch(&client, json!({"title": "first"}));
+        let after_first = client.oplog_vv();
+        patch(&client, json!({"done": true}));
+        let push = |since: &VersionVector| {
+            let update = client.export(ExportMode::updates(since)).unwrap();
+            env.rt.crdt_apply_update("Doc", &id, &update, &|_| Ok(()))
+        };
+        let refused = push(&after_first).unwrap_err();
+        assert_eq!(refused.code, "CRDT_MISSING_EDITS", "{}", env.name());
+        assert_eq!(env.row(&id)["done"], false, "{}", env.name());
+
+        // Another client's push does not bring the refused edit back.
+        let other = client_doc(11, 0);
+        pylon_crdt::apply_update(&other, &env.snapshot(&id)).unwrap();
+        let since = other.oplog_vv();
+        patch(&other, json!({"tags": ["y"]}));
+        env.push(&id, &other, &since);
+        assert_eq!(env.row(&id)["done"], false, "{}", env.name());
+
+        push(&start).unwrap();
+        assert_eq!(env.row(&id)["done"], true, "{}", env.name());
+        let stored = LoroDoc::new();
+        pylon_crdt::apply_update(&stored, &env.snapshot(&id)).unwrap();
+        assert!(
+            stored.oplog_vv().includes_vv(&client.oplog_vv()),
+            "{}",
+            env.name()
+        );
     });
 }
 

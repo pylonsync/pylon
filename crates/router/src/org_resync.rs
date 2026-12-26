@@ -8,18 +8,24 @@
 //!
 //!   - from `GET /api/auth/me`, in a background thread, at most once per
 //!     [`AUTO_RESYNC_INTERVAL`] per user (a login counts as a run);
+//!   - whenever a session's active org is checked
+//!     ([`OrgResync::is_member`]), under the same interval, so a client that
+//!     never calls `/api/auth/me` is checked too;
 //!   - from `POST /api/auth/orgs/refresh`, inline, at most once per
 //!     [`MANUAL_RESYNC_INTERVAL`] per user.
 //!
 //! A missing `orgs` claim never changes memberships. Only a claim the IdP
 //! actually sent is mirrored; treating a failed fetch as "no orgs" would
-//! remove every mirrored membership under `remove_missing`.
+//! remove every mirrored membership under `remove_missing`. Two failures do
+//! count under `remove_missing`: an IdP that ended the user's grant
+//! (`invalid_grant`) confirms no org any more, and a membership it has not
+//! confirmed for [`MAX_MIRROR_AGE_SECS`] does not count until it does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pylon_auth::org::OrgStore;
+use pylon_auth::org::{OrgRole, OrgStore};
 use pylon_auth::org_federation::{mirror_external_orgs, MirrorReport};
 use pylon_auth::{AccountStore, ExternalOrg, RefreshError};
 use pylon_kernel::ManifestAuthOrgFederation;
@@ -32,6 +38,10 @@ pub const AUTO_RESYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Minimum time between explicit `POST /api/auth/orgs/refresh` runs for
 /// one user. Each run costs the IdP a userinfo call.
 pub const MANUAL_RESYNC_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a mirrored membership counts without a claim from the IdP that
+/// confirms it, when the IdP cannot be asked (no refresh token, an outage).
+pub const MAX_MIRROR_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Refresh the access token when it expires within this many seconds,
 /// so it does not expire between the check and the userinfo call.
@@ -47,6 +57,8 @@ pub struct ResyncError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// The IdP ended the user's grant, so no mirrored membership counts.
+    pub grant_ended: bool,
 }
 
 impl ResyncError {
@@ -55,6 +67,7 @@ impl ResyncError {
             status,
             code,
             message: message.into(),
+            grant_ended: false,
         }
     }
 }
@@ -69,7 +82,9 @@ impl std::fmt::Display for ResyncError {
 /// from the IdP. A no-op when the app has no `auth.org.federation`.
 ///
 /// Errors (no linked account, token refresh failed, userinfo failed)
-/// leave memberships unchanged.
+/// leave memberships unchanged, except a grant the IdP ended: with
+/// `remove_missing` that removes every mirrored membership, as an empty
+/// claim does. The next sign-in through the IdP restores them.
 pub fn resync_federated_orgs(
     ctx: &RouterContext,
     user_id: &str,
@@ -108,7 +123,16 @@ pub fn resync_with(
             &account.account_id,
             TOKEN_REFRESH_BUFFER_SECS,
         )
-        .map_err(refresh_error)?;
+        .map_err(|e| {
+            let grant_ended = e.grant_ended();
+            if grant_ended {
+                apply_claim(orgs, fed, user_id, Some(&[]));
+            }
+            ResyncError {
+                grant_ended,
+                ..refresh_error(e)
+            }
+        })?;
     let access_token = account
         .access_token
         .as_deref()
@@ -166,6 +190,13 @@ fn refresh_error(err: RefreshError) -> ResyncError {
     ResyncError::new(status, err.code(), err.message())
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// True when a user last run at `last` may run again at `now`.
 fn is_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
     match last {
@@ -206,6 +237,14 @@ impl Throttle {
         self.insert(&mut map, user_id, now);
     }
 
+    /// Take back a claim, so the next one succeeds at once.
+    fn release(&self, user_id: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(user_id);
+    }
+
     fn insert(&self, map: &mut HashMap<String, Instant>, user_id: &str, now: Instant) {
         if map.len() >= THROTTLE_PRUNE_AT {
             let interval = self.interval;
@@ -220,6 +259,8 @@ struct Inner {
     accounts: Arc<AccountStore>,
     auto: Throttle,
     manual: Throttle,
+    /// The newest confirmation time read per user (Unix seconds).
+    confirmed: Mutex<HashMap<String, u64>>,
     /// One resync per user at a time, so a background run and an explicit
     /// refresh never both create the same mirror.
     user_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -241,6 +282,7 @@ impl OrgResync {
                 accounts,
                 auto: Throttle::new(AUTO_RESYNC_INTERVAL),
                 manual: Throttle::new(MANUAL_RESYNC_INTERVAL),
+                confirmed: Mutex::new(HashMap::new()),
                 user_locks: Mutex::new(HashMap::new()),
             }),
         }
@@ -283,6 +325,81 @@ impl OrgResync {
         }
     }
 
+    /// Whether `user_id` is a member of `org_id` now. A membership that
+    /// mirrors an upstream org counts only while the IdP keeps confirming it
+    /// (see the module docs); this starts the check when one is due and waits
+    /// for it when the last answer is too old.
+    pub fn is_member(&self, org_id: &str, user_id: &str) -> bool {
+        self.role_of(org_id, user_id).is_some()
+    }
+
+    /// [`is_member`](Self::is_member), with the role.
+    pub fn role_of(&self, org_id: &str, user_id: &str) -> Option<OrgRole> {
+        let inner = &self.inner;
+        let role = inner.orgs.role_of(org_id, user_id)?;
+        if !inner.orgs.federation().is_some_and(|f| f.remove_missing) {
+            return Some(role);
+        }
+        if inner.is_confirmed(user_id) {
+            self.spawn_if_due(user_id);
+            return Some(role);
+        }
+        match inner.orgs.is_mirrored(org_id) {
+            Ok(true) => {}
+            Ok(false) => return Some(role),
+            Err(e) => {
+                tracing::warn!("[org] reading org {org_id} failed: {}", e.message);
+                return None;
+            }
+        }
+        // One check per user at a time: the requests of one page load wait
+        // here for the first of them.
+        let lock = inner.user_lock(user_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.is_confirmed(user_id) {
+            return inner.orgs.role_of(org_id, user_id);
+        }
+        // Read again after each step: a mirror stores that the IdP answered
+        // before it changes a membership.
+        let never_mirrored = || matches!(inner.orgs.mirrored_at(user_id), Ok(None));
+        if inner.auto.try_claim(user_id, Instant::now()).is_err() {
+            return never_mirrored().then_some(role);
+        }
+        // When not even the mark is stored, the next request asks the IdP
+        // again: nothing else says that the membership does not count.
+        let refuse = || {
+            if never_mirrored() {
+                inner.auto.release(user_id);
+            }
+            None
+        };
+        match resync_with(&inner.orgs, &inner.accounts, user_id) {
+            Ok(_) if inner.is_confirmed(user_id) => {}
+            // An answer without the orgs claim, or one that could not be
+            // stored, confirms nothing.
+            Ok(report) if report.failed > 0 => return refuse(),
+            Ok(_) if !never_mirrored() => return None,
+            Ok(_) => {}
+            // They signed in some other way and were added here, not by the
+            // mirror.
+            Err(e) if e.code == "ACCOUNT_NOT_FOUND" && never_mirrored() => {}
+            Err(e) => {
+                tracing::warn!("[org] federation resync failed for user={user_id}: {e}");
+                if e.grant_ended {
+                    return refuse();
+                }
+                if !never_mirrored() {
+                    return None;
+                }
+                // Count the age from here.
+                if let Err(e) = inner.orgs.record_mirrored(user_id) {
+                    tracing::warn!("[org] storing the mirror time failed: {}", e.message);
+                }
+            }
+        }
+        inner.orgs.role_of(org_id, user_id)
+    }
+
     /// Resync `user_id` now, at most once per [`MANUAL_RESYNC_INTERVAL`].
     /// Also restarts the automatic interval.
     pub fn run_now(&self, user_id: &str) -> Result<MirrorReport, ResyncError> {
@@ -301,16 +418,42 @@ impl OrgResync {
 }
 
 impl Inner {
-    fn run(&self, user_id: &str) -> Result<MirrorReport, ResyncError> {
-        let lock = {
-            let mut locks = self.user_locks.lock().unwrap_or_else(|p| p.into_inner());
-            // Drop locks nobody else holds so the map stays small.
-            locks.retain(|_, l| Arc::strong_count(l) > 1);
-            locks
-                .entry(user_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
+    /// Whether the IdP confirmed the user's memberships within
+    /// [`MAX_MIRROR_AGE_SECS`]. The stored time only grows, so a remembered
+    /// one that is recent enough needs no read.
+    fn is_confirmed(&self, user_id: &str) -> bool {
+        let recent = |at: u64| now_secs().saturating_sub(at) < MAX_MIRROR_AGE_SECS;
+        let mut seen = self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.get(user_id).is_some_and(|at| recent(*at)) {
+            return true;
+        }
+        drop(seen);
+        let Ok(Some(at)) = self.orgs.mirrored_at(user_id) else {
+            return false;
         };
+        if !recent(at) {
+            return false;
+        }
+        seen = self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= THROTTLE_PRUNE_AT {
+            seen.clear();
+        }
+        seen.insert(user_id.to_string(), at);
+        true
+    }
+
+    fn user_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.user_locks.lock().unwrap_or_else(|p| p.into_inner());
+        // Drop locks nobody else holds so the map stays small.
+        locks.retain(|_, l| Arc::strong_count(l) > 1);
+        locks
+            .entry(user_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn run(&self, user_id: &str) -> Result<MirrorReport, ResyncError> {
+        let lock = self.user_lock(user_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         resync_with(&self.orgs, &self.accounts, user_id)
     }

@@ -39,11 +39,15 @@
 //!
 //! Apps free to add any other fields. Reads return the full row;
 //! writes set only the framework-managed fields.
+//!
+//! The runtime adds two entities of its own ([`framework_entities`]): the
+//! role each former member had last, and when an identity provider last
+//! confirmed a user's mirrored memberships.
 
 use std::sync::Arc;
 
 use pylon_http::{DataError, DataStore};
-use pylon_kernel::ManifestAuthOrgConfig;
+use pylon_kernel::{ManifestAuthOrgConfig, ManifestEntity, ManifestField, ManifestIndex};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -315,6 +319,15 @@ impl OrgStore {
         roles
     }
 
+    /// Whether the manifest carries one of the [`framework_entities`].
+    fn has_entity(&self, name: &str) -> bool {
+        self.store
+            .manifest()
+            .entities
+            .iter()
+            .any(|e| e.name == name)
+    }
+
     /// Whether the invite entity declares `field`.
     #[cfg(not(target_arch = "wasm32"))]
     fn invite_declares(&self, field: &str) -> bool {
@@ -411,16 +424,16 @@ impl OrgStore {
 
     /// The local org that mirrors upstream org `external_id`, keyed by
     /// the configured external-id field.
-    pub fn find_by_external_id(&self, field: &str, external_id: &str) -> Option<Org> {
+    pub fn find_by_external_id(
+        &self,
+        field: &str,
+        external_id: &str,
+    ) -> Result<Option<Org>, DataError> {
         if self.is_disabled() {
-            return None;
+            return Ok(None);
         }
-        let row = self
-            .store
-            .lookup(&self.cfg.entity, field, external_id)
-            .ok()
-            .flatten()?;
-        Some(row_to_org(&row))
+        let row = self.store.lookup(&self.cfg.entity, field, external_id)?;
+        Ok(row.as_ref().map(row_to_org))
     }
 
     /// Create a local mirror of an upstream org. Unlike `create`, the
@@ -466,23 +479,99 @@ impl OrgStore {
         })
     }
 
+    /// Whether org `org_id` mirrors an upstream org.
+    pub fn is_mirrored(&self, org_id: &str) -> Result<bool, DataError> {
+        let Some(fed) = self.federation() else {
+            return Ok(false);
+        };
+        if self.is_disabled() {
+            return Ok(false);
+        }
+        let row = self.store.get_by_id(&self.cfg.entity, org_id)?;
+        Ok(row.is_some_and(|row| {
+            row.get(&fed.external_id_field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| !v.is_empty())
+        }))
+    }
+
+    /// When the identity provider last confirmed `user_id`'s mirrored
+    /// memberships (Unix seconds). `None` for a user it never confirmed.
+    pub fn mirrored_at(&self, user_id: &str) -> Result<Option<u64>, DataError> {
+        if self.is_disabled() || !self.has_entity(ORG_MIRROR_ENTITY) {
+            return Ok(None);
+        }
+        Ok(self
+            .mirror_row(user_id)?
+            .map(|row| parse_unix_seconds(row.get("mirroredAt"))))
+    }
+
+    /// Store that the identity provider answered for `user_id`, before the
+    /// answer is applied. Their mirrored memberships do not count until
+    /// [`record_mirrored`](Self::record_mirrored). An earlier confirmation
+    /// stays.
+    pub fn record_unconfirmed(&self, user_id: &str) -> Result<(), DataError> {
+        if self.is_disabled()
+            || !self.has_entity(ORG_MIRROR_ENTITY)
+            || self.mirror_row(user_id)?.is_some()
+        {
+            return Ok(());
+        }
+        let stamp = serde_json::json!({ "userId": user_id, "mirroredAt": 0 });
+        match self.store.insert(ORG_MIRROR_ENTITY, &stamp) {
+            Ok(_) => Ok(()),
+            // Another request inserted the user's row first.
+            Err(_) if self.mirror_row(user_id)?.is_some() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Store that the identity provider confirmed `user_id`'s mirrored
+    /// memberships now.
+    pub fn record_mirrored(&self, user_id: &str) -> Result<(), DataError> {
+        if self.is_disabled() || !self.has_entity(ORG_MIRROR_ENTITY) {
+            return Ok(());
+        }
+        let stamp = serde_json::json!({ "userId": user_id, "mirroredAt": now_secs() });
+        let update = |row: serde_json::Value| -> Result<(), DataError> {
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            self.store.update(ORG_MIRROR_ENTITY, id, &stamp).map(|_| ())
+        };
+        if let Some(row) = self.mirror_row(user_id)? {
+            return update(row);
+        }
+        match self.store.insert(ORG_MIRROR_ENTITY, &stamp) {
+            Ok(_) => Ok(()),
+            // Another request inserted the user's row first.
+            Err(e) => match self.mirror_row(user_id)? {
+                Some(row) => update(row),
+                None => Err(e),
+            },
+        }
+    }
+
+    fn mirror_row(&self, user_id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        Ok(self
+            .store
+            .query_filtered(ORG_MIRROR_ENTITY, &serde_json::json!({ "userId": user_id }))?
+            .into_iter()
+            .next())
+    }
+
     /// The user's memberships in MIRRORED orgs only (rows with the
     /// external-id field set), with each org's external id.
     pub fn list_external_for_user(
         &self,
         field: &str,
         user_id: &str,
-    ) -> Vec<(Org, String, OrgRole)> {
+    ) -> Result<Vec<(Org, String, OrgRole)>, DataError> {
         if self.is_disabled() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let memberships = match self.store.query_filtered(
+        let memberships = self.store.query_filtered(
             &self.cfg.member_entity,
             &serde_json::json!({ "userId": user_id }),
-        ) {
-            Ok(rows) => rows,
-            Err(_) => return Vec::new(),
-        };
+        )?;
         let mut out = Vec::new();
         for m in memberships {
             let Some(org_id) = m.get("orgId").and_then(|v| v.as_str()) else {
@@ -495,7 +584,7 @@ impl OrgStore {
             else {
                 continue;
             };
-            let Ok(Some(row)) = self.store.get_by_id(&self.cfg.entity, org_id) else {
+            let Some(row) = self.store.get_by_id(&self.cfg.entity, org_id)? else {
                 continue;
             };
             let Some(ext) = row
@@ -507,7 +596,7 @@ impl OrgStore {
             };
             out.push((row_to_org(&row), ext.to_string(), role));
         }
-        out
+        Ok(out)
     }
 
     pub fn get(&self, org_id: &str) -> Option<Org> {
@@ -587,6 +676,20 @@ impl OrgStore {
         }
         for inv in self.list_invites(org_id) {
             let _ = self.store.delete(&self.cfg.invite_entity, &inv.id);
+        }
+        if self.has_entity(FORMER_MEMBER_ENTITY) {
+            for former in self
+                .store
+                .query_filtered(
+                    FORMER_MEMBER_ENTITY,
+                    &serde_json::json!({ "orgId": org_id }),
+                )
+                .unwrap_or_default()
+            {
+                if let Some(id) = former.get("id").and_then(|v| v.as_str()) {
+                    let _ = self.store.delete(FORMER_MEMBER_ENTITY, id);
+                }
+            }
         }
         self.store.delete(&self.cfg.entity, org_id).unwrap_or(false)
     }
@@ -698,7 +801,8 @@ impl OrgStore {
     ///
     /// Runs in one transaction, like [`change_role`](Self::change_role).
     /// Every pending invite the member sent, and every one to their address,
-    /// is deleted with the membership.
+    /// is deleted with the membership. Their role is kept for
+    /// [`join_by_sso`](Self::join_by_sso).
     pub fn remove_member(
         &self,
         org_id: &str,
@@ -762,6 +866,9 @@ impl OrgStore {
         user_id: &str,
         role: Option<&OrgRole>,
     ) -> Result<(), MemberChangeError> {
+        if !self.has_entity(&self.cfg.invite_entity) {
+            return Ok(());
+        }
         let manifest = tx.manifest();
         let user_entity = &manifest.auth.user.entity;
         let user = if manifest.entities.iter().any(|e| e.name == *user_entity) {
@@ -854,14 +961,23 @@ impl OrgStore {
     /// Set the role the identity provider reports. Checks nobody's rights:
     /// for the federation mirror only. A request goes through
     /// [`change_role`](Self::change_role).
-    pub(crate) fn mirror_role(&self, org_id: &str, user_id: &str, role: OrgRole) -> bool {
+    pub(crate) fn mirror_role(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: OrgRole,
+    ) -> Result<bool, MemberChangeError> {
         self.mirror(org_id, user_id, Some(&role))
     }
 
     /// Remove a member the identity provider no longer reports. Checks
     /// nobody's rights: for the federation mirror only. A request goes
     /// through [`remove_member`](Self::remove_member).
-    pub(crate) fn mirror_removal(&self, org_id: &str, user_id: &str) -> bool {
+    pub(crate) fn mirror_removal(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<bool, MemberChangeError> {
         self.mirror(org_id, user_id, None)
     }
 
@@ -869,9 +985,14 @@ impl OrgStore {
     /// when they were a member. Holds the org row, so the checks of
     /// `change_role` and `remove_member` never read a role that changes
     /// under them.
-    fn mirror(&self, org_id: &str, user_id: &str, role: Option<&OrgRole>) -> bool {
+    fn mirror(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: Option<&OrgRole>,
+    ) -> Result<bool, MemberChangeError> {
         if self.is_disabled() {
-            return false;
+            return Ok(false);
         }
         self.atomically(MemberChangeError::Store, |tx| {
             self.lock_org(tx, org_id)?;
@@ -879,11 +1000,11 @@ impl OrgStore {
             self.write_membership(tx, org_id, user_id, &rows, role)?;
             Ok(!rows.is_empty())
         })
-        .unwrap_or(false)
     }
 
     /// Give the member's `rows` a new role, or delete them when `role` is
-    /// `None`, and withdraw the invites that end with the old role.
+    /// `None` and record the role they had. Withdraws the invites that end
+    /// with the old role.
     fn write_membership(
         &self,
         tx: &dyn DataStore,
@@ -892,6 +1013,10 @@ impl OrgStore {
         rows: &[serde_json::Value],
         role: Option<&OrgRole>,
     ) -> Result<(), MemberChangeError> {
+        if let (None, Some(row)) = (role, rows.first()) {
+            let last = row.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            self.set_former_role(tx, org_id, user_id, Some(last))?;
+        }
         for row in rows {
             let id = row_id(row)?;
             match role {
@@ -925,6 +1050,99 @@ impl OrgStore {
             }),
         );
         role
+    }
+
+    /// Join a user whom the org's own identity provider (OIDC or SAML)
+    /// signed in, and return their role. A member keeps their role. A new
+    /// member gets `default_role`. A former member gets no more than the
+    /// role they had last: a manager who lowered it decided so. An invite, or
+    /// a role change after they are back, gives them another role.
+    pub fn join_by_sso(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        default_role: OrgRole,
+    ) -> Result<OrgRole, MemberChangeError> {
+        if self.is_disabled() {
+            return Ok(default_role);
+        }
+        self.atomically(MemberChangeError::Store, |tx| {
+            self.lock_org(tx, org_id)?;
+            if let Some(role) = self.role_in(tx, org_id, user_id)? {
+                return Ok(role);
+            }
+            let role = match self.former_row_in(tx, org_id, user_id)? {
+                Some(row) => rejoin_role(
+                    row.get("role")
+                        .and_then(|v| v.as_str())
+                        .and_then(|r| self.parse_role(r)),
+                    default_role.clone(),
+                ),
+                None => default_role.clone(),
+            };
+            tx.insert(
+                &self.cfg.member_entity,
+                &serde_json::json!({
+                    "orgId": org_id,
+                    "userId": user_id,
+                    "role": role.as_str(),
+                    "joinedAt": now_iso(),
+                }),
+            )?;
+            self.set_former_role(tx, org_id, user_id, None)?;
+            Ok(role)
+        })
+    }
+
+    fn former_row_in(
+        &self,
+        tx: &dyn DataStore,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        if !self.has_entity(FORMER_MEMBER_ENTITY) {
+            return Ok(None);
+        }
+        Ok(tx
+            .query_filtered(
+                FORMER_MEMBER_ENTITY,
+                &serde_json::json!({ "orgId": org_id, "userId": user_id }),
+            )?
+            .into_iter()
+            .next())
+    }
+
+    /// Record the role a member had when they left, or forget it. The caller
+    /// holds the org row.
+    fn set_former_role(
+        &self,
+        tx: &dyn DataStore,
+        org_id: &str,
+        user_id: &str,
+        role: Option<&str>,
+    ) -> Result<(), DataError> {
+        if !self.has_entity(FORMER_MEMBER_ENTITY) {
+            return Ok(());
+        }
+        let existing = self.former_row_in(tx, org_id, user_id)?;
+        let id = existing.as_ref().and_then(|row| row.get("id")?.as_str());
+        match (id, role) {
+            (Some(id), Some(role)) => tx
+                .update(
+                    FORMER_MEMBER_ENTITY,
+                    id,
+                    &serde_json::json!({ "role": role }),
+                )
+                .map(|_| ()),
+            (Some(id), None) => tx.delete(FORMER_MEMBER_ENTITY, id).map(|_| ()),
+            (None, Some(role)) => tx
+                .insert(
+                    FORMER_MEMBER_ENTITY,
+                    &serde_json::json!({ "orgId": org_id, "userId": user_id, "role": role }),
+                )
+                .map(|_| ()),
+            (None, None) => Ok(()),
+        }
     }
 
     fn find_member_row(&self, org_id: &str, user_id: &str) -> Option<serde_json::Value> {
@@ -1282,6 +1500,8 @@ impl OrgStore {
                 }),
             )
             .map_err(store_error)?;
+        self.set_former_role(store, &invite.org_id, accepting_user_id, None)
+            .map_err(store_error)?;
         Ok(Membership {
             org_id: invite.org_id,
             user_id: accepting_user_id.to_string(),
@@ -1289,6 +1509,84 @@ impl OrgStore {
             joined_at: now,
         })
     }
+}
+
+/// The role of a former member who comes back through the org's identity
+/// provider: `last`, or `default` when that is a lower built-in role. A role
+/// the app no longer declares (`None`) counts as the lowest.
+fn rejoin_role(last: Option<OrgRole>, default: OrgRole) -> OrgRole {
+    let rank = |role: &OrgRole| match role {
+        OrgRole::Owner => 3,
+        OrgRole::Admin => 2,
+        OrgRole::Member => 1,
+        OrgRole::Custom(_) => 0,
+    };
+    match last {
+        Some(last) if rank(&last) >= 2 && rank(&default) < rank(&last) => default,
+        Some(last) => last,
+        None if rank(&default) > 1 => OrgRole::Member,
+        None => default,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entities the runtime adds
+// ---------------------------------------------------------------------------
+
+/// The last role of each user who left an org.
+pub const FORMER_MEMBER_ENTITY: &str = "_OrgFormerMember";
+
+/// When the identity provider last confirmed a user's mirrored memberships.
+pub const ORG_MIRROR_ENTITY: &str = "_OrgMirror";
+
+/// The entities the org surface keeps besides the app's own, for the runtime
+/// to add to `manifest`. They have no policy, so no client can read them.
+pub fn framework_entities(manifest: &pylon_kernel::AppManifest) -> Vec<ManifestEntity> {
+    let org = &manifest.auth.org;
+    if org.disabled
+        || !manifest
+            .entities
+            .iter()
+            .any(|e| e.name == org.member_entity)
+    {
+        return Vec::new();
+    }
+    let field = |name: &str, field_type: &str| ManifestField {
+        name: name.into(),
+        field_type: field_type.into(),
+        server_only: true,
+        ..Default::default()
+    };
+    let entity = |name: &str, fields: Vec<ManifestField>, key: &[&str]| ManifestEntity {
+        name: name.into(),
+        fields,
+        indexes: vec![ManifestIndex {
+            name: format!("{name}_key"),
+            fields: key.iter().map(|k| k.to_string()).collect(),
+            unique: true,
+            where_clause: None,
+        }],
+        crdt: false,
+        ..Default::default()
+    };
+    let mut entities = vec![entity(
+        FORMER_MEMBER_ENTITY,
+        vec![
+            field("orgId", "string"),
+            field("userId", "string"),
+            field("role", "string"),
+        ],
+        &["orgId", "userId"],
+    )];
+    if org.federation.is_some() {
+        entities.push(entity(
+            ORG_MIRROR_ENTITY,
+            vec![field("userId", "string"), field("mirroredAt", "int")],
+            &["userId"],
+        ));
+    }
+    entities.retain(|new| !manifest.entities.iter().any(|e| e.name == new.name));
+    entities
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,10 +1805,18 @@ mod tests {
                 ..Default::default()
             };
             manifest.auth.org_roles = org_roles;
-            manifest.entities.push(pylon_kernel::ManifestEntity {
-                name: manifest.auth.user.entity.clone(),
-                ..Default::default()
-            });
+            for name in [
+                manifest.auth.user.entity.clone(),
+                manifest.auth.org.member_entity.clone(),
+                manifest.auth.org.invite_entity.clone(),
+            ] {
+                manifest.entities.push(pylon_kernel::ManifestEntity {
+                    name,
+                    ..Default::default()
+                });
+            }
+            let framework = framework_entities(&manifest);
+            manifest.entities.extend(framework);
             Arc::new(Self {
                 manifest,
                 rows: Mutex::new(HashMap::new()),
@@ -1737,7 +2043,7 @@ mod tests {
         let role = s.add_member(&org.id, "u-bob", OrgRole::Member);
         assert_eq!(role, OrgRole::Member);
         // Add again with a "lower" role — the existing role is preserved.
-        s.mirror_role(&org.id, "u-bob", OrgRole::Admin);
+        s.mirror_role(&org.id, "u-bob", OrgRole::Admin).unwrap();
         let role_again = s.add_member(&org.id, "u-bob", OrgRole::Member);
         assert_eq!(role_again, OrgRole::Admin);
     }
@@ -1747,7 +2053,7 @@ mod tests {
         let s = store();
         let org = s.create("Acme", "u-alice").unwrap();
         s.add_member(&org.id, "u-bob", OrgRole::Member);
-        assert!(s.mirror_role(&org.id, "u-bob", OrgRole::Admin));
+        assert!(s.mirror_role(&org.id, "u-bob", OrgRole::Admin).unwrap());
         assert_eq!(s.role_of(&org.id, "u-bob"), Some(OrgRole::Admin));
     }
 
@@ -1761,7 +2067,7 @@ mod tests {
         assert!(!reviewer.can_transfer_ownership());
 
         s.add_member(&org.id, "u-bob", OrgRole::Member);
-        assert!(s.mirror_role(&org.id, "u-bob", reviewer.clone()));
+        assert!(s.mirror_role(&org.id, "u-bob", reviewer.clone()).unwrap());
         assert_eq!(s.role_of(&org.id, "u-bob"), Some(reviewer.clone()));
 
         let mut auth = crate::AuthContext::user("u-bob".into()).with_tenant(org.id);
@@ -2212,11 +2518,11 @@ mod tests {
             .unwrap();
         s.create_invite(&org, "carol@example.com", OrgRole::Member, "u-olive")
             .unwrap();
-        assert!(s.mirror_role(&org, "u-olive", OrgRole::Admin));
+        assert!(s.mirror_role(&org, "u-olive", OrgRole::Admin).unwrap());
         assert_eq!(s.pending_invites(&org).len(), 1);
-        assert!(s.mirror_removal(&org, "u-olive"));
+        assert!(s.mirror_removal(&org, "u-olive").unwrap());
         assert!(s.pending_invites(&org).is_empty());
-        assert!(!s.mirror_removal(&org, "u-olive"));
+        assert!(!s.mirror_removal(&org, "u-olive").unwrap());
     }
 
     /// Server code can change member rows itself, so the accept checks the
@@ -2262,6 +2568,47 @@ mod tests {
         .unwrap();
         s.accept_invite(&by_adam.token, "u-carol", "carol@example.com")
             .unwrap();
+    }
+
+    #[test]
+    fn a_former_member_comes_back_through_sso_with_their_last_role_at_most() {
+        let s = store_with_roles(&["viewer"]);
+        let viewer = OrgRole::Custom("viewer".into());
+        let org = s.create("Acme", "u-alice").unwrap().id;
+        let rejoin = |last: &OrgRole, default: &OrgRole| {
+            assert_eq!(
+                s.join_by_sso(&org, "u-bob", OrgRole::Admin),
+                Ok(OrgRole::Admin)
+            );
+            s.change_role(&org, "u-alice", "u-bob", last).unwrap();
+            // A member who signs in again keeps the role.
+            assert_eq!(
+                s.join_by_sso(&org, "u-bob", default.clone()),
+                Ok(last.clone())
+            );
+            s.remove_member(&org, "u-bob", "u-bob").unwrap();
+            let role = s.join_by_sso(&org, "u-bob", default.clone()).unwrap();
+            assert_eq!(s.role_of(&org, "u-bob"), Some(role.clone()));
+            // An invite from a manager clears the record.
+            s.remove_member(&org, "u-alice", "u-bob").unwrap();
+            let invite = s
+                .create_invite(&org, "bob@example.com", OrgRole::Member, "u-alice")
+                .unwrap();
+            s.accept_invite(&invite.token, "u-bob", "bob@example.com")
+                .unwrap();
+            let id = s.find_member_row(&org, "u-bob").unwrap()["id"].clone();
+            s.store.delete("OrgMember", id.as_str().unwrap()).unwrap();
+            role
+        };
+        assert_eq!(rejoin(&OrgRole::Member, &OrgRole::Admin), OrgRole::Member);
+        assert_eq!(rejoin(&viewer, &OrgRole::Member), viewer);
+        assert_eq!(rejoin(&viewer, &OrgRole::Admin), viewer);
+        assert_eq!(rejoin(&OrgRole::Member, &viewer), OrgRole::Member);
+        assert_eq!(rejoin(&OrgRole::Admin, &OrgRole::Member), OrgRole::Member);
+        assert_eq!(rejoin(&OrgRole::Admin, &viewer), viewer);
+        assert_eq!(rejoin(&OrgRole::Owner, &OrgRole::Admin), OrgRole::Admin);
+        // A role the app no longer declares.
+        assert_eq!(rejoin_role(None, OrgRole::Admin), OrgRole::Member);
     }
 
     #[test]

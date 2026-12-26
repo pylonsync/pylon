@@ -1318,17 +1318,9 @@ impl DataStore for Runtime {
             // landed on disk.
             let result = pg_backend.store.with_transaction_raw(
                 |tx| -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), DataError> {
-                    // Distinguish decode errors (malformed client bytes,
-                    // 400) from apply errors.
-                    let crdt_err = |e: crate::loro_store::LoroStoreError| {
-                        let code = match &e {
-                            crate::loro_store::LoroStoreError::Decode(_) => "CRDT_DECODE_FAILED",
-                            _ => "CRDT_APPLY_FAILED",
-                        };
-                        DataError {
-                            code: code.into(),
-                            message: format!("crdt apply update {entity}/{row_id}: {e}"),
-                        }
+                    let crdt_err = |e: crate::loro_store::LoroStoreError| DataError {
+                        code: e.push_code().into(),
+                        message: format!("apply the update to {entity}/{row_id}: {e}"),
                     };
                     let orphan = || DataError {
                         code: "ENTITY_NOT_FOUND".into(),
@@ -1351,10 +1343,25 @@ impl DataStore for Runtime {
                             })
                             .map_err(crdt_err)?;
                     }
-                    let (before_push, touched, had_doc) = pg_backend
-                        .crdt
-                        .apply_client_update(tx, entity, row_id, &crdt_fields, update)
-                        .map_err(crdt_err)?;
+                    let applied = pg_backend.crdt.apply_client_update(
+                        tx,
+                        entity,
+                        row_id,
+                        &crdt_fields,
+                        update,
+                    );
+                    // A deleted row has no doc, so an update for it can miss
+                    // edits: the answer is that the row is gone.
+                    if matches!(
+                        applied,
+                        Err(crate::loro_store::LoroStoreError::MissingEdits)
+                    ) && crate::pg_row_for_doc(tx, &ent, &crdt_fields, row_id)
+                        .map_err(crdt_err)?
+                        .is_none()
+                    {
+                        return Err(orphan());
+                    }
+                    let (before_push, touched, had_doc) = applied.map_err(crdt_err)?;
                     // A row that does not exist, or that a concurrent
                     // delete removed (the row stays locked from here):
                     // the snapshot is not committed.
@@ -1403,8 +1410,24 @@ impl DataStore for Runtime {
                         .crdt
                         .project_stored(tx, entity, row_id, &crdt_fields)
                         .map_err(crdt_err)?;
-                    // The update policy must hold for the merged row.
-                    authorize(&self.projection_as_read(entity, &projected))?;
+                    // The update policy must hold for the merged row. Its
+                    // `exists(...)` reads through this transaction, in a
+                    // savepoint that ends with the check: another pool
+                    // connection could wait for the ones that hold this row.
+                    {
+                        let savepoint = tx.transaction().map_err(|e| DataError {
+                            code: "PG_QUERY_FAILED".into(),
+                            message: format!("open a savepoint: {e}"),
+                        })?;
+                        let reads =
+                            pylon_storage::pg_tx_store::PgTxStore::new(savepoint, &self.manifest);
+                        let reads = PgBufferedTxStore::new(&reads, self);
+                        let row = self.projection_as_read(entity, &projected);
+                        pylon_policy::with_scoped_resolver(
+                            &pylon_router::StoreResolver(&reads),
+                            || authorize(&row),
+                        )?;
+                    }
                     // Only the fields this push changed or set: a column
                     // the doc does not hold a value for (one it could not
                     // take) keeps its value.
@@ -1517,7 +1540,7 @@ impl DataStore for Runtime {
                     .crdt_store()
                     .apply_client_update(&conn, entity, row_id, &crdt_fields, update)
                     .map_err(|e| crate::RuntimeError {
-                        code: "CRDT_APPLY_FAILED".into(),
+                        code: e.push_code().into(),
                         message: format!("apply the update to {entity}/{row_id}: {e}"),
                     })?;
                 // A row the one-time reconcile has not reached: the fields this
@@ -2117,6 +2140,8 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
         };
         match self.policy.as_ref() {
             Some(policy) => {
+                // The read rules need the row.
+                let Some(row) = row else { return };
                 // Per-subscriber re-auth (codex P1). Revoked clients
                 // are removed from the subscription registry at the
                 // same time so subsequent frames skip the work too —
@@ -2194,7 +2219,8 @@ pub fn install_cluster_bus_subscriber(
     auth_user: pylon_kernel::ManifestAuthUserConfig,
     manifest: Arc<pylon_kernel::AppManifest>,
     reactive: Option<Arc<crate::reactive::ReactiveRegistry>>,
-    policy: Option<Arc<pylon_policy::PolicyEngine>>,
+    policy: Arc<pylon_policy::PolicyEngine>,
+    store: std::sync::Weak<crate::Runtime>,
     live: Option<Arc<crate::live_connections::LiveConnections>>,
 ) {
     use std::sync::Arc as StdArc;
@@ -2265,37 +2291,44 @@ pub fn install_cluster_bus_subscriber(
             if subs.is_empty() {
                 return;
             }
+            // The envelope has no row. The read rules need the row as it is
+            // now, so it comes from the shared database, where the peer
+            // committed it before it sent the frame. Without a row nothing
+            // is sent: a deleted row reaches the clients as a delete.
+            let row = store
+                .upgrade()
+                .map(|s| pylon_http::DataStore::get_by_id(s.as_ref(), &crdt.entity, &crdt.row_id));
+            let row = match row {
+                Some(Ok(Some(row))) => row,
+                Some(Ok(None)) | None => return,
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        "[cluster] CRDT frame of {}/{} not sent, the row could not be read: {}",
+                        crdt.entity,
+                        crdt.row_id,
+                        e.message
+                    );
+                    return;
+                }
+            };
             match pylon_router::encode_crdt_frame(
                 pylon_router::CRDT_FRAME_SNAPSHOT,
                 &crdt.entity,
                 &crdt.row_id,
                 &crdt.snapshot,
             ) {
-                Ok(frame) => match policy_handler.as_ref() {
-                    // Per-subscriber re-auth, even cross-machine
-                    // (codex P1). The envelope doesn't carry the
-                    // post-write row payload, so row-level rules
-                    // degrade open here — entity-level rules
-                    // (membership exists() joins, role checks) still
-                    // enforce correctly, which covers the typical
-                    // private-channel revocation case.
-                    Some(p) => ws_handler.broadcast_binary_to_authed(
-                        &subs,
-                        frame,
-                        &crdt.entity,
-                        &crdt.row_id,
-                        None,
-                        // Cluster-bus envelopes don't carry a seq;
-                        // use the local change log's current_seq as
-                        // a conservative high-water for the
-                        // revocation tombstone. The client will
-                        // additionally fire a catch-up pull on
-                        // receipt regardless of the seq value.
-                        change_log_handler.current_seq(),
-                        p.as_ref(),
-                    ),
-                    None => ws_handler.broadcast_binary_to(&subs, frame),
-                },
+                Ok(frame) => ws_handler.broadcast_binary_to_authed(
+                    &subs,
+                    frame,
+                    &crdt.entity,
+                    &crdt.row_id,
+                    &row,
+                    // The envelope has no change number. This one is at or
+                    // above every change this machine has sent, and the
+                    // client also pulls when it gets the revocation.
+                    change_log_handler.current_seq(),
+                    policy_handler.as_ref(),
+                ),
                 Err(e) => {
                     tracing::warn!(
                         "[cluster] inbound CRDT frame encode failed for {}/{}: {}",
@@ -2484,8 +2517,9 @@ impl pylon_router::RoomOps for RoomManager {
         room: &str,
         user_id: &str,
         data: Option<serde_json::Value>,
+        max_rooms: Option<usize>,
     ) -> Result<(serde_json::Value, serde_json::Value), DataError> {
-        RoomManager::join(self, room, user_id, data)
+        RoomManager::join_limited(self, room, user_id, data, max_rooms)
             .map(|(snapshot, join_event)| (to_json(&snapshot), to_json(&join_event)))
             .map_err(|e| DataError {
                 code: e.code,
@@ -6319,6 +6353,22 @@ impl pylon_router::FnOps for FnOpsImpl {
         // SSR `serverData.list("X")` is exactly as permissive as a
         // `query()` function's `ctx.db.list("X")` — no new surface.
         let store: &dyn DataStore = &*self.runtime;
+        // A user who must still prove their email address keeps their
+        // identity on the page (it can ask for the code) and reads as
+        // signed out.
+        let must_verify = pylon_router::must_verify_email(
+            store,
+            &pylon_auth::AuthContext {
+                user_id: auth.user_id.clone(),
+                is_admin: auth.is_admin,
+                ..pylon_auth::AuthContext::anonymous()
+            },
+        );
+        let data_auth = if must_verify {
+            FnAuth::default()
+        } else {
+            auth.clone()
+        };
         runner.render_route(
             component,
             layouts,
@@ -6330,6 +6380,7 @@ impl pylon_router::FnOps for FnOpsImpl {
             headers,
             cookies,
             auth,
+            data_auth,
             session_present,
             initial_status,
             design,
@@ -6393,6 +6444,7 @@ impl pylon_router::FnOps for FnOpsImpl {
                                 serde_json::json!({}),
                                 std::collections::HashMap::new(),
                                 std::collections::HashMap::new(),
+                                pylon_functions::protocol::AuthInfo::default(),
                                 pylon_functions::protocol::AuthInfo::default(),
                                 false,
                                 None,
@@ -7328,11 +7380,18 @@ fn install_shard_on_stop(
 /// - In a SQLite mutation the job is cancelled now and put back if the
 ///   mutation rolls back.
 /// - Outside a mutation the job is cancelled now.
+///
+/// The id is the permission: a job may be cancelled by another user's call,
+/// a webhook, or a cron, and its id cannot be guessed. A job the runtime
+/// made itself is reported as unknown.
 pub(crate) fn cancel_scheduled_job(
     queue: &Arc<crate::jobs::JobQueue>,
     job_id: &str,
     store: &dyn DataStore,
 ) -> Result<bool, String> {
+    if !crate::jobs::is_scheduled_job_id(job_id) {
+        return Ok(false);
+    }
     if cancel_buffered_schedule(job_id) {
         return Ok(true);
     }
@@ -7690,6 +7749,10 @@ fn install_connection_hook(
                     // account, so finishing needs that user, not an admin.
                     let started_by = crate::connections::Initiator {
                         user_id: caller.map(str::to_string),
+                        account: caller
+                            .map(|user| account_state(&runtime, user))
+                            .transpose()
+                            .map_err(err)?,
                         ..Default::default()
                     };
                     let url = mgr
@@ -7712,8 +7775,14 @@ fn install_connection_hook(
                             &owner,
                             &name,
                             || load_connection_row(&load_runtime, &load_owner, &load_name),
-                            move |row| {
-                                save_connection_row(&store_runtime, &store_owner, &store_name, row)
+                            move |read, row| {
+                                replace_connection_row(
+                                    &store_runtime,
+                                    &store_owner,
+                                    &store_name,
+                                    read,
+                                    row,
+                                )
                             },
                         )
                         .map_err(err)?;
@@ -7736,11 +7805,22 @@ fn install_connection_hook(
                         .owner_for(&name, caller, auth.is_admin, true)
                         .map_err(err)?;
                     let creds = credentials_from_json(payload.get("credentials"))?;
+                    let user_owned = owner != crate::connections::APP_OWNER;
+                    let began = user_owned
+                        .then(|| account_state(&runtime, &owner))
+                        .transpose()
+                        .map_err(err)?;
                     let row = mgr
                         .row_from_credentials(&name, &owner, &creds, true)
                         .map_err(err)?;
                     save_connection_row(&runtime, &owner, &name, &row)
                         .map_err(|e| ("STORAGE_FAILED".to_string(), e))?;
+                    if let Some(began) = began {
+                        if !began.allows(account_state(&runtime, &owner).map_err(err)?) {
+                            delete_connection_row(mgr, &runtime, &owner, &name).map_err(err)?;
+                            return Err(err(crate::connections::ConnectionError::OtherBrowser));
+                        }
+                    }
                     Ok(serde_json::json!({ "connected": true, "account_id": row.account_id }))
                 }
                 "disconnect" => {
@@ -7880,6 +7960,56 @@ pub(crate) fn save_connection_row(
             .map_err(|e| e.message)?;
     }
     Ok(())
+}
+
+/// Replace the stored connection while it is still `read`. False when it was
+/// removed or connected again in the meantime.
+fn replace_connection_row(
+    runtime: &Arc<crate::Runtime>,
+    user_id: &str,
+    name: &str,
+    read: &crate::connections::StoredConnection,
+    row: &crate::connections::StoredConnection,
+) -> Result<bool, String> {
+    runtime
+        .update_checked(
+            "_Connection",
+            &crate::connections::stable_id(user_id, name),
+            &connection_row_to_json(row),
+            Some(&serde_json::json!({
+                "accessToken": read.access_token,
+                "refreshToken": read.refresh_token,
+                "updatedAt": read.updated_at,
+            })),
+        )
+        .map_err(|e| e.message)
+}
+
+/// See [`crate::connections::AccountState`].
+pub(crate) fn account_state(
+    runtime: &Arc<crate::Runtime>,
+    user_id: &str,
+) -> Result<crate::connections::AccountState, crate::connections::ConnectionError> {
+    use crate::connections::AccountState;
+    let manifest = runtime.manifest();
+    let Some(user) = manifest
+        .entities
+        .iter()
+        .find(|e| e.name == manifest.auth.user.entity)
+    else {
+        return Ok(AccountState::Settled);
+    };
+    let row = runtime
+        .get_by_id(&user.name, user_id)
+        .map_err(|e| crate::connections::ConnectionError::StorageFailed(e.message))?;
+    let records_proof = user.fields.iter().any(|f| f.name == "emailVerified");
+    Ok(match row {
+        None => AccountState::Missing,
+        Some(row) if records_proof && pylon_router::is_email_unverified(&row) => {
+            AccountState::Unproven
+        }
+        Some(_) => AccountState::Settled,
+    })
 }
 
 fn connection_row_to_json(row: &crate::connections::StoredConnection) -> serde_json::Value {
@@ -11232,6 +11362,19 @@ mod schedule_cancel_tests {
         assert!(!cancel_buffered_schedule("job_anything"));
     }
 
+    /// An afterEdit run has an id the runtime made from the row. A function
+    /// cannot cancel it.
+    #[test]
+    fn a_job_the_runtime_named_is_not_cancelled() {
+        let queue = Arc::new(crate::jobs::JobQueue::new(10));
+        let rt = crate::Runtime::in_memory(pylon_kernel::AppManifest::default()).unwrap();
+        let mut own = job(&queue, "reindex");
+        own.id = "afterEdit:Doc:d1:100:ff".into();
+        let id = queue.try_enqueue_job(own).unwrap();
+        assert!(!cancel_scheduled_job(&queue, &id, &rt).unwrap());
+        assert_eq!(queue.pending_count(), 1);
+    }
+
     #[test]
     fn a_sqlite_mutation_cancel_is_undone_by_rollback_and_kept_by_commit() {
         let queue = Arc::new(crate::jobs::JobQueue::new(10));
@@ -11419,6 +11562,66 @@ mod mutation_read_boundary_tests {
             .query_row("SELECT ssn FROM Rep", [], |r| r.get(0))
             .unwrap();
         assert!(raw.starts_with("enc:v2:"), "{raw}");
+    }
+
+    fn connection_manifest() -> AppManifest {
+        AppManifest {
+            connections: vec![pylon_kernel::ManifestConnection {
+                name: "github".into(),
+                provider: "github".into(),
+                ..Default::default()
+            }],
+            ..manifest()
+        }
+    }
+
+    /// A refresh replaces only the row it read.
+    fn check_connection_replacement(rt: Runtime) {
+        let rt = Arc::new(rt);
+        let user = "replace-user";
+        let id = crate::connections::stable_id(user, "github");
+        let row = |access: &str, refresh: Option<&str>| crate::connections::StoredConnection {
+            id: id.clone(),
+            user_id: user.into(),
+            name: "github".into(),
+            provider: "github".into(),
+            access_token: access.into(),
+            refresh_token: refresh.map(String::from),
+            updated_at: 1,
+            ..Default::default()
+        };
+        let replace = |read: &_, new: &_| replace_connection_row(&rt, user, "github", read, new);
+        let stored = || load_connection_row(&rt, user, "github").unwrap();
+        let (old, new) = (row("a1", Some("r1")), row("a2", Some("r2")));
+        save_connection_row(&rt, user, "github", &old).unwrap();
+        assert_eq!(replace(&old, &new), Ok(true));
+        assert_eq!(stored().unwrap().access_token, "a2");
+        // Another server stored `new` first.
+        assert_eq!(replace(&old, &row("a3", None)), Ok(false));
+        assert_eq!(stored().unwrap().access_token, "a2");
+        // Disconnected.
+        rt.delete("_Connection", &id).unwrap();
+        assert_eq!(replace(&new, &row("a3", None)), Ok(false));
+        assert!(stored().is_none());
+        // A row without a refresh token.
+        save_connection_row(&rt, user, "github", &row("b1", None)).unwrap();
+        assert_eq!(replace(&row("b1", None), &row("b2", None)), Ok(true));
+        rt.delete("_Connection", &id).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_replaces_only_the_connection_it_read() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("PYLON_ENCRYPTION_KEY", KEY);
+        let sqlite = Runtime::in_memory(connection_manifest());
+        let postgres = std::env::var("PYLON_TEST_PG_URL")
+            .ok()
+            .map(|url| Runtime::open_postgres(&url, connection_manifest()));
+        std::env::remove_var("PYLON_ENCRYPTION_KEY");
+        check_connection_replacement(sqlite.unwrap());
+        if let Some(rt) = postgres {
+            check_connection_replacement(rt.unwrap());
+        }
     }
 
     #[test]

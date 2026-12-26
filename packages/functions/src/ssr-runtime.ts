@@ -1415,6 +1415,10 @@ export function isSafeRedirect(
   url: string,
   opts: { publicUrl?: string; canonicalHost?: string; trustedHostsCsv?: string },
 ): boolean {
+  // Browsers drop tabs and newlines from a URL and trim leading control
+  // characters, so "/\t/host" would pass the checks below as a path and then
+  // open "//host".
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false;
   // Relative same-site path: exactly one leading slash. Reject protocol-
   // relative (`//host`) and backslash variants that resolve cross-origin.
   if (url.startsWith("/")) {

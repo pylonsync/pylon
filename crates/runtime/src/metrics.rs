@@ -268,9 +268,17 @@ pub(crate) fn take_response_status() -> Option<u16> {
     RESPONSE_STATUS.with(|cell| cell.take())
 }
 
-/// Remove query strings and fragments, which can contain credentials.
-pub(crate) fn request_log_path(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
+/// The path of `url` for a log: without its query string and fragment, which
+/// can contain credentials, and without the token of an org invite link.
+pub(crate) fn request_log_path(url: &str) -> std::borrow::Cow<'_, str> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let invite = path
+        .strip_prefix("/api/auth/invites/")
+        .and_then(|rest| rest.split_once('/'));
+    match invite {
+        Some((token, "accept")) if !token.is_empty() => "/api/auth/invites/[token]/accept".into(),
+        _ => path.into(),
+    }
 }
 
 /// Store the request path and start time for the response log.
@@ -553,7 +561,7 @@ fn log_row(
     user: Option<&str>,
     studio: bool,
 ) {
-    let path = request_log_path(path);
+    let path = &*request_log_path(path);
     // Fire-and-forget into the shipper's background channel. `record()`
     // returns at once even on backpressure (it drops the event), so the cost
     // on the hot path is one channel try_send.
@@ -663,6 +671,11 @@ mod tests {
             ("/login#access_token=synthetic-secret", "/login"),
             ("/api/items?filter%5Bkey%5D=secret#fragment", "/api/items"),
             ("/api/items", "/api/items"),
+            (
+                "/api/auth/invites/synthetic-secret/accept",
+                "/api/auth/invites/[token]/accept",
+            ),
+            ("/api/auth/invites/mine", "/api/auth/invites/mine"),
         ] {
             assert_eq!(request_log_path(url), expected);
             set_current_request(url, Instant::now());

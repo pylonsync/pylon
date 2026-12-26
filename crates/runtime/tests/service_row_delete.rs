@@ -1,13 +1,11 @@
 //! Deleting a row of an entity that a service with `per` names deletes the
-//! row's instance: the afterEdit dispatcher queues it, and the queue's
-//! worker calls `destroy` until it succeeds. SQLite always; Postgres when
+//! row's instance: the delete queues it in its own transaction, and the
+//! queue's worker calls `destroy` until it succeeds. SQLite always; Postgres when
 //! `PYLON_TEST_PG_URL` is set.
 
 use std::sync::{Arc, Mutex};
 
 use pylon_kernel::*;
-use pylon_runtime::after_edit::dispatch_due;
-use pylon_runtime::jobs::JobQueue;
 use pylon_runtime::service_rows::run_due;
 use pylon_runtime::services::{Backend, Instance, OpError, Services};
 use pylon_runtime::Runtime;
@@ -44,7 +42,10 @@ struct Recorder {
 
 impl Backend for Recorder {
     fn ensure(&self, _service: &ManifestService, _key: &str) -> Result<Instance, OpError> {
-        unreachable!("this test makes no instance")
+        Ok(Instance {
+            url: "https://instance.test".into(),
+            token: "t".into(),
+        })
     }
     fn destroy(&self, service_name: &str, key: &str) -> Result<bool, OpError> {
         if *self.failing.lock().unwrap() {
@@ -90,23 +91,10 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-/// Run the dispatcher until every outbox row of the writes so far is taken.
-fn dispatch_all(rt: &Runtime, jobs: &JobQueue, rows: usize) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut taken = 0;
-    while taken < rows {
-        assert!(
-            std::time::Instant::now() < until,
-            "the outbox rows never came due"
-        );
-        taken += dispatch_due(rt, jobs).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-}
-
-fn exercise(rt: &Runtime, jobs: &JobQueue) {
+fn exercise(rt: &Arc<Runtime>) {
     let recorder = Arc::new(Recorder::default());
     let services = Services::new(rt.manifest(), Some(recorder.clone())).unwrap();
+    services.refuse_queued_keys(rt);
 
     let kept = rt
         .insert("Film", &serde_json::json!({ "title": "Dune" }))
@@ -116,19 +104,27 @@ fn exercise(rt: &Runtime, jobs: &JobQueue) {
         .unwrap();
     rt.update("Film", &kept, &serde_json::json!({ "title": "Dune 2" }))
         .unwrap();
-    // The inserts and the update are in the outbox; their rows exist, so
-    // nothing is queued.
-    dispatch_all(rt, jobs, 2);
     assert!(queued(rt).is_empty(), "a row that exists is not queued");
 
     assert!(rt.delete("Film", &gone).unwrap());
-    dispatch_all(rt, jobs, 1);
     let queue = queued(rt);
     assert_eq!(queue.len(), 1, "{queue:?}");
     assert_eq!(
         (queue[0].0.as_str(), queue[0].1.as_str(), queue[0].2),
         ("editor", gone.as_str(), 0)
     );
+
+    // A new row with the deleted row's id does not take the entry back, and
+    // gets no instance while the old one may still exist.
+    rt.insert(
+        "Film",
+        &serde_json::json!({ "id": gone, "title": "Another Heat" }),
+    )
+    .unwrap();
+    assert_eq!(queued(rt).len(), 1);
+    let refused = services.ensure("editor", &gone).unwrap_err();
+    assert_eq!(refused.0, "SERVICE_INSTANCE_DELETING");
+    services.ensure("editor", &kept).unwrap();
 
     // A destroy that fails stays queued, with a later next try.
     *recorder.failing.lock().unwrap() = true;
@@ -151,13 +147,84 @@ fn exercise(rt: &Runtime, jobs: &JobQueue) {
     assert!(queued(rt).is_empty());
     assert_eq!(run_due(rt, &services, t + 10_000).unwrap(), 0);
     assert!(rt.get_by_id("Film", &kept).unwrap().is_some());
+    services.ensure("editor", &gone).unwrap();
+
+    // A delete inside a mutation's transaction queues it too.
+    delete_in_transaction(rt, &kept);
+    assert_eq!(queued(rt)[0].1, kept);
+    let refused = services.ensure("editor", &kept).unwrap_err();
+    assert_eq!(refused.0, "SERVICE_INSTANCE_DELETING", "not from the cache");
+    assert_eq!(run_due(rt, &services, now()).unwrap(), 1);
+
+    // An older runtime noted the deleted row in the afterEdit outbox only.
+    let there = rt
+        .insert("Film", &serde_json::json!({ "title": "Ran" }))
+        .unwrap();
+    for id in [&kept, &there] {
+        note_in_outbox(rt, id);
+    }
+    pylon_runtime::after_edit::dispatch_due(rt, &pylon_runtime::jobs::JobQueue::new(10)).unwrap();
+    let queue = queued(rt);
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    assert_eq!(queue[0].1, kept);
+}
+
+#[test]
+fn an_outbox_of_an_older_runtime_gets_the_new_column() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _pylon_after_edit (entity TEXT NOT NULL, row_id TEXT NOT NULL,
+             due_at INTEGER NOT NULL, gen INTEGER NOT NULL, PRIMARY KEY (entity, row_id, due_at));
+         INSERT INTO _pylon_after_edit VALUES ('Film', 'f1', 1, 1);",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        pylon_runtime::after_edit::ensure_table_sqlite(&conn).unwrap();
+    }
+    let marked: Option<i64> = conn
+        .query_row("SELECT deletes_queued FROM _pylon_after_edit", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(marked, None);
+}
+
+fn note_in_outbox(rt: &Runtime, id: &str) {
+    let sql = format!(
+        "INSERT INTO _pylon_after_edit (entity, row_id, due_at, gen) VALUES ('Film', '{id}', 1, 1)"
+    );
+    if let Some(pg) = rt.pg_data_store_pub() {
+        pg.with_client(|c| -> Result<(), pylon_http::DataError> {
+            c.batch_execute(&sql).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        return;
+    }
+    rt.lock_conn_pub().unwrap().execute_batch(&sql).unwrap();
+}
+
+fn delete_in_transaction(rt: &Runtime, id: &str) {
+    if let Some(pg) = rt.pg_data_store_pub() {
+        pg.with_transaction_raw(|tx| -> Result<(), pylon_http::DataError> {
+            assert!(pylon_storage::pg_tx_store::tx_delete(
+                tx,
+                rt.manifest(),
+                "Film",
+                id
+            )?);
+            Ok(())
+        })
+        .unwrap();
+        return;
+    }
+    let conn = rt.lock_conn_pub().unwrap();
+    assert!(rt.delete_with_conn(&conn, "Film", id).unwrap());
 }
 
 #[test]
 fn sqlite_deleted_row_deletes_its_instance() {
-    let rt = Runtime::in_memory(manifest()).unwrap();
-    let jobs = JobQueue::new(100);
-    exercise(&rt, &jobs);
+    exercise(&Arc::new(Runtime::in_memory(manifest()).unwrap()));
 }
 
 #[test]
@@ -168,27 +235,11 @@ fn postgres_deleted_row_deletes_its_instance() {
     };
     let manifest = manifest();
     let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
-    for t in [
-        "\"Film\"",
-        "_pylon_after_edit",
-        "_pylon_service_destroy",
-        "_pylon_jobs",
-    ] {
+    for t in ["\"Film\"", "_pylon_after_edit", "_pylon_service_destroy"] {
         let _ = adapter.exec_raw(&format!("DROP TABLE IF EXISTS {t} CASCADE"));
     }
     let plan = adapter.plan_from_live(&manifest).unwrap();
     adapter.apply_plan(&plan).unwrap();
     let rt = Runtime::open_postgres(&url, manifest).unwrap();
-    // The Postgres queue: the dispatcher takes the outbox row and queues
-    // the destroy in one transaction.
-    let store = Arc::new(
-        pylon_runtime::pg_job_store::PgJobStore::open(
-            rt.pg_data_store_pub().unwrap().shared_pool(),
-            "service-row-test".into(),
-        )
-        .unwrap(),
-    );
-    let jobs = JobQueue::new(100);
-    jobs.attach_pg_store(Arc::clone(&store));
-    exercise(&rt, &jobs);
+    exercise(&Arc::new(rt));
 }

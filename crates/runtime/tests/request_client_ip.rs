@@ -9,7 +9,7 @@
 //! Needs `bun` on PATH (skipped with a message otherwise).
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

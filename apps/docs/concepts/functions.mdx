@@ -210,6 +210,10 @@ The three flavors expose different context surfaces:
 
 > A mutation handler is the transaction: every `ctx.db.*` call inside the handler shares one BEGIN/COMMIT, and a thrown error rolls everything back atomically. There's no `ctx.db.transact([...])` because the handler already wraps your writes; if you need batch atomicity from outside a mutation, use the HTTP `/api/transact` endpoint or call `runMutation` from an action.
 
+## Arguments
+
+`args` declares every field a caller may send. The handler receives only declared fields, also inside `v.object(...)` and `v.array(...)`, so a caller cannot add a column to a handler that writes its whole `args` object. The server logs the name of each field it leaves out. `v.any()` and `v.json()` keep the value as sent. A missing or mistyped field returns `INVALID_ARGS`.
+
 ## Auth (secure by default)
 
 Every function declares who can call it. The framework enforces this before the handler runs. A missing `if (!ctx.auth.userId)` check no longer leaks data, because the runtime made the check first.
@@ -406,6 +410,10 @@ For work that can outlast an HTTP request, return early and continue in
 | `headers` | Header names lowercased; repeated headers joined with `, `. |
 | `rawBody` | The exact body bytes, for signature checks. |
 | `clientIp` | The client IP Pylon uses for rate limits and the audit log, or `null`. See below. |
+
+A `GET` runs signed out, even when the browser sends a session cookie.
+Use it for a verification handshake or an unsubscribe link, in an action
+with `auth: "public"`.
 
 The action's `auth` mode applies. A provider does not sign in, so a
 receiver declares `auth: "public"` and verifies the provider's signature

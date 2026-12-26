@@ -746,7 +746,7 @@ impl PgLoroStore {
         update: &[u8],
     ) -> Result<Value, LoroStoreError> {
         let (doc, head) = self.hydrate_for_write(conn, entity, row_id)?;
-        crdt_apply_update(&doc, update).map_err(LoroStoreError::Decode)?;
+        crdt_apply_update(&doc, update)?;
         Self::persist_snapshot(conn, entity, row_id, &doc, head.as_ref())?;
         let projected = project_doc_to_json(&doc, fields);
         Ok(projected)

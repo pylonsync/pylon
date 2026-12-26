@@ -4,6 +4,21 @@
 
 ### Features
 
+* **policy:** an `auth` value the caller does not have (`auth.userId` of a visitor, `auth.tenantId` with no active org) equals nothing except a literal `null`. `data.ownerId == auth.userId` no longer allows a visitor to reach rows with no owner. `auth.userId == null` still finds visitors. To share rows that have no owner, write `data.ownerId == null`.
+* **entities:** a client can no longer write a `serverOnly` field through the entity routes or sync push. The write answers 403 `FORBIDDEN_FIELD`. Server functions write it as before.
+* **entities:** a client write whose value does not fit the type of a text, number, boolean or id field answers 400 `INVALID_FIELD_TYPE`. SQLite stored such a value.
+* **functions:** a function gets only the arguments that its `args` declare, also inside nested objects and unions. Other keys are dropped, and the server logs their names once. A webhook still gets the full body as `rawBody`.
+* **functions:** a `GET` to `/api/webhooks/<name>` runs with no signed-in user, so a link on another website cannot run a function as a visitor. Other methods run as the caller.
+* **ssr:** `auth: "user"` on a page or a route refuses visitors and guests on the server with 401. It had no effect before.
+* **auth:** an OAuth, org SSO or SAML sign-in finishes only in the browser that started it; another browser gets `SIGN_IN_OTHER_BROWSER`. A page on another origin that posts the code itself must fetch the start URL with `credentials: "include"`, or send the new `binding` value from the start answer with `code` and `state`.
+* **auth:** `POST /api/auth/email/change/confirm` needs the session of the user who asked for the change. Signed out it answers 401, and from another account 403 `WRONG_ACCOUNT`. The email names the account.
+* **auth:** phone sign-in needs a `phoneVerified` field on the User entity (501 `PHONE_SIGN_IN_NOT_SET_UP` without it) and signs in to an existing account only when its number is verified.
+* **auth:** a client can no longer write `walletAddress`, `phoneVerified`, `scimActive`, `scimId`, `scimExternalId`, `disabledAt`, `bannedAt` or `lockedAt` on a User row, nor `phone` when the entity declares `phoneVerified`. Write them in a server function.
+* **auth:** a membership mirrored from an identity provider (`removeMissing`, the default) ends when the provider ends the user's grant, and stops counting when the provider has not confirmed it for 7 days.
+* **auth:** a person who left an org and signs in through its SSO comes back with the role they had last, or the default role when that is lower. A custom `default_role` works; it became `member` before. Pylon adds the tables `_OrgFormerMember` and `_OrgMirror`.
+* **sync:** a pull sends each changed row once, as it is now, and only the id of a deleted row. Code that reads `data` of a pulled delete gets nothing.
+* **rooms:** `GET /api/rooms` lists a free room only to its members. An app that shows a public list of rooms needs an entity for it.
+* **rooms:** presence data has a limit of 16 KB, a room message 64 KB and a room name 512 bytes. A user can be in 100 rooms on one machine. A connection can open 2,000 collaborative documents and send 120 presence or topic frames a second.
 * **create-pylon:** the output ends with steps for a coding agent: read `AGENTS.md`, load the `pylon` skill, extend `/internal/design` and `/internal/components`, then build the screens. An agent that ran the command did not load those files, because its session started before they existed. `AGENTS.md` has the same start steps.
 * **auth:** an org admin can no longer change an owner's role or remove an owner; only an owner can. `PUT` and `DELETE /api/auth/orgs/:id/members/:user_id` answer 403 `FORBIDDEN`. The check, the last-owner check and the write are one transaction, so two owners cannot remove each other at the same time.
 * **auth:** an org invite stops working when its sender leaves the org or can no longer grant the invited role. The accept answers 400 `INVITE_WITHDRAWN`. Removing a member or lowering their role also deletes the pending invites they can no longer send and the pending invites to their own address. Server code that writes invite rows sets `invitedBy` to a member who may grant the role, or to an empty string.
@@ -110,6 +125,30 @@
 
 ### Bug Fixes
 
+* **auth:** with email verification required, an unverified user gets no more than a visitor from every route: pages, form routes, WebSocket, SSE, shards and all of `/api`, except the routes needed to verify the address.
+* **auth:** expired verification tokens are deleted every 10 minutes, used or not. `POST /api/auth/password/reset/request` answers 400 `INVALID_EMAIL` for text that is not an email address.
+* **auth:** an account can have 100 API keys. A key name can have 200 bytes and its scopes 4 KB.
+* **runtime:** a filter with an empty `$in` list inside a server function matches no row on SQLite, as it does outside one. An unknown filter operator is refused with `INVALID_FILTER`.
+* **sync:** a presence or topic frame from another room member carries only the room, event, topic and data, and the TypeScript, Swift and C# clients refuse one that claims to be a data change.
+* **ssr:** client navigation and redirects follow only `http`, `https`, `mailto`, `tel` and `sms` links, and a redirect with control characters is refused.
+* **encryption:** text that starts with `enc:` in an encrypted field is encrypted like any other text. It was stored as is, and could not be read again.
+* **ssr:** a cached markdown page is never marked `public`.
+* **runtime:** a page nested more than 256 levels deep has no markdown version. A shard socket takes frames of 1 MiB at most, and a WASM shard takes inputs of 64 KB at most. One IP address can use at most a quarter of the request slots.
+* **studio:** the Studio sign-in page reads only the operator accounts, not every linked account of the app.
+* **auth:** the connections a user made to other services are removed when the user is deleted and when their address is first proven.
+* **auth:** deleting a User row through the batch, transaction or sync routes ends the user's sessions, keys and connections, as the entity route does.
+* **auth:** a password change no longer overwrites a reset that finished first (409 `PASSWORD_CHANGED`), and a passkey registration no longer outlives the removal of the account's credentials.
+* **auth:** turning TOTP off or replacing its secret has the login rate limit. SCIM stores an address in lower case, as sign-in looks it up. Starting a connection to another service needs a session, not an API key.
+* **auth:** a tenant origin is trusted only as `https://<host>` on the default port, and a wallet sign-in message only for a plain host.
+* **runtime:** the request log does not keep the token of an org invite link. With `PYLON_TRUST_PROXY_HOPS`, all `X-Forwarded-For` lines count as one list. The user export and purge routes use the entity set in `auth.user.entity`.
+* **auth:** a passkey stays with the user who registered it (409 `PASSKEY_TAKEN`).
+* **auth:** sign-up, phone codes, password changes and org invites have rate limits. An invite email shows the org name on one line, without links.
+* **client:** the OAuth buttons of `<SignIn />` start at Pylon's start endpoint. `oauthStartUrl` is exported.
+* **crdt:** a document update from another machine follows the read rules of the row. An update that builds on edits the server does not have answers 409 `CRDT_MISSING_EDITS`.
+* **crdt:** the update rule of a document push reads through the push's own transaction on Postgres. It took a second database connection.
+* **sync:** a reactive query that starts during an org switch runs in the new org.
+* **services:** a new row with the id of a deleted row gets a new service instance. Until the old one is gone, `ctx.services.instance` throws `SERVICE_INSTANCE_DELETING`.
+* **jobs:** job ids are random, and `ctx.scheduler.cancel` cannot cancel the runtime's own jobs.
 * **studio:** `POST /admin/studio-ticket` accepts `PYLON_STUDIO_TOKEN` (32 characters or more), a key that a hosting platform holds to sign an app's owner in to Studio. The key opens no other route, and the environment of function code does not hold it. `pylon studio` answered 401 because Stack0 Cloud sent the read-only metrics token, which cannot open Studio.
 * **auth:** with `PYLON_REQUIRE_EMAIL_VERIFICATION=1`, a user whose email is not verified cannot create an API key.
 * **auth:** `DELETE /api/admin/users/<id>/purge` removes the user's API keys, passkeys, linked accounts and trusted devices too, and reports `api_keys_revoked`. Before, an API key of a purged user kept working.

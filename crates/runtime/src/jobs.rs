@@ -196,10 +196,6 @@ pub struct JobQueue {
     /// Monotonic counters for stats.
     completed_count: AtomicU64,
     failed_count: AtomicU64,
-    /// Monotonic ID counter.
-    next_id: AtomicU64,
-    /// Per-process prefix for globally unique job and lease ids.
-    instance_id: String,
     /// Optional persistent backing store. When set, every state transition is
     /// mirrored to SQLite so jobs survive restart. Failures to persist are
     /// logged but not surfaced — durability is best-effort, never blocking.
@@ -217,6 +213,21 @@ pub struct JobQueue {
     enqueue_once: Mutex<()>,
 }
 
+/// What the id of every job made by [`JobQueue::new_job`] starts with.
+const JOB_ID_PREFIX: &str = "job_";
+
+/// A job id. Functions cancel a job by its id alone, so the id is 128
+/// random bits: one id says nothing about another.
+fn new_job_id() -> String {
+    format!("{JOB_ID_PREFIX}{:032x}", rand::random::<u128>())
+}
+
+/// Whether `ctx.scheduler.cancel` may cancel this job. The jobs that the
+/// runtime names itself (afterEdit runs) are not a function's to cancel.
+pub(crate) fn is_scheduled_job_id(id: &str) -> bool {
+    id.starts_with(JOB_ID_PREFIX)
+}
+
 impl JobQueue {
     pub fn new(max_history: usize) -> Self {
         Self {
@@ -229,8 +240,6 @@ impl JobQueue {
             dead_letters: Mutex::new(VecDeque::new()),
             completed_count: AtomicU64::new(0),
             failed_count: AtomicU64::new(0),
-            next_id: AtomicU64::new(1),
-            instance_id: pylon_cluster::new_instance_id(),
             store: Mutex::new(None),
             pg_store: Mutex::new(None),
             lease_tokens: Mutex::new(HashMap::new()),
@@ -424,11 +433,9 @@ impl JobQueue {
         queue: &str,
         auth: Option<JobAuth>,
     ) -> Job {
-        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = format!("job_{}_{sequence}", self.instance_id);
         let now = now_iso();
         Job {
-            id: id.clone(),
+            id: new_job_id(),
             name: name.to_string(),
             payload,
             priority,
@@ -1253,6 +1260,25 @@ mod tests {
         // max_age 0 → prune everything completed before now.
         assert_eq!(q.cleanup_completed_jobs(0), 1);
         assert_eq!(store.count_by_status("completed"), 0);
+    }
+
+    /// One job's id must not lead to another's: `ctx.scheduler.cancel`
+    /// takes only the id.
+    #[test]
+    fn job_ids_are_random() {
+        let q = JobQueue::new(100);
+        let ids: std::collections::HashSet<String> = (0..100)
+            .map(|_| q.enqueue("test_job", serde_json::json!({})))
+            .collect();
+        assert_eq!(ids.len(), 100);
+        let mut starts = std::collections::HashSet::new();
+        for id in &ids {
+            let random = id.strip_prefix("job_").unwrap();
+            assert_eq!(random.len(), 32, "{id}");
+            assert!(random.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+            starts.insert(random[..16].to_string());
+        }
+        assert_eq!(starts.len(), 100, "no part shared by the jobs of a process");
     }
 
     #[test]

@@ -947,6 +947,11 @@ fn query_filtered_empty_in_returns_no_rows_no_sql_error() {
         .query_filtered("User", &serde_json::json!({"email": {"$in": []}}))
         .expect("empty $in should not fail with a SQL error");
     assert_eq!(hits.len(), 0);
+    // An operator that would add no condition is an error, not every row.
+    let err = rt
+        .query_filtered("User", &serde_json::json!({"email": {"$nin": ["x@x.com"]}}))
+        .unwrap_err();
+    assert_eq!(err.code, "INVALID_FILTER");
 }
 
 #[test]

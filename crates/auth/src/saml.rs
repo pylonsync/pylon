@@ -84,6 +84,10 @@ pub struct SamlStateRecord {
     /// victim cannot move the victim's guest rows into the attacker's
     /// account.
     pub guest_binding: Option<String>,
+    /// SHA-256 (hex) of the random cookie the start endpoint set. The ACS
+    /// signs in only the browser holding that cookie, and refuses a record
+    /// without one.
+    pub browser_binding: Option<String>,
 }
 
 /// 10-minute SAML state TTL — same as [`crate::org_sso::STATE_TTL_SECS`].
@@ -750,6 +754,7 @@ mod tests {
             error_callback_url: "u".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         };
         store.save_state(rec);
         assert!(store.take_state("rs_1", "acme").is_some());
@@ -771,6 +776,7 @@ mod tests {
             error_callback_url: "u".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         });
         assert!(store.take_state("rs_2", "evil").is_none());
         assert!(store.take_state("rs_2", "acme").is_some());

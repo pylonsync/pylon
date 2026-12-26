@@ -1498,6 +1498,10 @@ pub fn try_handle(
     {
         let url = request.url().to_string();
         if let Some(matched) = match_form_route(&url, &cfg.ssr_routes) {
+            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                let _ = respond(request, sign_in_required_response(cors_origin));
+                return Ok(());
+            }
             return serve_via_form_rpc(cfg, matched, request, cors_origin);
         }
     }
@@ -1767,6 +1771,10 @@ pub fn try_handle(
                     return Ok(());
                 }
             }
+            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                let _ = respond(request, sign_in_required_response(cors_origin));
+                return Ok(());
+            }
             // #277 Stage 2 — on-disk ISR fast path. A render that proved
             // itself anonymous-safe (Stage 1 `x-pylon-cacheable`) was teed to
             // `.pylon/.cache/ssr`. Serve it straight off disk — skipping the
@@ -1927,6 +1935,10 @@ pub fn try_handle(
                         respond_static_reader(request, file, length, ct, cache, cors_origin);
                         return Ok(());
                     }
+                }
+                if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                    let _ = respond(request, sign_in_required_response(cors_origin));
+                    return Ok(());
                 }
                 return serve_via_form_rpc(cfg, matched, request, cors_origin);
             }
@@ -3926,7 +3938,9 @@ fn serve_cached_ssr(
     // EXCEPT for a navigation payload: the origin keys HTML and JSON apart, but
     // a CDN keys on URL alone, so advertising `public` on the JSON would let it
     // be cached at the page's URL and then served to a real document request.
-    for h in build_ssr_response_headers(&page_headers, cors_origin, !nav, false, variant) {
+    // The markdown form of a page shares its URL the same way.
+    let shareable = !nav && md.is_none();
+    for h in build_ssr_response_headers(&page_headers, cors_origin, shareable, false, variant) {
         resp = resp.with_header(h);
     }
     let _ = respond(request, resp);
@@ -3962,8 +3976,9 @@ fn serve_cached_bucket_ssr(
         &page_headers,
         cors_origin,
         false,
-        // Never hand a navigation payload to a shared cache keyed on URL alone.
-        bucket_cdn_sharing_enabled() && !nav,
+        // Never hand a navigation payload or a markdown body to a shared
+        // cache keyed on URL alone.
+        bucket_cdn_sharing_enabled() && !nav && md.is_none(),
         variant,
     ) {
         resp = resp.with_header(h);
@@ -4368,6 +4383,24 @@ fn serve_via_form_rpc(
         serde_json::to_value(&matched.params).unwrap_or_else(|_| serde_json::json!({}));
     let search_params_json = parse_query_string(&query);
     let auth = resolve_request_auth(cfg, &cookies_map);
+    if let Some(rt) = cfg.runtime.as_ref() {
+        let caller = pylon_auth::AuthContext {
+            user_id: auth.user_id.clone(),
+            is_admin: auth.is_admin,
+            ..pylon_auth::AuthContext::anonymous()
+        };
+        if let Some((status, body)) = pylon_router::email_verification_gate(
+            &**rt,
+            &caller,
+            pylon_http::HttpMethod::from_str(&method),
+            &path_only,
+        ) {
+            let mut response = plain_response(status, &body, cors_origin);
+            response.add_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+            let _ = respond(request, response);
+            return Ok(());
+        }
+    }
 
     // Same cold-start runner-readiness wait as serve_via_ssr_rpc — a route
     // handler hit during the boot window shouldn't 500 either.
@@ -6006,6 +6039,40 @@ fn cookie_header_has_named(header_value: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether this request may open `route`. A route with `auth: "user"` needs a
+/// signed-in user, by the same rule as a function with `auth: "user"`: a guest
+/// session does not count. Runs before the shared page cache is read.
+fn route_auth_allows(
+    cfg: &FrontendConfig,
+    route: &pylon_kernel::ManifestRoute,
+    cookies: &std::collections::HashMap<String, String>,
+) -> bool {
+    if route.auth.as_deref().unwrap_or("public") == "public" {
+        return true;
+    }
+    let auth = resolve_request_auth(cfg, cookies);
+    auth.is_admin || (auth.user_id.is_some() && !auth.is_guest)
+}
+
+fn request_cookies(request: &Request) -> std::collections::HashMap<String, String> {
+    let mut cookies = std::collections::HashMap::new();
+    for h in request.headers() {
+        if !h.field.as_str().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for pair in h.value.as_str().split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=') {
+                cookies.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    cookies
+}
+
+fn sign_in_required_response(cors_origin: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    plain_response(401, "Sign in to open this page.", cors_origin)
 }
 
 fn resolve_request_auth(
@@ -8937,6 +9004,42 @@ mod tests {
         let mut cookies = std::collections::HashMap::new();
         cookies.insert("sid".to_string(), session.token.clone());
         resolve_request_auth(&cfg, &cookies).is_admin
+    }
+
+    #[test]
+    fn a_route_for_users_refuses_visitors_and_guests() {
+        let store = std::sync::Arc::new(pylon_auth::SessionStore::new());
+        let user = store.create("u1".into()).token;
+        let guest = store.create_guest().token;
+        let cookie = std::sync::Arc::new(pylon_auth::CookieConfig {
+            name: "sid".into(),
+            domain: None,
+            secure: false,
+            same_site: pylon_auth::SameSite::Lax,
+            max_age_secs: 3600,
+            path: "/".into(),
+        });
+        let cfg = FrontendConfig::from_env(std::path::Path::new(".")).with_session(store, cookie);
+        let route = |auth: Option<&str>| pylon_kernel::ManifestRoute {
+            path: "/account".into(),
+            mode: "ssr".into(),
+            auth: auth.map(Into::into),
+            ..Default::default()
+        };
+        let allows = |auth: Option<&str>, token: Option<&str>| {
+            let cookies = token
+                .map(|t| ("sid".to_string(), t.to_string()))
+                .into_iter()
+                .collect();
+            route_auth_allows(&cfg, &route(auth), &cookies)
+        };
+        for auth in [None, Some("public")] {
+            assert!(allows(auth, None));
+        }
+        assert!(allows(Some("user"), Some(&user)));
+        for token in [None, Some("no-such-session"), Some(guest.as_str())] {
+            assert!(!allows(Some("user"), token), "{token:?}");
+        }
     }
 
     #[test]

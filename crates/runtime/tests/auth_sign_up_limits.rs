@@ -74,6 +74,7 @@ fn start(sign_up_disabled: bool) -> (u16, Arc<Runtime>) {
         std::env::set_var("PYLON_REQUIRE_EMAIL_VERIFICATION", "1");
         std::env::set_var("PYLON_SESSION_IN_MEMORY", "1");
         std::env::set_var("PYLON_DISABLE_HIBP", "1");
+        std::env::set_var("PYLON_AUTH_SIGN_UP_IP_PER_MIN", "1000");
         std::env::remove_var("PYLON_OPENAPI_PUBLIC");
     });
     let port = loop {

@@ -11,6 +11,7 @@ import {
 	ApiError,
 	type AuthProvider,
 	listAuthProviders,
+	oauthStartUrl,
 	passwordLogin,
 	persistSession,
 	sendMagicLink,
@@ -382,8 +383,7 @@ function OAuthButtons() {
 					type="button"
 					onClick={() => {
 						if (typeof window !== "undefined") {
-							const callback = encodeURIComponent(window.location.href);
-							window.location.assign(`${p.auth_url}?callback=${callback}`);
+							window.location.assign(oauthStartUrl(p.provider, window.location.href));
 						}
 					}}
 					className="flex w-full items-center justify-center gap-2 rounded-md border border-[var(--pylon-rule,#e5e7eb)] bg-[var(--pylon-paper,#ffffff)] px-3 py-2 text-sm font-medium text-[var(--pylon-ink,#0a0a0a)] transition-colors hover:bg-[var(--pylon-paper-2,#f4f4f5)]"

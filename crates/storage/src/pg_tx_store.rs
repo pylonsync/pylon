@@ -238,15 +238,43 @@ pub fn tx_delete<C: PgConn>(
     let n = conn.execute(&sql, &[&id]).map_err(pg_err_to_data)?;
     if n > 0 {
         record_after_edit(conn, manifest, entity, id)?;
+        queue_service_destroys(conn, manifest, entity, id)?;
     }
     Ok(n > 0)
+}
+
+/// Queue the deletion of the deleted row's service instances, in the
+/// delete's own transaction. A new row with the same id does not take the
+/// entry back. The SQLite twin is pylon-runtime's
+/// `service_rows::queue_sqlite`.
+pub fn queue_service_destroys<C: PgConn>(
+    conn: &mut C,
+    manifest: &AppManifest,
+    entity: &str,
+    id: &str,
+) -> Result<(), DataError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for service in manifest.services_of_row(entity, id) {
+        conn.execute(
+            &format!(
+                "INSERT INTO {} (service, key, next_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (service, key) DO NOTHING",
+                pylon_kernel::SERVICE_DESTROY_TABLE
+            ),
+            &[&service, &id, &now],
+        )
+        .map_err(pg_err_to_data)?;
+    }
+    Ok(())
 }
 
 /// Note the row in the outbox in the write's own transaction, so a
 /// committed write always gets its `afterEdit` run (the runtime's
 /// dispatcher turns due rows into jobs). Writes in one window share the
-/// row. An entity that a service with `per` names is noted too: the
-/// dispatcher deletes the instance of a row that is gone.
+/// row.
 pub fn record_after_edit<C: PgConn>(
     conn: &mut C,
     manifest: &AppManifest,
@@ -268,7 +296,7 @@ pub fn record_after_edit<C: PgConn>(
             // this write.
             // `gen` is random per inserted row and kept on conflict; the
             // job id carries it (see pylon-runtime's after_edit.rs).
-            "INSERT INTO {} (entity, row_id, due_at, gen) VALUES ($1, $2, $3, $4) \
+            "INSERT INTO {} (entity, row_id, due_at, gen, deletes_queued) VALUES ($1, $2, $3, $4, true) \
              ON CONFLICT (entity, row_id, due_at) DO UPDATE SET due_at = EXCLUDED.due_at",
             pylon_kernel::AFTER_EDIT_TABLE
         ),
@@ -303,8 +331,8 @@ pub fn record_after_edits<C: PgConn>(
     conn.execute(
         &format!(
             // Same row shape and conflict rule as `record_after_edit`.
-            "INSERT INTO {} (entity, row_id, due_at, gen) \
-             SELECT $1, u.row_id, $2, u.gen FROM unnest($3::text[], $4::bigint[]) AS u(row_id, gen) \
+            "INSERT INTO {} (entity, row_id, due_at, gen, deletes_queued) \
+             SELECT $1, u.row_id, $2, u.gen, true FROM unnest($3::text[], $4::bigint[]) AS u(row_id, gen) \
              ON CONFLICT (entity, row_id, due_at) DO UPDATE SET due_at = EXCLUDED.due_at",
             pylon_kernel::AFTER_EDIT_TABLE
         ),

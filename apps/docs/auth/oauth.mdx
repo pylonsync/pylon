@@ -3,7 +3,7 @@ title: OAuth — 25+ providers + OIDC
 description: "Configure built-in OAuth providers or connect any OpenID Connect provider through discovery."
 ---
 
-Pylon ships native OAuth for 25 providers, plus OpenID Connect discovery for any compliant IdP (Auth0, Okta, Keycloak, Cognito, Logto, Authentik, Zitadel...). A user clicks sign in, goes to the provider, and returns with a session token. Single-use state tokens protect against CSRF and survive a server restart mid-handshake. Pylon uses PKCE for providers that require it (Twitter/X, Kick) and `response_mode=form_post` for Apple. Pylon handles the provider-specific details; you set two env vars per provider.
+Pylon ships native OAuth for 25 providers, plus OpenID Connect discovery for any compliant IdP (Auth0, Okta, Keycloak, Cognito, Logto, Authentik, Zitadel...). A user clicks sign in, goes to the provider, and returns with a session token. Single-use state tokens and a cookie tie each sign-in to the browser that started it, and survive a server restart mid-handshake. Pylon uses PKCE for providers that require it (Twitter/X, Kick) and `response_mode=form_post` for Apple. Pylon handles the provider-specific details; you set two env vars per provider.
 
 ## Built-in providers
 
@@ -108,14 +108,14 @@ The provider id is the lowercase of the env-var prefix (`auth0` here). Pylon fet
 
 ```
                         ┌──────────────────────────────────────┐
-client  →  GET /api/auth/login/google?callback=…              │
-   ←  { redirect: "https://accounts.google.com/o/oauth2/...", state: "xyz" }
+browser →  GET /api/auth/login/google?callback=…&redirect=1    │
+   ←  302 to https://accounts.google.com/o/oauth2/...          │
+       + a sign-in cookie that lasts 10 minutes                │
                                                                │
-client  →  redirects user to Google                            │
    ←  user grants access, Google redirects to                  │
        /api/auth/callback/google?code=...&state=xyz            │
                                                                │
-server  →  validates state (CSRF check)                        │
+server  →  validates state and the sign-in cookie              │
         →  exchanges code for access_token (+ id_token)        │
         →  fetches userinfo from Google (or decodes id_token)  │
         →  upserts User row                                    │
@@ -154,14 +154,14 @@ has several linked providers, the most recently used one wins.
 
 ### JSON flow (manual)
 
-For SPAs or native apps that want to control the redirect themselves:
+For an SPA or a native app that handles the return itself. Set `PYLON_OAUTH_<PROVIDER>_REDIRECT` to your own page or app link, and request the start URL without `redirect=1`:
 
 ```bash
 curl 'https://your-app/api/auth/login/google?callback=https://your-app/dashboard'
-# → { "redirect": "https://accounts.google.com/...", "state": "xyz" }
+# → { "redirect": "https://accounts.google.com/...", "state": "xyz", "binding": "5f2c..." }
 ```
 
-You navigate the browser to `redirect`, the user comes back to your app's `?code=...&state=xyz` URL, and you POST it to the callback:
+Navigate to `redirect`. The user comes back to your `?code=...&state=xyz` URL. Check that `state` is the one you got, and POST it to the callback:
 
 ```bash
 curl -X POST https://your-app/api/auth/callback/google \
@@ -180,6 +180,23 @@ Response:
 }
 ```
 
+Pylon answers a web page only when that page started the sign-in. One of these must be true, or the answer is 403 `SIGN_IN_OTHER_BROWSER`:
+
+- The page fetched the start URL with cookies. This is the default on the same origin. From another origin, use `credentials: "include"` in both requests.
+- The page sends the `binding` value from the start in the body, next to `code` and `state`. Use this when the browser blocks cookies between your page and Pylon. Keep the value in `sessionStorage`.
+
+A native app sends no `Origin` header. It gets the token without either, and the answer never sets a session cookie. The app must compare `state` itself.
+
+### Native apps
+
+Use the platform's own sign-in where you can: see [Native sign-in](/auth/native). To sign in through the system browser, open the start URL itself there, with `redirect=1`:
+
+```
+https://your-app/api/auth/login/google?callback=https://your-app/app-return&redirect=1
+```
+
+An app can also open the `redirect` value from the JSON answer. When the provider then returns to Pylon's own callback, that browser has no sign-in cookie, so Pylon sends it to the provider a second time and signs it in on the second return. The user often does not see this, but Apple asks again.
+
 ## CSRF protection
 
 Every OAuth start mints a random state token (256 bits, prefixed `pylon_`) that expires after 10 minutes and is single-use. The callback rejects the request if:
@@ -188,6 +205,15 @@ Every OAuth start mints a random state token (256 bits, prefixed `pylon_`) that 
 - The state has expired
 - The state was already used (replay)
 - The state was minted for a different provider (e.g. Google state on a GitHub callback)
+- Another browser started the sign-in
+
+For the last check, the start sets a random `HttpOnly` cookie and stores its hash with the state. Without it, a person could sign in at the provider with their own account and send the callback link to somebody else, who would then be signed in to that person's account.
+
+The cookie belongs to the host of `PYLON_OAUTH_<PROVIDER>_REDIRECT`. A sign-in that starts on another host of your app is first redirected to that host. Sign-ins in several tabs each finish.
+
+Follow the start URL in the browser. A server or an app that requests it with `redirect=1` and passes the `Location` on to a browser breaks the sign-in, because that browser does not get the cookie.
+
+On `http://localhost` Pylon sets two forms of the cookie, because browsers differ on `Secure` cookies there. On any other `http://` address, Chrome sends the cookie with a form post (Apple, SAML) only in its first two minutes.
 
 State storage defaults to in-memory; the runtime swaps in a SQLite or Postgres backend so a server restart mid-handshake doesn't break in-flight sign-ins. PKCE verifiers ride along in the same record for providers that need them.
 
@@ -282,6 +308,7 @@ Use this in your sign-in UI to render only the buttons you've configured.
 | `PROVIDER_NOT_FOUND` | 404 | `PYLON_OAUTH_<PROVIDER>_*` env vars not set, or unknown provider id |
 | `OAUTH_PROVIDER_BROKEN` | 500 | OIDC discovery failed or provider misconfigured |
 | `OAUTH_INVALID_STATE` | 403 | State missing, expired, or replayed |
+| `SIGN_IN_OTHER_BROWSER` | 403, or `oauth_error` on the error callback | Another browser started the sign-in, or this one does not accept cookies |
 | `OAUTH_TOKEN_EXCHANGE_FAILED` | 502 | Provider rejected the code exchange — common when client secret is wrong, redirect URI doesn't match, or PKCE verifier mismatch |
 | `UNTRUSTED_REDIRECT` | 403 | `?callback=` origin is not in `manifest.auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`). Loopback is auto-trusted. |
 

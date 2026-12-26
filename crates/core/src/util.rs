@@ -393,6 +393,39 @@ pub fn effective_query_limit(client_limit: Option<u64>) -> u64 {
     client_limit.map(|n| n.min(cap)).unwrap_or(cap)
 }
 
+/// Check the operators of one field in a query filter, such as
+/// `{ "$gt": 3, "$lt": 9 }`. Every backend's query builder calls this.
+///
+/// An operator the builder does not know, a list operator without a list and
+/// an empty object add no condition, so the query would return rows the
+/// caller meant to leave out. They are refused instead.
+pub fn check_filter_operators(
+    field: &str,
+    operators: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if operators.is_empty() {
+        return Err(format!("the filter on \"{field}\" is an empty object"));
+    }
+    for (operator, value) in operators {
+        let expected = match operator.as_str() {
+            "$eq" | "$not" | "$distinct" | "$gt" | "$gte" | "$lt" | "$lte" => None,
+            "$in" | "$eqAll" | "$distinctAll" => (!value.is_array()).then_some("a list"),
+            "$like" => (!value.is_string()).then_some("a string"),
+            _ => {
+                return Err(format!(
+                    "the filter on \"{field}\" has an unknown operator \"{operator}\""
+                ))
+            }
+        };
+        if let Some(expected) = expected {
+            return Err(format!(
+                "\"{operator}\" in the filter on \"{field}\" takes {expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // DSN redaction (keep DB passwords out of logs / error strings)
 // ---------------------------------------------------------------------------
@@ -440,6 +473,28 @@ pub fn redact_dsn(dsn: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_operator_that_adds_no_condition_is_refused() {
+        let check = |v: serde_json::Value| check_filter_operators("owner", v.as_object().unwrap());
+        for refused in [
+            serde_json::json!({}),
+            serde_json::json!({ "$ne": "a" }),
+            serde_json::json!({ "$in": null }),
+            serde_json::json!({ "$in": "a" }),
+            serde_json::json!({ "$like": null }),
+            serde_json::json!({ "$gt": 1, "nested": 2 }),
+        ] {
+            assert!(check(refused.clone()).is_err(), "{refused}");
+        }
+        for accepted in [
+            serde_json::json!({ "$in": [] }),
+            serde_json::json!({ "$gt": 1, "$lte": null }),
+            serde_json::json!({ "$not": null, "$like": "x" }),
+        ] {
+            assert!(check(accepted.clone()).is_ok(), "{accepted}");
+        }
+    }
 
     #[test]
     fn effective_query_limit_clamps_and_defaults() {
