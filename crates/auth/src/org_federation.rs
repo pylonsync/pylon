@@ -185,6 +185,16 @@ fn plan_refresh(
     })
 }
 
+fn store_unconfirmed(orgs: &OrgStore, user_id: &str) {
+    if let Err(e) = orgs.record_unconfirmed(user_id) {
+        tracing::warn!(
+            "[org] storing the failed mirror of user={user_id} failed: {} {}",
+            e.code,
+            e.message
+        );
+    }
+}
+
 /// Reconcile the user's local memberships against the IdP's claim. The
 /// memberships count as confirmed only when every one the claim changes or
 /// ends was written.
@@ -212,6 +222,7 @@ pub fn mirror_external_orgs(
         Err(e) => {
             log_read_failed(e);
             report.failed = 1;
+            store_unconfirmed(orgs, user_id);
             return report;
         }
     };
@@ -296,12 +307,9 @@ pub fn mirror_external_orgs(
             },
         }
     }
-    let recorded = if confirmed {
-        orgs.record_mirrored(user_id)
-    } else {
-        orgs.record_unconfirmed(user_id)
-    };
-    if let Err(e) = recorded {
+    if !confirmed {
+        store_unconfirmed(orgs, user_id);
+    } else if let Err(e) = orgs.record_mirrored(user_id) {
         tracing::warn!(
             "[org] storing the mirror time of user={user_id} failed: {} {}",
             e.code,

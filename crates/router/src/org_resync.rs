@@ -57,6 +57,8 @@ pub struct ResyncError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// The IdP ended the user's grant, so no mirrored membership counts.
+    pub grant_ended: bool,
 }
 
 impl ResyncError {
@@ -65,6 +67,7 @@ impl ResyncError {
             status,
             code,
             message: message.into(),
+            grant_ended: false,
         }
     }
 }
@@ -121,10 +124,14 @@ pub fn resync_with(
             TOKEN_REFRESH_BUFFER_SECS,
         )
         .map_err(|e| {
-            if e.grant_ended() {
+            let grant_ended = e.grant_ended();
+            if grant_ended {
                 apply_claim(orgs, fed, user_id, Some(&[]));
             }
-            refresh_error(e)
+            ResyncError {
+                grant_ended,
+                ..refresh_error(e)
+            }
         })?;
     let access_token = account
         .access_token
@@ -350,21 +357,17 @@ impl OrgResync {
             return never_mirrored.then_some(role);
         }
         match resync_with(&inner.orgs, &inner.accounts, user_id) {
+            Ok(_) if inner.is_confirmed(user_id) => {}
             // An answer without the orgs claim, or one that could not be
             // stored, confirms nothing.
-            Ok(_)
-                if !inner.is_confirmed(user_id)
-                    && !matches!(inner.orgs.mirrored_at(user_id), Ok(None)) =>
-            {
-                return None
-            }
+            Ok(report) if !never_mirrored || report.failed > 0 => return None,
             Ok(_) => {}
             // They signed in some other way and were added here, not by the
             // mirror.
             Err(e) if e.code == "ACCOUNT_NOT_FOUND" && never_mirrored => {}
             Err(e) => {
                 tracing::warn!("[org] federation resync failed for user={user_id}: {e}");
-                if !never_mirrored {
+                if !never_mirrored || e.grant_ended {
                     return None;
                 }
                 // Count the age from here.

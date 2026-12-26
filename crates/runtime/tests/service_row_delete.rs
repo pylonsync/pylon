@@ -169,6 +169,26 @@ fn exercise(rt: &Arc<Runtime>) {
     assert_eq!(queue[0].1, kept);
 }
 
+#[test]
+fn an_outbox_of_an_older_runtime_gets_the_new_column() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _pylon_after_edit (entity TEXT NOT NULL, row_id TEXT NOT NULL,
+             due_at INTEGER NOT NULL, gen INTEGER NOT NULL, PRIMARY KEY (entity, row_id, due_at));
+         INSERT INTO _pylon_after_edit VALUES ('Film', 'f1', 1, 1);",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        pylon_runtime::after_edit::ensure_table_sqlite(&conn).unwrap();
+    }
+    let marked: Option<i64> = conn
+        .query_row("SELECT deletes_queued FROM _pylon_after_edit", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(marked, None);
+}
+
 fn note_in_outbox(rt: &Runtime, id: &str) {
     let sql = format!(
         "INSERT INTO _pylon_after_edit (entity, row_id, due_at, gen) VALUES ('Film', '{id}', 1, 1)"

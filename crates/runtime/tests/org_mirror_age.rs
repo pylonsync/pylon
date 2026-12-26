@@ -330,7 +330,25 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     let resync = app.resync();
     assert!(!resync.is_member(&org, "u5"));
     assert!(!resync.is_member(&org, "u5"), "nor on the next request");
-    sql("DROP TRIGGER keep_members;");
+    app.link("u6");
+    app.orgs.add_member(&org, "u6", OrgRole::Admin);
+    set(&|idp| idp.grant = false);
+    let resync = app.resync();
+    assert!(
+        !resync.is_member(&org, "u6"),
+        "the provider ended the grant"
+    );
+    assert!(!resync.is_member(&org, "u6"));
+    assert_eq!(app.orgs.mirrored_at("u6").unwrap(), Some(0));
+    // Not even the failure can be stored.
+    app.link("u7");
+    app.orgs.add_member(&org, "u7", OrgRole::Admin);
+    sql("CREATE TRIGGER no_mirror BEFORE INSERT ON \"_OrgMirror\" \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;");
+    assert!(!app.resync().is_member(&org, "u7"));
+    set(&|idp| idp.grant = true);
+    assert!(!app.resync().is_member(&org, "u7"));
+    sql("DROP TRIGGER no_mirror; DROP TRIGGER keep_members;");
     set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
 
     // An org made here, and a member added here who never signed in through
