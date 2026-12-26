@@ -319,6 +319,20 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
     assert!(app.resync().is_member(&org, "u3"));
 
+    // The same for a user the provider answers for the first time.
+    app.link("u5");
+    app.orgs.add_member(&org, "u5", OrgRole::Admin);
+    set(&|idp| idp.orgs = json!([]));
+    sql(
+        "CREATE TRIGGER keep_members BEFORE DELETE ON \"OrgMember\" \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let resync = app.resync();
+    assert!(!resync.is_member(&org, "u5"));
+    assert!(!resync.is_member(&org, "u5"), "nor on the next request");
+    sql("DROP TRIGGER keep_members;");
+    set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
+
     // An org made here, and a member added here who never signed in through
     // the provider, have nothing to confirm.
     set(&|idp| idp.reachable = false);

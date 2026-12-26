@@ -18,9 +18,9 @@
 //! per window.
 //!
 //! Runtimes up to 0.22.104 also note deleted rows of an entity that a
-//! service with `per` names here. During an upgrade such entries are still
-//! in the table, so the dispatcher queues the instance of a row that is gone
-//! (see `service_rows.rs`).
+//! service with `per` names here. After an upgrade such entries are still in
+//! the table, so for [`UPGRADE_SECS`] the dispatcher queues the instance of a
+//! row that is gone (see `service_rows.rs`).
 
 use std::sync::Arc;
 
@@ -164,11 +164,25 @@ pub(crate) fn due_job(
     Some(job)
 }
 
+/// How long after its first dispatch a process looks for entries of an older
+/// runtime. Longer than an `afterEdit` window and a rolling deploy.
+const UPGRADE_SECS: u64 = 15 * 60;
+
+fn may_hold_entries_of_an_older_runtime() -> bool {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FIRST
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        < UPGRADE_SECS
+}
+
 /// Turn due outbox rows into jobs and delete them. Returns how many it
 /// took. A row of an entity that no longer has a hook is deleted.
 pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, String> {
     let now = now_secs() as i64;
     let manifest = runtime.manifest();
+    let after_upgrade = may_hold_entries_of_an_older_runtime();
     // The Postgres queue: the job and the delete commit together. Any other
     // queue (SQLite's, or the in-memory one PYLON_JOBS_IN_MEMORY selects)
     // takes the enqueue-then-delete path below.
@@ -193,7 +207,9 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
                     if let Some(job) = due_job(jobs, manifest, &entity, &row_id, due_at, gen) {
                         crate::pg_job_store::insert_job(&mut tx, &job).map_err(pg_err)?;
                     }
-                    crate::service_rows::queue_if_gone_pg(&mut tx, manifest, &entity, &row_id)?;
+                    if after_upgrade {
+                        crate::service_rows::queue_if_gone_pg(&mut tx, manifest, &entity, &row_id)?;
+                    }
                     tx.execute(
                         "DELETE FROM _pylon_after_edit \
                          WHERE entity = $1 AND row_id = $2 AND due_at = $3",
@@ -214,7 +230,9 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
             jobs.try_enqueue_once(job)?;
         }
         // Before the outbox row goes, like the job. Queueing twice is one row.
-        crate::service_rows::queue_if_gone(runtime, entity, row_id)?;
+        if after_upgrade {
+            crate::service_rows::queue_if_gone(runtime, entity, row_id)?;
+        }
         delete_row(runtime, entity, row_id, *due_at)?;
     }
     Ok(due.len())

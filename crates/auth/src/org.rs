@@ -506,6 +506,20 @@ impl OrgStore {
             .map(|row| parse_unix_seconds(row.get("mirroredAt"))))
     }
 
+    /// Store that the identity provider answered for `user_id` and the answer
+    /// could not be applied, so their mirrored memberships do not count
+    /// until one is confirmed. An earlier confirmation stays.
+    pub fn record_unconfirmed(&self, user_id: &str) -> Result<(), DataError> {
+        if self.is_disabled()
+            || !self.has_entity(ORG_MIRROR_ENTITY)
+            || self.mirror_row(user_id)?.is_some()
+        {
+            return Ok(());
+        }
+        let stamp = serde_json::json!({ "userId": user_id, "mirroredAt": 0 });
+        self.store.insert(ORG_MIRROR_ENTITY, &stamp).map(|_| ())
+    }
+
     /// Store that the identity provider confirmed `user_id`'s mirrored
     /// memberships now.
     pub fn record_mirrored(&self, user_id: &str) -> Result<(), DataError> {

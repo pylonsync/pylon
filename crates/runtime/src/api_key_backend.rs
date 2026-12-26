@@ -284,7 +284,12 @@ mod pg {
         fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String> {
             self.conn
                 .with_client(|c| -> Result<bool, postgres::Error> {
-                    let mut tx = c.transaction()?;
+                    // Read committed: the count sees the keys committed while
+                    // this request waited for the lock.
+                    let mut tx = c
+                        .build_transaction()
+                        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                        .start()?;
                     // Requests that create a key for the same user wait for
                     // each other here, on every machine.
                     tx.execute(

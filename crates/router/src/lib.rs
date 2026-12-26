@@ -3705,8 +3705,11 @@ pub fn reject_client_forbidden_fields(
 /// value as sent, so both must see the same one. A ProseMirror document is a
 /// JSON object, also on a `richtext` field.
 fn value_fits_type(value: &serde_json::Value, field: &pylon_kernel::ManifestField) -> bool {
-    if value.is_null() || field.crdt == Some(pylon_kernel::CrdtAnnotation::ProseMirror) {
+    if value.is_null() {
         return true;
+    }
+    if field.crdt == Some(pylon_kernel::CrdtAnnotation::ProseMirror) {
+        return value.is_object();
     }
     match field.field_type.as_str() {
         "bool" => value.is_boolean(),
@@ -12132,6 +12135,9 @@ mod privileged_user_write_tests {
         let doc = serde_json::json!({ "type": "doc", "content": [] });
         let prose = field("richtext", Some(pylon_kernel::CrdtAnnotation::ProseMirror));
         assert!(value_fits_type(&doc, &prose));
+        for bad in ["true", "\"text\"", "[]", "1"] {
+            assert!(!value_fits_type(&json(bad), &prose), "{bad}");
+        }
     }
 
     #[test]

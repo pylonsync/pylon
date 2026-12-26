@@ -352,7 +352,12 @@ impl OrgResync {
         match resync_with(&inner.orgs, &inner.accounts, user_id) {
             // An answer without the orgs claim, or one that could not be
             // stored, confirms nothing.
-            Ok(_) if !never_mirrored && !inner.is_confirmed(user_id) => return None,
+            Ok(_)
+                if !inner.is_confirmed(user_id)
+                    && !matches!(inner.orgs.mirrored_at(user_id), Ok(None)) =>
+            {
+                return None
+            }
             Ok(_) => {}
             // They signed in some other way and were added here, not by the
             // mirror.
