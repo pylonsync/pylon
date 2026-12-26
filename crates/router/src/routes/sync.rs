@@ -1177,7 +1177,8 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
     )
 }
 
-/// Ids per query when a delta page reads its current rows.
+/// Ids per query when a delta page reads its current rows. A lower
+/// `PYLON_QUERY_MAX_LIMIT` makes the chunks smaller.
 const CURRENT_ROW_CHUNK: usize = 500;
 
 /// Apply the read-policy fence to one page of change events. The log
@@ -1236,9 +1237,12 @@ fn project_changes_for_caller(
     }
     // The rows the caller may read now, by entity and id.
     let mut current: HashMap<(String, String), serde_json::Value> = HashMap::new();
+    // A query returns at most `query_max_limit` rows, and a row missing from
+    // the answer goes out as deleted.
+    let chunk_size = CURRENT_ROW_CHUNK.min(pylon_kernel::util::query_max_limit() as usize);
     for (entity, ids) in wanted {
         let ids: Vec<&str> = ids.into_iter().collect();
-        for chunk in ids.chunks(CURRENT_ROW_CHUNK) {
+        for chunk in ids.chunks(chunk_size) {
             let rows = ctx
                 .store
                 .query_filtered(entity, &serde_json::json!({ "id": { "$in": chunk } }))?;

@@ -474,6 +474,48 @@ fn oidc_token_backend_rotation_is_set_once_under_concurrency() {
     b.revoke_grant(&format!("{hash}-grant")).unwrap();
 }
 
+/// Requests that create keys together never pass the limit, and another
+/// user's keys do not count.
+fn keeps_the_key_limit(api_keys: &dyn pylon_auth::api_key::ApiKeyBackend) {
+    let run = format!("{:x}", rand::random::<u64>());
+    let key = |owner: &str, n: usize| pylon_auth::api_key::ApiKey {
+        id: format!("key_{owner}_{n}_{run}"),
+        user_id: format!("{owner}-{run}"),
+        name: "k".into(),
+        prefix: "p".into(),
+        secret_hash: "h".into(),
+        scopes: None,
+        expires_at: None,
+        last_used_at: None,
+        created_at: 100,
+    };
+    assert!(api_keys.put_within_limit(&key("other", 0), 3).unwrap());
+    let stored = std::thread::scope(|s| {
+        let tries: Vec<_> = (0..12)
+            .map(|n| {
+                let key = key("limited", n);
+                s.spawn(move || api_keys.put_within_limit(&key, 3).unwrap())
+            })
+            .collect();
+        tries
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|ok| *ok)
+            .count()
+    });
+    assert_eq!(stored, 3);
+    assert_eq!(api_keys.list_for_user(&format!("limited-{run}")).len(), 3);
+}
+
+#[test]
+fn every_key_store_keeps_the_limit() {
+    keeps_the_key_limit(&pylon_auth::api_key::InMemoryApiKeyBackend::new());
+    keeps_the_key_limit(&pylon_runtime::api_key_backend::SqliteApiKeyBackend::in_memory().unwrap());
+    if let Some(url) = pg_url() {
+        keeps_the_key_limit(&PostgresApiKeyBackend::with_pool(pool(&url)).unwrap());
+    }
+}
+
 /// Each store removes every credential of one user, reports the count, and
 /// leaves another user's credentials alone.
 fn clears_one_user(

@@ -329,8 +329,13 @@ impl OrgResync {
             self.spawn_if_due(user_id);
             return Some(role);
         }
-        if !inner.orgs.is_mirrored(org_id) {
-            return Some(role);
+        match inner.orgs.is_mirrored(org_id) {
+            Ok(true) => {}
+            Ok(false) => return Some(role),
+            Err(e) => {
+                tracing::warn!("[org] reading org {org_id} failed: {}", e.message);
+                return None;
+            }
         }
         // One check per user at a time: the requests of one page load wait
         // here for the first of them.
@@ -345,6 +350,9 @@ impl OrgResync {
             return never_mirrored.then_some(role);
         }
         match resync_with(&inner.orgs, &inner.accounts, user_id) {
+            // An answer without the orgs claim, or one that could not be
+            // stored, confirms nothing.
+            Ok(_) if !never_mirrored && !inner.is_confirmed(user_id) => return None,
             Ok(_) => {}
             // They signed in some other way and were added here, not by the
             // mirror.

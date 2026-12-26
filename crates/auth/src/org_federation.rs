@@ -28,7 +28,7 @@
 //! The decisions are pure ([`plan_mirror`]) so they are unit-testable;
 //! [`mirror_external_orgs`] applies them through an [`OrgStore`].
 
-use crate::org::{OrgRole, OrgStore};
+use crate::org::{MemberChangeError, OrgRole, OrgStore};
 use crate::ExternalOrg;
 use pylon_kernel::ManifestAuthOrgFederation;
 
@@ -185,7 +185,9 @@ fn plan_refresh(
     })
 }
 
-/// Reconcile the user's local memberships against the IdP's claim.
+/// Reconcile the user's local memberships against the IdP's claim. The
+/// memberships count as confirmed only when every one the claim changes or
+/// ends was written.
 pub fn mirror_external_orgs(
     orgs: &OrgStore,
     cfg: &ManifestAuthOrgFederation,
@@ -198,8 +200,22 @@ pub fn mirror_external_orgs(
         return report;
     };
     let field = cfg.external_id_field.as_str();
-    let memberships: Vec<LocalMirror> = orgs
-        .list_external_for_user(field, user_id)
+    let read_failed = |e: pylon_http::DataError| {
+        tracing::warn!(
+            "[org] federation mirror for user={user_id} could not read the orgs: {} {}",
+            e.code,
+            e.message
+        );
+        MirrorReport {
+            failed: 1,
+            ..Default::default()
+        }
+    };
+    let memberships = match orgs.list_external_for_user(field, user_id) {
+        Ok(rows) => rows,
+        Err(e) => return read_failed(e),
+    };
+    let memberships: Vec<LocalMirror> = memberships
         .into_iter()
         .map(|(org, external_id, role)| LocalMirror {
             org_id: org.id,
@@ -208,19 +224,30 @@ pub fn mirror_external_orgs(
         })
         .collect();
     let slug_field = cfg.slug_field.as_deref();
-    let existing: Vec<LocalOrg> = claim
-        .iter()
-        .filter_map(|ext| {
-            let org = orgs.find_by_external_id(field, &ext.id)?;
-            let slug = slug_field.and_then(|f| orgs.field_of(&org.id, f));
-            Some(LocalOrg {
-                external_id: ext.id.clone(),
-                org_id: org.id,
-                name: org.name,
-                slug,
-            })
-        })
-        .collect();
+    let mut existing: Vec<LocalOrg> = Vec::new();
+    for ext in claim {
+        let org = match orgs.find_by_external_id(field, &ext.id) {
+            Ok(Some(org)) => org,
+            Ok(None) => continue,
+            Err(e) => return read_failed(e),
+        };
+        let slug = slug_field.and_then(|f| orgs.field_of(&org.id, f));
+        existing.push(LocalOrg {
+            external_id: ext.id.clone(),
+            org_id: org.id,
+            name: org.name,
+            slug,
+        });
+    }
+    let mut confirmed = true;
+    let mut change_failed = |report: &mut MirrorReport, org_id: &str, e: MemberChangeError| {
+        tracing::warn!(
+            "[org] federation mirror for user={user_id} could not change the membership in org={org_id}: {}",
+            e.code()
+        );
+        report.failed += 1;
+        confirmed = false;
+    };
     for step in plan_mirror(cfg, declared_roles, claim, &existing, &memberships) {
         match step {
             MirrorStep::Create { external, role } => {
@@ -247,18 +274,25 @@ pub fn mirror_external_orgs(
                 report.joined += 1;
             }
             MirrorStep::SetRole { org_id, role } => {
-                if orgs.mirror_role(&org_id, user_id, role) {
-                    report.role_changed += 1;
+                match orgs.mirror_role(&org_id, user_id, role) {
+                    Ok(true) => report.role_changed += 1,
+                    Ok(false) => {}
+                    Err(e) => change_failed(&mut report, &org_id, e),
                 }
             }
-            MirrorStep::Remove { org_id } => {
-                if orgs.mirror_removal(&org_id, user_id) {
-                    report.removed += 1;
-                }
-            }
+            MirrorStep::Remove { org_id } => match orgs.mirror_removal(&org_id, user_id) {
+                Ok(true) => report.removed += 1,
+                Ok(false) => {}
+                Err(e) => change_failed(&mut report, &org_id, e),
+            },
         }
     }
-    if let Err(e) = orgs.record_mirrored(user_id) {
+    let recorded = if confirmed {
+        orgs.record_mirrored(user_id)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = recorded {
         tracing::warn!(
             "[org] storing the mirror time of user={user_id} failed: {} {}",
             e.code,

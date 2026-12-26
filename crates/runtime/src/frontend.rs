@@ -1755,10 +1755,6 @@ pub fn try_handle(
                 variant = if md_request.is_some() { "markdown" } else { "html" },
                 "SSR match"
             );
-            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
-                let _ = respond(request, sign_in_required_response(cors_origin));
-                return Ok(());
-            }
             // A dynamic-segment match yields to a real `public/` file
             // (Next semantics) — see dynamic_match_public_override.
             if let Some(file_path) =
@@ -1774,6 +1770,10 @@ pub fn try_handle(
                     respond_static_reader(request, file, length, ct, cache, cors_origin);
                     return Ok(());
                 }
+            }
+            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                let _ = respond(request, sign_in_required_response(cors_origin));
+                return Ok(());
             }
             // #277 Stage 2 — on-disk ISR fast path. A render that proved
             // itself anonymous-safe (Stage 1 `x-pylon-cacheable`) was teed to
@@ -1921,10 +1921,6 @@ pub fn try_handle(
         if matches!(request.method(), Method::Get) {
             if let Some(matched) = match_form_route(&url, &cfg.ssr_routes) {
                 tracing::debug!(path = %crate::metrics::request_log_path(&url), route = %matched.route.path, "SSR raw GET route");
-                if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
-                    let _ = respond(request, sign_in_required_response(cors_origin));
-                    return Ok(());
-                }
                 // Same `public/`-beats-dynamic-segments rule as pages.
                 if let Some(file_path) =
                     dynamic_match_public_override(&public_dir(), &matched.params, path_only)
@@ -1939,6 +1935,10 @@ pub fn try_handle(
                         respond_static_reader(request, file, length, ct, cache, cors_origin);
                         return Ok(());
                     }
+                }
+                if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                    let _ = respond(request, sign_in_required_response(cors_origin));
+                    return Ok(());
                 }
                 return serve_via_form_rpc(cfg, matched, request, cors_origin);
             }

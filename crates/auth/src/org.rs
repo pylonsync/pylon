@@ -424,16 +424,16 @@ impl OrgStore {
 
     /// The local org that mirrors upstream org `external_id`, keyed by
     /// the configured external-id field.
-    pub fn find_by_external_id(&self, field: &str, external_id: &str) -> Option<Org> {
+    pub fn find_by_external_id(
+        &self,
+        field: &str,
+        external_id: &str,
+    ) -> Result<Option<Org>, DataError> {
         if self.is_disabled() {
-            return None;
+            return Ok(None);
         }
-        let row = self
-            .store
-            .lookup(&self.cfg.entity, field, external_id)
-            .ok()
-            .flatten()?;
-        Some(row_to_org(&row))
+        let row = self.store.lookup(&self.cfg.entity, field, external_id)?;
+        Ok(row.as_ref().map(row_to_org))
     }
 
     /// Create a local mirror of an upstream org. Unlike `create`, the
@@ -480,9 +480,19 @@ impl OrgStore {
     }
 
     /// Whether org `org_id` mirrors an upstream org.
-    pub fn is_mirrored(&self, org_id: &str) -> bool {
-        self.federation()
-            .is_some_and(|fed| self.field_of(org_id, &fed.external_id_field).is_some())
+    pub fn is_mirrored(&self, org_id: &str) -> Result<bool, DataError> {
+        let Some(fed) = self.federation() else {
+            return Ok(false);
+        };
+        if self.is_disabled() {
+            return Ok(false);
+        }
+        let row = self.store.get_by_id(&self.cfg.entity, org_id)?;
+        Ok(row.is_some_and(|row| {
+            row.get(&fed.external_id_field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| !v.is_empty())
+        }))
     }
 
     /// When the identity provider last confirmed `user_id`'s mirrored
@@ -534,17 +544,14 @@ impl OrgStore {
         &self,
         field: &str,
         user_id: &str,
-    ) -> Vec<(Org, String, OrgRole)> {
+    ) -> Result<Vec<(Org, String, OrgRole)>, DataError> {
         if self.is_disabled() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let memberships = match self.store.query_filtered(
+        let memberships = self.store.query_filtered(
             &self.cfg.member_entity,
             &serde_json::json!({ "userId": user_id }),
-        ) {
-            Ok(rows) => rows,
-            Err(_) => return Vec::new(),
-        };
+        )?;
         let mut out = Vec::new();
         for m in memberships {
             let Some(org_id) = m.get("orgId").and_then(|v| v.as_str()) else {
@@ -557,7 +564,7 @@ impl OrgStore {
             else {
                 continue;
             };
-            let Ok(Some(row)) = self.store.get_by_id(&self.cfg.entity, org_id) else {
+            let Some(row) = self.store.get_by_id(&self.cfg.entity, org_id)? else {
                 continue;
             };
             let Some(ext) = row
@@ -569,7 +576,7 @@ impl OrgStore {
             };
             out.push((row_to_org(&row), ext.to_string(), role));
         }
-        out
+        Ok(out)
     }
 
     pub fn get(&self, org_id: &str) -> Option<Org> {
@@ -934,14 +941,23 @@ impl OrgStore {
     /// Set the role the identity provider reports. Checks nobody's rights:
     /// for the federation mirror only. A request goes through
     /// [`change_role`](Self::change_role).
-    pub(crate) fn mirror_role(&self, org_id: &str, user_id: &str, role: OrgRole) -> bool {
+    pub(crate) fn mirror_role(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: OrgRole,
+    ) -> Result<bool, MemberChangeError> {
         self.mirror(org_id, user_id, Some(&role))
     }
 
     /// Remove a member the identity provider no longer reports. Checks
     /// nobody's rights: for the federation mirror only. A request goes
     /// through [`remove_member`](Self::remove_member).
-    pub(crate) fn mirror_removal(&self, org_id: &str, user_id: &str) -> bool {
+    pub(crate) fn mirror_removal(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<bool, MemberChangeError> {
         self.mirror(org_id, user_id, None)
     }
 
@@ -949,9 +965,14 @@ impl OrgStore {
     /// when they were a member. Holds the org row, so the checks of
     /// `change_role` and `remove_member` never read a role that changes
     /// under them.
-    fn mirror(&self, org_id: &str, user_id: &str, role: Option<&OrgRole>) -> bool {
+    fn mirror(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: Option<&OrgRole>,
+    ) -> Result<bool, MemberChangeError> {
         if self.is_disabled() {
-            return false;
+            return Ok(false);
         }
         self.atomically(MemberChangeError::Store, |tx| {
             self.lock_org(tx, org_id)?;
@@ -959,7 +980,6 @@ impl OrgStore {
             self.write_membership(tx, org_id, user_id, &rows, role)?;
             Ok(!rows.is_empty())
         })
-        .unwrap_or(false)
     }
 
     /// Give the member's `rows` a new role, or delete them when `role` is
@@ -2003,7 +2023,7 @@ mod tests {
         let role = s.add_member(&org.id, "u-bob", OrgRole::Member);
         assert_eq!(role, OrgRole::Member);
         // Add again with a "lower" role — the existing role is preserved.
-        s.mirror_role(&org.id, "u-bob", OrgRole::Admin);
+        s.mirror_role(&org.id, "u-bob", OrgRole::Admin).unwrap();
         let role_again = s.add_member(&org.id, "u-bob", OrgRole::Member);
         assert_eq!(role_again, OrgRole::Admin);
     }
@@ -2013,7 +2033,7 @@ mod tests {
         let s = store();
         let org = s.create("Acme", "u-alice").unwrap();
         s.add_member(&org.id, "u-bob", OrgRole::Member);
-        assert!(s.mirror_role(&org.id, "u-bob", OrgRole::Admin));
+        assert!(s.mirror_role(&org.id, "u-bob", OrgRole::Admin).unwrap());
         assert_eq!(s.role_of(&org.id, "u-bob"), Some(OrgRole::Admin));
     }
 
@@ -2027,7 +2047,7 @@ mod tests {
         assert!(!reviewer.can_transfer_ownership());
 
         s.add_member(&org.id, "u-bob", OrgRole::Member);
-        assert!(s.mirror_role(&org.id, "u-bob", reviewer.clone()));
+        assert!(s.mirror_role(&org.id, "u-bob", reviewer.clone()).unwrap());
         assert_eq!(s.role_of(&org.id, "u-bob"), Some(reviewer.clone()));
 
         let mut auth = crate::AuthContext::user("u-bob".into()).with_tenant(org.id);
@@ -2478,11 +2498,11 @@ mod tests {
             .unwrap();
         s.create_invite(&org, "carol@example.com", OrgRole::Member, "u-olive")
             .unwrap();
-        assert!(s.mirror_role(&org, "u-olive", OrgRole::Admin));
+        assert!(s.mirror_role(&org, "u-olive", OrgRole::Admin).unwrap());
         assert_eq!(s.pending_invites(&org).len(), 1);
-        assert!(s.mirror_removal(&org, "u-olive"));
+        assert!(s.mirror_removal(&org, "u-olive").unwrap());
         assert!(s.pending_invites(&org).is_empty());
-        assert!(!s.mirror_removal(&org, "u-olive"));
+        assert!(!s.mirror_removal(&org, "u-olive").unwrap());
     }
 
     /// Server code can change member rows itself, so the accept checks the

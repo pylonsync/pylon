@@ -253,7 +253,7 @@ pub fn apply_crdt_update(
             }
             let status = match e.code.as_str() {
                 "POLICY_DENIED" | "FORBIDDEN_FIELD" => 403,
-                "READONLY_FIELD" | "FIELD_TOO_LONG" => 400,
+                "READONLY_FIELD" | "FIELD_TOO_LONG" | "INVALID_FIELD_TYPE" => 400,
                 "ENTITY_NOT_FOUND" => 404,
                 "NOT_SUPPORTED" => 400,
                 "CRDT_DECODE_FAILED" => 400,

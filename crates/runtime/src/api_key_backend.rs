@@ -97,6 +97,37 @@ impl ApiKeyBackend for SqliteApiKeyBackend {
         Ok(())
     }
 
+    fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "api-key store lock poisoned".to_string())?;
+        // One statement, so the count and the insert see the same keys.
+        guard
+            .execute(
+                &format!(
+                    "INSERT INTO {SQLITE_TABLE}
+                       (id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                     WHERE (SELECT COUNT(*) FROM {SQLITE_TABLE} WHERE user_id = ?2) < ?10"
+                ),
+                rusqlite::params![
+                    key.id,
+                    key.user_id,
+                    key.name,
+                    key.prefix,
+                    key.secret_hash,
+                    key.scopes,
+                    key.expires_at.map(|v| v as i64),
+                    key.last_used_at.map(|v| v as i64),
+                    key.created_at as i64,
+                    max as i64,
+                ],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("api-key persist failed: {e}"))
+    }
+
     fn get(&self, id: &str) -> Option<ApiKey> {
         let guard = self.conn.lock().ok()?;
         guard
@@ -248,6 +279,42 @@ mod pg {
                 })
                 .map_err(|e| format!("api-key persist failed: {e}"))?;
             Ok(())
+        }
+
+        fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| -> Result<bool, postgres::Error> {
+                    let mut tx = c.transaction()?;
+                    // Requests that create a key for the same user wait for
+                    // each other here, on every machine.
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        &[&format!("{PG_TABLE}:{}", key.user_id)],
+                    )?;
+                    let stored = tx.execute(
+                        &format!(
+                            "INSERT INTO {PG_TABLE}
+                               (id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at)
+                             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+                             WHERE (SELECT COUNT(*) FROM {PG_TABLE} WHERE user_id = $2) < $10"
+                        ),
+                        &[
+                            &key.id,
+                            &key.user_id,
+                            &key.name,
+                            &key.prefix,
+                            &key.secret_hash,
+                            &key.scopes,
+                            &key.expires_at.map(|v| v as i64),
+                            &key.last_used_at.map(|v| v as i64),
+                            &(key.created_at as i64),
+                            &(max as i64),
+                        ],
+                    )?;
+                    tx.commit()?;
+                    Ok(stored > 0)
+                })
+                .map_err(|e| format!("api-key persist failed: {e}"))
         }
 
         fn get(&self, id: &str) -> Option<ApiKey> {

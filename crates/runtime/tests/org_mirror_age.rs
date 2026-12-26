@@ -220,6 +220,7 @@ impl App {
         self.resync().run_now(user).unwrap();
         self.orgs
             .find_by_external_id("externalId", "up-1")
+            .unwrap()
             .expect("mirrored")
             .id
     }
@@ -289,6 +290,33 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     let before = calls();
     assert!(!resync.is_member(&org, "u3"), "asked again too soon");
     assert_eq!(calls(), before);
+    assert!(app.resync().is_member(&org, "u3"));
+
+    // An answer without the orgs claim confirms nothing.
+    set(&|idp| idp.orgs = json!(null));
+    app.age("u3", MAX_MIRROR_AGE_SECS + 60);
+    assert!(!app.resync().is_member(&org, "u3"));
+
+    // A removal the store refused is not a confirmation either.
+    set(&|idp| idp.orgs = json!([]));
+    let sql = |sql: &str| {
+        let conn = app.rt.lock_conn_pub().unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    sql(
+        "CREATE TRIGGER keep_members BEFORE DELETE ON \"OrgMember\" \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let confirmed = app.orgs.mirrored_at("u3").unwrap();
+    assert_eq!(app.resync().run_now("u3").unwrap().failed, 1);
+    assert_eq!(app.orgs.mirrored_at("u3").unwrap(), confirmed);
+    assert!(
+        app.orgs.role_of(&org, "u3").is_some(),
+        "the row is still there"
+    );
+    assert!(!app.resync().is_member(&org, "u3"));
+    sql("DROP TRIGGER keep_members;");
+    set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
     assert!(app.resync().is_member(&org, "u3"));
 
     // An org made here, and a member added here who never signed in through

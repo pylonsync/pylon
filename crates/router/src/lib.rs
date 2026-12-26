@@ -1395,6 +1395,7 @@ fn complete_login(
                 let first = ctx
                     .orgs
                     .list_external_for_user(&fed.external_id_field, &user_id)
+                    .unwrap_or_default()
                     .into_iter()
                     .next()
                     .map(|(org, _, _)| org.id);
@@ -3682,10 +3683,7 @@ pub fn reject_client_forbidden_fields(
         let mismatch = entity_def
             .into_iter()
             .flat_map(|def| &def.fields)
-            .find(|f| {
-                obj.get(&f.name)
-                    .is_some_and(|v| !value_fits_type(v, &f.field_type))
-            });
+            .find(|f| obj.get(&f.name).is_some_and(|v| !value_fits_type(v, f)));
         if let Some(field) = mismatch {
             return Err((
                 "INVALID_FIELD_TYPE",
@@ -3704,16 +3702,31 @@ pub fn reject_client_forbidden_fields(
 
 /// Whether a client may send `value` for a field of `field_type`. SQLite
 /// converts a value on write (`1` becomes `true`), and a policy reads the
-/// value as sent, so both must see the same one.
-fn value_fits_type(value: &serde_json::Value, field_type: &str) -> bool {
-    match field_type {
-        _ if value.is_null() => true,
+/// value as sent, so both must see the same one. A ProseMirror document is a
+/// JSON object, also on a `richtext` field.
+fn value_fits_type(value: &serde_json::Value, field: &pylon_kernel::ManifestField) -> bool {
+    if value.is_null() || field.crdt == Some(pylon_kernel::CrdtAnnotation::ProseMirror) {
+        return true;
+    }
+    match field.field_type.as_str() {
         "bool" => value.is_boolean(),
-        "int" | "float" => value.is_number(),
+        "int" => is_whole_number(value),
+        "float" => value.is_number(),
         "string" | "richtext" => value.is_string(),
         t if t.starts_with("id(") => value.is_string(),
         _ => true,
     }
+}
+
+/// Whether `value` is a number an `int` column stores unchanged. A client
+/// may write `5` as `5.0`.
+fn is_whole_number(value: &serde_json::Value) -> bool {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    value.is_i64()
+        || (value.is_f64()
+            && value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0.0 && n.abs() <= MAX_EXACT))
 }
 
 /// Whether a declared field can appear in a public entity response.
@@ -6947,6 +6960,13 @@ mod auth_gate_tests {
         impl pylon_auth::api_key::ApiKeyBackend for Broken {
             fn put(&self, _: &pylon_auth::api_key::ApiKey) -> Result<(), String> {
                 Ok(())
+            }
+            fn put_within_limit(
+                &self,
+                _: &pylon_auth::api_key::ApiKey,
+                _: usize,
+            ) -> Result<bool, String> {
+                Ok(true)
             }
             fn get(&self, _: &str) -> Option<pylon_auth::api_key::ApiKey> {
                 None
@@ -12086,6 +12106,32 @@ mod privileged_user_write_tests {
             );
             assert_eq!(status, 200, "unscoped admin PATCH User: {resp}");
         });
+    }
+
+    #[test]
+    fn a_value_fits_the_type_of_its_field() {
+        let field = |field_type: &str, crdt| pylon_kernel::ManifestField {
+            name: "f".into(),
+            field_type: field_type.into(),
+            crdt,
+            ..Default::default()
+        };
+        let fits = |value: serde_json::Value, field_type: &str| {
+            value_fits_type(&value, &field(field_type, None))
+        };
+        let json = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        for ok in ["5", "-5", "5.0", "9223372036854775807", "null"] {
+            assert!(fits(json(ok), "int"), "{ok}");
+        }
+        for bad in ["1.5", "9223372036854775808", "1e300", "true", "\"5\""] {
+            assert!(!fits(json(bad), "int"), "{bad}");
+        }
+        assert!(fits(json("1.5"), "float"));
+        assert!(fits(json("{}"), "json"));
+        assert!(!fits(json("{}"), "richtext"));
+        let doc = serde_json::json!({ "type": "doc", "content": [] });
+        let prose = field("richtext", Some(pylon_kernel::CrdtAnnotation::ProseMirror));
+        assert!(value_fits_type(&doc, &prose));
     }
 
     #[test]

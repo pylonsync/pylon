@@ -53,6 +53,58 @@ pub(crate) fn queue_sqlite(
     Ok(())
 }
 
+/// Queue the row's instances for deletion when the row is gone (Postgres).
+pub(crate) fn queue_if_gone_pg<C: pylon_storage::pg_exec::PgConn>(
+    client: &mut C,
+    manifest: &pylon_kernel::AppManifest,
+    entity: &str,
+    row_id: &str,
+) -> Result<(), pylon_http::DataError> {
+    if manifest.services_of_row(entity, row_id).is_empty() {
+        return Ok(());
+    }
+    let table = pylon_storage::postgres::quote_ident_pub(entity);
+    let row = client
+        .query_opt(&format!("SELECT 1 FROM {table} WHERE id = $1"), &[&row_id])
+        .map_err(pylon_storage::pg_tx_store::pg_err_to_data)?;
+    if row.is_some() {
+        return Ok(());
+    }
+    pylon_storage::pg_tx_store::queue_service_destroys(client, manifest, entity, row_id)
+}
+
+/// [`queue_if_gone_pg`] for the store the runtime uses.
+pub(crate) fn queue_if_gone(
+    runtime: &crate::Runtime,
+    entity: &str,
+    row_id: &str,
+) -> Result<(), String> {
+    let manifest = runtime.manifest();
+    if manifest.services_of_row(entity, row_id).is_empty() {
+        return Ok(());
+    }
+    if let Some(pg) = runtime.pg_data_store_pub() {
+        return pg
+            .with_client(|c| queue_if_gone_pg(c, manifest, entity, row_id))
+            .map_err(|e| e.message);
+    }
+    let conn = runtime.lock_conn_pub().map_err(|e| e.message)?;
+    let exists: bool = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE id = ?1)",
+                entity.replace('"', "\"\"")
+            ),
+            params![row_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("look for the {entity} row: {e}"))?;
+    if exists {
+        return Ok(());
+    }
+    queue_sqlite(&conn, manifest, entity, row_id).map_err(|e| e.message)
+}
+
 /// Whether the instance for `key` is queued for deletion.
 pub(crate) fn is_queued(
     runtime: &crate::Runtime,

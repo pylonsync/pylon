@@ -247,7 +247,7 @@ pub fn tx_delete<C: PgConn>(
 /// delete's own transaction. A new row with the same id does not take the
 /// entry back. The SQLite twin is pylon-runtime's
 /// `service_rows::queue_sqlite`.
-fn queue_service_destroys<C: PgConn>(
+pub fn queue_service_destroys<C: PgConn>(
     conn: &mut C,
     manifest: &AppManifest,
     entity: &str,

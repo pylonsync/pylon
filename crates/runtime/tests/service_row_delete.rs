@@ -154,6 +154,34 @@ fn exercise(rt: &Arc<Runtime>) {
     assert_eq!(queued(rt)[0].1, kept);
     let refused = services.ensure("editor", &kept).unwrap_err();
     assert_eq!(refused.0, "SERVICE_INSTANCE_DELETING", "not from the cache");
+    assert_eq!(run_due(rt, &services, now()).unwrap(), 1);
+
+    // An older runtime noted the deleted row in the afterEdit outbox only.
+    let there = rt
+        .insert("Film", &serde_json::json!({ "title": "Ran" }))
+        .unwrap();
+    for id in [&kept, &there] {
+        note_in_outbox(rt, id);
+    }
+    pylon_runtime::after_edit::dispatch_due(rt, &pylon_runtime::jobs::JobQueue::new(10)).unwrap();
+    let queue = queued(rt);
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    assert_eq!(queue[0].1, kept);
+}
+
+fn note_in_outbox(rt: &Runtime, id: &str) {
+    let sql = format!(
+        "INSERT INTO _pylon_after_edit (entity, row_id, due_at, gen) VALUES ('Film', '{id}', 1, 1)"
+    );
+    if let Some(pg) = rt.pg_data_store_pub() {
+        pg.with_client(|c| -> Result<(), pylon_http::DataError> {
+            c.batch_execute(&sql).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        return;
+    }
+    rt.lock_conn_pub().unwrap().execute_batch(&sql).unwrap();
 }
 
 fn delete_in_transaction(rt: &Runtime, id: &str) {

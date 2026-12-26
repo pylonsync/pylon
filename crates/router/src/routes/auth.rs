@@ -4656,38 +4656,41 @@ pub(crate) fn handle(
                     ),
                 ));
             }
-            if ctx.api_keys.list_for_user(user_id).len() >= MAX_API_KEYS_PER_USER {
-                return Some((
-                    409,
-                    json_error_with_hint(
-                        "API_KEY_LIMIT",
-                        "This account has the maximum number of API keys",
-                        "Delete a key that you do not use, then try again",
-                    ),
-                ));
-            }
             // A key that failed to persist must NOT be returned — the
             // plaintext would look like a live credential but verify
             // against nothing (every use 401s INVALID_API_KEY). Seen in
             // production when the store's PG connection died: mint kept
             // "succeeding" while every minted key was silently dropped.
-            let (plaintext, key) =
-                match ctx
-                    .api_keys
-                    .create(user_id.to_string(), name, scopes, expires_at)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Some((
-                            500,
-                            json_error_safe(
-                                "API_KEY_PERSIST_FAILED",
-                                "Could not persist the new API key — try again",
-                                &format!("API key persist failed: {e}"),
-                            ),
-                        ));
-                    }
-                };
+            let created = ctx.api_keys.create_within_limit(
+                user_id.to_string(),
+                name,
+                scopes,
+                expires_at,
+                MAX_API_KEYS_PER_USER,
+            );
+            let (plaintext, key) = match created {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Some((
+                        409,
+                        json_error_with_hint(
+                            "API_KEY_LIMIT",
+                            "This account has the maximum number of API keys",
+                            "Delete a key that you do not use, then try again",
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Some((
+                        500,
+                        json_error_safe(
+                            "API_KEY_PERSIST_FAILED",
+                            "Could not persist the new API key — try again",
+                            &format!("API key persist failed: {e}"),
+                        ),
+                    ));
+                }
+            };
             // Deleting a user ends their sessions, then deletes their keys.
             // A session that still works here means that sweep, if one is
             // running, has yet to reach this key.

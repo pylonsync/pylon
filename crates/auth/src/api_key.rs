@@ -80,6 +80,10 @@ pub trait ApiKeyBackend: Send + Sync {
     /// use 401s). Callers surface `Err` as a 500 instead of returning
     /// the dead key.
     fn put(&self, key: &ApiKey) -> Result<(), String>;
+    /// [`Self::put`] for a new key, unless its user already has `max` keys.
+    /// Returns whether it was stored. The count and the write MUST be one
+    /// step: requests that run together never pass the limit.
+    fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String>;
     fn get(&self, id: &str) -> Option<ApiKey>;
     fn delete(&self, id: &str) -> bool;
     /// Delete every key of a user and return how many there were. MUST
@@ -119,6 +123,14 @@ impl ApiKeyBackend for InMemoryApiKeyBackend {
             .unwrap()
             .insert(key.id.clone(), key.clone());
         Ok(())
+    }
+    fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String> {
+        let mut keys = self.keys.lock().unwrap();
+        if keys.values().filter(|k| k.user_id == key.user_id).count() >= max {
+            return Ok(false);
+        }
+        keys.insert(key.id.clone(), key.clone());
+        Ok(true)
     }
     fn get(&self, id: &str) -> Option<ApiKey> {
         self.keys.lock().unwrap().get(id).cloned()
@@ -212,23 +224,23 @@ impl ApiKeyStore {
         scopes: Option<String>,
         expires_at: Option<u64>,
     ) -> Result<(String, ApiKey), String> {
-        let id = format!("key_{}", random_token(24));
-        let secret = random_token(32);
-        let plaintext = format!("pk.{id}.{secret}");
-        let prefix: String = plaintext.chars().take(16).collect();
-        let key = ApiKey {
-            id: id.clone(),
-            user_id,
-            name,
-            prefix,
-            secret_hash: hash_secret(&secret),
-            scopes,
-            expires_at,
-            last_used_at: None,
-            created_at: now_secs(),
-        };
+        let (plaintext, key) = mint(user_id, name, scopes, expires_at);
         self.backend.put(&key)?;
         Ok((plaintext, key))
+    }
+
+    /// [`Self::create`], unless the user already has `max` keys (`None`).
+    pub fn create_within_limit(
+        &self,
+        user_id: String,
+        name: String,
+        scopes: Option<String>,
+        expires_at: Option<u64>,
+        max: usize,
+    ) -> Result<Option<(String, ApiKey)>, String> {
+        let (plaintext, key) = mint(user_id, name, scopes, expires_at);
+        let stored = self.backend.put_within_limit(&key, max)?;
+        Ok(stored.then_some((plaintext, key)))
     }
 
     /// Verify a plaintext token. Touches `last_used_at` on success
@@ -284,6 +296,31 @@ impl ApiKeyStore {
     pub fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
         self.backend.list_for_user(user_id)
     }
+}
+
+/// A new key and its plaintext token. Nothing is stored.
+fn mint(
+    user_id: String,
+    name: String,
+    scopes: Option<String>,
+    expires_at: Option<u64>,
+) -> (String, ApiKey) {
+    let id = format!("key_{}", random_token(24));
+    let secret = random_token(32);
+    let plaintext = format!("pk.{id}.{secret}");
+    let prefix: String = plaintext.chars().take(16).collect();
+    let key = ApiKey {
+        id: id.clone(),
+        user_id,
+        name,
+        prefix,
+        secret_hash: hash_secret(&secret),
+        scopes,
+        expires_at,
+        last_used_at: None,
+        created_at: now_secs(),
+    };
+    (plaintext, key)
 }
 
 /// Split `pk.<id>.<secret>` into `(id, secret)`. Returns `None` if
@@ -427,6 +464,9 @@ mod tests {
         struct FailingBackend;
         impl ApiKeyBackend for FailingBackend {
             fn put(&self, _key: &ApiKey) -> Result<(), String> {
+                Err("connection closed".into())
+            }
+            fn put_within_limit(&self, _key: &ApiKey, _max: usize) -> Result<bool, String> {
                 Err("connection closed".into())
             }
             fn get(&self, _id: &str) -> Option<ApiKey> {
