@@ -21,7 +21,7 @@
 //! (`invalid_grant`) confirms no org any more, and a membership it has not
 //! confirmed for [`MAX_MIRROR_AGE_SECS`] does not count until it does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,6 +253,10 @@ struct Inner {
     manual: Throttle,
     /// The newest confirmation time read per user (Unix seconds).
     confirmed: Mutex<HashMap<String, u64>>,
+    /// Users whose last mirror failed. Their mirrored memberships do not
+    /// count until one is confirmed, also when the store refused the mark
+    /// that says so (`OrgStore::record_unconfirmed`).
+    failed: Mutex<HashSet<String>>,
     /// One resync per user at a time, so a background run and an explicit
     /// refresh never both create the same mirror.
     user_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -275,6 +279,7 @@ impl OrgResync {
                 auto: Throttle::new(AUTO_RESYNC_INTERVAL),
                 manual: Throttle::new(MANUAL_RESYNC_INTERVAL),
                 confirmed: Mutex::new(HashMap::new()),
+                failed: Mutex::new(HashSet::new()),
                 user_locks: Mutex::new(HashMap::new()),
             }),
         }
@@ -348,26 +353,33 @@ impl OrgResync {
         // here for the first of them.
         let lock = inner.user_lock(user_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let last = inner.orgs.mirrored_at(user_id);
         if inner.is_confirmed(user_id) {
             return inner.orgs.role_of(org_id, user_id);
         }
-        let never_mirrored = matches!(last, Ok(None));
         if inner.auto.try_claim(user_id, Instant::now()).is_err() {
-            return never_mirrored.then_some(role);
+            return inner.is_never_mirrored(user_id).then_some(role);
         }
         match resync_with(&inner.orgs, &inner.accounts, user_id) {
             Ok(_) if inner.is_confirmed(user_id) => {}
             // An answer without the orgs claim, or one that could not be
             // stored, confirms nothing.
-            Ok(report) if !never_mirrored || report.failed > 0 => return None,
-            Ok(_) => {}
+            Ok(report) => {
+                if report.failed > 0 {
+                    inner.record_failed(user_id);
+                }
+                if !inner.is_never_mirrored(user_id) {
+                    return None;
+                }
+            }
             // They signed in some other way and were added here, not by the
             // mirror.
-            Err(e) if e.code == "ACCOUNT_NOT_FOUND" && never_mirrored => {}
+            Err(e) if e.code == "ACCOUNT_NOT_FOUND" && inner.is_never_mirrored(user_id) => {}
             Err(e) => {
                 tracing::warn!("[org] federation resync failed for user={user_id}: {e}");
-                if !never_mirrored || e.grant_ended {
+                if e.grant_ended {
+                    inner.record_failed(user_id);
+                }
+                if !inner.is_never_mirrored(user_id) {
                     return None;
                 }
                 // Count the age from here.
@@ -418,7 +430,31 @@ impl Inner {
             seen.clear();
         }
         seen.insert(user_id.to_string(), at);
+        drop(seen);
+        self.failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(user_id);
         true
+    }
+
+    /// Whether the IdP never answered for the user, so a membership of theirs
+    /// was made here.
+    fn is_never_mirrored(&self, user_id: &str) -> bool {
+        !self
+            .failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(user_id)
+            && matches!(self.orgs.mirrored_at(user_id), Ok(None))
+    }
+
+    /// [`is_confirmed`](Self::is_confirmed) takes the user out again.
+    fn record_failed(&self, user_id: &str) {
+        self.failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(user_id.to_string());
     }
 
     fn user_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
