@@ -125,6 +125,7 @@
 
 ### Bug Fixes
 
+* **server:** a page load no longer gets 503 `OVERLOADED` answers on a small machine. On one or two CPUs, 0.22.106 allowed one address 8 requests at once; a browser sends 30 to 40. Every machine now has 256 request slots, and one address holds at most 64. `PYLON_HTTP_INFLIGHT_MAX` and `PYLON_HTTP_PER_IP_MAX` still change both. The start log prints the limits in use.
 * **auth:** with email verification required, an unverified user gets no more than a visitor from every route: pages, form routes, WebSocket, SSE, shards and all of `/api`, except the routes needed to verify the address.
 * **auth:** expired verification tokens are deleted every 10 minutes, used or not. `POST /api/auth/password/reset/request` answers 400 `INVALID_EMAIL` for text that is not an email address.
 * **auth:** an account can have 100 API keys. A key name can have 200 bytes and its scopes 4 KB.

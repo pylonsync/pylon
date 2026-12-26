@@ -1857,18 +1857,15 @@ fn start_server(
     // call can't starve /health, /metrics, or other in-flight requests.
     // The limiter caps total in-flight + per-IP so a flood of slow
     // requests can't OOM the box.
-    let dispatch_limiter = DispatchLimiter::new();
-    let stream_limiter = StreamLimiter::new(dispatch_limiter.global_cap);
+    let http_caps = HttpCaps::from_env();
+    let dispatch_limiter = DispatchLimiter::new(&http_caps);
+    let stream_limiter = StreamLimiter::new(&http_caps);
     tracing::info!(
         "  HTTP cap: dispatch={} per_ip={}, stream={} per_ip={}",
-        dispatch_limiter.global_cap,
-        std::env::var("PYLON_HTTP_PER_IP_MAX")
-            .ok()
-            .unwrap_or_else(|| "64".to_string()),
-        stream_limiter.global_cap,
-        std::env::var("PYLON_STREAM_PER_IP_MAX")
-            .ok()
-            .unwrap_or_else(|| "16".to_string()),
+        http_caps.dispatch,
+        http_caps.dispatch_per_ip,
+        http_caps.stream,
+        http_caps.stream_per_ip,
     );
 
     // Resolve the unified full-stack server's frontend config. When the
