@@ -345,12 +345,9 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     app.orgs.add_member(&org, "u7", OrgRole::Admin);
     sql("CREATE TRIGGER no_mirror BEFORE INSERT ON \"_OrgMirror\" \
          BEGIN SELECT RAISE(ABORT, 'refused'); END;");
-    for grant in [false, true] {
-        set(&|idp| idp.grant = grant);
-        let resync = app.resync();
-        assert!(!resync.is_member(&org, "u7"));
-        assert!(!resync.is_member(&org, "u7"), "nor on the next request");
-    }
+    assert!(!app.resync().is_member(&org, "u7"));
+    set(&|idp| idp.grant = true);
+    assert!(!app.resync().is_member(&org, "u7"));
     sql("DROP TRIGGER no_mirror; DROP TRIGGER keep_members;");
     set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
 

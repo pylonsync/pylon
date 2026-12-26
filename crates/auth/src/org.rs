@@ -506,9 +506,10 @@ impl OrgStore {
             .map(|row| parse_unix_seconds(row.get("mirroredAt"))))
     }
 
-    /// Store that the identity provider answered for `user_id` and the answer
-    /// could not be applied, so their mirrored memberships do not count
-    /// until one is confirmed. An earlier confirmation stays.
+    /// Store that the identity provider answered for `user_id`, before the
+    /// answer is applied. Their mirrored memberships do not count until
+    /// [`record_mirrored`](Self::record_mirrored). An earlier confirmation
+    /// stays.
     pub fn record_unconfirmed(&self, user_id: &str) -> Result<(), DataError> {
         if self.is_disabled()
             || !self.has_entity(ORG_MIRROR_ENTITY)

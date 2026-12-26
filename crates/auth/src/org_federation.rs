@@ -185,16 +185,6 @@ fn plan_refresh(
     })
 }
 
-fn store_unconfirmed(orgs: &OrgStore, user_id: &str) {
-    if let Err(e) = orgs.record_unconfirmed(user_id) {
-        tracing::warn!(
-            "[org] storing the failed mirror of user={user_id} failed: {} {}",
-            e.code,
-            e.message
-        );
-    }
-}
-
 /// Reconcile the user's local memberships against the IdP's claim. The
 /// memberships count as confirmed only when every one the claim changes or
 /// ends was written.
@@ -210,6 +200,17 @@ pub fn mirror_external_orgs(
         return report;
     };
     let field = cfg.external_id_field.as_str();
+    // Stored first, so a mirror that fails part way, or a restart in between,
+    // leaves the memberships unconfirmed.
+    if let Err(e) = orgs.record_unconfirmed(user_id) {
+        tracing::warn!(
+            "[org] federation mirror for user={user_id} could not start: {} {}",
+            e.code,
+            e.message
+        );
+        report.failed = 1;
+        return report;
+    }
     let log_read_failed = |e: pylon_http::DataError| {
         tracing::warn!(
             "[org] federation mirror for user={user_id} could not read the orgs: {} {}",
@@ -222,7 +223,6 @@ pub fn mirror_external_orgs(
         Err(e) => {
             log_read_failed(e);
             report.failed = 1;
-            store_unconfirmed(orgs, user_id);
             return report;
         }
     };
@@ -307,9 +307,12 @@ pub fn mirror_external_orgs(
             },
         }
     }
-    if !confirmed {
-        store_unconfirmed(orgs, user_id);
-    } else if let Err(e) = orgs.record_mirrored(user_id) {
+    let recorded = if confirmed {
+        orgs.record_mirrored(user_id)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = recorded {
         tracing::warn!(
             "[org] storing the mirror time of user={user_id} failed: {} {}",
             e.code,
