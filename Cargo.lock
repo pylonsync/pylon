@@ -3350,7 +3350,7 @@ checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
 
 [[package]]
 name = "pylon-action"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-auth"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-cli"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "dotenvy",
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-cluster"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "pylon-auth",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-crdt"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "flate2",
  "loro",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-functions"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "pylon-http",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-http"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "pylon-sync",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-kernel"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "js-sys",
  "serde",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-migrate"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "serde",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-observability"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "serde",
  "serde_json",
@@ -3511,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-plugin"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "argon2",
  "hashlink 0.10.0",
@@ -3527,7 +3527,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-policy"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "chrono",
  "pylon-auth",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-query"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-realtime"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3562,11 +3562,11 @@ dependencies = [
 
 [[package]]
 name = "pylon-replication"
-version = "0.22.107"
+version = "0.22.108"
 
 [[package]]
 name = "pylon-router"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "pylon-auth",
@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-runtime"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -3653,7 +3653,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-schema"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
 ]
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-shard-guest"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-replication",
  "rmp-serde",
@@ -3680,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-staticgen"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-storage"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "bytes",
  "chrono",
@@ -3715,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-studio-api"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-sync"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "serde",
  "serde_json",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-workers"
-version = "0.22.107"
+version = "0.22.108"
 dependencies = [
  "async-trait",
  "futures",
