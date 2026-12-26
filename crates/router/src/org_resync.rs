@@ -237,6 +237,14 @@ impl Throttle {
         self.insert(&mut map, user_id, now);
     }
 
+    /// Take back a claim, so the next one succeeds at once.
+    fn release(&self, user_id: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(user_id);
+    }
+
     fn insert(&self, map: &mut HashMap<String, Instant>, user_id: &str, now: Instant) {
         if map.len() >= THROTTLE_PRUNE_AT {
             let interval = self.interval;
@@ -357,18 +365,30 @@ impl OrgResync {
         if inner.auto.try_claim(user_id, Instant::now()).is_err() {
             return never_mirrored().then_some(role);
         }
+        // When not even the mark is stored, the next request asks the IdP
+        // again: nothing else says that the membership does not count.
+        let refuse = || {
+            if never_mirrored() {
+                inner.auto.release(user_id);
+            }
+            None
+        };
         match resync_with(&inner.orgs, &inner.accounts, user_id) {
             Ok(_) if inner.is_confirmed(user_id) => {}
             // An answer without the orgs claim, or one that could not be
             // stored, confirms nothing.
-            Ok(report) if report.failed > 0 || !never_mirrored() => return None,
+            Ok(report) if report.failed > 0 => return refuse(),
+            Ok(_) if !never_mirrored() => return None,
             Ok(_) => {}
             // They signed in some other way and were added here, not by the
             // mirror.
             Err(e) if e.code == "ACCOUNT_NOT_FOUND" && never_mirrored() => {}
             Err(e) => {
                 tracing::warn!("[org] federation resync failed for user={user_id}: {e}");
-                if e.grant_ended || !never_mirrored() {
+                if e.grant_ended {
+                    return refuse();
+                }
+                if !never_mirrored() {
                     return None;
                 }
                 // Count the age from here.

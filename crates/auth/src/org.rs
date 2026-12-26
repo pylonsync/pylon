@@ -518,7 +518,12 @@ impl OrgStore {
             return Ok(());
         }
         let stamp = serde_json::json!({ "userId": user_id, "mirroredAt": 0 });
-        self.store.insert(ORG_MIRROR_ENTITY, &stamp).map(|_| ())
+        match self.store.insert(ORG_MIRROR_ENTITY, &stamp) {
+            Ok(_) => Ok(()),
+            // Another request inserted the user's row first.
+            Err(_) if self.mirror_row(user_id)?.is_some() => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Store that the identity provider confirmed `user_id`'s mirrored
