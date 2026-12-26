@@ -23,7 +23,7 @@
 * **functions:** stored function traces no longer hold tickets, signed URLs, tokens or secrets in named fields and URLs, also in cut-off JSON and in JSON inside text.
 * **functions:** `process.stdout` and all console methods write to stderr, and text that a function prints cannot be read as a message to the host.
 * **ssr:** client navigation takes page data only from a page of the same site, which the server marks with the `X-Pylon-Nav` header. A proxy in front of Pylon must pass that header, and `ctx.response` cannot set it. HTML that a user wrote cannot replace the page data.
-* **ssr:** remote images in `opengraph-image` load only from public addresses, up to 10 MB each. A card that takes longer than 10 seconds to render fails.
+* **ssr:** remote images in `opengraph-image` load only from public addresses, up to 10 MB each. A card whose layout and images take longer than 10 seconds fails.
 * **sync:** a live document update is checked against the row it was read with.
 * **shards:** a hand-over gives each connection a ticket for its own identity only, a spectator cannot receive the ticket of a disconnected player, and the shard port relays to another machine only after that machine accepts the WebSocket upgrade.
 * **cache:** `pylon cache` listens on localhost only, unless `PYLON_CACHE_REQUIRE_TOKEN` is set, and refuses requests from web pages. The Redis-protocol server needs a password to listen on other addresses. A slow request no longer blocks the others.
