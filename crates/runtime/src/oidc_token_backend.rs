@@ -7,12 +7,17 @@
 //! for "revoke everything of this user", and `expires_at` for the sweep.
 //! Timestamps are unix seconds. `rotated_at` is set on a refresh token the
 //! first time it is exchanged.
+//!
+//! Authorization codes have a table of their own, also keyed by hash.
+//! `used_at` is set when a code is redeemed. The row goes when its tokens are
+//! stored, or when the user's grants are revoked, whichever is first.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use pylon_auth::oidc_tokens::{
-    split_scopes, validate_token_bundle, OidcTokenKind, OidcTokenRecord, OidcTokenStore,
+    split_scopes, validate_token_bundle, IssueRequires, OidcCodeRecord, OidcTokenKind,
+    OidcTokenRecord, OidcTokenStore,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -20,6 +25,11 @@ const TABLE: &str = "_pylon_oidc_tokens";
 
 const COLUMNS: &str =
     "token_hash, kind, grant_id, user_id, client_id, scopes, expires_at, created_at, rotated_at";
+
+const CODE_TABLE: &str = "_pylon_oidc_codes";
+
+const CODE_COLUMNS: &str =
+    "code_hash, user_id, client_id, redirect_uri, scopes, nonce, code_challenge, expires_at";
 
 // ---------------------------------------------------------------------------
 // SQLite
@@ -59,7 +69,20 @@ impl SqliteOidcTokenBackend {
             );
             CREATE INDEX IF NOT EXISTS {TABLE}_grant_idx ON {TABLE}(grant_id);
             CREATE INDEX IF NOT EXISTS {TABLE}_user_idx ON {TABLE}(user_id);
-            CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
+            CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);
+            CREATE TABLE IF NOT EXISTS {CODE_TABLE} (
+                code_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                nonce TEXT,
+                code_challenge TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS {CODE_TABLE}_user_idx ON {CODE_TABLE}(user_id);
+            CREATE INDEX IF NOT EXISTS {CODE_TABLE}_exp_idx ON {CODE_TABLE}(expires_at);"
         ))
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
@@ -93,19 +116,33 @@ fn sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OidcTokenRecord> {
     })
 }
 
+fn sqlite_code(row: &rusqlite::Row<'_>) -> rusqlite::Result<OidcCodeRecord> {
+    Ok(OidcCodeRecord {
+        code_hash: row.get(0)?,
+        user_id: row.get(1)?,
+        client_id: row.get(2)?,
+        redirect_uri: row.get(3)?,
+        scopes: split_scopes(&row.get::<_, String>(4)?),
+        nonce: row.get(5)?,
+        code_challenge: row.get(6)?,
+        expires_at: row.get::<_, i64>(7)? as u64,
+    })
+}
+
 impl OidcTokenStore for SqliteOidcTokenBackend {
     fn insert_tokens(
         &self,
         records: &[OidcTokenRecord],
-        require_live_grant: bool,
-    ) -> Result<(), String> {
+        requires: IssueRequires<'_>,
+    ) -> Result<bool, String> {
         let first = validate_token_bundle(records)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("begin OIDC issue: {e}"))?;
-        if require_live_grant {
-            let active: bool = tx
+        let active = match requires {
+            IssueRequires::Nothing => true,
+            IssueRequires::LiveGrant => tx
                 .query_row(
                     &format!(
                         "SELECT EXISTS(SELECT 1 FROM {TABLE} WHERE grant_id = ?1
@@ -119,10 +156,21 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
                     ],
                     |row| row.get(0),
                 )
-                .map_err(|e| format!("check OIDC grant: {e}"))?;
-            if !active {
-                return Err("OIDC grant is no longer active".into());
+                .map_err(|e| format!("check OIDC grant: {e}"))?,
+            IssueRequires::RedeemedCode(hash) => {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {CODE_TABLE} WHERE code_hash = ?1 AND user_id = ?2
+                         AND client_id = ?3 AND used_at IS NOT NULL"
+                    ),
+                    rusqlite::params![hash, first.user_id, first.client_id],
+                )
+                .map_err(|e| format!("check OIDC code: {e}"))?
+                    > 0
             }
+        };
+        if !active {
+            return Ok(false);
         }
         for r in records {
             tx.execute(
@@ -143,7 +191,56 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
             )
             .map_err(|e| format!("insert OIDC token: {e}"))?;
         }
-        tx.commit().map_err(|e| format!("commit OIDC issue: {e}"))
+        tx.commit()
+            .map(|()| true)
+            .map_err(|e| format!("commit OIDC issue: {e}"))
+    }
+
+    fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                &format!(
+                    "INSERT INTO {CODE_TABLE} ({CODE_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ),
+                rusqlite::params![
+                    code.code_hash,
+                    code.user_id,
+                    code.client_id,
+                    code.redirect_uri,
+                    code.scopes.join(" "),
+                    code.nonce,
+                    code.code_challenge,
+                    code.expires_at as i64,
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("insert OIDC code: {e}"))
+    }
+
+    fn redeem_code(&self, code_hash: &str, now: u64) -> Result<Option<OidcCodeRecord>, String> {
+        self.lock()?
+            .query_row(
+                &format!(
+                    "UPDATE {CODE_TABLE} SET used_at = ?2
+                     WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2
+                     RETURNING {CODE_COLUMNS}"
+                ),
+                rusqlite::params![code_hash, now as i64],
+                sqlite_code,
+            )
+            .optional()
+            .map_err(|e| format!("redeem OIDC code: {e}"))
+    }
+
+    fn delete_code(&self, code_hash: &str) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                &format!("DELETE FROM {CODE_TABLE} WHERE code_hash = ?1"),
+                rusqlite::params![code_hash],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("delete OIDC code: {e}"))
     }
 
     fn find(&self, token_hash: &str, now: u64) -> Result<Option<OidcTokenRecord>, String> {
@@ -194,27 +291,37 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
     }
 
     fn revoke_user(&self, user_id: &str) -> Result<usize, String> {
-        let c = self.lock()?;
-        let mut stmt = c
-            .prepare(&format!(
-                "DELETE FROM {TABLE} WHERE user_id = ?1 RETURNING grant_id"
-            ))
-            .map_err(|e| format!("revoke OIDC user: {e}"))?;
-        let grants = stmt
-            .query_map(rusqlite::params![user_id], |row| row.get::<_, String>(0))
-            .map_err(|e| format!("revoke OIDC user: {e}"))?
-            .collect::<Result<HashSet<String>, _>>()
-            .map_err(|e| format!("revoke OIDC user: {e}"))?;
-        Ok(grants.len())
+        let mut conn = self.lock()?;
+        let mut revoke = || -> rusqlite::Result<usize> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                &format!("DELETE FROM {CODE_TABLE} WHERE user_id = ?1"),
+                [user_id],
+            )?;
+            let grants = tx
+                .prepare(&format!(
+                    "DELETE FROM {TABLE} WHERE user_id = ?1 RETURNING grant_id"
+                ))?
+                .query_map([user_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<HashSet<String>, _>>()?;
+            tx.commit()?;
+            Ok(grants.len())
+        };
+        revoke().map_err(|e| format!("revoke OIDC user: {e}"))
     }
 
     fn sweep_expired(&self, now: u64) -> Result<usize, String> {
-        self.lock()?
-            .execute(
-                &format!("DELETE FROM {TABLE} WHERE expires_at <= ?1"),
-                rusqlite::params![now as i64],
-            )
-            .map_err(|e| format!("sweep OIDC tokens: {e}"))
+        let conn = self.lock()?;
+        let mut removed = 0;
+        for table in [TABLE, CODE_TABLE] {
+            removed += conn
+                .execute(
+                    &format!("DELETE FROM {table} WHERE expires_at <= ?1"),
+                    rusqlite::params![now as i64],
+                )
+                .map_err(|e| format!("sweep {table}: {e}"))?;
+        }
+        Ok(removed)
     }
 }
 
@@ -234,9 +341,8 @@ mod pg {
 
     impl PostgresOidcTokenBackend {
         pub fn with_pool(conn: Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {TABLE} (
                         token_hash TEXT PRIMARY KEY,
                         kind TEXT NOT NULL,
                         grant_id TEXT NOT NULL,
@@ -249,10 +355,21 @@ mod pg {
                     );
                     CREATE INDEX IF NOT EXISTS {TABLE}_grant_idx ON {TABLE}(grant_id);
                     CREATE INDEX IF NOT EXISTS {TABLE}_user_idx ON {TABLE}(user_id);
-                    CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                    CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);
+                    CREATE TABLE IF NOT EXISTS {CODE_TABLE} (
+                        code_hash TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        client_id TEXT NOT NULL,
+                        redirect_uri TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        nonce TEXT,
+                        code_challenge TEXT NOT NULL,
+                        expires_at BIGINT NOT NULL,
+                        used_at BIGINT
+                    );
+                    CREATE INDEX IF NOT EXISTS {CODE_TABLE}_user_idx ON {CODE_TABLE}(user_id);
+                    CREATE INDEX IF NOT EXISTS {CODE_TABLE}_exp_idx ON {CODE_TABLE}(expires_at);"
+            ))?;
             Ok(Self { conn })
         }
     }
@@ -288,21 +405,27 @@ mod pg {
         fn insert_tokens(
             &self,
             records: &[OidcTokenRecord],
-            require_live_grant: bool,
-        ) -> Result<(), String> {
+            requires: IssueRequires<'_>,
+        ) -> Result<bool, String> {
             let first = validate_token_bundle(records)?;
             self.conn.with_client(|c| {
                 let mut tx = c.build_transaction()
                         .isolation_level(postgres::IsolationLevel::ReadCommitted).start()?;
                 lock_user(&mut tx, &first.user_id)?;
-                if require_live_grant {
-                    let active: bool = tx.query_one(
+                let active = match requires {
+                    IssueRequires::Nothing => true,
+                    IssueRequires::LiveGrant => tx.query_one(
                         &format!("SELECT EXISTS(SELECT 1 FROM {TABLE} WHERE grant_id = $1
                             AND user_id = $2 AND client_id = $3 AND kind = 'refresh' AND expires_at > $4)"),
                         &[&first.grant_id, &first.user_id, &first.client_id, &(first.created_at as i64)],
-                    )?.get(0);
-                    if !active { return Ok(false); }
-                }
+                    )?.get(0),
+                    IssueRequires::RedeemedCode(hash) => tx.execute(
+                        &format!("DELETE FROM {CODE_TABLE} WHERE code_hash = $1 AND user_id = $2
+                            AND client_id = $3 AND used_at IS NOT NULL"),
+                        &[&hash, &first.user_id, &first.client_id],
+                    )? > 0,
+                };
+                if !active { return Ok(false); }
                 for r in records {
                     tx.execute(
                         &format!("INSERT INTO {TABLE} ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"),
@@ -313,8 +436,74 @@ mod pg {
                 }
                 tx.commit()?;
                 Ok(true)
-            }).map_err(|e| format!("issue OIDC tokens: {e}"))?
-                .then_some(()).ok_or_else(|| "OIDC grant is no longer active".into())
+            }).map_err(|e| format!("issue OIDC tokens: {e}"))
+        }
+
+        fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        // DO NOTHING: the pool can send the statement again
+                        // after a lost connection.
+                        &format!(
+                            "INSERT INTO {CODE_TABLE} ({CODE_COLUMNS})
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                             ON CONFLICT (code_hash) DO NOTHING"
+                        ),
+                        &[
+                            &code.code_hash,
+                            &code.user_id,
+                            &code.client_id,
+                            &code.redirect_uri,
+                            &code.scopes.join(" "),
+                            &code.nonce,
+                            &code.code_challenge,
+                            &(code.expires_at as i64),
+                        ],
+                    )
+                })
+                .map(|_| ())
+                .map_err(|e| format!("insert OIDC code: {e}"))
+        }
+
+        fn redeem_code(&self, code_hash: &str, now: u64) -> Result<Option<OidcCodeRecord>, String> {
+            let now = now as i64;
+            self.conn
+                .with_client(|c| {
+                    c.query_opt(
+                        &format!(
+                            "UPDATE {CODE_TABLE} SET used_at = $2
+                             WHERE code_hash = $1 AND used_at IS NULL AND expires_at > $2
+                             RETURNING {CODE_COLUMNS}"
+                        ),
+                        &[&code_hash, &now],
+                    )
+                })
+                .map(|row| {
+                    row.map(|row| OidcCodeRecord {
+                        code_hash: row.get(0),
+                        user_id: row.get(1),
+                        client_id: row.get(2),
+                        redirect_uri: row.get(3),
+                        scopes: split_scopes(row.get(4)),
+                        nonce: row.get(5),
+                        code_challenge: row.get(6),
+                        expires_at: row.get::<_, i64>(7) as u64,
+                    })
+                })
+                .map_err(|e| format!("redeem OIDC code: {e}"))
+        }
+
+        fn delete_code(&self, code_hash: &str) -> Result<(), String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {CODE_TABLE} WHERE code_hash = $1"),
+                        &[&code_hash],
+                    )
+                })
+                .map(|_| ())
+                .map_err(|e| format!("delete OIDC code: {e}"))
         }
 
         fn find(&self, token_hash: &str, now: u64) -> Result<Option<OidcTokenRecord>, String> {
@@ -391,6 +580,7 @@ mod pg {
                 let mut tx = c.build_transaction()
                         .isolation_level(postgres::IsolationLevel::ReadCommitted).start()?;
                 lock_user(&mut tx, user_id)?;
+                tx.execute(&format!("DELETE FROM {CODE_TABLE} WHERE user_id = $1"), &[&user_id])?;
                 let row = tx.query_one(
                     &format!("WITH gone AS (DELETE FROM {TABLE} WHERE user_id = $1 RETURNING grant_id)
                         SELECT COUNT(DISTINCT grant_id) FROM gone"), &[&user_id],
@@ -404,12 +594,15 @@ mod pg {
             let now = now as i64;
             self.conn
                 .with_client(|c| {
-                    c.execute(
-                        &format!("DELETE FROM {TABLE} WHERE expires_at <= $1"),
-                        &[&now],
-                    )
+                    let mut removed = 0;
+                    for table in [TABLE, CODE_TABLE] {
+                        removed += c.execute(
+                            &format!("DELETE FROM {table} WHERE expires_at <= $1"),
+                            &[&now],
+                        )?;
+                    }
+                    Ok(removed as usize)
                 })
-                .map(|n| n as usize)
                 .map_err(|e| format!("sweep OIDC tokens: {e}"))
         }
     }
@@ -431,6 +624,7 @@ mod tests {
         let a = SqliteOidcTokenBackend::open(&path).unwrap();
         let b = SqliteOidcTokenBackend::open(&path).unwrap();
         conformance::concurrent_revocation(&a, &b, "sqlite-connections");
+        conformance::codes(&a, &b, "sqlite-connections");
         drop((a, b));
         let _ = std::fs::remove_file(path);
     }

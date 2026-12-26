@@ -42,7 +42,7 @@ impl SqliteAuditBackend {
             .map_err(|e| format!("pragma init failed: {e}"))?;
         Self::from_connection(conn)
     }
-    fn from_connection(conn: Connection) -> Result<Self, String> {
+    fn from_connection(mut conn: Connection) -> Result<Self, String> {
         conn.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS {SQLITE_TABLE} (
                 id TEXT PRIMARY KEY,
@@ -66,8 +66,12 @@ impl SqliteAuditBackend {
         ))
         .map_err(|e| format!("init schema: {e}"))?;
         // Columns added for application events. SQLite has no
-        // ADD COLUMN IF NOT EXISTS, so check table_info first.
-        let existing: std::collections::HashSet<String> = conn
+        // ADD COLUMN IF NOT EXISTS, so check table_info first. The write
+        // transaction keeps another server from adding them in between.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("migrate schema: {e}"))?;
+        let existing: std::collections::HashSet<String> = tx
             .prepare(&format!(
                 "SELECT name FROM pragma_table_info('{SQLITE_TABLE}')"
             ))
@@ -78,12 +82,13 @@ impl SqliteAuditBackend {
             .map_err(|e| format!("inspect schema: {e}"))?;
         for column in ["entity", "entity_id"] {
             if !existing.contains(column) {
-                conn.execute_batch(&format!(
+                tx.execute_batch(&format!(
                     "ALTER TABLE {SQLITE_TABLE} ADD COLUMN {column} TEXT"
                 ))
                 .map_err(|e| format!("migrate schema: {e}"))?;
             }
         }
+        tx.commit().map_err(|e| format!("migrate schema: {e}"))?;
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS {SQLITE_TABLE}_entity_idx
                 ON {SQLITE_TABLE}(entity, entity_id, created_at DESC);"
@@ -299,9 +304,8 @@ mod pg {
 
     impl PostgresAuditBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         id TEXT PRIMARY KEY,
                         created_at BIGINT NOT NULL,
                         action TEXT NOT NULL,
@@ -326,9 +330,7 @@ mod pg {
                         ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_entity_idx
                         ON {PG_TABLE}(entity, entity_id, created_at DESC);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }
@@ -539,6 +541,24 @@ mod pg {
 mod tests {
     use super::*;
     use pylon_auth::audit::{AuditAction, AuditEventBuilder};
+
+    #[test]
+    fn servers_that_start_together_migrate_one_file() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.db");
+            crate::tune_runtime_connection(&Connection::open(&path).unwrap(), false).unwrap();
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|s| {
+                for _ in 0..6 {
+                    s.spawn(|| {
+                        start.wait();
+                        SqliteAuditBackend::open(path.to_str().unwrap()).unwrap();
+                    });
+                }
+            });
+        }
+    }
 
     #[test]
     fn sqlite_round_trip() {

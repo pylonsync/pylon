@@ -13,6 +13,15 @@ export type Session = {
 	expires_at: number;
 };
 
+export type RegisteredSession = Session & {
+	/**
+	 * Digits in the verification code that was emailed: 6 unless the app sets
+	 * another length, and 12 while someone is guessing codes for this address.
+	 * Missing when no code was made, and on older servers.
+	 */
+	codeLength?: number;
+};
+
 export type OAuthProvider = {
 	provider: "google" | "github";
 	auth_url: string;
@@ -30,8 +39,8 @@ export async function signupWithPassword(input: {
 	email: string;
 	password: string;
 	displayName?: string;
-}): Promise<Session> {
-	return api<Session>("/api/auth/password/register", {
+}): Promise<RegisteredSession> {
+	return api<RegisteredSession>("/api/auth/password/register", {
 		method: "POST",
 		body: JSON.stringify(input),
 	});

@@ -261,9 +261,7 @@ fn backup_code_rotation_requires_current_totp() {
 
     // In production mode (PYLON_DEV_MODE=0), TOTP enrollment must fail closed
     // when PYLON_TOTP_ENCRYPTION_KEY is unset rather than persisting plaintext.
-    let enroll_uid = rt
-        .insert("User", &json!({"email": "enroll@example.test"}))
-        .unwrap();
+    let enroll_uid = rt.insert("User", &json!({"totpVerified": false})).unwrap();
     let (status, enroll_session) = call(
         port,
         "POST",

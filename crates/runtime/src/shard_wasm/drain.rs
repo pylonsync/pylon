@@ -9,7 +9,7 @@
 //!    ([`RemoteOp::HandOver`]). That machine moves the placement to itself
 //!    under its own lease and starts the shard from the saved state.
 //! 3. It sends each connection a transfer frame for the same shard, with a
-//!    new ticket, and closes it. The clients reconnect at once; the
+//!    new ticket for its own user, and closes it. The clients reconnect at once; the
 //!    placement now names the new machine, so the connection goes there.
 //!
 //! A shard it cannot hand over within the drain time
@@ -21,7 +21,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pylon_realtime::Shard;
+use pylon_realtime::wire::TransferNotice;
+use pylon_realtime::{Shard, ShardAuth, SubscriberId};
 
 use super::{ClusterState, ShardInfo, WasmShardHost, WasmSim};
 use crate::shard_cluster::{self, Machine, Placement, RemoteOp, RemoteReply};
@@ -152,8 +153,8 @@ impl WasmShardHost {
     /// this machine shut down) to that shard, with a ticket for it; one
     /// whose move is still open, nowhere (its connection closes when the
     /// shard stops, and the machine that takes the shard finishes the
-    /// move); every other, to the same shard, with a new ticket for its
-    /// user and claims.
+    /// move); every other, to the same shard (see
+    /// [`same_shard_notice`]).
     fn tell_moved(&self, c: &ClusterState, id: &str, shard: &Shard<WasmSim>) {
         let finished: std::collections::HashMap<String, shard_cluster::Transfer> =
             match c.dir.recent_moves_from(id, TICKET_TTL_SECS as i64 * 1000) {
@@ -183,36 +184,20 @@ impl WasmShardHost {
             if open.contains(sid.as_str()) || moving_here {
                 continue;
             }
-            let notice = match finished.get(sid.as_str()) {
+            match finished.get(sid.as_str()) {
                 Some(t) => {
                     let to = self.ticket_for(t);
-                    pylon_realtime::wire::TransferNotice {
+                    let notice = TransferNotice {
                         shard: to.shard,
                         ticket: to.ticket,
-                    }
+                    };
+                    let holder = super::transfer::holder_of(t);
+                    shard.hand_off(&sid, holder.as_ref(), &notice, Duration::ZERO);
                 }
                 None => {
-                    let auth = shard.subscriber_auth(&sid).unwrap_or_default();
-                    let ticket = auth.ticket.as_ref();
-                    pylon_realtime::wire::TransferNotice {
-                        shard: id.to_string(),
-                        ticket: crate::shard_tickets::mint(
-                            id,
-                            sid.as_str(),
-                            // The ticket's user first: a client with a
-                            // ticket and no session has only that.
-                            ticket
-                                .and_then(|t| t.user_id.clone())
-                                .or_else(|| auth.user_id.clone()),
-                            ticket
-                                .map(|t| t.claims.clone())
-                                .unwrap_or(serde_json::Value::Null),
-                            Some(TICKET_TTL_SECS),
-                        ),
-                    }
+                    shard.close_with_notice(&sid, |auth| same_shard_notice(id, &sid, auth));
                 }
-            };
-            shard.hand_off(&sid, &notice, Duration::ZERO);
+            }
         }
     }
 
@@ -318,6 +303,26 @@ impl WasmShardHost {
     }
 }
 
+/// The notice for one connection of `sid` when its shard goes to another
+/// machine: a new ticket with that connection's own user and claims. A
+/// connection the module admitted under an id its credentials do not name
+/// gets none, because a ticket would make it the id's holder: it closes, and
+/// the client connects again as before.
+fn same_shard_notice(shard: &str, sid: &SubscriberId, auth: &ShardAuth) -> Option<TransferNotice> {
+    auth.owns(sid).then(|| TransferNotice {
+        shard: shard.to_string(),
+        ticket: crate::shard_tickets::mint(
+            shard,
+            sid.as_str(),
+            auth.holder_user().map(str::to_string),
+            auth.ticket
+                .as_ref()
+                .map_or(serde_json::Value::Null, |t| t.claims.clone()),
+            Some(TICKET_TTL_SECS),
+        ),
+    })
+}
+
 /// Machines that may take a shard: live, reachable, not `me`, with room
 /// (a shutting-down machine reports none), least loaded first.
 fn targets(mut live: Vec<Machine>, me: &str) -> Vec<Machine> {
@@ -330,4 +335,65 @@ fn targets(mut live: Vec<Machine>, me: &str) -> Vec<Machine> {
         )
     });
     live
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pylon_realtime::ShardTicket;
+
+    /// Each connection gets a ticket with its own user and claims, and one
+    /// whose credentials do not name the subscriber gets none.
+    #[test]
+    fn a_hand_over_ticket_carries_the_connection_s_own_identity() {
+        let sid = SubscriberId::new("alice");
+        let read = |auth: &ShardAuth| {
+            same_shard_notice("west", &sid, auth).map(|n| {
+                assert_eq!(n.shard, "west");
+                let t = crate::shard_tickets::shard_auth(
+                    &pylon_auth::AuthContext::anonymous(),
+                    Some(&n.ticket),
+                )
+                .unwrap()
+                .ticket
+                .unwrap();
+                (t.sid, t.user_id, t.claims)
+            })
+        };
+        let session = |user: &str| ShardAuth {
+            user_id: Some(user.into()),
+            ..Default::default()
+        };
+        let ticketed = |user: &str, claims: serde_json::Value| ShardAuth {
+            ticket: Some(ShardTicket {
+                shard: "west".into(),
+                sid: "alice".into(),
+                user_id: Some(user.into()),
+                exp: u64::MAX,
+                iat: 0,
+                claims,
+            }),
+            ..session("other-session")
+        };
+        let claims = serde_json::json!({ "team": "red" });
+        assert_eq!(
+            read(&ticketed("alice", claims.clone())),
+            Some(("alice".into(), Some("alice".into()), claims))
+        );
+        assert_eq!(
+            read(&ticketed("bob", serde_json::Value::Null)),
+            Some(("alice".into(), Some("bob".into()), serde_json::Value::Null))
+        );
+        assert_eq!(
+            read(&session("alice")),
+            Some((
+                "alice".into(),
+                Some("alice".into()),
+                serde_json::Value::Null
+            ))
+        );
+        assert_eq!(read(&session("mallory")), None);
+        assert_eq!(read(&ShardAuth::default()), None);
+        assert_eq!(read(&ShardAuth::admin()), None);
+    }
 }

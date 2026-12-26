@@ -103,6 +103,8 @@ export interface RenderRouteMessage {
    * bucketing). Default false / absent for back-compat.
    */
   session_present?: boolean;
+  /** The host puts `X-Pylon-Nav: 1` on the navigation responses of pages. */
+  nav_marked?: boolean;
   /**
    * Initial HTTP status the response controller starts at (default 200).
    * The host sets this to 404 when dispatching a `not-found.tsx` render
@@ -2471,6 +2473,9 @@ export function buildHydrationTail(args: {
    *  the service worker (production only), and `useAppUpdate` compares this
    *  build's version with `/_pylon/version`. */
   offline?: { version: string; builtAt?: string };
+  /** The host marks its navigation responses, so the client takes page data
+   *  from marked ones only (see `isPageResponse` in ssr-client-nav.ts). */
+  navMarked?: boolean;
   /** Client-side NAVIGATION payload: emit the `__PYLON_DATA__` blob and
    *  nothing else. The client already has the runtime and resolves the route
    *  entry from the build manifest, so the entry `<script>`, the preload tags
@@ -2543,6 +2548,7 @@ export function buildHydrationTail(args: {
       builtAt: args.offline.builtAt ?? null,
     };
   }
+  if (args.navMarked) hydrationPayload.navMarked = true;
   if (args.kind) hydrationPayload.kind = args.kind;
   const json = escapeScriptJson(JSON.stringify(hydrationPayload));
   let tail = `<script id="__PYLON_DATA__" type="application/json">${json}</script>`;
@@ -4406,6 +4412,7 @@ export async function handleRenderRoute(
           ? { signedIn: msg.session_present === true }
           : undefined,
         offline: offlineApp,
+        navMarked: msg.nav_marked === true,
         dataOnly: navRender,
       });
       sendChunk(tail);

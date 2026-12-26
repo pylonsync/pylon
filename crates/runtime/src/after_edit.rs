@@ -17,7 +17,7 @@
 //! A streamed AI draft that commits many times a second runs the hook once
 //! per window.
 //!
-//! Runtimes up to 0.22.104 also note deleted rows of an entity that a
+//! Runtimes up to 0.22.105 also note deleted rows of an entity that a
 //! service with `per` names here, and leave `deletes_queued` null. A deploy
 //! can leave such entries in the table, so for them the dispatcher queues the
 //! instance of a row that is gone (see `service_rows.rs`).

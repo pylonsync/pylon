@@ -136,17 +136,14 @@ mod pg {
 
     impl PostgresSiweNonceBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(
+            conn.create_schema(
                     "CREATE TABLE IF NOT EXISTS _pylon_siwe_nonces (
                         address TEXT PRIMARY KEY,
                         nonce TEXT NOT NULL,
                         expires_at BIGINT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS _pylon_siwe_nonces_exp_idx ON _pylon_siwe_nonces(expires_at);",
-                )
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                )?;
             Ok(Self { conn })
         }
     }

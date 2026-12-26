@@ -84,8 +84,14 @@ public actor PylonClient {
 
     /// Begin magic-code sign-in (`POST /api/auth/magic/send`). The server
     /// emails the code; follow up with `verifyMagicCode`.
-    public func startMagicCode(email: String) async throws {
-        let _: EmptyResponse = try await request(.post, "/api/auth/magic/send", body: StartMagicCodeRequest(email: email))
+    ///
+    /// Returns the number of digits in the code, or nil from an older server.
+    /// It is 6 unless the app sets another length, and 12 while someone is
+    /// guessing codes for this address. Size the input with it.
+    @discardableResult
+    public func startMagicCode(email: String) async throws -> Int? {
+        let sent: MagicCodeSent = try await request(.post, "/api/auth/magic/send", body: StartMagicCodeRequest(email: email))
+        return sent.codeLength
     }
 
     /// Exchange a magic code for a session (`POST /api/auth/magic/verify`).
@@ -605,6 +611,7 @@ public actor PylonClient {
 
     private struct EmptyBody: Encodable {}
     private struct EmptyResponse: Decodable {}
+    private struct MagicCodeSent: Decodable { var codeLength: Int? }
 
     func request<O: Decodable>(_ method: HTTPVerb, _ path: String) async throws -> O {
         let req = try await makeRequest(method, path, body: Optional<EmptyBody>.none)

@@ -7,6 +7,9 @@
 //!   - a public action that did not elevate is refused
 //!   - the target must be an `agent()`
 //!   - an agent declared `auth: "admin"` refuses a non-admin identity
+//!   - the record of a run's rights is gone when the run is over
+//!   - a webhook sends the object `ctx.response` built as an HTTP response,
+//!     and a copy of it as JSON
 //!
 //! Skipped (with a message) when `bun` is not on PATH.
 
@@ -124,6 +127,21 @@ fn functions_dir() -> PathBuf {
     let define_ts = module_path("define.ts");
     let validators_ts = module_path("validators.ts");
     let files = [
+        (
+            "hook",
+            format!(
+                r#"import {{ action }} from "{define}";
+export default action({{
+  auth: "public",
+  handler: async (ctx) => {{
+    const real = ctx.response({{ status: 201, contentType: "text/xml", body: "<Response/>" }});
+    return ctx.request?.path.includes("copy") ? JSON.parse(JSON.stringify(real)) : real;
+  }},
+}});
+"#,
+                define = define_ts
+            ),
+        ),
         (
             "helper",
             format!(
@@ -330,6 +348,13 @@ fn server_code_runs_an_agent_as_a_named_user() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    // The runtime tells the server which result is a raw response.
+    let (status, body) = post(port, "/api/webhooks/hook", &serde_json::json!({}));
+    assert_eq!((status, body), (201, serde_json::json!("<Response/>")));
+    let (status, body) = post(port, "/api/webhooks/hook?copy=1", &serde_json::json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"], "<Response/>");
+
     // A public action a client calls cannot pick an identity.
     let (status, body) = post(
         port,
@@ -375,6 +400,7 @@ fn server_code_runs_an_agent_as_a_named_user() {
     assert_eq!(runs[0]["userId"], "owner-1");
     assert_eq!(runs[0]["status"], "completed");
     assert_eq!(runs[0]["context"]["conversationId"], "conv-9");
+    assert!(rt.list("_AgentGeneration").unwrap().is_empty());
 
     // The tool ran as owner-1 and received the server-set context.
     let messages = rt.list("AgentMessage").unwrap();

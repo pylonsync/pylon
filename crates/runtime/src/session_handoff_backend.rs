@@ -138,8 +138,7 @@ mod pg {
 
     impl PostgresSessionHandoffBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
+            conn.create_schema(&format!(
                     "CREATE TABLE IF NOT EXISTS {TABLE} (
                         code_hash TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
@@ -153,9 +152,7 @@ mod pg {
                     CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);
                     ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS link_provider TEXT NOT NULL DEFAULT '';
                     ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS link_account_id TEXT NOT NULL DEFAULT '';"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                ))?;
             // Same boot probe as the OAuth state backend: a write that
             // silently fails would turn every tenant sign-in into a dead end.
             let probe = "_pylon_probe_session_handoff";

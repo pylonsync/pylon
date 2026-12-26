@@ -14,7 +14,10 @@
 //!      cookie, sets a host-only session cookie and redirects to the page the
 //!      sign-in started from. `/api/auth/me` on `tenant.test` is that user.
 //!   4. A replayed code, a code redeemed on another host, and a code redeemed
-//!      without the binding cookie are all refused.
+//!      without the binding cookie are all refused. So is the provider's
+//!      callback opened on `tenant.test` in another browser.
+//!   5. The session works on `tenant.test` only: as a cookie, as a bearer
+//!      token, after a refresh, and for a second session made from it.
 //!
 //! `PYLON_COOKIE_DOMAIN` is set to a domain `tenant.test` is outside of, so
 //! the test also pins that every cookie on the tenant host is host-only.
@@ -248,9 +251,9 @@ struct Env {
     session_cookie: String,
 }
 
-/// Run a sign-in from `tenant.test` up to the handoff redirect. Returns the
-/// handoff URL and the binding cookie pair the start set.
-fn sign_in_until_handoff(env: &Env) -> (String, String) {
+/// Run a sign-in from `tenant.test` up to the provider's redirect. Returns the
+/// callback URL and the binding cookie pair the start set.
+fn sign_in_until_callback(env: &Env) -> (String, String) {
     let callback = format!("https://{TENANT}/board?x=1");
     let error_callback = format!("https://{TENANT}/login");
     let kickoff = request(
@@ -299,6 +302,13 @@ fn sign_in_until_handoff(env: &Env) -> (String, String) {
     );
     assert_eq!(authorize.status, 302, "authorize: {}", authorize.body);
     let callback_url = authorize.header("location").unwrap().to_string();
+    (callback_url, pair(binding))
+}
+
+/// Run a sign-in from `tenant.test` up to the handoff redirect. Returns the
+/// handoff URL and the binding cookie pair the start set.
+fn sign_in_until_handoff(env: &Env) -> (String, String) {
+    let (callback_url, binding) = sign_in_until_callback(env);
 
     // The provider returns to the app's host.
     let cb = request(
@@ -321,7 +331,7 @@ fn sign_in_until_handoff(env: &Env) -> (String, String) {
         cb.set_cookies
     );
     assert_eq!(cb.header("referrer-policy"), Some("no-referrer"));
-    (location, pair(binding))
+    (location, binding)
 }
 
 #[test]
@@ -505,6 +515,58 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
     assert_eq!(me.status, 200, "{}", me.body);
     let me: serde_json::Value = serde_json::from_str(&me.body).unwrap();
     assert_eq!(me["user_id"].as_str(), Some(user_id.as_str()));
+
+    // ── The session works on the tenant host only. ──────────────────────
+    let token = pair(session).split_once('=').unwrap().1.to_string();
+    let user_at = |host: &str, header: (&str, &str)| {
+        let me = request(port, host, "GET", "/api/auth/me", None, &[header]);
+        let me: serde_json::Value = serde_json::from_str(&me.body).unwrap_or_default();
+        me["user_id"].as_str().map(str::to_string)
+    };
+    let works_only_on_tenant = |token: &str| {
+        let bearer = format!("Bearer {token}");
+        let cookie = format!("{}={token}", env.session_cookie);
+        for header in [
+            ("Authorization", bearer.as_str()),
+            ("Cookie", cookie.as_str()),
+        ] {
+            assert_eq!(user_at(TENANT, header).as_deref(), Some(user_id.as_str()));
+            for host in [main.as_str(), "other.test"] {
+                assert_eq!(user_at(host, header), None, "{} on {host}", header.0);
+            }
+        }
+    };
+    works_only_on_tenant(&token);
+    let post = |host: &str, path: &str, token: &str| {
+        let bearer = format!("Bearer {token}");
+        let headers = [("Authorization", bearer.as_str())];
+        let r = request(port, host, "POST", path, Some("{}"), &headers);
+        let body: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+        (r.status, body["token"].as_str().map(str::to_string))
+    };
+    let (status, native) = post(TENANT, "/api/auth/native-session", &token);
+    works_only_on_tenant(&native.unwrap_or_else(|| panic!("native session: {status}")));
+    assert_eq!(post(&main, "/api/auth/refresh", &token).0, 401);
+    let (status, refreshed) = post(TENANT, "/api/auth/refresh", &token);
+    works_only_on_tenant(&refreshed.unwrap_or_else(|| panic!("refresh: {status}")));
+    // A session made on the app's own host has no such limit.
+    let own = format!("Bearer {}", env.idp_token);
+    for host in [main.as_str(), TENANT] {
+        assert!(user_at(host, ("Authorization", own.as_str())).is_some());
+    }
+
+    // ── The provider's callback on the tenant host needs the browser that
+    //    started the sign-in. ─────────────────────────────────────────────
+    let (callback_url, _binding) = sign_in_until_callback(&env);
+    let r = request(port, TENANT, "GET", &path_of(&callback_url), None, &[]);
+    assert_eq!(r.status, 302, "{}", r.body);
+    let location = r.header("location").unwrap();
+    assert!(
+        location.starts_with(&format!("https://{TENANT}/login"))
+            && location.contains("SIGN_IN_OTHER_BROWSER"),
+        "{location}"
+    );
+    assert!(cookie_named(&r.set_cookies, &env.session_cookie).is_none());
 
     // Single use.
     let again = request(

@@ -259,7 +259,8 @@ pub(super) fn try_handle(
             || ws_cookie_origin_trusted(
                 origin.as_deref(),
                 &cors_allowlist,
-                header("Host").filter(|_| is_dev).as_deref(),
+                header("Host").as_deref(),
+                is_dev,
             );
         let denial = if !dev_admin_open && credential.is_none() {
             Some((

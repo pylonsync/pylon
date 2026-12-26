@@ -127,8 +127,8 @@ struct TodoListView: View {
 ## Auth
 
 ```swift
-// Magic code
-try await client.startMagicCode(email: "alice@example.com")
+// Magic code. digits is the length of the code, for the input.
+let digits = try await client.startMagicCode(email: "alice@example.com")
 let session = try await client.verifyMagicCode(email: "alice@example.com", code: "123456")
 
 // Password

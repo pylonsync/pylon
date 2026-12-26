@@ -20,13 +20,19 @@ export interface OrgSummary {
 	created_at: number;
 }
 
+/** How the current user proves that they own the account, see {@link requestEmailChange} and {@link enrollTotp}. */
+export type ProofMethod = "totp" | "password" | "email_code" | "recent_sign_in";
+
 class ApiError extends Error {
 	code: string;
 	status: number;
-	constructor(code: string, message: string, status: number) {
+	/** The proof the server asks for, on errors from the email change and TOTP routes. */
+	method?: ProofMethod;
+	constructor(code: string, message: string, status: number, method?: ProofMethod) {
 		super(message);
 		this.code = code;
 		this.status = status;
+		this.method = method;
 	}
 }
 
@@ -37,7 +43,7 @@ class ApiError extends Error {
 // always get a real `.code` to branch on (not "Bad Request").
 async function throwApiError(res: Response): Promise<never> {
 	const payload = (await res.json().catch(() => ({}))) as {
-		error?: { code?: string; message?: string } | string;
+		error?: { code?: string; message?: string; method?: ProofMethod } | string;
 		code?: string;
 		message?: string;
 	};
@@ -50,7 +56,7 @@ async function throwApiError(res: Response): Promise<never> {
 		`HTTP_${res.status}`;
 	const message =
 		nested?.message ?? payload?.message ?? res.statusText ?? "request failed";
-	throw new ApiError(code, message, res.status);
+	throw new ApiError(code, message, res.status, nested?.method);
 }
 
 const DEFAULT_API_TIMEOUT_MS = 30_000;
@@ -161,10 +167,20 @@ export function oauthStartUrl(provider: string, callback: string): string {
 	return `${getBaseUrl()}/api/auth/login/${encodeURIComponent(provider)}?${params}`;
 }
 
+export interface CodeSent {
+	sent: true;
+	/**
+	 * Digits in the code that was sent. It is 6 unless the app sets another
+	 * length, and 12 while someone is guessing codes for this address. Size the
+	 * input with it. Older servers do not send it.
+	 */
+	codeLength?: number;
+}
+
 export async function sendMagicLink(
 	email: string,
 	captchaToken?: string,
-): Promise<{ ok: true }> {
+): Promise<CodeSent> {
 	return post("/api/auth/magic/send", { email, captchaToken });
 }
 
@@ -175,12 +191,21 @@ export async function verifyMagicLink(
 	return post("/api/auth/magic/verify", { email, code });
 }
 
+export interface RegisterResponse extends SessionResponse {
+	/**
+	 * Digits in the verification code that was emailed, see
+	 * {@link CodeSent.codeLength}. Missing when no code was made, and on older
+	 * servers.
+	 */
+	codeLength?: number;
+}
+
 export async function passwordRegister(input: {
 	email: string;
 	password: string;
 	displayName?: string;
 	captchaToken?: string;
-}): Promise<SessionResponse> {
+}): Promise<RegisterResponse> {
 	return post("/api/auth/password/register", input);
 }
 
@@ -381,6 +406,10 @@ export async function connectionAuthUrl(
 }
 
 export interface ActiveSession {
+	/** Names the sign-in in {@link revokeSession}. It is not a credential. */
+	id: string;
+	/** True for the session that made the request. */
+	current: boolean;
 	token_prefix: string;
 	user_id: string;
 	device?: string;
@@ -396,14 +425,45 @@ export async function listActiveSessions(): Promise<ActiveSession[]> {
 	}
 }
 
+/** End one sign-in of the current user, by the `id` from {@link listActiveSessions}. */
+export async function revokeSession(id: string): Promise<{ revoked: boolean }> {
+	return req<{ revoked: boolean }>("DELETE", `/api/auth/sessions/${encodeURIComponent(id)}`);
+}
+
 export async function revokeAllSessions(): Promise<{ revoked_count: number }> {
 	return req<{ revoked_count: number }>("DELETE", "/api/auth/sessions");
 }
 
+/** What a password change or reset removed, with the session that replaces the old one. */
+export interface RevokedCredentials extends SessionResponse {
+	revoked_sessions: number;
+	revoked_oidc_grants: number;
+	revoked_trusted_devices: number;
+	revoked_api_keys: number;
+	revoked_passkeys: number;
+	unlinked_accounts: number;
+	removed_connections: number;
+	revoked_pending_tokens: number;
+}
+
+export interface PasswordChanged extends RevokedCredentials {
+	changed: true;
+	remaining_api_keys: number;
+	remaining_passkeys: number;
+	remaining_accounts: number;
+}
+
+/**
+ * Change the password and end every other session. API keys, passkeys and
+ * linked accounts stay unless `revokeCredentials` is true; the response counts
+ * the ones that remain. The old session ends too: pass the result to
+ * {@link persistSession}.
+ */
 export async function changePassword(input: {
 	currentPassword: string;
 	newPassword: string;
-}): Promise<{ ok: true }> {
+	revokeCredentials?: boolean;
+}): Promise<PasswordChanged> {
 	return post("/api/auth/password/change", input);
 }
 
@@ -416,8 +476,101 @@ export async function requestPasswordReset(
 export async function completePasswordReset(input: {
 	token: string;
 	newPassword: string;
-}): Promise<{ ok: true }> {
+}): Promise<RevokedCredentials & { reset: true }> {
 	return post("/api/auth/password/reset/complete", input);
+}
+
+/** One proof that the user owns the account. Omit it when the method is `recent_sign_in`. */
+export type AccountProof =
+	| { code: string }
+	| { currentPassword: string }
+	| { emailCode: string };
+
+/**
+ * Email a code to the current address of the signed-in user. Use it when the
+ * proof method is `email_code`.
+ */
+export async function sendEmailChangeCode(): Promise<CodeSent & { email: string }> {
+	return post("/api/auth/email/change/send-code", {});
+}
+
+/**
+ * Start an email change. The server mails a link to the new address.
+ *
+ * Call it without a proof to learn which one the account needs: the server
+ * answers with an {@link ApiError} whose `code` is `PROOF_REQUIRED` and whose
+ * `method` names the proof. `recent_sign_in` means the user must sign in again.
+ */
+export async function requestEmailChange(
+	newEmail: string,
+	proof?: AccountProof,
+): Promise<{ sent: true }> {
+	return post("/api/auth/email/change/request", { newEmail, ...proof });
+}
+
+/**
+ * Finish an email change with the token from the link. It ends every session
+ * and returns a new one: pass the result to {@link persistSession}.
+ */
+export async function confirmEmailChange(
+	token: string,
+): Promise<SessionResponse & { changed: true; email: string }> {
+	return post("/api/auth/email/change/confirm", { token });
+}
+
+export interface TotpEnrollment {
+	/** Base32, for manual entry in the authenticator app. */
+	secret: string;
+	/** `otpauth://` URL for the QR code. */
+	url: string;
+	issuer: string;
+	account: string;
+}
+
+/** Email a code for {@link enrollTotp} to the current address of the user. */
+export async function sendTotpEnrollCode(): Promise<CodeSent & { email: string }> {
+	return post("/api/auth/totp/enroll/send-code", {});
+}
+
+/**
+ * Get a secret for an authenticator app. It counts after {@link verifyTotp}
+ * accepted a code from it. Call it without a proof to learn which one the
+ * account needs, as with {@link requestEmailChange}. When TOTP is already on,
+ * the proof is a current `code`.
+ */
+export async function enrollTotp(proof?: AccountProof): Promise<TotpEnrollment> {
+	return post("/api/auth/totp/enroll", proof ?? {});
+}
+
+/** Check a TOTP code or a backup code. The first code of a new secret turns it on. */
+export async function verifyTotp(
+	code: string,
+	options?: { trustDevice?: boolean },
+): Promise<{ verified: true; enrolled: boolean; trust_device: boolean }> {
+	return post("/api/auth/totp/verify", { code, trust_device: options?.trustDevice });
+}
+
+export interface LinkedAccount {
+	/** Names the link in {@link unlinkAccount}. */
+	id: string;
+	provider: string;
+	/** The user's id at the provider. */
+	account_id: string;
+	created_at: number;
+}
+
+/** The sign-in providers linked to the current user. */
+export async function listLinkedAccounts(): Promise<LinkedAccount[]> {
+	const { accounts } = await get<{ accounts: LinkedAccount[] }>("/api/auth/accounts");
+	return accounts;
+}
+
+/**
+ * Remove a linked provider, by the `id` from {@link listLinkedAccounts}. Fails
+ * with `LAST_SIGN_IN_METHOD` when the user has no other way to sign in.
+ */
+export async function unlinkAccount(id: string): Promise<{ unlinked: true }> {
+	return req("DELETE", `/api/auth/accounts/${encodeURIComponent(id)}`);
 }
 
 export interface ApiKeySummary {

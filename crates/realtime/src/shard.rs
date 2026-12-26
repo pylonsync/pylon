@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::holder::{holder_among, Departed, Holder};
 use crate::interest::{
     EntityId, EntityPos, InterestArea, InterestConfig, InterestManager, Visibility,
 };
@@ -459,6 +460,8 @@ struct InputQueue<I> {
 /// A subscriber's recent move to another shard (see `Shard::hand_off`).
 struct Moved {
     notice: crate::wire::TransferNotice,
+    /// Whose connections get the notice.
+    holder: Option<Holder>,
     /// When the notice stops being repeated.
     until: Instant,
     /// When the move happened, in seconds since the Unix epoch.
@@ -475,9 +478,8 @@ pub struct Shard<S: SimState> {
     state: Mutex<S>,
     inputs: Mutex<InputQueue<S::Input>>,
     subscribers: Mutex<Vec<Arc<Subscriber<S::Snapshot>>>>,
-    /// Each connected subscriber's auth at its latest subscribe: a transfer
-    /// gives the next shard's ticket the same user and claims.
-    auths: Mutex<HashMap<SubscriberId, ShardAuth>>,
+    /// Who held each id whose last connection ended recently.
+    departed: Mutex<Departed>,
     /// Messages for the next tick (see [`Shard::push_message`]).
     messages: Mutex<VecDeque<ShardMessage>>,
     /// Call results for the next tick (see [`Shard::push_call_result`]).
@@ -559,7 +561,7 @@ impl<S: SimState> Shard<S> {
                 per_subscriber: HashMap::new(),
             }),
             subscribers: Mutex::new(Vec::new()),
-            auths: Mutex::new(HashMap::new()),
+            departed: Mutex::new(Departed::default()),
             transferring: Mutex::new(std::collections::HashSet::new()),
             messages: Mutex::new(VecDeque::new()),
             call_results: Mutex::new(VecDeque::new()),
@@ -832,14 +834,12 @@ impl<S: SimState> Shard<S> {
     /// runs.
     pub fn add_subscriber_authorized(
         &self,
-        sub: Subscriber<S::Snapshot>,
+        mut sub: Subscriber<S::Snapshot>,
         auth: &ShardAuth,
     ) -> Result<(), ShardError> {
         self.authorize_only(sub.id(), auth)?;
-        let id = sub.id().clone();
-        self.add_subscriber(sub)?;
-        self.auths.lock().unwrap().insert(id, auth.clone());
-        Ok(())
+        sub.set_auth(auth.clone());
+        self.add_subscriber(sub)
     }
 
     /// A ticket admits one subscriber id to one shard, until it expires.
@@ -886,17 +886,14 @@ impl<S: SimState> Shard<S> {
         if auth.is_admin {
             return Ok(());
         }
-        let joined = self.subscriber_auth(id);
-        if joined
-            .as_ref()
-            .is_some_and(|joined| joined.ticket.is_some())
-        {
+        let joined = self.connected_auths(id);
+        if joined.iter().any(|joined| joined.ticket.is_some()) {
             return Err(ShardError::Unauthorized(
                 "this subscriber joined with a ticket; send the ticket with the input".into(),
             ));
         }
         let own = auth.user_id.as_deref().is_some_and(|user| {
-            user == id.as_str() || joined.is_some_and(|j| j.user_id.as_deref() == Some(user))
+            user == id.as_str() || joined.iter().any(|j| j.user_id.as_deref() == Some(user))
         });
         if own {
             Ok(())
@@ -931,10 +928,26 @@ impl<S: SimState> Shard<S> {
         Ok(())
     }
 
-    /// The auth subscriber `id` connected with most recently, while it is
-    /// connected.
+    /// The auth of each connection of `id`, oldest first.
+    fn connected_auths(&self, id: &SubscriberId) -> Vec<ShardAuth> {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.id() == id)
+            .filter_map(|s| s.auth().cloned())
+            .collect()
+    }
+
+    /// The auth that holds subscriber `id`, among its connections and the
+    /// remembered holder of the ones that ended (see [`crate::holder`]). The
+    /// player keeps the id while its connection is down, also when another
+    /// caller is connected under it. Between equal claims a connection wins.
     pub fn subscriber_auth(&self, id: &SubscriberId) -> Option<ShardAuth> {
-        self.auths.lock().unwrap().get(id).cloned()
+        // Connections first: one that ends in between is then in `departed`.
+        let connected = self.connected_auths(id);
+        let departed = self.departed.lock().unwrap().get(id).cloned();
+        holder_among(id, departed.iter().chain(connected.iter())).cloned()
     }
 
     /// Start moving subscriber `id` to another shard: its queued inputs are
@@ -949,13 +962,14 @@ impl<S: SimState> Shard<S> {
         }
     }
 
-    /// Repeat `notice` to connections that subscribe as `id` within
-    /// `remember` with a ticket issued before `at` (seconds since the Unix
-    /// epoch), or with none: they missed the move. A ticket issued after it
-    /// is a new join and subscribes as usual.
+    /// Repeat `notice` to connections of `holder` that subscribe as `id`
+    /// within `remember` with a ticket issued before `at` (seconds since the
+    /// Unix epoch), or with none: they missed the move. A ticket issued after
+    /// it is a new join and subscribes as usual, and so does another caller.
     pub fn remember_move(
         &self,
         id: &SubscriberId,
+        holder: Option<&Holder>,
         notice: &crate::wire::TransferNotice,
         remember: Duration,
         at: u64,
@@ -967,6 +981,7 @@ impl<S: SimState> Shard<S> {
             id.clone(),
             Moved {
                 notice: notice.clone(),
+                holder: holder.cloned(),
                 until: now + remember,
                 at,
             },
@@ -1013,13 +1028,15 @@ impl<S: SimState> Shard<S> {
         self.transferring.lock().unwrap().remove(id);
     }
 
-    /// Subscriber `id` moved to another shard: send each of its connections
-    /// `notice` as their last frame, then remove it. A connection that
-    /// subscribes as `id` within `remember` gets `notice` too. True when it
-    /// was connected.
+    /// Subscriber `id` moved to another shard: send each connection of
+    /// `holder` (see [`Holder::admits`]) `notice` as its last frame, then
+    /// remove the subscriber. Connections of other callers close with no
+    /// notice. One of `holder` that subscribes as `id` within `remember` gets
+    /// `notice` too. True when it was connected.
     pub fn hand_off(
         &self,
         id: &SubscriberId,
+        holder: Option<&Holder>,
         notice: &crate::wire::TransferNotice,
         remember: Duration,
     ) -> bool {
@@ -1027,34 +1044,36 @@ impl<S: SimState> Shard<S> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.remember_move(id, notice, remember, at);
-        let bytes: Arc<[u8]> = Arc::from(serde_json::to_vec(notice).unwrap_or_default());
+        self.remember_move(id, holder, notice, remember, at);
+        self.close_with_notice(id, |auth| {
+            Holder::admits(holder, id, auth).then(|| notice.clone())
+        })
+    }
+
+    /// Remove subscriber `id`. Each connection gets, as its last frame, the
+    /// notice `notice_for` returns for the caller it was authorized as; with
+    /// none, it closes. True when it was connected.
+    pub fn close_with_notice(
+        &self,
+        id: &SubscriberId,
+        notice_for: impl Fn(&ShardAuth) -> Option<crate::wire::TransferNotice>,
+    ) -> bool {
         let tick = self.tick_number();
         let ack = self.acks.lock().unwrap().get(id).copied().unwrap_or(0);
-        let (removed, queues) = {
-            let mut inputs = self.inputs.lock().unwrap();
-            let mut subs = self.subscribers.lock().unwrap();
-            let mut queues = Vec::new();
-            let before = subs.len();
-            subs.retain(|s| {
-                if s.id() == id {
-                    queues.extend(s.queue().cloned());
-                    false
-                } else {
-                    true
+        let gone = self.take_connections(id);
+        for sub in &gone {
+            let Some(q) = sub.queue() else { continue };
+            match sub.auth().and_then(&notice_for) {
+                Some(notice) => {
+                    let bytes = serde_json::to_vec(&notice).unwrap_or_default();
+                    q.push_transfer_and_close(tick, ack, Arc::from(bytes));
                 }
-            });
-            let removed = before != subs.len();
-            if removed {
-                self.forget_locked(&mut inputs, id);
+                None => q.close(),
             }
-            (removed, queues)
-        };
-        for q in queues {
-            q.push_transfer_and_close(tick, ack, Arc::clone(&bytes));
         }
+        self.departed.lock().unwrap().remove(id);
         self.transferring.lock().unwrap().remove(id);
-        removed
+        !gone.is_empty()
     }
 
     /// Add a subscriber that receives frames through a new outbound queue,
@@ -1093,6 +1112,7 @@ impl<S: SimState> Shard<S> {
                     .as_ref()
                     .is_none_or(|t| t.iat < m.at || t.iat == 0)
             })
+            .filter(|m| Holder::admits(m.holder.as_ref(), &id, auth))
             .map(|m| m.notice.clone());
         if let Some(notice) = moved {
             // Moved while this connection was down: repeat the notice, after
@@ -1122,9 +1142,11 @@ impl<S: SimState> Shard<S> {
                 .position(|s| s.queue().is_some_and(|q| Arc::ptr_eq(q, queue)));
             match idx {
                 Some(i) => {
-                    let id = subs.remove(i).id().clone();
-                    if !subs.iter().any(|s| s.id() == &id) {
-                        self.forget_locked(&mut inputs, &id);
+                    let sub = subs.remove(i);
+                    let id = sub.id();
+                    self.note_departed(std::slice::from_ref(&sub));
+                    if !subs.iter().any(|s| s.id() == id) {
+                        self.forget_locked(&mut inputs, id);
                     }
                     true
                 }
@@ -1137,36 +1159,46 @@ impl<S: SimState> Shard<S> {
 
     /// Remove every subscription with this subscriber id.
     pub fn remove_subscriber(&self, id: &SubscriberId) -> bool {
-        let (removed, queues) = {
-            let mut inputs = self.inputs.lock().unwrap();
-            let mut subs = self.subscribers.lock().unwrap();
-            let mut queues = Vec::new();
-            let before = subs.len();
-            subs.retain(|s| {
-                if s.id() == id {
-                    queues.extend(s.queue().cloned());
-                    false
-                } else {
-                    true
-                }
-            });
-            let removed = before != subs.len();
-            if removed {
-                self.forget_locked(&mut inputs, id);
-            }
-            (removed, queues)
-        };
+        let gone = self.take_connections(id);
+        self.note_departed(&gone);
         // Wake the transports' writers so they end too.
-        for q in queues {
+        for q in gone.iter().filter_map(|s| s.queue()) {
             q.close();
         }
-        removed
+        !gone.is_empty()
+    }
+
+    /// Take every connection of `id` out of the shard, oldest first.
+    fn take_connections(&self, id: &SubscriberId) -> Vec<Arc<Subscriber<S::Snapshot>>> {
+        let mut inputs = self.inputs.lock().unwrap();
+        let mut subs = self.subscribers.lock().unwrap();
+        let mut gone = Vec::new();
+        subs.retain(|s| {
+            let stays = s.id() != id;
+            if !stays {
+                gone.push(Arc::clone(s));
+            }
+            stays
+        });
+        if !gone.is_empty() {
+            self.forget_locked(&mut inputs, id);
+        }
+        gone
+    }
+
+    /// Remember who held the ids of connections that ended.
+    fn note_departed(&self, gone: &[Arc<Subscriber<S::Snapshot>>]) {
+        let mut departed = self.departed.lock().unwrap();
+        for sub in gone {
+            if let Some(auth) = sub.auth() {
+                departed.insert(sub.id(), auth);
+            }
+        }
     }
 
     /// Drop per-id state once no connection uses the id. The caller holds
     /// the inputs and subscribers locks.
     fn forget_locked(&self, inputs: &mut InputQueue<S::Input>, id: &SubscriberId) {
-        self.auths.lock().unwrap().remove(id);
         self.generations.lock().unwrap().remove(id);
         self.acks.lock().unwrap().remove(id);
         // Keep the entry while inputs from this subscriber are still
@@ -1821,7 +1853,7 @@ impl<S: SimState> Shard<S> {
             // The same cleanup as an explicit removal, in the same lock order.
             let mut inputs = self.inputs.lock().unwrap();
             let mut all = self.subscribers.lock().unwrap();
-            let mut gone: Vec<SubscriberId> = Vec::new();
+            let mut gone = Vec::new();
             all.retain(|s| {
                 if s.is_closed() {
                     tracing::warn!(
@@ -1829,15 +1861,16 @@ impl<S: SimState> Shard<S> {
                         self.id,
                         s.id()
                     );
-                    gone.push(s.id().clone());
+                    gone.push(Arc::clone(s));
                     false
                 } else {
                     true
                 }
             });
-            for id in gone {
-                if !all.iter().any(|s| s.id() == &id) {
-                    self.forget_locked(&mut inputs, &id);
+            self.note_departed(&gone);
+            for id in gone.iter().map(|s| s.id()) {
+                if !all.iter().any(|s| s.id() == id) {
+                    self.forget_locked(&mut inputs, id);
                 }
             }
         }
@@ -2086,7 +2119,8 @@ mod tests {
             shard: "east".into(),
             ticket: "for-east".into(),
         };
-        shard.remember_move(&p1, &notice, Duration::from_secs(60), now);
+        let holder = Holder::of(&auth(now));
+        shard.remember_move(&p1, Some(&holder), &notice, Duration::from_secs(60), now);
 
         // Its old ticket (issued before the move): the notice, then close.
         let q = shard
@@ -2106,12 +2140,147 @@ mod tests {
         assert!(!q.is_closed());
         assert_eq!(shard.subscriber_count(), 1);
 
+        // Another user the hook admits under the id gets no notice: it
+        // carries the player's ticket.
+        shard.remove_subscriber(&p1);
+        let q = shard
+            .add_queued_subscriber_authorized(
+                p1.clone(),
+                &ShardAuth {
+                    user_id: Some("u_2".into()),
+                    is_admin: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(q
+            .pop()
+            .is_none_or(|f| f.kind != crate::outbound::FrameKind::Transfer));
+        assert!(!q.is_closed());
+
         // Once the player arrives here again, no notice for anyone.
         shard.forget_move(&p1);
         let q = shard
             .add_queued_subscriber_authorized(SubscriberId::new("p1"), &auth(now - 30))
             .unwrap();
         assert!(!q.is_closed());
+    }
+
+    /// Two callers share a subscriber id: the player's notice goes to the
+    /// player's connections only, whoever connected last.
+    #[test]
+    fn a_hand_off_reaches_only_the_player_s_own_connections() {
+        for player_first in [true, false] {
+            let shard = Shard::new("west", Roster::default(), ShardConfig::default());
+            let p1 = SubscriberId::new("p1");
+            let player = ShardAuth {
+                user_id: Some("p1".into()),
+                ..Default::default()
+            };
+            // Admitted under the id by the hook, as another user.
+            let other = ShardAuth {
+                user_id: Some("mallory".into()),
+                is_admin: true,
+                ..Default::default()
+            };
+            let join = |auth: &ShardAuth| {
+                shard
+                    .add_queued_subscriber_authorized(p1.clone(), auth)
+                    .unwrap()
+            };
+            let (own, foreign) = if player_first {
+                let own = join(&player);
+                (own, join(&other))
+            } else {
+                let foreign = join(&other);
+                (join(&player), foreign)
+            };
+            let holder = shard.subscriber_auth(&p1).map(|a| Holder::of(&a));
+            assert_eq!(holder.as_ref().unwrap().user_id.as_deref(), Some("p1"));
+            let notice = crate::wire::TransferNotice {
+                shard: "east".into(),
+                ticket: "for-p1".into(),
+            };
+            assert!(shard.hand_off(&p1, holder.as_ref(), &notice, Duration::from_secs(60)));
+            let kinds = |q: &OutboundQueue| {
+                std::iter::from_fn(|| q.pop().map(|f| f.kind)).collect::<Vec<_>>()
+            };
+            assert_eq!(kinds(&own), vec![crate::outbound::FrameKind::Transfer]);
+            assert_eq!(kinds(&foreign), vec![]);
+            assert!(own.is_closed() && foreign.is_closed());
+            // The same holds for connections that come back later.
+            assert!(join(&player).is_closed());
+            assert!(!join(&other).is_closed());
+        }
+    }
+
+    /// A player whose connection is down when it moves still gets the
+    /// notice, and another caller that used the id does not.
+    #[test]
+    fn the_holder_of_an_id_is_known_after_its_connection_ends() {
+        let shard = Shard::new("west", Roster::default(), ShardConfig::default());
+        let p1 = SubscriberId::new("p1");
+        let admin = ShardAuth::admin();
+        let q = shard
+            .add_queued_subscriber_authorized(p1.clone(), &admin)
+            .unwrap();
+        shard.remove_queued_subscriber(&q);
+        assert!(shard.subscriber_auth(&p1).is_some_and(|a| a.is_admin));
+    }
+
+    /// A spectator that stays connected under the id does not take it over
+    /// from a player whose connection is down.
+    #[test]
+    fn a_connected_spectator_does_not_hold_the_id_of_a_departed_player() {
+        let p1 = SubscriberId::new("p1");
+        let session = ShardAuth {
+            user_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let ticket = ShardAuth {
+            ticket: Some(crate::ShardTicket {
+                shard: "west".into(),
+                sid: "p1".into(),
+                user_id: Some("alice".into()),
+                exp: u64::MAX,
+                iat: 0,
+                claims: serde_json::Value::Null,
+            }),
+            ..Default::default()
+        };
+        let spectator = ShardAuth {
+            user_id: Some("mallory".into()),
+            is_admin: true,
+            ..Default::default()
+        };
+        for (player, user) in [(&session, "p1"), (&ticket, "alice")] {
+            for player_first in [true, false] {
+                let shard = Shard::new("west", Roster::default(), ShardConfig::default());
+                let join = |auth: &ShardAuth| {
+                    shard
+                        .add_queued_subscriber_authorized(p1.clone(), auth)
+                        .unwrap()
+                };
+                let (own, foreign) = if player_first {
+                    let own = join(player);
+                    (own, join(&spectator))
+                } else {
+                    let foreign = join(&spectator);
+                    (join(player), foreign)
+                };
+                shard.remove_queued_subscriber(&own);
+                let holder = shard.subscriber_auth(&p1).map(|a| Holder::of(&a));
+                assert_eq!(holder.as_ref().unwrap().user_id.as_deref(), Some(user));
+                let notice = crate::wire::TransferNotice {
+                    shard: "east".into(),
+                    ticket: "for-p1".into(),
+                };
+                shard.hand_off(&p1, holder.as_ref(), &notice, Duration::from_secs(60));
+                assert!(foreign.pop().is_none(), "the spectator got the ticket");
+                // The player reconnects and gets the notice.
+                assert!(join(player).is_closed());
+            }
+        }
     }
 
     /// Records what reached it, in order.

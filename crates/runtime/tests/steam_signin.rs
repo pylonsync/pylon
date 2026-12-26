@@ -71,6 +71,10 @@ fn available_port() -> u16 {
 }
 
 fn start_server() -> u16 {
+    start_server_with(manifest())
+}
+
+fn start_server_with(manifest: AppManifest) -> u16 {
     static ENV: std::sync::Once = std::sync::Once::new();
     ENV.call_once(|| {
         let steam = fake_steam::start();
@@ -86,7 +90,7 @@ fn start_server() -> u16 {
         }
     });
     let port = available_port();
-    let rt = Arc::new(Runtime::in_memory(manifest()).unwrap());
+    let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
     std::thread::spawn(move || {
         let _ = pylon_runtime::server::start(rt, port);
     });
@@ -189,6 +193,45 @@ fn a_valid_ticket_signs_in_and_a_repeat_lands_on_the_same_user() {
     );
     assert_eq!(status, 200, "{other}");
     assert_ne!(other["user_id"], user_id);
+}
+
+/// An app without an `emailVerified` field cannot tell a proven address, but
+/// the placeholder is not one: no code goes there, and nobody signs in with it.
+#[test]
+fn a_placeholder_address_is_no_proof_and_no_way_to_sign_in() {
+    let mut app = manifest();
+    let user = &mut app.entities[0];
+    user.fields.retain(|f| f.name != "emailVerified");
+    user.fields.push(field("totpSecret", true, false));
+    user.fields.push(ManifestField {
+        field_type: "bool".into(),
+        ..field("totpVerified", true, false)
+    });
+    let port = start_server_with(app);
+    let ticket = fake_steam::ticket("76561197960287999", APP_ID, IDENTITY, false);
+    let (status, v) = sign_in(port, &ticket);
+    assert_eq!(status, 200, "{v}");
+    let session = v["token"].as_str().unwrap();
+    let call = |method: &str, path: &str, body: &str| {
+        let (status, text) = http(port, method, path, Some(session), body);
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        (status, reply)
+    };
+
+    for action in ["totp/enroll", "email/change"] {
+        let (status, reply) = call("POST", &format!("/api/auth/{action}/send-code"), "{}");
+        assert_eq!(status, 400, "{reply}");
+        assert_eq!(reply["error"]["method"], "recent_sign_in", "{reply}");
+    }
+    let (_, accounts) = call("GET", "/api/auth/accounts", "");
+    let id = accounts["accounts"][0]["id"].as_str().unwrap();
+    let (status, reply) = call("DELETE", &format!("/api/auth/accounts/{id}"), "");
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(reply["error"]["code"], "LAST_SIGN_IN_METHOD");
+
+    // The sign-in was a moment ago, and that is the proof.
+    let (status, reply) = call("POST", "/api/auth/totp/enroll", "{}");
+    assert_eq!(status, 200, "{reply}");
 }
 
 #[test]

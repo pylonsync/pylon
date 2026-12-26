@@ -341,9 +341,8 @@ mod pg {
 
     impl PostgresOrgSsoBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_CONFIG} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_CONFIG} (
                         org_id TEXT PRIMARY KEY,
                         issuer_url TEXT NOT NULL,
                         client_id TEXT NOT NULL,
@@ -375,9 +374,7 @@ mod pg {
                         ADD COLUMN IF NOT EXISTS guest_binding TEXT;
                     ALTER TABLE {PG_STATE}
                         ADD COLUMN IF NOT EXISTS browser_binding TEXT;"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

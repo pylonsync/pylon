@@ -7,10 +7,20 @@
  * route (`/api/fn/<name>`, `ctx.runAction`) returns the value as ordinary
  * JSON data.
  *
- * The host enforces the same rules (crates/router/src/raw_response.rs), so
- * a hand-built object cannot bypass them. The two header lists must stay in
- * sync.
+ * Only an object that `response()` built is a raw response. The runtime tells
+ * the host so next to the value (see `isBuiltResponse`). Data with the same
+ * fields, for example a parsed request body or a row, is sent as JSON.
+ *
+ * The host checks the same header rules (crates/router/src/raw_response.rs).
+ * The two header lists must stay in sync.
  */
+
+const built = new WeakSet<object>();
+
+/** Whether `response()` built this exact object. A copy of one is data. */
+export function isBuiltResponse(value: unknown): value is RawResponse {
+  return typeof value === "object" && value !== null && built.has(value);
+}
 
 /** What `ctx.response` accepts. */
 export interface RawResponseInit {
@@ -49,6 +59,8 @@ const RESERVED_HEADERS = new Set([
   "referrer-policy",
   "x-content-type-options",
   "x-frame-options",
+  // Marks the navigation response of a page. Only the page renderer sends it.
+  "x-pylon-nav",
   "x-xss-protection",
 ]);
 const RESERVED_HEADER_PREFIXES = ["access-control-"];
@@ -105,5 +117,7 @@ export function response(init: RawResponseInit = {}): RawResponse {
     }
     headers["content-type"] = init.contentType;
   }
-  return { __pylonResponse: 1, status, headers, body };
+  const result: RawResponse = { __pylonResponse: 1, status, headers, body };
+  built.add(result);
+  return result;
 }

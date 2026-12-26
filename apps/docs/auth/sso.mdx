@@ -137,7 +137,7 @@ Errors:
 
 1. The client redirects to `GET /api/auth/orgs/org_acme/saml/start?callback=<success_url>&error_callback=<error_url>`.
 2. Pylon sets a sign-in cookie that lasts 10 minutes. It builds a SAML `AuthnRequest`, then deflates and base64-encodes it for the HTTP-Redirect binding. It redirects (302) to the IdP's SSO URL with `SAMLRequest=...&RelayState=<state>`.
-3. The IdP authenticates the user and posts a `SAMLResponse` to `POST /api/auth/orgs/org_acme/saml/acs`.
+3. The IdP authenticates the user and posts a `SAMLResponse` to `POST /api/auth/orgs/org_acme/saml/acs`. The IdP's origin needs no entry in `PYLON_CSRF_ORIGINS`.
 4. Pylon checks that this browser has the sign-in cookie. It parses the XML and verifies the digital signature against the configured `idp_x509_cert_pem`, using `xmlsec1`. It validates the assertions and extracts the email and display name from the configured attributes.
 5. Pylon then runs the same user-lookup, auto-join, and session-mint flow as OIDC.
 

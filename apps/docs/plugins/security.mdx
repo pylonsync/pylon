@@ -76,7 +76,7 @@ If none of the env vars are set, all three read from `manifest.auth.trustedOrigi
 
 ## SSRF defense (built-in)
 
-Pylon guards its own server-side HTTP requests (image optimizer, OIDC discovery, and other outbound fetches) against SSRF. It refuses to connect to private / link-local IP ranges (loopback, RFC 1918, `169.254.0.0/16` cloud metadata, and the IPv6 equivalents). This is built into the runtime. There is no `net_guard` plugin to enable and no per-app `allow_hosts` config. When you make outbound calls from your own server functions, validate user-supplied URLs before fetching them.
+Pylon guards its own server-side HTTP requests (image optimizer, remote images in an `opengraph-image`, OIDC discovery, and other outbound fetches) against SSRF. It refuses to connect to private / link-local IP ranges (loopback, RFC 1918, `169.254.0.0/16` cloud metadata, and the IPv6 equivalents). This is built into the runtime. There is no `net_guard` plugin to enable and no per-app `allow_hosts` config. When you make outbound calls from your own server functions, validate user-supplied URLs before fetching them.
 
 ## Auth hardening lives in the auth layer
 

@@ -19,23 +19,29 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+type Counters = Mutex<HashMap<(AuthBucket, String), Counter>>;
+
 /// Auth endpoint families with distinct rate limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBucket {
-    /// `/api/auth/password/login`, `/api/auth/totp/verify` — credential
-    /// guesses — and `/api/auth/password/change`. Strictest cap.
+    /// `/api/auth/password/login`, `/api/auth/password/change`,
+    /// `/api/auth/totp/*` and the proof of `/api/auth/email/change/request` —
+    /// credential guesses. Strictest cap.
     Login,
     /// `/api/auth/magic-link/send`, `/api/auth/magic/send`,
-    /// `/api/auth/password/reset/request`, `/api/auth/phone/send-code` —
-    /// sends an email/SMS. Caps email-bombing.
+    /// `/api/auth/password/reset/request`, `/api/auth/phone/send-code`,
+    /// `/api/auth/email/change/*` — sends an email/SMS. Caps email-bombing.
+    /// The two code routes for sign-in count per IP only:
+    /// [`crate::code_policy`] spaces out the codes to one address.
     Send,
     /// `/api/auth/password/register` — creates a user and sends one email.
     /// The account key is the address. Looser than `Send` per IP: people
     /// behind one office or event network sign up at the same time.
     SignUp,
-    /// `/api/auth/passkey/login/finish`, `/api/auth/siwe/verify` —
-    /// public verify endpoints with cryptographic gates. Caps the
-    /// signature-fuzzing class.
+    /// `/api/auth/passkey/login/finish`, `/api/auth/siwe/verify`,
+    /// `/api/auth/magic/verify`, `/api/auth/email/verify`,
+    /// `/api/auth/phone/verify` — public verify endpoints. Caps signature
+    /// fuzzing, and code guesses spread over many addresses.
     Verify,
     /// `/api/auth/siwe/nonce` — public endpoint that allocates a
     /// per-address slot in the in-process `NonceStore`. Without a
@@ -163,8 +169,8 @@ struct Counter {
 }
 
 pub struct AuthRateLimiter {
-    per_ip: Mutex<HashMap<(AuthBucket, String), Counter>>,
-    per_account: Mutex<HashMap<(AuthBucket, String), Counter>>,
+    per_ip: Counters,
+    per_account: Counters,
     /// When expired windows were last dropped (epoch seconds). Without
     /// the sweep the maps grow by one entry per address or account ever
     /// seen.
@@ -221,9 +227,9 @@ impl AuthRateLimiter {
         self.sweep_expired(now);
         let (ip_cap, acct_cap) = bucket.caps();
         // 1-minute window for IP, 1-hour window for account.
-        if let Some(retry) = bump(
+        if let Err(retry) = bump(
             &self.per_ip,
-            (bucket, ip_key(ip)),
+            &(bucket, ip_key(ip)),
             IP_WINDOW_SECS,
             ip_cap,
             now,
@@ -233,9 +239,9 @@ impl AuthRateLimiter {
             };
         }
         if let Some(key) = account_key {
-            if let Some(retry) = bump(
+            if let Err(retry) = bump(
                 &self.per_account,
-                (bucket, account_key_digest(key)),
+                &(bucket, account_key_digest(key)),
                 ACCOUNT_WINDOW_SECS,
                 acct_cap,
                 now,
@@ -246,6 +252,43 @@ impl AuthRateLimiter {
             }
         }
         RateLimitDecision::Allow
+    }
+
+    /// [`Self::check`] for a request that may still turn out not to count.
+    /// The place is given back when the [`Reservation`] is dropped before
+    /// [`Reservation::keep`]. `Err` is the seconds to wait; nothing is counted.
+    pub fn reserve(
+        &self,
+        bucket: AuthBucket,
+        ip: &str,
+        account_key: Option<&str>,
+    ) -> Result<Reservation<'_>, u64> {
+        self.reserve_at(bucket, ip, account_key, now_secs())
+    }
+
+    fn reserve_at(
+        &self,
+        bucket: AuthBucket,
+        ip: &str,
+        account_key: Option<&str>,
+        now: u64,
+    ) -> Result<Reservation<'_>, u64> {
+        self.sweep_expired(now);
+        let (ip_cap, acct_cap) = bucket.caps();
+        let mut reservation = Reservation { places: Vec::new() };
+        let ip = (bucket, ip_key(ip));
+        reservation.take(&self.per_ip, ip, IP_WINDOW_SECS, ip_cap, now)?;
+        if let Some(key) = account_key {
+            let account = (bucket, account_key_digest(key));
+            reservation.take(
+                &self.per_account,
+                account,
+                ACCOUNT_WINDOW_SECS,
+                acct_cap,
+                now,
+            )?;
+        }
+        Ok(reservation)
     }
 
     /// Drop the windows that have ended, at most once a minute (the check
@@ -277,6 +320,48 @@ impl AuthRateLimiter {
             self.per_ip.lock().unwrap().len(),
             self.per_account.lock().unwrap().len(),
         )
+    }
+}
+
+/// A counted request of [`AuthRateLimiter::reserve`].
+#[must_use = "dropping it gives the place back"]
+pub struct Reservation<'a> {
+    /// The counters it is in, and the start of the window it was counted in.
+    places: Vec<(&'a Counters, (AuthBucket, String), u64)>,
+}
+
+impl<'a> Reservation<'a> {
+    fn take(
+        &mut self,
+        map: &'a Counters,
+        key: (AuthBucket, String),
+        window_secs: u64,
+        cap: u32,
+        now: u64,
+    ) -> Result<(), u64> {
+        let window_start = bump(map, &key, window_secs, cap, now)?;
+        self.places.push((map, key, window_start));
+        Ok(())
+    }
+
+    /// Count the request for good.
+    pub fn keep(mut self) {
+        self.places.clear();
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        for (map, key, window_start) in &self.places {
+            let mut counters = map.lock().unwrap_or_else(|p| p.into_inner());
+            // A window that started since does not have this request.
+            if let Some(c) = counters
+                .get_mut(key)
+                .filter(|c| c.window_start == *window_start)
+            {
+                c.count = c.count.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -324,15 +409,17 @@ pub fn is_non_public_ip(ip: &str) -> bool {
     }
 }
 
+/// Count one request for `key`. `Ok` is the start of its window. `Err` is the
+/// seconds until a full window ends.
 fn bump(
-    map: &Mutex<HashMap<(AuthBucket, String), Counter>>,
-    key: (AuthBucket, String),
+    map: &Counters,
+    key: &(AuthBucket, String),
     window_secs: u64,
     cap: u32,
     now: u64,
-) -> Option<u64> {
+) -> Result<u64, u64> {
     let mut g = map.lock().unwrap();
-    let entry = g.entry(key).or_insert(Counter {
+    let entry = g.entry(key.clone()).or_insert(Counter {
         window_start: now,
         count: 0,
     });
@@ -341,10 +428,10 @@ fn bump(
         entry.count = 0;
     }
     if entry.count >= cap {
-        return Some(entry.window_start + window_secs - now);
+        return Err(entry.window_start + window_secs - now);
     }
     entry.count += 1;
-    None
+    Ok(entry.window_start)
 }
 
 fn now_secs() -> u64 {
@@ -358,6 +445,45 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_reservation_gives_its_place_back() {
+        let rl = AuthRateLimiter::new();
+        let bucket = AuthBucket::Send;
+        let (ip_cap, acct_cap) = bucket.caps();
+        let reserve = |ip: &str, now| rl.reserve_at(bucket, ip, Some("a"), now);
+        for _ in 0..acct_cap * 2 {
+            assert!(reserve("1.1.1.1", 100).is_ok());
+        }
+        // Held places are counted, and the next request is refused.
+        let held: Vec<_> = (0..ip_cap)
+            .map(|_| reserve("1.1.1.1", 100).ok().unwrap())
+            .collect();
+        assert_eq!(reserve("1.1.1.1", 110).err(), Some(50));
+        assert!(rl.check_at(bucket, "1.1.1.1", None, 110) != RateLimitDecision::Allow);
+        drop(held);
+        for _ in 0..ip_cap {
+            reserve("1.1.1.1", 110).ok().unwrap().keep();
+        }
+        assert_eq!(reserve("1.1.1.1", 110).err(), Some(50));
+
+        // A refusal by the account limit takes no place of the address.
+        for n in ip_cap..acct_cap {
+            reserve(&format!("2.2.2.{n}"), 110).ok().unwrap().keep();
+        }
+        for _ in 0..ip_cap * 2 {
+            assert_eq!(reserve("3.3.3.3", 110).err(), Some(3590));
+        }
+        assert!(rl.reserve_at(bucket, "3.3.3.3", None, 110).is_ok());
+
+        // A place of an ended window is not taken off the next one.
+        let old = rl.reserve_at(bucket, "4.4.4.4", None, 100).ok().unwrap();
+        for _ in 0..ip_cap {
+            rl.check_at(bucket, "4.4.4.4", None, 200);
+        }
+        drop(old);
+        assert!(rl.reserve_at(bucket, "4.4.4.4", None, 200).is_err());
+    }
 
     #[test]
     fn allows_within_cap() {

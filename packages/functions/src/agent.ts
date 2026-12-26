@@ -36,6 +36,11 @@
  * including tool calls, with zero extra plumbing.
  */
 
+import {
+  RUN_SUPERSEDED,
+  type AgentLoopId,
+  type LoadedRun,
+} from "./agent-internals";
 import { action } from "./define";
 import { v, validateArgs } from "./validators";
 import type {
@@ -63,7 +68,8 @@ export interface AgentToolRun {
   /** The `context` server code passed to `ctx.agents.run`, or the one
    *  stored on the run by an earlier `ctx.agents.run`. `null` when the
    *  run has none (a run a client started with `streamFn`). Set only by
-   *  server code, so a tool can trust it to identify what it acts on. */
+   *  server code, so a tool can trust it to identify what it acts on.
+   *  `canUseContext` decides who may continue a run that has one. */
   context: Record<string, unknown> | null;
 }
 
@@ -92,6 +98,15 @@ export interface AgentDefinition {
    *  per-user prompts. */
   system?: string | ((ctx: ActionCtx, args: AgentCallArgs) => string);
   tools?: Record<string, AgentTool>;
+  /** May the current caller still use the context stored on the run? Runs
+   *  each time a run with a stored `context` is continued or steered, with
+   *  the caller's own ctx. Return false or throw to refuse. Without it,
+   *  only server code (`ctx.agents.run`) and admins can continue such a
+   *  run. */
+  canUseContext?: (
+    ctx: ActionCtx,
+    run: AgentToolRun,
+  ) => boolean | Promise<boolean>;
   /** Model override (subject to the server's allowlist). */
   model?: string;
   /** Max model↔tool round-trips per invocation (default 64). Hitting
@@ -141,8 +156,10 @@ export interface AgentResult {
    *  instead of starting a turn. No model call happened on this call;
    *  the running loop picks the message up at its next boundary. */
   queued?: boolean;
-  /** The run stopped because cancel was requested. `text` holds
-   *  whatever the model had produced by then. */
+  /** This turn stopped because cancel was requested, or because a newer
+   *  turn took over the run after this one had been silent for longer than
+   *  the agent's timeout. `text` holds whatever the model had produced by
+   *  then. */
   cancelled?: boolean;
 }
 
@@ -320,17 +337,30 @@ interface CancelWatch {
   stop(): void;
 }
 
-function watchCancel(ctx: ActionCtx, runId: string): CancelWatch {
+function watchCancel(
+  ctx: ActionCtx,
+  runId: string,
+  loop: AgentLoopId,
+  writeMark: () => number | null,
+): CancelWatch {
   const controller = new AbortController();
   let polling = false;
   const timer = setInterval(() => {
     // Skip rather than stack: a slow poll must not queue more.
     if (polling || controller.signal.aborted) return;
     polling = true;
+    const mark = writeMark();
     void ctx
-      .runQuery<{ cancelRequested: boolean }>("__pylon_agent_poll", { runId })
+      .runQuery<{ cancelRequested: boolean; superseded?: boolean }>(
+        "__pylon_agent_poll",
+        { runId, loop: { ...loop } },
+      )
       .then((s) => {
-        if (s.cancelRequested && !controller.signal.aborted) {
+        // A write of this loop during the poll also changes the run. Only
+        // the next poll can tell then.
+        const superseded =
+          s.superseded === true && mark !== null && mark === writeMark();
+        if ((s.cancelRequested || superseded) && !controller.signal.aborted) {
           controller.abort(new Error("agent run cancelled"));
         }
       })
@@ -420,6 +450,7 @@ async function runAgentLoop(
   let runId: string;
   let history: LlmMessage[] = [];
   let priorSteps = 0;
+  let loadedVersion: LoadedRun | null = null;
   if (args.runId) {
     const loaded = await ctx.runQuery<{
       run: {
@@ -428,15 +459,34 @@ async function runAgentLoop(
         status: string;
         updatedAt?: string;
         steps?: number;
+        streamId?: string | null;
         userId?: string | null;
         context?: unknown;
       };
       messages: StoredMessage[];
+      generation?: string | null;
     }>("__pylon_agent_read", { runId: args.runId });
     if (loaded.run.agent !== agentName) {
       throw ctx.error(
         "AGENT_MISMATCH",
         `Run ${args.runId} belongs to agent "${loaded.run.agent}"`,
+      );
+    }
+    runUserId = loaded.run.userId ?? runUserId;
+    const storedContext = asContext(loaded.run.context);
+    // Access can end after the context was stored, so every continue and
+    // every steering message checks it again.
+    if (storedContext && !invocationContext) {
+      await checkStoredContext(
+        def,
+        ctx,
+        {
+          runId: loaded.run.id,
+          agent: agentName,
+          userId: runUserId,
+          context: storedContext,
+        },
+        invocation !== null,
       );
     }
     if (loaded.run.status === "running") {
@@ -456,7 +506,13 @@ async function runAgentLoop(
         // turn boundary, which is what lets a user steer mid-run.
         const queued = await ctx.runMutation<{ queued: number }>(
           "__pylon_agent_write",
-          { op: "enqueueInput", runId: loaded.run.id, input },
+          {
+            op: "enqueueInput",
+            runId: loaded.run.id,
+            input,
+            generation: loaded.generation ?? null,
+            streamId: loaded.run.streamId ?? null,
+          },
         );
         ctx.stream.writeEvent(
           "queued",
@@ -472,10 +528,13 @@ async function runAgentLoop(
       }
     }
     runId = loaded.run.id;
+    loadedVersion = {
+      updatedAt: loaded.run.updatedAt ?? null,
+      generation: loaded.generation ?? null,
+    };
     priorSteps = Number(loaded.run.steps) || 0;
     history = loaded.messages.map(storedToLlmMessage);
-    runUserId = loaded.run.userId ?? runUserId;
-    runContext ??= asContext(loaded.run.context);
+    runContext ??= storedContext;
   } else {
     const created = await ctx.runMutation<{ id: string }>(
       "__pylon_agent_write",
@@ -489,23 +548,43 @@ async function runAgentLoop(
     runId = created.id;
   }
 
-  const write = (op: Record<string, unknown>) =>
-    ctx.runMutation<Record<string, unknown>>("__pylon_agent_write", {
-      ...op,
-      runId,
-    });
+  // Sent with every write after the claim. The server refuses a write from
+  // a loop whose run was taken over as stale.
+  const loop: AgentLoopId = { generation: null, streamId: ctx.stream.id ?? null };
+  let writesStarted = 0;
+  let writesOpen = 0;
+  const write = async (op: Record<string, unknown>) => {
+    writesStarted += 1;
+    writesOpen += 1;
+    try {
+      const written = await ctx.runMutation<Record<string, unknown>>(
+        "__pylon_agent_write",
+        { ...op, runId, loop },
+      );
+      if (typeof written.updatedAt === "string") {
+        loop.updatedAt = written.updatedAt;
+      }
+      return written;
+    } finally {
+      writesOpen -= 1;
+    }
+  };
+  /** Changes with every write, and is `null` while one is open. */
+  const writeMark = () => (writesOpen > 0 ? null : writesStarted);
 
   // 2. Claim the run FIRST (guarded inside the mutation's transaction —
   // the pre-flight check above races between concurrent turns), then
   // write. The stream id lets other devices attach mid-generation.
-  await write({
+  const claim = await write({
     op: "setStatus",
     status: "running",
-    streamId: ctx.stream.id ?? null,
+    streamId: loop.streamId,
     guardNotRunning: true,
     staleMs,
+    ...(loadedVersion ? { loaded: loadedVersion } : {}),
     ...(args.runId && invocationContext ? { context: invocationContext } : {}),
   });
+  loop.generation = typeof claim.generation === "string" ? claim.generation : null;
 
   // A crash between persisting an assistant tool_use turn and its
   // tool_results leaves a transcript the LLM API rejects on replay.
@@ -534,9 +613,6 @@ async function runAgentLoop(
     repairs.length > 0
       ? [...repairs, { type: "text", text: input }]
       : input;
-  await write({ op: "appendMessage", role: "user", content: opening });
-  history.push({ role: "user", content: opening });
-
   // Tool declarations for the model.
   const tools: LlmTool[] = Object.entries(def.tools ?? {}).map(
     ([name, tool]) => ({
@@ -551,18 +627,30 @@ async function runAgentLoop(
   let finalText = "";
   let steps = 0;
   let cancelled = false;
-  let settled = false;
 
   const drain = (extra: Record<string, unknown>) =>
-    write({ op: "drainInput", steps: priorSteps + steps, ...extra }) as Promise<
-      unknown
-    > as Promise<DrainResult>;
+    write({
+      op: "drainInput",
+      steps: priorSteps + steps,
+      ...extra,
+    }) as Promise<unknown> as Promise<DrainResult>;
 
-  const watch = watchCancel(ctx, runId);
+  // What a loop returns that stopped because of a cancel or a newer turn.
+  const stopped = (): AgentResult => ({
+    runId,
+    text: finalText,
+    steps,
+    usage,
+    cancelled: true,
+  });
+
+  const watch = watchCancel(ctx, runId, loop, writeMark);
   const streamSignal = anySignal(ctx.signal, watch.signal);
   const toolCtx = ctxWithSignal(ctx, watch.signal);
 
   try {
+    await write({ op: "appendMessage", role: "user", content: opening });
+    history.push({ role: "user", content: opening });
     for (;;) {
       steps += 1;
       if (steps > maxSteps) {
@@ -641,7 +729,6 @@ async function runAgentLoop(
           break;
         }
         if (pending.completed) {
-          settled = true;
           break;
         }
         // Steered after the model had stopped: the queued text became
@@ -673,39 +760,64 @@ async function runAgentLoop(
         break;
       }
     }
+    if (cancelled) {
+      await write({
+        op: "setStatus",
+        status: "cancelled",
+        steps: priorSteps + steps,
+      });
+      return stopped();
+    }
   } catch (err) {
+    // A newer turn owns the run and its rows. This loop ends without a
+    // write and without an error.
+    if (isSuperseded(err)) return stopped();
     const message = err instanceof Error ? err.message : String(err);
-    // Best-effort — the failure we surface is the loop's, not the
-    // bookkeeping write's.
-    await write({
-      op: "setStatus",
-      status: "failed",
-      error: message,
-      steps: priorSteps + steps,
-    }).catch(() => {});
+    try {
+      await write({
+        op: "setStatus",
+        status: "failed",
+        error: message,
+        steps: priorSteps + steps,
+      });
+    } catch (writeErr) {
+      if (isSuperseded(writeErr)) return stopped();
+      // Best-effort — the failure we surface is the loop's, not the
+      // bookkeeping write's.
+    }
     throw err;
   } finally {
     watch.stop();
   }
-
-  if (cancelled) {
-    await write({
-      op: "setStatus",
-      status: "cancelled",
-      steps: priorSteps + steps,
-    });
-    return { runId, text: finalText, steps, usage, cancelled: true };
-  }
-  // `settled` means drainInput already wrote the terminal status in
-  // the same transaction that proved nothing was queued.
-  if (!settled) {
-    await write({
-      op: "setStatus",
-      status: "completed",
-      steps: priorSteps + steps,
-    });
-  }
+  // The loop ends without a cancel only when drainInput wrote the terminal
+  // status in the same transaction that proved nothing was queued.
   return { runId, text: finalText, steps, usage };
+}
+
+function isSuperseded(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === RUN_SUPERSEDED;
+}
+
+/** Refuse a turn whose caller may not use the run's stored context. */
+async function checkStoredContext(
+  def: AgentDefinition,
+  ctx: ActionCtx,
+  run: AgentToolRun,
+  fromServer: boolean,
+): Promise<void> {
+  if (!def.canUseContext) {
+    if (fromServer || ctx.auth.isAdmin) return;
+    throw ctx.error(
+      "RUN_CONTEXT_DENIED",
+      `Run ${run.runId} has a context set by server code. Add canUseContext to the agent to let its owner continue it`,
+    );
+  }
+  if ((await def.canUseContext(ctx, run)) !== true) {
+    throw ctx.error(
+      "RUN_CONTEXT_DENIED",
+      "You no longer have access to what this run is about",
+    );
+  }
 }
 
 /** Run one turn's tool calls. Stops starting new ones once `watch`

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { response } from "./response";
+import { isBuiltResponse, response } from "./response";
 
 describe("ctx.response", () => {
   test("defaults to an empty 200", () => {
@@ -14,6 +14,14 @@ describe("ctx.response", () => {
     });
     expect(r.headers).toEqual({ "X-Id": "1", "content-type": "text/xml" });
     expect(r.body).toBe("<Response/>");
+  });
+
+  test("only the object the helper built is a raw response", () => {
+    const real = response({ body: "ok" });
+    expect(isBuiltResponse(real)).toBe(true);
+    expect(isBuiltResponse(JSON.parse(JSON.stringify(real)))).toBe(false);
+    expect(isBuiltResponse({ ...real })).toBe(false);
+    for (const value of [null, undefined, "x", 1]) expect(isBuiltResponse(value)).toBe(false);
   });
 
   test("rejects out-of-range and non-integer status", () => {
@@ -35,7 +43,7 @@ describe("ctx.response", () => {
   });
 
   test("rejects headers the server owns, in any case", () => {
-    for (const name of ["Content-Length", "set-cookie", "Access-Control-Allow-Origin", "Connection"]) {
+    for (const name of ["Content-Length", "set-cookie", "Access-Control-Allow-Origin", "Connection", "X-Pylon-Nav"]) {
       expect(() => response({ headers: { [name]: "v" } })).toThrow("set by the server");
     }
   });

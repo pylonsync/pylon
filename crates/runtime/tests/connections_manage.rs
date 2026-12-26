@@ -17,6 +17,7 @@ use pylon_runtime::Runtime;
 use serde_json::{json, Value};
 
 const TOKEN: &str = "manage-token-0123456789abcdef0123456789";
+const ADMIN: &str = "admin-token-0123456789abcdef0123456789";
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn conn(
@@ -123,6 +124,53 @@ fn listed(port: u16) -> Vec<Value> {
     v["connections"].as_array().unwrap().clone()
 }
 
+/// The bulk export of the app on `port`, imported into a new database.
+fn a_backup_names_the_connections_to_connect_again(port: u16) {
+    let (status, body) = send(port, "GET", "/api/export", Some(ADMIN), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("SECRET"), "{body}");
+    let bundle: Value = serde_json::from_str(&body).unwrap();
+    assert!(bundle["entities"].get("_Connection").is_none());
+    let connections = bundle["connections_to_reconnect"].clone();
+    assert_eq!(connections.as_array().unwrap().len(), 2, "{body}");
+
+    // An older export has the rows, without tokens, in `entities`.
+    let older = json!({ "entities": { "_Connection": connections } });
+    // One that still has a token can be restored.
+    let mut with_token = connections[0].clone();
+    with_token["accessToken"] = json!("restored-SECRET");
+    let restorable = json!({ "entities": { "_Connection": [with_token] } });
+
+    let new_db = start_server(Arc::new(Runtime::in_memory(manifest()).unwrap()));
+    for (sent, restored) in [(&bundle, false), (&older, false), (&restorable, true)] {
+        let (status, body) = send(
+            new_db,
+            "POST",
+            "/api/import",
+            Some(ADMIN),
+            Some(sent.clone()),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("SECRET"), "{body}");
+        let report: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(report["failed"], 0, "{body}");
+        if restored {
+            assert_eq!(report["imported"], 1, "{body}");
+            assert!(report.get("connections_to_reconnect").is_none(), "{body}");
+        } else {
+            assert_eq!(report["connections_to_reconnect"], connections, "{body}");
+            assert!(report["message"].is_string(), "{body}");
+        }
+    }
+    assert_eq!(
+        listed(new_db)
+            .iter()
+            .filter(|c| c["connected"] == true)
+            .count(),
+        1
+    );
+}
+
 /// One test: the route reads process env, so the phases run in order.
 #[test]
 fn management_api_hands_over_app_connections_only() {
@@ -131,6 +179,7 @@ fn management_api_hands_over_app_connections_only() {
     unsafe {
         std::env::set_var("PYLON_ENCRYPTION_KEY", KEY);
         std::env::set_var("PYLON_DEV_MODE", "1");
+        std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN);
         std::env::remove_var("PYLON_CONNECTIONS_TOKEN");
         std::env::remove_var("PYLON_CONNECTIONS_BROKER_URL");
         std::env::remove_var("PYLON_CONNECTIONS_BROKER_TOKEN");
@@ -240,6 +289,8 @@ fn management_api_hands_over_app_connections_only() {
     assert_eq!(square["connected"], true);
     assert_eq!(square["account_id"], "MERCHANT1");
     assert!(!serde_json::to_string(&list).unwrap().contains("SECRET"));
+
+    a_backup_names_the_connections_to_connect_again(port);
 
     let (status, _) = send(
         port,

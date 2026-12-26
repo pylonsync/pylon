@@ -292,8 +292,13 @@ pub(super) fn verify_global_admin_auth(
     accounts: &pylon_auth::AccountStore,
     runtime: &Runtime,
 ) -> Option<AdminCredential> {
-    let is_global_admin_session = |token: &str| {
-        session_store.get(token).is_some_and(|session| {
+    let host = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str());
+    let is_global_admin_session = |token: &str, used: pylon_auth::SessionUse| {
+        session_store.get_for(token, used).is_some_and(|session| {
             session.tenant_id.is_none() && admin_session_user(&session.user_id, accounts, runtime)
         })
     };
@@ -301,7 +306,7 @@ pub(super) fn verify_global_admin_auth(
         let token_matches = admin_token.is_some_and(|admin| {
             !admin.is_empty() && pylon_auth::constant_time_eq(token.as_bytes(), admin.as_bytes())
         });
-        if token_matches || is_global_admin_session(token) {
+        if token_matches || is_global_admin_session(token, pylon_auth::SessionUse::Token { host }) {
             return Some(AdminCredential::Explicit);
         }
     }
@@ -313,7 +318,8 @@ pub(super) fn verify_global_admin_auth(
         .as_str();
     let token = pylon_auth::extract_session_cookie(cookies, &studio_cookie_name(cookie_config))
         .or_else(|| pylon_auth::extract_session_cookie(cookies, &cookie_config.name))?;
-    is_global_admin_session(&token).then_some(AdminCredential::Cookie)
+    is_global_admin_session(&token, pylon_auth::SessionUse::Cookie { host })
+        .then_some(AdminCredential::Cookie)
 }
 
 pub(super) fn is_browsable_admin_entity(manifest: &pylon_kernel::AppManifest, name: &str) -> bool {

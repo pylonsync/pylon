@@ -23,10 +23,10 @@ The full auth-code and PKCE flow:
 - **PKCE S256 is REQUIRED** for every authorize request. Pylon rejects `plain` per OAuth 2.1 and rejects a request with no PKCE.
 - **redirect_uri** must match the client's registered list by exact string compare. Pylon allows no path coercion, suffix matching, or scheme upgrades (a common OIDC open-redirect risk).
 - **client_id and client_secret** are constant-time compared. Public clients (no secret in registration) authenticate via PKCE alone.
-- **id_token claims**: `iss`, `sub`, `aud`, `exp` (10 min), `iat`, `nonce` (when supplied at /authorize), `email`, `email_verified`, `name` (subject to requested scopes).
+- **id_token claims**: `iss`, `sub`, `aud`, `exp` (10 min), `iat`, `nonce` (when supplied at /authorize), `email`, `email_verified`, `name` (subject to requested scopes), and `at_hash`, which ties the id_token to the access token issued with it.
 - **access_token** is opaque random (32-byte base64url), TTL 1 hour.
 - **refresh_token** is issued only when the client asks for the `offline_access` scope. See [Refresh tokens](#refresh-tokens).
-- Pylon stores access and refresh tokens as SHA-256 hashes in the auth database (SQLite or Postgres). They survive restarts and are shared by every machine. Auth codes stay in memory: they live 10 minutes and are single-use.
+- Pylon stores auth codes, access tokens and refresh tokens as SHA-256 hashes in the auth database (SQLite or Postgres). They survive restarts and are shared by every machine. An auth code lives 10 minutes and works once.
 - Clients authenticate at `/oidc/token` and `/oidc/revoke` with `client_secret_post` (form fields) or `client_secret_basic` (the `Authorization: Basic` header).
 
 ## Configuration
@@ -40,6 +40,9 @@ PYLON_OIDC_KEY_PATH=/var/lib/pylon/oidc-signing-key.pem
 
 # Optional — defaults to /login, the dashboard's own login page
 PYLON_LOGIN_URL=/login
+
+# Optional. The page that asks for a TOTP code. Defaults to PYLON_LOGIN_URL.
+PYLON_TOTP_URL=/two-factor
 ```
 
 `PYLON_OIDC_CLIENTS` is a JSON array of `{client_id, client_secret?, redirect_uris[]}`. `client_secret` is optional — omit it for SPAs / native apps that authenticate via PKCE only.
@@ -110,6 +113,17 @@ Authorization: Bearer <access_token>
 }
 ```
 
+## Users with TOTP
+
+A user who enabled [TOTP](/auth/totp) gets a code for a client app only from a session that passed `/api/auth/totp/verify` or signed in with a passkey that verified the user, or from a [trusted device](/auth/trusted-devices). Users without TOTP are not affected.
+
+For any other session, `/oidc/authorize` sends the browser to `PYLON_TOTP_URL` with two query parameters:
+
+- `step=totp`: the user is signed in, and the page must ask for the code.
+- `next`: the path to open after `/api/auth/totp/verify` succeeds. Use the full value, because it continues the sign-in.
+
+If the default sign-in page sends signed-in users away, make it check `step` first. When the browser returns to `next` and the session still has no second factor, the client app gets `error=access_denied`.
+
 ## Refresh tokens
 
 Ask for `offline_access` at `/oidc/authorize` and the code exchange also returns a refresh token:
@@ -152,7 +166,7 @@ A Pylon app signing in against a Pylon IdP asks for `offline_access` without con
 
 `POST /oidc/revoke` (RFC 7009) takes `token` (an access or a refresh token) and the client's credentials. Pylon revokes the whole grant the token belongs to. The answer is `200` for unknown tokens and for tokens of other clients too.
 
-Pylon also revokes every grant of a user when the user:
+Pylon also revokes every grant of a user, and every auth code that was not used yet, when the user:
 
 - signs out everywhere (`DELETE /api/auth/sessions`),
 - changes or resets the password, or changes the email,
@@ -192,7 +206,7 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 
 The answer carries `id_token`, `access_token` and `issued_token_type`. `scope` is optional and defaults to `openid email profile orgs`; it must include `openid`. A token exchange never returns a refresh token.
 
-Token exchange is off for every client. Turn it on per client in `PYLON_OIDC_CLIENTS` with `"token_exchange": true`. The request carries no client secret, because the caller is the person's own device, so enable it only for your own apps. Guest sessions and API keys are refused.
+Token exchange is off for every client. Turn it on per client in `PYLON_OIDC_CLIENTS` with `"token_exchange": true`. The request carries no client secret, because the caller is the person's own device, so enable it only for your own apps. Guest sessions and API keys are refused. A session of a user with TOTP that has not passed the second factor gets `400 invalid_grant`: call `/api/auth/totp/verify` with the session first.
 
 The app then posts the id_token to the client's `POST /api/auth/federated/<provider>` ([Native sign-in](/auth/native#federated-apps)).
 

@@ -263,6 +263,20 @@ pylon jobs --status retrying --queue mail --limit 200
 
 Reads `/admin/jobs` on the project's machine through Stack0 Cloud. Owner / admin only. A cron that stopped writing shows up here as a failed row with its function name and error.
 
+## Cache server
+
+`pylon cache` runs the Pylon cache and pub/sub as a separate HTTP server, by default on port 6380. `--resp-port 6379` also starts a server that `redis-cli` can use.
+
+Without a token, the server listens on `localhost` only. To reach it from other machines, set a token:
+
+```bash
+PYLON_CACHE_REQUIRE_TOKEN=<token> pylon cache --http-bind 0.0.0.0
+```
+
+Clients then send `Authorization: Bearer <token>`. With a token and no `--http-bind`, the server listens on every interface. The server does not answer web pages: it refuses every request with an `Origin` header.
+
+The Redis-protocol server listens on `127.0.0.1`. `--bind <addr>` and `--bind-all` need a password, from `--requirepass` or `PYLON_RESP_REQUIREPASS`.
+
 ## JSON mode
 
 Every command accepts `--json` and emits parseable output for scripts:
@@ -284,4 +298,6 @@ pylon projects list --json | jq -r '.projects[].slug' | \
 | --- | --- |
 | `PYLON_CLOUD_URL` | Override the cloud origin (staging / self-hosted) |
 | `PYLON_PROJECT` | Default project slug (overridden by `--project`) |
+| `PYLON_CACHE_REQUIRE_TOKEN` | Token that clients of `pylon cache` must send |
+| `PYLON_RESP_REQUIREPASS` | Password for the Redis-protocol server of `pylon cache` |
 | `XDG_CONFIG_HOME` | Where `pylon login` stashes credentials (defaults to `~/.config`) |

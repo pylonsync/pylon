@@ -190,7 +190,7 @@ fn refresh_error(err: RefreshError) -> ResyncError {
     ResyncError::new(status, err.code(), err.message())
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

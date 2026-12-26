@@ -1202,3 +1202,38 @@ fn a_crdt_insert_in_a_transaction_checks_its_id() {
         assert_eq!(id, good, "{}", env.name());
     });
 }
+
+/// Two writes to one row in one transaction: every frame holds the document
+/// after both, so the read rules must see the row after both.
+#[test]
+fn a_crdt_frame_is_checked_against_the_row_it_was_read_with() {
+    #[derive(Default)]
+    struct Frames(std::sync::Mutex<Vec<(Vec<u8>, Value)>>);
+    impl pylon_router::ChangeNotifier for Frames {
+        fn notify(&self, _: &pylon_sync::ChangeEvent) {}
+        fn notify_presence(&self, _: &str) {}
+        fn notify_crdt(&self, _: &str, _: &str, bytes: &[u8], row: Option<&Value>, _: u64) {
+            let row = row.expect("the rules need the row").clone();
+            self.0.lock().unwrap().push((bytes.to_vec(), row));
+        }
+    }
+    on_both(|env| {
+        let id = env.rt.insert("Doc", &fresh_doc()).unwrap();
+        let log = pylon_sync::ChangeLog::new();
+        let (_, events) = pylon_router::write_logged(&env.rt, &log, |tx| {
+            tx.update("Doc", &id, &json!({"title": "readable"}))?;
+            tx.update("Doc", &id, &json!({"title": "private", "body": "secret"}))
+        })
+        .unwrap();
+        assert_eq!(events.len(), 2, "{}", env.name());
+        let frames = Frames::default();
+        pylon_router::broadcast_events(&frames, &env.rt, &events);
+        let frames = frames.0.into_inner().unwrap();
+        assert_eq!(frames.len(), 2, "{}", env.name());
+        for (bytes, row) in &frames {
+            assert_eq!(row["title"], "private", "{}", env.name());
+            assert_eq!(row["body"], "secret", "{}", env.name());
+            assert!(!bytes.is_empty());
+        }
+    });
+}

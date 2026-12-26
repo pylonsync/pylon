@@ -98,7 +98,6 @@ pub fn broadcast_events(
             &event.entity,
             &event.row_id,
             &event.kind,
-            event.data.as_ref(),
         );
     }
 }

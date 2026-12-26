@@ -19,6 +19,7 @@ pub mod rate_limit;
 pub mod relay_blob;
 pub mod scim;
 pub mod session_handoff;
+pub mod session_host;
 pub mod sms_templates;
 pub mod trusted_device;
 pub mod trusted_mint;
@@ -66,6 +67,9 @@ pub mod totp;
 pub mod webauthn;
 
 pub use cookie::{extract_token as extract_session_cookie, CookieConfig, SameSite};
+pub use session_host::{
+    AttachedHosts, HostBinding, HostChange, SessionUse, TenantHost, TenantHostLookup,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -381,6 +385,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// JWT structure) but fail verification, so callers can return 401
 /// instead of silently degrading to anonymous.
 ///
+/// `used` says where the token was presented: a session, or a JWT minted from
+/// one, that is bound to another host resolves to no one (see
+/// [`session_host`]).
+///
 /// Used by both the HTTP request loop and the WS bearer-subprotocol
 /// upgrade so the two paths produce identical `AuthContext` values
 /// for the same token. Without this shared resolver the WS path only
@@ -390,6 +398,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_bearer_token(
     token: Option<&str>,
+    used: SessionUse,
     sessions: &SessionStore,
     api_keys: &api_key::ApiKeyStore,
     admin_token: Option<&str>,
@@ -398,6 +407,7 @@ pub fn resolve_bearer_token(
 ) -> Result<AuthContext, &'static str> {
     resolve_bearer(
         token,
+        used,
         sessions,
         api_keys,
         admin_token,
@@ -421,6 +431,7 @@ pub fn recheck_bearer_token(
 ) -> Result<AuthContext, &'static str> {
     resolve_bearer(
         token,
+        SessionUse::Accepted,
         sessions,
         api_keys,
         admin_token,
@@ -431,8 +442,10 @@ pub fn recheck_bearer_token(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn resolve_bearer(
     token: Option<&str>,
+    used: SessionUse,
     sessions: &SessionStore,
     api_keys: &api_key::ApiKeyStore,
     admin_token: Option<&str>,
@@ -442,7 +455,7 @@ fn resolve_bearer(
 ) -> Result<AuthContext, &'static str> {
     let token = match token {
         Some(t) if !t.is_empty() => t,
-        _ => return Ok(sessions.resolve(None)),
+        _ => return Ok(AuthContext::anonymous()),
     };
 
     if let Some(admin) = admin_token {
@@ -467,7 +480,7 @@ fn resolve_bearer(
         match (jwt_secret, jwt_issuer) {
             (Some(secret), Some(issuer)) if !secret.is_empty() => {
                 return match jwt::verify(token, secret.as_bytes(), Some(issuer)) {
-                    Ok(claims) => jwt_auth_context(claims, sessions).ok_or("INVALID_JWT"),
+                    Ok(claims) => jwt_auth_context(claims, sessions, used).ok_or("INVALID_JWT"),
                     Err(_) => Err("INVALID_JWT"),
                 };
             }
@@ -476,23 +489,28 @@ fn resolve_bearer(
         }
     }
 
-    Ok(sessions.resolve(Some(token)))
+    Ok(sessions.resolve_for(Some(token), used))
 }
 
 /// The identity a verified JWT stands for, or `None` when the session it was
-/// minted from has ended.
+/// minted from has ended or works only on another host.
 ///
 /// The tenant counts only while the user belongs to it. A JWT minted by this
 /// server names its session, and its role claims are ignored here: the
 /// caller fills in the role the user holds now. A JWT signed elsewhere with
 /// the same secret names no session, so its role claims stand.
 #[cfg(not(target_arch = "wasm32"))]
-fn jwt_auth_context(claims: jwt::JwtClaims, sessions: &SessionStore) -> Option<AuthContext> {
+fn jwt_auth_context(
+    claims: jwt::JwtClaims,
+    sessions: &SessionStore,
+    used: SessionUse,
+) -> Option<AuthContext> {
     let mut ctx = AuthContext::authenticated(claims.sub);
     ctx.is_jwt = true;
     match &claims.session_id {
         Some(id) => {
-            sessions.get_by_id(ctx.user_id.as_deref()?, id)?;
+            let session = sessions.get_by_id(ctx.user_id.as_deref()?, id)?;
+            sessions.accepts(&session, used).then_some(())?;
         }
         None => ctx.roles = claims.roles,
     }
@@ -554,7 +572,8 @@ pub struct Session {
     /// Optional user-agent / device tag recorded at session creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// Unix epoch seconds when the session was created.
+    /// Unix epoch seconds when the user signed in. A refresh, and a second
+    /// session made from this one, keep it.
     #[serde(default)]
     pub created_at: u64,
     /// Active tenant id (selected organization). Set via
@@ -570,6 +589,15 @@ pub struct Session {
     /// (the `guest_`-prefix fallback in `to_auth_context` covers those).
     #[serde(default)]
     pub is_guest: bool,
+    /// Unix epoch seconds at which this sign-in proved a second factor: a
+    /// TOTP or backup code, or a passkey that verified the user. `None` when
+    /// it did not. A trusted device is checked on each request instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_factor_at: Option<u64>,
+    /// The tenant host this session works on. `None` for a session made on
+    /// the app's own hosts, which works on every host. See [`session_host`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_host: Option<HostBinding>,
 }
 
 impl Session {
@@ -598,6 +626,8 @@ impl Session {
             created_at: now,
             tenant_id: None,
             is_guest: false,
+            second_factor_at: None,
+            bound_host: None,
         }
     }
 
@@ -1155,8 +1185,8 @@ impl OAuthConfig {
                 // X and Reddit give a username, not an email.
                 let email = if !raw_email.contains('@') {
                     let domain = match self.provider.as_str() {
-                        "twitter" => "x.invalid",
-                        "reddit" => "reddit.invalid",
+                        "twitter" => "x",
+                        "reddit" => "reddit",
                         other => return Err(format!(
                             "{other}: userinfo `email` field is not an email address (got {raw_email:?}); refusing to synthesize",
                         )),
@@ -1182,15 +1212,27 @@ impl OAuthConfig {
     }
 }
 
+/// The top-level domain of the addresses [`placeholder_email`] makes. No mail
+/// is ever delivered to it (RFC 6761).
+const PLACEHOLDER_TLD: &str = "invalid";
+
 /// An address for a User row whose provider gives no email:
-/// `<name>-<random>@<domain>`. Pass a domain under `.invalid` (RFC 6761),
-/// which never delivers. The random part keeps anyone from registering the
-/// address before the user first signs in.
-pub(crate) fn placeholder_email(name: &str, domain: &str) -> String {
+/// `<name>-<random>@<provider>.invalid`. The random part keeps anyone from
+/// registering the address before the user first signs in.
+pub(crate) fn placeholder_email(name: &str, provider: &str) -> String {
     use rand::Rng;
     let suffix: [u8; 6] = rand::thread_rng().gen();
     let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{name}-{hex}@{domain}")
+    format!("{name}-{hex}@{provider}.{PLACEHOLDER_TLD}")
+}
+
+/// Whether `email` is the address Pylon gives a user whose provider has none.
+/// No person reads it, so it proves nothing and nobody signs in with it.
+pub fn is_placeholder_email(email: &str) -> bool {
+    email
+        .trim()
+        .rsplit_once('.')
+        .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case(PLACEHOLDER_TLD))
 }
 
 /// PKCE pair — the verifier stays server-side until token exchange,
@@ -2478,31 +2520,33 @@ pub fn origin_of(url: &str) -> String {
 
 /// Pluggable storage for magic-code records. In-memory is the default
 /// (fine for dev); persistent backends (SQLite, Postgres) live in
-/// `pylon-runtime` so a server restart between "send code" and "verify
-/// code" doesn't invalidate the user's pending login.
-///
-/// All methods are infallible from the caller's perspective — durability
-/// is best-effort. A backend that fails to write should log; the
-/// in-memory cache remains authoritative for the current process.
+/// `pylon-runtime`. Several servers can share one backend: a code that one of
+/// them sent is verified by another.
 pub trait MagicCodeBackend: Send + Sync {
-    /// Replace any existing code for `email` with `code`.
-    fn put(&self, email: &str, code: &MagicCode);
+    /// Store `code` for `email` if the stored code is still `seen`, or if
+    /// there is none and `seen` is `None`. One step. `Ok(false)` when another
+    /// server stored or used a code in the meantime: nothing changed.
+    fn replace(
+        &self,
+        email: &str,
+        seen: Option<&MagicCode>,
+        code: &MagicCode,
+    ) -> Result<bool, String>;
     /// Look up the current code for `email`. Returns `None` if absent.
     fn get(&self, email: &str) -> Option<MagicCode>;
-    /// Remove the code for `email` (called on successful verify or
-    /// expiry). Idempotent — missing key is not an error.
+    /// Remove the code for `email`. Idempotent — missing key is not an error.
     fn remove(&self, email: &str);
+    /// Delete the code of `email` iff it is `code`. `Ok(true)` for exactly
+    /// one of several callers with the same code.
+    fn consume(&self, email: &str, code: &str) -> Result<bool, String>;
     /// Persist an attempts++ on the existing record without touching
-    /// other fields. Used by the verify-failed path to enforce
-    /// `MAX_ATTEMPTS` across restarts.
+    /// other fields.
     fn bump_attempts(&self, email: &str);
-    /// Load all live records on construction. Lets `MagicCodeStore::with_backend`
-    /// hydrate the in-memory cache from durable storage on startup.
+    /// Every stored code, for the Studio "Auth tables" view.
     fn load_all(&self) -> Vec<MagicCode>;
 }
 
-/// In-memory backend for magic codes. The default — also used as the
-/// authoritative cache by `MagicCodeStore`.
+/// In-memory backend for magic codes. The default.
 pub struct InMemoryMagicCodeBackend {
     codes: Mutex<HashMap<String, MagicCode>>,
 }
@@ -2522,17 +2566,33 @@ impl Default for InMemoryMagicCodeBackend {
 }
 
 impl MagicCodeBackend for InMemoryMagicCodeBackend {
-    fn put(&self, email: &str, code: &MagicCode) {
-        self.codes
-            .lock()
-            .unwrap()
-            .insert(email.to_string(), code.clone());
+    fn replace(
+        &self,
+        email: &str,
+        seen: Option<&MagicCode>,
+        code: &MagicCode,
+    ) -> Result<bool, String> {
+        let mut codes = self.codes.lock().unwrap();
+        let version = |c: &MagicCode| (c.code.clone(), c.expires_at);
+        if codes.get(email).map(version) != seen.map(version) {
+            return Ok(false);
+        }
+        codes.insert(email.to_string(), code.clone());
+        Ok(true)
     }
     fn get(&self, email: &str) -> Option<MagicCode> {
         self.codes.lock().unwrap().get(email).cloned()
     }
     fn remove(&self, email: &str) {
         self.codes.lock().unwrap().remove(email);
+    }
+    fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+        let mut codes = self.codes.lock().unwrap();
+        if codes.get(email).is_none_or(|c| c.code != code) {
+            return Ok(false);
+        }
+        codes.remove(email);
+        Ok(true)
     }
     fn bump_attempts(&self, email: &str) {
         if let Some(c) = self.codes.lock().unwrap().get_mut(email) {
@@ -2545,14 +2605,9 @@ impl MagicCodeBackend for InMemoryMagicCodeBackend {
 }
 
 /// A magic-code store. Wraps a `MagicCodeBackend` (in-memory by default)
-/// and applies the verify/cooldown semantics. Hydrates the in-memory
-/// cache from the backend on construction so durable backends survive
-/// restart without losing in-flight codes.
+/// and applies the send and verify rules of [`code_policy`].
 pub struct MagicCodeStore {
-    cache: Mutex<HashMap<String, MagicCode>>,
     backend: Box<dyn MagicCodeBackend>,
-    /// Code length and the per-email wrong-guess limit
-    /// (see [`code_policy`]).
     guard: code_policy::CodeGuard,
 }
 
@@ -2562,27 +2617,21 @@ pub struct MagicCode {
     pub code: String,
     pub expires_at: u64,
     /// Failed verify attempts against this code. Once it reaches
-    /// `MAX_ATTEMPTS` the code is invalidated.
+    /// [`code_policy::MAX_ATTEMPTS`] the code is invalidated.
     pub attempts: u32,
 }
 
-/// Maximum verify attempts per code before it's burned. 5 lets the user fix
-/// typos. Guessing across many codes is limited separately, per email, by
-/// [`code_policy::CodeGuard`].
-const MAX_ATTEMPTS: u32 = 5;
-
-/// Minimum seconds between successive `create()` calls for the same email.
-/// Throttles magic-code spam (user can't be flooded with login codes).
+/// Minimum seconds between two codes for the same email.
 const CREATE_COOLDOWN_SECS: u64 = 60;
-/// Compared against on the no-code and locked paths so they cost the same
-/// as a real verify. Never issued: codes are digits only.
+/// Compared against on the no-code path so it costs the same as a real
+/// verify. Never issued: codes are digits only.
 const DUMMY_MAGIC_CODE: &str = "nocode";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MagicCodeError {
-    /// There is no active code for this email, or it expired.
+    /// There is no active code for this email.
     NotFound,
-    /// The code is present but `MAX_ATTEMPTS` failed verifies have occurred.
+    /// The code no longer works: too many wrong guesses. A new one does.
     TooManyAttempts,
     /// The code did not match.
     BadCode,
@@ -2590,10 +2639,8 @@ pub enum MagicCodeError {
     Expired,
     /// Another code was requested too recently. Wait and try again.
     Throttled { retry_after_secs: u64 },
-    /// This email has used its wrong-guess budget for the last 24 hours
-    /// ([`code_policy::CodePolicy::daily_failure_limit`]). No new codes or
-    /// verifies until `retry_after_secs` passes.
-    Locked { retry_after_secs: u64 },
+    /// The backend failed.
+    Storage,
 }
 
 impl Default for MagicCodeStore {
@@ -2607,152 +2654,214 @@ impl MagicCodeStore {
         Self::with_backend(Box::new(InMemoryMagicCodeBackend::new()))
     }
 
-    /// Build a magic-code store backed by a persistent backend. Existing
-    /// live codes are hydrated into the in-memory cache on construction
-    /// so a server restart between "send" and "verify" doesn't kill the
-    /// user's pending login.
+    /// Build a magic-code store backed by a persistent backend.
     pub fn with_backend(backend: Box<dyn MagicCodeBackend>) -> Self {
-        let now = now_secs();
-        let mut cache = HashMap::new();
-        for c in backend.load_all() {
-            if c.expires_at > now {
-                cache.insert(c.email.clone(), c);
-            }
-        }
         Self {
-            cache: Mutex::new(cache),
             backend,
             guard: code_policy::CodeGuard::default(),
         }
     }
 
-    /// Use `guard` for the code length and the wrong-guess limit. Servers
+    /// Use `guard` for the code length and the wrong-guess limits. Servers
     /// pass a guard with a durable ledger; the default counts in memory.
     pub fn with_guard(mut self, guard: code_policy::CodeGuard) -> Self {
         self.guard = guard;
         self
     }
 
-    /// Digits per code (`PYLON_AUTH_CODE_LENGTH`, 6 by default).
-    pub fn code_length(&self) -> u8 {
-        self.guard.policy.length()
-    }
-
-    /// Generate a code for an email and return it. Subject to a per-email
-    /// cooldown and the wrong-guess limit — `try_create` returns why not.
+    /// Generate a code for an email and return it, or an empty string when
+    /// `try_create` refuses.
     pub fn create(&self, email: &str) -> String {
-        // Back-compat wrapper: same signature as before, but we still burn
-        // the cooldown if one is active. Use `try_create` for a Result shape.
         self.try_create(email).unwrap_or_else(|_| String::new())
     }
 
-    /// Create a magic code, enforcing per-email cooldown. Returns the code
-    /// or an error describing why one couldn't be issued.
+    /// [`Self::try_create_from`] an unknown network.
     pub fn try_create(&self, email: &str) -> Result<String, MagicCodeError> {
-        let now = now_secs();
-        if let Some(retry_after_secs) = self.guard.locked_for(&code_policy::email_key(email), now) {
-            return Err(MagicCodeError::Locked { retry_after_secs });
-        }
+        self.try_create_from(email, "")
+    }
 
-        let mut codes = self.cache.lock().unwrap();
+    /// The code to send to `email` for a request from `peer_ip`: a new one, or
+    /// the live one while it is recent ([`code_policy::CodeGuard::plan_send`]).
+    pub fn try_create_from(&self, email: &str, peer_ip: &str) -> Result<String, MagicCodeError> {
+        self.create_at(
+            email,
+            &code_policy::email_key(email),
+            email,
+            peer_ip,
+            now_secs(),
+        )
+    }
 
-        // Cooldown check: if a live code exists and was created less than
-        // CREATE_COOLDOWN_SECS ago, throttle. The age-of-code is
-        // `expires_at - 600 + cooldown` since expires_at is create_time + 600.
-        if let Some(existing) = codes.get(email) {
-            if existing.expires_at > now {
-                let created_at = existing.expires_at.saturating_sub(600);
-                let age = now.saturating_sub(created_at);
-                if age < CREATE_COOLDOWN_SECS {
-                    return Err(MagicCodeError::Throttled {
-                        retry_after_secs: CREATE_COOLDOWN_SECS - age,
-                    });
+    /// The code that confirms `purpose` for `user_id`, for their current
+    /// address `email`. It does nothing else.
+    pub fn try_create_for(
+        &self,
+        purpose: code_policy::CodePurpose,
+        user_id: &str,
+        email: &str,
+        peer_ip: &str,
+    ) -> Result<String, MagicCodeError> {
+        let key = code_policy::purpose_key(purpose, user_id, email);
+        self.create_at(&key, &key, email, peer_ip, now_secs())
+    }
+
+    fn create_at(
+        &self,
+        slot: &str,
+        key: &str,
+        email: &str,
+        peer_ip: &str,
+        now: u64,
+    ) -> Result<String, MagicCodeError> {
+        use code_policy::{LiveCode, SendPlan, CODE_TTL_SECS};
+        let _one_at_a_time = self.guard.lock(key);
+        let source = code_policy::source_of(peer_ip);
+        let stored = self.backend.get(slot);
+        let live = stored
+            .as_ref()
+            .filter(|c| c.expires_at > now)
+            .map(|c| LiveCode {
+                code: &c.code,
+                issued_at: c.expires_at.saturating_sub(CODE_TTL_SECS),
+                attempts: c.attempts,
+            });
+        let plan = self
+            .guard
+            .plan_send(key, source.as_deref(), live, CREATE_COOLDOWN_SECS, now);
+        match (plan, stored) {
+            (SendPlan::Wait(retry_after_secs), _) => {
+                Err(MagicCodeError::Throttled { retry_after_secs })
+            }
+            (SendPlan::Resend, Some(stored)) => Ok(stored.code),
+            (SendPlan::Resend, None) => Err(MagicCodeError::NotFound),
+            (SendPlan::Issue(code), seen) => {
+                let issued = MagicCode {
+                    email: email.to_string(),
+                    code: code.clone(),
+                    expires_at: now + CODE_TTL_SECS,
+                    attempts: 0,
+                };
+                let stored = self.backend.replace(slot, seen.as_ref(), &issued);
+                if stored != Ok(true) {
+                    self.guard.not_sent(key, now);
+                }
+                match stored {
+                    Ok(true) => Ok(code),
+                    // Another server sent a code, and that one stays.
+                    Ok(false) => Err(MagicCodeError::Throttled {
+                        retry_after_secs: CREATE_COOLDOWN_SECS,
+                    }),
+                    Err(e) => {
+                        tracing::error!("[auth] storing a sign-in code failed: {e}");
+                        Err(MagicCodeError::Storage)
+                    }
                 }
             }
         }
-
-        let code = self.guard.policy.generate();
-        let mc = MagicCode {
-            email: email.to_string(),
-            code: code.clone(),
-            expires_at: now + 600, // 10 minutes
-            attempts: 0,
-        };
-        codes.insert(email.to_string(), mc.clone());
-        // Persist after the cache mutation lands. Backend write is
-        // best-effort — if it fails the code still works for this
-        // process; only a restart in the next 10 minutes would lose it.
-        self.backend.put(email, &mc);
-        Ok(code)
     }
 
     /// Verify a code for an email. Returns true if valid and not expired.
-    /// Uses constant-time comparison to prevent timing attacks.
-    /// Back-compat wrapper around [`try_verify`].
     pub fn verify(&self, email: &str, code: &str) -> bool {
         matches!(self.try_verify(email, code), Ok(()))
     }
 
-    /// Every magic code currently in the cache. Powers the Studio
-    /// "Auth tables" view; not for app use. Includes expired codes —
-    /// the cache only drops them on next verify attempt for that email.
+    /// Every stored magic code. Powers the Studio "Auth tables" view; not
+    /// for app use. Includes expired codes.
     pub fn list_all_unfiltered(&self) -> Vec<MagicCode> {
-        self.cache
-            .lock()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default()
+        self.backend.load_all()
     }
 
-    /// Verify a code. Returns a typed error so callers can surface specific
-    /// messages. On the MAX_ATTEMPTS-th failure, the code is burned — even
-    /// correct subsequent attempts return `TooManyAttempts`.
+    /// Forget the live code of `email`.
+    pub fn discard(&self, email: &str) {
+        self.backend.remove(email);
+    }
+
+    /// [`Self::try_verify_from`] an unknown network.
     pub fn try_verify(&self, email: &str, code: &str) -> Result<(), MagicCodeError> {
-        let now = now_secs();
-        let key = code_policy::email_key(email);
-        if let Some(retry_after_secs) = self.guard.locked_for(&key, now) {
-            // Same compare cost as a real verify; never accepts.
+        self.try_verify_from(email, code, "")
+    }
+
+    /// Verify and consume a code. A guess from `peer_ip` counts toward the
+    /// limits of [`code_policy`]; past them, a code of the configured length
+    /// returns `TooManyAttempts` and the next code is long.
+    pub fn try_verify_from(
+        &self,
+        email: &str,
+        code: &str,
+        peer_ip: &str,
+    ) -> Result<(), MagicCodeError> {
+        self.verify_at(
+            email,
+            &code_policy::email_key(email),
+            code,
+            peer_ip,
+            now_secs(),
+        )
+    }
+
+    /// Verify a code from [`Self::try_create_for`].
+    pub fn try_verify_for(
+        &self,
+        purpose: code_policy::CodePurpose,
+        user_id: &str,
+        email: &str,
+        code: &str,
+        peer_ip: &str,
+    ) -> Result<(), MagicCodeError> {
+        let key = code_policy::purpose_key(purpose, user_id, email);
+        self.verify_at(&key, &key, code, peer_ip, now_secs())
+    }
+
+    fn verify_at(
+        &self,
+        slot: &str,
+        key: &str,
+        code: &str,
+        peer_ip: &str,
+        now: u64,
+    ) -> Result<(), MagicCodeError> {
+        use code_policy::{Guess, LiveCode, CODE_TTL_SECS, MAX_ATTEMPTS};
+        let code = code_policy::typed_code(code);
+        let _one_at_a_time = self.guard.lock(key);
+        let Some(stored) = self.backend.get(slot) else {
+            // Spend the same compare an existing code would, so the response
+            // time does not tell a caller whether a code was ever issued.
             let _ = constant_time_eq(DUMMY_MAGIC_CODE.as_bytes(), code.as_bytes());
-            return Err(MagicCodeError::Locked { retry_after_secs });
-        }
-        let mut codes = self.cache.lock().unwrap();
-
-        let mc = match codes.get_mut(email) {
-            Some(m) => m,
-            None => {
-                // Spend the same compare an existing code would, so the
-                // response time does not tell a caller whether a code was
-                // ever issued for this email.
-                let _ = constant_time_eq(DUMMY_MAGIC_CODE.as_bytes(), code.as_bytes());
-                return Err(MagicCodeError::NotFound);
-            }
+            return Err(MagicCodeError::NotFound);
         };
-
-        if mc.attempts >= MAX_ATTEMPTS {
-            return Err(MagicCodeError::TooManyAttempts);
-        }
-        if mc.expires_at <= now {
-            codes.remove(email);
-            self.backend.remove(email);
+        if stored.expires_at <= now {
+            // Only this code: another server may have stored a new one.
+            if let Err(e) = self.backend.consume(slot, &stored.code) {
+                tracing::warn!("[auth] removing an expired sign-in code failed: {e}");
+            }
             return Err(MagicCodeError::Expired);
         }
-
-        let ok = constant_time_eq(mc.code.as_bytes(), code.as_bytes());
-        if !ok {
-            mc.attempts += 1;
-            self.backend.bump_attempts(email);
-            self.guard.record_failure(&key, now);
-            // Burn the code at MAX_ATTEMPTS so retries can't hit max.
-            if mc.attempts >= MAX_ATTEMPTS {
-                return Err(MagicCodeError::TooManyAttempts);
+        let live = LiveCode {
+            code: &stored.code,
+            issued_at: stored.expires_at.saturating_sub(CODE_TTL_SECS),
+            attempts: stored.attempts,
+        };
+        let source = code_policy::source_of(peer_ip);
+        match self.guard.guess(key, source.as_deref(), live, &code, now) {
+            Guess::Correct => match self.backend.consume(slot, &code) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(MagicCodeError::NotFound),
+                Err(e) => {
+                    tracing::error!("[auth] consuming a sign-in code failed: {e}");
+                    Err(MagicCodeError::Storage)
+                }
+            },
+            Guess::Refused => Err(MagicCodeError::TooManyAttempts),
+            Guess::Wrong { counted } => {
+                if counted {
+                    self.backend.bump_attempts(slot);
+                    if stored.attempts + 1 >= MAX_ATTEMPTS {
+                        return Err(MagicCodeError::TooManyAttempts);
+                    }
+                }
+                Err(MagicCodeError::BadCode)
             }
-            return Err(MagicCodeError::BadCode);
         }
-
-        // Correct code — consume it.
-        codes.remove(email);
-        self.backend.remove(email);
-        self.guard.record_success(&key);
-        Ok(())
     }
 }
 
@@ -2779,6 +2888,32 @@ fn generate_token() -> String {
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// A change to a live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionChange {
+    Device(String),
+    /// The active tenant. `None` clears it.
+    Tenant(Option<String>),
+    /// The time a second factor was proved.
+    SecondFactor(u64),
+    /// Another user, who has not proved a second factor.
+    User(String),
+}
+
+impl SessionChange {
+    pub fn apply(&self, session: &mut Session) {
+        match self {
+            Self::Device(device) => session.device = Some(device.clone()),
+            Self::Tenant(tenant) => session.tenant_id = tenant.clone(),
+            Self::SecondFactor(at) => session.second_factor_at = Some(*at),
+            Self::User(user_id) => {
+                session.user_id = user_id.clone();
+                session.second_factor_at = None;
+            }
+        }
+    }
+}
+
 /// Pluggable storage backend for sessions. The default is in-memory; apps
 /// deploying for real should supply a persistent backend (SQLite or
 /// Postgres) so users don't log out on server restart.
@@ -2795,16 +2930,41 @@ pub trait SessionBackend: Send + Sync {
     fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String>;
     /// Store a new session.
     fn insert(&self, session: &Session) -> Result<(), String>;
-    /// Write a changed session over its stored row. `false` when the row is
-    /// gone: the session was revoked, and MUST NOT be stored again.
-    fn update(&self, session: &Session) -> Result<bool, String>;
+    /// Write one change to the stored row, and only the columns it names:
+    /// another request may change others at the same time. `false` when the
+    /// row is gone: the session was revoked, and MUST NOT be stored again.
+    fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String>;
+    /// Bind the stored session to a host. `false` when the row is gone or
+    /// has a host. No other write changes the host of a row.
+    fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String>;
+    /// Apply [`AttachedHosts::change`] of `attached` to every bound session:
+    /// store the attachments it names, and remove the sessions it ends that
+    /// were created before `created_before`. Returns the token and the user id
+    /// of each removed one.
+    fn apply_attached(
+        &self,
+        attached: &AttachedHosts,
+        created_before: u64,
+    ) -> Result<Vec<(String, String)>, String>;
     /// Replace the row of `old_token` with `new` in one step: at no time do
-    /// both, or neither, exist. `false` when the old row is gone. `true` when
-    /// `new` is stored, also when the statement ran twice because its first
-    /// answer was lost.
-    fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String>;
+    /// both, or neither, exist. The same step checks that the old row is bound
+    /// to `old_host` (`None`: to no host), and binds a row without a host to
+    /// the one of `new`. `false` when the old row is gone or has another host.
+    /// `true` when `new` is stored, also when the statement ran twice because
+    /// its first answer was lost.
+    fn rotate(
+        &self,
+        old_token: &str,
+        old_host: Option<&str>,
+        new: &Session,
+    ) -> Result<bool, String>;
     /// Remove a session. `true` when this call removed the row.
     fn remove(&self, token: &str) -> Result<bool, String>;
+    /// Remove the session of `user_id` whose [`Session::id`] is `id`, whatever
+    /// its token is by now, and return its token. One step: a
+    /// [`rotate`](Self::rotate) at the same time either finds no row, or its
+    /// new row is removed here.
+    fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String>;
     /// Remove several sessions. Backends override it with one statement;
     /// the default removes them one at a time.
     fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
@@ -2842,9 +3002,9 @@ struct SessionCache {
     /// Tokens known to have no session. A removed token never comes back,
     /// so an entry here never goes stale.
     absent: std::collections::HashSet<String>,
-    /// Counts removals of sessions in memory. A read of the backend that
-    /// overlaps one may have seen the row before it went, so its answer is
-    /// not kept.
+    /// Counts removals and changes of sessions in memory. A read of the
+    /// backend that overlaps one may have seen the row before it, so its
+    /// answer is not kept.
     removals: u64,
 }
 
@@ -2860,6 +3020,13 @@ impl SessionCache {
                 unsaved: false,
             },
         );
+    }
+
+    /// The next lookup of `token` reads the stored row.
+    fn recheck(&mut self, token: &str) {
+        if let Some(cached) = self.by_token.get_mut(token) {
+            cached.checked_at = 0;
+        }
     }
 
     /// `token` has no stored session from now on.
@@ -2913,6 +3080,8 @@ pub struct SessionStore {
     /// Whether a user still belongs to a tenant. See
     /// [`SessionStore::set_tenant_membership_check`].
     tenant_check: std::sync::RwLock<Option<TenantMembershipCheck>>,
+    /// See [`SessionStore::set_tenant_host_lookup`].
+    tenant_hosts: std::sync::RwLock<Option<TenantHostLookup>>,
 }
 
 /// `(tenant_id, user_id) -> is a member`. The runtime installs one backed by
@@ -2951,6 +3120,7 @@ impl SessionStore {
             default_lifetime_secs: Session::DEFAULT_LIFETIME_SECS,
             end_listeners: Mutex::new(Vec::new()),
             tenant_check: std::sync::RwLock::new(None),
+            tenant_hosts: std::sync::RwLock::new(None),
         }
     }
 
@@ -3031,28 +3201,49 @@ impl SessionStore {
 
     /// Create a guest session with a generated anonymous ID.
     pub fn create_guest(&self) -> Session {
+        self.store_new(self.new_guest())
+    }
+
+    fn new_guest(&self) -> Session {
         use rand::Rng;
         let mut rng = rand::thread_rng();
         let bytes: [u8; 16] = rng.gen();
         let guest_id = format!("guest_{}", hex_encode(&bytes));
         let mut session = Session::with_lifetime(guest_id, self.default_lifetime_secs);
         session.is_guest = true;
-        self.store_new(session)
+        session
     }
 
     /// Create a second session for the user of the live session `parent`, or
-    /// `None` when `parent` has ended.
+    /// `None` when `parent` has ended. It keeps the sign-in time
+    /// (`created_at`) of the parent, and works on the same hosts.
     ///
     /// The parent is read again after the new session is stored. A sign-out
     /// everywhere either removes the new session with the rest, or has
     /// already removed the parent by then.
     pub fn create_from(&self, parent: &str) -> Option<Session> {
-        let user_id = self.get_stored(parent)?.user_id;
-        let session = self.create(user_id.clone());
-        if self
-            .get_stored(parent)
-            .is_some_and(|p| p.user_id == user_id)
-        {
+        let started_by = self.get_stored(parent)?;
+        let user_id = started_by.user_id;
+        let mut session = self.store_new(Session {
+            second_factor_at: started_by.second_factor_at,
+            created_at: started_by.created_at,
+            bound_host: started_by.bound_host,
+            ..Session::with_lifetime(user_id.clone(), self.default_lifetime_secs)
+        });
+        let parent = self.get_stored(parent).filter(|p| p.user_id == user_id);
+        let bound = match parent.map(|p| p.bound_host) {
+            // Another request bound the parent in the meantime.
+            Some(Some(host)) if session.bound_host.is_none() => {
+                let bound = self.try_bind(&session.token, &host);
+                session.bound_host = Some(host);
+                bound.unwrap_or_else(|e| {
+                    tracing::error!("[auth] storing the host of a session failed: {e}");
+                    false
+                })
+            }
+            parent => parent.is_some(),
+        };
+        if bound {
             return Some(session);
         }
         self.revoke(&session.token);
@@ -3266,57 +3457,103 @@ impl SessionStore {
 
     /// Resolve a token to an auth context.
     /// Returns anonymous context if the token is invalid, missing, or expired.
+    /// So does a session that works on one host only; a request resolves its
+    /// token with [`SessionStore::resolve_for`].
     pub fn resolve(&self, token: Option<&str>) -> AuthContext {
-        match token {
-            Some(t) => match self.get(t) {
-                Some(session) => session.to_auth_context(),
-                None => AuthContext::anonymous(),
-            },
-            None => AuthContext::anonymous(),
-        }
+        self.resolve_for(token, SessionUse::Token { host: None })
     }
 
-    /// Refresh a session — issues a new token, copies user/device/tenant,
-    /// extends expiry. The old token is revoked. Returns the new session or
+    /// Refresh a session — issues a new token, copies user/device/tenant and
+    /// the sign-in time, extends expiry. The old token is revoked. Returns the new session or
     /// None if the old token is missing, expired or revoked.
     ///
     /// `Err` when the backend could not remove the old token: the old
     /// session still works, and the caller can try again.
     pub fn refresh(&self, old_token: &str) -> Result<Option<Session>, String> {
-        let Some(old) = self.get_stored(old_token) else {
-            return Ok(None);
-        };
+        self.refresh_for(old_token, SessionUse::Accepted)
+    }
+
+    /// [`Self::refresh`] for a token that a request presented. `Ok(None)` also
+    /// when the session does not work for that use.
+    fn refresh_for(&self, old_token: &str, used: SessionUse) -> Result<Option<Session>, String> {
+        // Another request can bind the session to its host after it was read
+        // here. The rotation then changes nothing, and the session is read
+        // again. A binding is set once, so this ends.
+        for _ in 0..4 {
+            let Some(old) = self.get_stored(old_token) else {
+                return Ok(None);
+            };
+            if !self.accepts(&old, used) {
+                return Ok(None);
+            }
+            if let Some(refreshed) = self.replace(&old, used)? {
+                return Ok(refreshed);
+            }
+        }
+        Err("the session changed during the refresh".into())
+    }
+
+    /// Replace `old` with a new session. `None` when the stored session is
+    /// gone or has another host than `old`: nothing changed. `Some(None)` when
+    /// the new session ended in the meantime.
+    fn replace(&self, old: &Session, used: SessionUse) -> Result<Option<Option<Session>>, String> {
+        let old_token = old.token.as_str();
+        let host_of = |s: &Session| s.bound_host.as_ref().map(|b| b.host.clone());
+        let old_host = host_of(old);
         // The store's configured lifetime, so a manifest-set
         // `auth.session.expires_in` survives a refresh. The active tenant,
         // the guest flag and the id carry over: without the tenant, a
         // refreshed client would lose its org, and its policy-filtered reads
         // would return no rows.
-        let new = Session {
+        let mut new = Session {
             id: old.id.clone(),
             device: old.device.clone(),
             tenant_id: old.tenant_id.clone(),
             is_guest: old.is_guest,
+            second_factor_at: old.second_factor_at,
+            created_at: old.created_at,
+            bound_host: old.bound_host.clone().or_else(|| self.binding_for(used)),
             ..Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs)
         };
         // Only the caller that replaces the old row keeps the new session.
-        // When another request or server did it first, the old session was
-        // revoked or refreshed there.
-        let removed = match &self.backend {
-            Some(b) => b.rotate(old_token, &new)?,
-            None => true,
-        };
+        if let Some(b) = &self.backend {
+            if !b.rotate(old_token, old_host.as_deref(), &new)? {
+                return Ok(None);
+            }
+        }
         let removed = {
             let mut cache = self.sessions.lock().unwrap();
-            let cached = cache.remove(old_token).is_some();
-            // With no backend, the map decides who removed it.
-            let removed = removed && (cached || self.backend.is_some());
+            // With no backend, the map is the store. The session may have
+            // changed since it was read.
+            if self.backend.is_none() {
+                let stored = cache.by_token.get(old_token).map(|c| &c.session);
+                let Some(stored) = stored.filter(|s| host_of(s) == old_host) else {
+                    return Ok(None);
+                };
+                new.user_id = stored.user_id.clone();
+                new.device = stored.device.clone();
+                new.tenant_id = stored.tenant_id.clone();
+                new.second_factor_at = stored.second_factor_at;
+            }
+            cache.remove(old_token);
+            // A revocation by id may already have removed the new token.
+            let removed = !cache.absent.contains(&new.token);
             if removed {
                 cache.insert(new.clone());
+                cache.recheck(&new.token);
             }
             removed
         };
         self.sessions_ended([old.user_id.as_str()], SessionEnd::Revoked);
-        Ok(removed.then_some(new))
+        if !removed {
+            return Ok(Some(None));
+        }
+        // The row has the changes other requests made since `old` was read. A
+        // revocation may already have removed it.
+        if self.backend.is_some() {
+            return Ok(Some(self.get_stored(&new.token)));
+        }
+        Ok(Some(Some(new)))
     }
 
     /// Every session in the store, including expired ones, with no
@@ -3420,29 +3657,33 @@ impl SessionStore {
     /// Change a live session. `Ok(false)` when it has ended, on this server
     /// or on another one. `Err` when the change could not be stored; the
     /// session is then unchanged.
-    fn change(&self, token: &str, apply: impl FnOnce(&mut Session)) -> Result<bool, String> {
-        let Some(mut session) = self.get_stored(token) else {
+    fn change(&self, token: &str, change: SessionChange) -> Result<bool, String> {
+        let Some(session) = self.get_stored(token) else {
             return Ok(false);
         };
-        apply(&mut session);
         if let Some(b) = &self.backend {
-            if !b.update(&session)? {
+            if !b.update(token, &change)? {
                 self.sessions.lock().unwrap().remove(token);
                 self.sessions_ended([session.user_id.as_str()], SessionEnd::Observed);
                 return Ok(false);
             }
         }
         let mut cache = self.sessions.lock().unwrap();
-        // A revocation may have removed it since.
-        if !cache.by_token.contains_key(token) {
-            return Ok(false);
-        }
-        cache.insert(session);
+        // A read that is under way may have seen the row without the change.
+        cache.removals += 1;
+        let Some(cached) = cache.by_token.get_mut(token) else {
+            // Removed since, or stored but not in memory.
+            return Ok(self.backend.is_some() && !cache.absent.contains(token));
+        };
+        change.apply(&mut cached.session);
+        // Another change of the same field may have been stored after this one
+        // and be in memory before it.
+        cache.recheck(token);
         Ok(true)
     }
 
-    fn change_or_log(&self, token: &str, apply: impl FnOnce(&mut Session)) -> bool {
-        self.change(token, apply).unwrap_or_else(|e| {
+    fn change_or_log(&self, token: &str, change: SessionChange) -> bool {
+        self.change(token, change).unwrap_or_else(|e| {
             tracing::error!("[auth] storing a session change failed: {e}");
             false
         })
@@ -3450,12 +3691,18 @@ impl SessionStore {
 
     /// Attach a device label to a session (typically on login from a browser).
     pub fn set_device(&self, token: &str, device: String) -> bool {
-        self.change_or_log(token, |s| s.device = Some(device))
+        self.change_or_log(token, SessionChange::Device(device))
     }
 
     /// Upgrade a guest session to a real user. Replaces the user_id.
     pub fn upgrade(&self, token: &str, real_user_id: String) -> bool {
-        self.change_or_log(token, |s| s.user_id = real_user_id)
+        self.change_or_log(token, SessionChange::User(real_user_id))
+    }
+
+    /// Record that this session just proved a second factor. `Ok(false)`
+    /// when it has ended.
+    pub fn mark_second_factor(&self, token: &str) -> Result<bool, String> {
+        self.change(token, SessionChange::SecondFactor(now_secs()))
     }
 
     /// Switch the session's active tenant (organization). `None` clears it.
@@ -3463,12 +3710,12 @@ impl SessionStore {
     /// tenant BEFORE invoking this — the session store takes the value on
     /// trust. Returns true if the session exists, false otherwise.
     pub fn set_tenant(&self, token: &str, tenant_id: Option<String>) -> bool {
-        self.change_or_log(token, |s| s.tenant_id = tenant_id)
+        self.change_or_log(token, SessionChange::Tenant(tenant_id))
     }
 
     /// [`Self::set_tenant`] that reports a change that could not be stored.
     pub fn try_set_tenant(&self, token: &str, tenant_id: Option<String>) -> Result<bool, String> {
-        self.change(token, |s| s.tenant_id = tenant_id)
+        self.change(token, SessionChange::Tenant(tenant_id))
     }
 
     /// Remove a session. A backend failure is logged; see
@@ -3478,6 +3725,40 @@ impl SessionStore {
             tracing::error!("[auth] removing a stored session failed: {e}");
             false
         })
+    }
+
+    /// End the session of `user_id` named by its [`Session::id`], also while a
+    /// refresh gives it another token. `Ok(false)` when there was none. `Err`
+    /// when the backend keeps the session. Safe to call again.
+    pub fn try_revoke_by_id(&self, user_id: &str, id: &str) -> Result<bool, String> {
+        let stored = match &self.backend {
+            Some(b) => b.remove_by_id(user_id, id)?,
+            None => None,
+        };
+        let ended = {
+            let mut cache = self.sessions.lock().unwrap();
+            // A refresh that is under way reads its new row again.
+            cache.removals += 1;
+            let mut ended = stored.is_some();
+            if let Some(token) = &stored {
+                cache.remove(token);
+            }
+            let cached = cache.token_by_id.get(id).cloned().filter(|token| {
+                cache
+                    .by_token
+                    .get(token)
+                    .is_some_and(|c| c.session.user_id == user_id)
+            });
+            if let Some(token) = cached {
+                cache.remove(&token);
+                ended = true;
+            }
+            ended
+        };
+        if ended {
+            self.sessions_ended([user_id], SessionEnd::Revoked);
+        }
+        Ok(ended)
     }
 
     /// Remove a session, including one that only another server has in
@@ -3625,6 +3906,16 @@ impl Account {
     }
 }
 
+/// The result of [`AccountBackend::unlink_unless_last`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlink {
+    Removed,
+    /// The user has no link with this id.
+    NotFound,
+    /// It is the only way the user can sign in. Kept.
+    LastWay,
+}
+
 /// Pluggable storage for account links. In-memory default ships with
 /// the crate; SQLite + Postgres impls live in `pylon-runtime`.
 pub trait AccountBackend: Send + Sync {
@@ -3650,6 +3941,15 @@ pub trait AccountBackend: Send + Sync {
     fn find_for_user(&self, user_id: &str) -> Vec<Account>;
     /// Remove a single provider link. Returns `true` if a row was removed.
     fn unlink(&self, provider_id: &str, account_id: &str) -> bool;
+    /// Remove the link `id` of `user_id`, unless it is their only link and
+    /// `has_other_way` is false. The check and the delete are one step: of two
+    /// calls that remove the last two links, one gets [`Unlink::LastWay`].
+    fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String>;
     /// Remove every account link for a user and return how many there
     /// were. Used during account deletion to ensure no OAuth references
     /// survive past a user row delete. MUST report failure: a link that
@@ -3737,6 +4037,25 @@ impl AccountBackend for InMemoryAccountBackend {
             .remove(&(provider_id.to_string(), account_id.to_string()))
             .is_some()
     }
+    fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let links = accounts.values().filter(|a| a.user_id == user_id);
+        let (this, others): (Vec<_>, Vec<_>) = links.partition(|a| a.id == id);
+        let Some(this) = this.first() else {
+            return Ok(Unlink::NotFound);
+        };
+        if others.is_empty() && !has_other_way {
+            return Ok(Unlink::LastWay);
+        }
+        let key = (this.provider_id.clone(), this.account_id.clone());
+        accounts.remove(&key);
+        Ok(Unlink::Removed)
+    }
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         let mut accounts = self.accounts.lock().unwrap();
         let before = accounts.len();
@@ -3817,6 +4136,16 @@ impl AccountStore {
 
     pub fn unlink(&self, provider_id: &str, account_id: &str) -> bool {
         self.backend.unlink(provider_id, account_id)
+    }
+
+    /// See [`AccountBackend::unlink_unless_last`].
+    pub fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String> {
+        self.backend.unlink_unless_last(user_id, id, has_other_way)
     }
 
     /// Every account in the store. Powers the Studio "Auth tables"
@@ -4044,6 +4373,25 @@ impl RefreshError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_factor_stays_with_the_sign_in_that_proved_it() {
+        let store = SessionStore::new();
+        let session = store.create("u1".into());
+        assert_eq!(session.second_factor_at, None);
+        assert_eq!(store.mark_second_factor(&session.token), Ok(true));
+        let child = store.create_from(&session.token).unwrap();
+        assert!(child.second_factor_at.is_some());
+        let refreshed = store.refresh(&session.token).unwrap().unwrap();
+        assert!(refreshed.second_factor_at.is_some());
+        // Another sign-in, and another account in the same session, start
+        // without it.
+        assert_eq!(store.create("u1".into()).second_factor_at, None);
+        assert!(store.upgrade(&refreshed.token, "u2".into()));
+        let upgraded = store.get_stored(&refreshed.token).unwrap();
+        assert_eq!(upgraded.second_factor_at, None);
+        assert_eq!(store.mark_second_factor("no-such-token"), Ok(false));
+    }
 
     // ---------------------------------------------------------------
     // Avatar extraction + persistence shape
@@ -4422,93 +4770,158 @@ mod tests {
         assert!(store.verify("bob@example.com", &code2));
     }
 
-    use code_policy::CodeFailureLedger;
-
-    fn four_digit_guard() -> (
-        code_policy::CodeGuard,
-        std::sync::Arc<code_policy::InMemoryCodeFailureLedger>,
-    ) {
-        let ledger = std::sync::Arc::new(code_policy::InMemoryCodeFailureLedger::new());
-        let guard =
-            code_policy::CodeGuard::new(code_policy::CodePolicy::new(4).unwrap(), ledger.clone());
-        (guard, ledger)
-    }
-
     fn wrong_code(code: &str) -> String {
-        if code == "0000" {
-            "0001".into()
+        if code.starts_with('0') {
+            code.replacen('0', "1", 1)
         } else {
-            "0000".into()
+            format!("0{}", &code[1..])
         }
     }
 
     #[test]
     fn magic_code_uses_the_configured_length() {
-        let (guard, _) = four_digit_guard();
+        let guard = code_policy::CodeGuard::new(
+            code_policy::CodePolicy::new(4).unwrap(),
+            Arc::new(code_policy::InMemoryCodeFailureLedger::new()),
+        );
         let store = MagicCodeStore::new().with_guard(guard);
-        assert_eq!(store.code_length(), 4);
         let code = store.try_create("a@example.com").unwrap();
         assert_eq!(code.len(), 4);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
     }
 
+    /// Strangers on many networks burn every short code. The owner still
+    /// signs in with the code from their mailbox.
     #[test]
-    fn magic_code_wrong_guesses_are_recorded_and_success_clears_them() {
-        let (guard, ledger) = four_digit_guard();
-        let store = MagicCodeStore::new().with_guard(guard);
-        let code = store.try_create("a@example.com").unwrap();
-        let bad = wrong_code(&code);
-        assert_eq!(
-            store.try_verify("a@example.com", &bad),
-            Err(MagicCodeError::BadCode)
-        );
-        assert_eq!(
-            store.try_verify("a@example.com", &bad),
-            Err(MagicCodeError::BadCode)
-        );
-        assert_eq!(ledger.count_since("email:a@example.com", 0), 2);
-        // A verify with no code issued is not a guess against a code.
-        let _ = store.try_verify("b@example.com", "1234");
-        assert_eq!(ledger.count_since("email:b@example.com", 0), 0);
-        store.try_verify("a@example.com", &code).unwrap();
-        assert_eq!(ledger.count_since("email:a@example.com", 0), 0);
-    }
-
-    #[test]
-    fn magic_code_locked_email_gets_no_code_and_no_verify() {
-        let (guard, ledger) = four_digit_guard();
-        let store = MagicCodeStore::new().with_guard(guard);
-        let code = store.try_create("a@example.com").unwrap();
-        let now = now_secs();
-        for _ in 0..10 {
-            ledger.record("email:a@example.com", now);
-        }
-        // Even the right code is refused while locked.
-        match store.try_verify("a@example.com", &code) {
-            Err(MagicCodeError::Locked { retry_after_secs }) => {
-                assert!(
-                    retry_after_secs > 0 && retry_after_secs <= code_policy::FAILURE_WINDOW_SECS
-                )
+    fn magic_code_owner_signs_in_while_strangers_guess() {
+        let store = MagicCodeStore::new();
+        let email = "a@example.com";
+        let key = code_policy::email_key(email);
+        let start = 1_000_000;
+        let mut now = start;
+        let mut compared = 0;
+        let mut signed_in = false;
+        while now < start + 24 * 60 * 60 && !signed_in {
+            let Ok(code) = store.create_at(email, &key, email, "198.51.100.4", now) else {
+                now += 60;
+                continue;
+            };
+            for guess in 0..200u64 {
+                let stranger = format!("203.0.{}.{}", (now / 60) % 250, guess % 250);
+                let result = store.verify_at(email, &key, &wrong_code(&code), &stranger, now);
+                if code.len() == 6 {
+                    compared += (result == Err(MagicCodeError::BadCode)) as u32;
+                }
             }
-            other => panic!("expected Locked, got {other:?}"),
+            if store
+                .verify_at(email, &key, &format!(" {code} "), "198.51.100.4", now + 30)
+                .is_ok()
+            {
+                assert_eq!(code.len(), code_policy::LONG_CODE_LENGTH as usize);
+                signed_in = true;
+            }
+            now += 60;
         }
-        assert!(matches!(
-            store.try_create("a@example.com"),
-            Err(MagicCodeError::Locked { .. })
-        ));
-        // Other emails are not affected.
-        assert!(store.try_create("b@example.com").is_ok());
+        assert!(signed_in);
+        assert!(compared <= 50, "{compared} guesses");
+        assert!(now - start <= 60 * 60, "{} s", now - start);
+    }
+
+    /// Two servers with one database share codes and attempts.
+    #[test]
+    fn magic_code_is_shared_through_the_backend() {
+        struct Shared(Arc<InMemoryMagicCodeBackend>);
+        impl MagicCodeBackend for Shared {
+            fn replace(
+                &self,
+                email: &str,
+                seen: Option<&MagicCode>,
+                code: &MagicCode,
+            ) -> Result<bool, String> {
+                self.0.replace(email, seen, code)
+            }
+            fn get(&self, email: &str) -> Option<MagicCode> {
+                self.0.get(email)
+            }
+            fn remove(&self, email: &str) {
+                self.0.remove(email)
+            }
+            fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+                self.0.consume(email, code)
+            }
+            fn bump_attempts(&self, email: &str) {
+                self.0.bump_attempts(email)
+            }
+            fn load_all(&self) -> Vec<MagicCode> {
+                self.0.load_all()
+            }
+        }
+        let backend = Arc::new(InMemoryMagicCodeBackend::new());
+        let server = || MagicCodeStore::with_backend(Box::new(Shared(backend.clone())));
+        let (one, two) = (server(), server());
+        let code = one.try_create("a@example.com").unwrap();
+        assert_eq!(
+            two.try_verify("a@example.com", &wrong_code(&code)),
+            Err(MagicCodeError::BadCode)
+        );
+        assert_eq!(backend.get("a@example.com").unwrap().attempts, 1);
+        assert_eq!(two.try_verify("a@example.com", &code), Ok(()));
+        assert_eq!(
+            one.try_verify("a@example.com", &code),
+            Err(MagicCodeError::NotFound)
+        );
     }
 
     #[test]
-    fn magic_code_lock_lifts_after_the_window() {
-        let (guard, ledger) = four_digit_guard();
-        let store = MagicCodeStore::new().with_guard(guard);
-        let old = now_secs() - code_policy::FAILURE_WINDOW_SECS - 1;
-        for _ in 0..10 {
-            ledger.record("email:a@example.com", old);
+    fn a_placeholder_email_is_known_as_one() {
+        for made in [
+            placeholder_email("somebody", "x"),
+            placeholder_email("somebody", "reddit"),
+            steam::placeholder_email("76561197960287930"),
+        ] {
+            assert!(is_placeholder_email(&made), "{made}");
+            assert!(is_placeholder_email(&made.to_uppercase()), "{made}");
         }
-        assert!(store.try_create("a@example.com").is_ok());
+        for real in ["", "a@b.com", "a@invalid.com", "steam.invalid@b.com"] {
+            assert!(!is_placeholder_email(real), "{real}");
+        }
+    }
+
+    #[test]
+    fn a_code_for_one_purpose_does_nothing_else() {
+        use code_policy::CodePurpose::{EmailChange, TotpEnroll};
+        let store = MagicCodeStore::new();
+        let email = "a@example.com";
+        let code = store.try_create_for(EmailChange, "u-1", email, "").unwrap();
+        assert_eq!(
+            store.try_verify(email, &code),
+            Err(MagicCodeError::NotFound)
+        );
+        assert_eq!(
+            store.try_verify_for(EmailChange, "u-2", email, &code, ""),
+            Err(MagicCodeError::NotFound)
+        );
+        assert_eq!(
+            store.try_verify_for(TotpEnroll, "u-1", email, &code, ""),
+            Err(MagicCodeError::NotFound)
+        );
+        assert_eq!(
+            store.try_verify_for(EmailChange, "u-1", email, &code, ""),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_derived_session_keeps_the_sign_in_time() {
+        let store = SessionStore::new();
+        let mut signed_in = Session::new("u-1".into());
+        signed_in.created_at -= 3_600;
+        let sign_in_time = signed_in.created_at;
+        let session = store.store_new(signed_in);
+        let second = store.create_from(&session.token).unwrap();
+        assert_eq!(second.created_at, sign_in_time);
+        let refreshed = store.refresh(&session.token).unwrap().unwrap();
+        assert_eq!(refreshed.created_at, sign_in_time);
     }
 
     // -- Constant-time comparison --
@@ -5126,13 +5539,26 @@ mod tests {
             fn insert(&self, _: &Session) -> Result<(), String> {
                 Ok(())
             }
-            fn update(&self, _: &Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &SessionChange) -> Result<bool, String> {
                 Err("disk full".into())
             }
-            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+            fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn apply_attached(
+                &self,
+                _: &AttachedHosts,
+                _: u64,
+            ) -> Result<Vec<(String, String)>, String> {
+                Err("disk full".into())
+            }
+            fn rotate(&self, _: &str, _: Option<&str>, _: &Session) -> Result<bool, String> {
                 Err("disk full".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
                 Err("disk full".into())
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
@@ -5199,19 +5625,71 @@ mod tests {
                 self.0.rows()?.insert(s.token.clone(), s.clone());
                 Ok(())
             }
-            fn update(&self, s: &Session) -> Result<bool, String> {
-                Ok(self.0.rows()?.insert(s.token.clone(), s.clone()).is_some())
-            }
-            fn rotate(&self, old: &str, new: &Session) -> Result<bool, String> {
+            fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
                 let mut rows = self.0.rows()?;
-                let found = rows.remove(old).is_some();
+                let row = rows.get_mut(token);
+                Ok(row.map(|s| change.apply(s)).is_some())
+            }
+            fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
+                let mut rows = self.0.rows()?;
+                let Some(row) = rows.get_mut(token).filter(|s| s.bound_host.is_none()) else {
+                    return Ok(false);
+                };
+                row.bound_host = Some(binding.clone());
+                Ok(true)
+            }
+            fn apply_attached(
+                &self,
+                attached: &AttachedHosts,
+                created_before: u64,
+            ) -> Result<Vec<(String, String)>, String> {
+                let mut rows = self.0.rows()?;
+                let mut ended = Vec::new();
+                for s in rows.values_mut() {
+                    let Some(bound) = &mut s.bound_host else {
+                        continue;
+                    };
+                    match attached.change(bound) {
+                        HostChange::Keep => {}
+                        HostChange::Attach(id) => bound.attachment = id,
+                        HostChange::End if s.created_at < created_before => {
+                            ended.push((s.token.clone(), s.user_id.clone()));
+                        }
+                        HostChange::End => {}
+                    }
+                }
+                for (token, _) in &ended {
+                    rows.remove(token);
+                }
+                Ok(ended)
+            }
+            fn rotate(
+                &self,
+                old: &str,
+                old_host: Option<&str>,
+                new: &Session,
+            ) -> Result<bool, String> {
+                let mut rows = self.0.rows()?;
+                let host = |s: &Session| s.bound_host.as_ref().map(|b| b.host.clone());
+                let found = rows
+                    .get(old)
+                    .is_some_and(|s| host(s).as_deref() == old_host);
                 if found {
+                    rows.remove(old);
                     rows.insert(new.token.clone(), new.clone());
                 }
                 Ok(found)
             }
             fn remove(&self, token: &str) -> Result<bool, String> {
                 Ok(self.0.rows()?.remove(token).is_some())
+            }
+            fn remove_by_id(&self, user: &str, id: &str) -> Result<Option<String>, String> {
+                let mut rows = self.0.rows()?;
+                let token = rows
+                    .values()
+                    .find(|s| s.user_id == user && s.id == id)
+                    .map(|s| s.token.clone());
+                Ok(token.and_then(|t| rows.remove(&t)).map(|s| s.token))
             }
             fn remove_for_user(&self, user: &str) -> Result<usize, String> {
                 let mut rows = self.0.rows()?;
@@ -5268,15 +5746,28 @@ mod tests {
             fn insert(&self, _: &Session) -> Result<(), String> {
                 Ok(())
             }
-            fn update(&self, _: &Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &SessionChange) -> Result<bool, String> {
                 Ok(true)
             }
-            fn rotate(&self, _: &str, _: &Session) -> Result<bool, String> {
+            fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn apply_attached(
+                &self,
+                _: &AttachedHosts,
+                _: u64,
+            ) -> Result<Vec<(String, String)>, String> {
+                Err("disk full".into())
+            }
+            fn rotate(&self, _: &str, _: Option<&str>, _: &Session) -> Result<bool, String> {
                 Err("disk full".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 self.0.batches.lock().unwrap().push((1, false));
                 Ok(true)
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
                 Ok(0)
@@ -5951,6 +6442,7 @@ mod tests {
         let api_keys = api_key::ApiKeyStore::new();
         let ctx = resolve_bearer_token(
             Some("sekret"),
+            SessionUse::Token { host: None },
             &sessions,
             &api_keys,
             Some("sekret"),
@@ -5967,6 +6459,7 @@ mod tests {
         let api_keys = api_key::ApiKeyStore::new();
         let ctx = resolve_bearer_token(
             Some("not-the-admin-token"),
+            SessionUse::Token { host: None },
             &sessions,
             &api_keys,
             Some("real-admin"),
@@ -5985,6 +6478,7 @@ mod tests {
         let api_keys = api_key::ApiKeyStore::new();
         let err = resolve_bearer_token(
             Some("pk.notrealkey"),
+            SessionUse::Token { host: None },
             &sessions,
             &api_keys,
             None,
@@ -6001,8 +6495,16 @@ mod tests {
     fn resolve_bearer_none_returns_anonymous() {
         let sessions = SessionStore::new();
         let api_keys = api_key::ApiKeyStore::new();
-        let ctx =
-            resolve_bearer_token(None, &sessions, &api_keys, Some("admin"), None, None).unwrap();
+        let ctx = resolve_bearer_token(
+            None,
+            SessionUse::Token { host: None },
+            &sessions,
+            &api_keys,
+            Some("admin"),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!ctx.is_admin);
         assert!(ctx.user_id.is_none());
     }
@@ -6029,6 +6531,7 @@ mod tests {
         let api_keys = api_key::ApiKeyStore::new();
         resolve_bearer_token(
             Some(token),
+            SessionUse::Token { host: None },
             sessions,
             &api_keys,
             None,
@@ -6083,6 +6586,7 @@ mod tests {
         let token = "header.payload.signature";
         let err = resolve_bearer_token(
             Some(token),
+            SessionUse::Token { host: None },
             &sessions,
             &api_keys,
             None,

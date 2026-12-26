@@ -50,16 +50,18 @@ Boot fails when a declaration is wrong: an unknown `owner` or `kind`, `fields` o
 | --- | --- | --- | --- |
 | `square` | OAuth | Square merchant id | Uses the redirect URL registered for the Square app. Asks the seller to sign in each time. |
 | `stripe` | OAuth (Connect) | Stripe account id | The client secret is the platform's secret API key. |
-| `clover` | OAuth | Clover merchant id | North America. Permissions are set on the Clover app. |
+| `clover` | OAuth | Clover merchant id | North America. Permissions are set on the Clover app. It needs the permission to read merchants. |
 | `calendly` | OAuth with PKCE | Calendly user URI | |
 | `mailchimp` | OAuth | Mailchimp user id | Tokens do not expire. `metadata.dc` is the data center for API calls. |
 | `stripe` | API key | Stripe account id | Field `secretKey`: a secret (`sk_`) or restricted (`rk_`) key. |
 | `square` | API key | Square merchant id | Field `accessToken`. |
-| `toast` | API key | Restaurant GUID | Fields `clientId`, `clientSecret`, `restaurantGuid` (Standard API access). |
+| `toast` | API key | Restaurant GUID | Fields `clientId`, `clientSecret`, `restaurantGuid` (Standard API access). The credentials need the `restaurants:read` scope for that restaurant. |
 
 Every sign-in provider in [OAuth](/auth/oauth) also works as a connection provider (Google, GitHub, Slack, Microsoft, Notion, and others).
 
 For an API-key connection with a known provider, Pylon calls the provider to check the key before it stores it. For any other provider, declare the field names with `fields`; the default is one field, `apiKey`.
+
+The account id always comes from the provider. For Clover, Pylon reads the merchant from the callback with the new token. For Toast, it reads the restaurant with the new credentials. If the provider does not confirm the account, the connection fails and nothing is stored. Connections that are already stored keep working.
 
 ## Configuration
 

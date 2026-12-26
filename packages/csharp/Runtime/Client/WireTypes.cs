@@ -16,13 +16,24 @@ namespace Pylon
         public long? ExpiresAt { get; }
         /// <summary>True for a guest session.</summary>
         public bool Guest { get; }
+        /// <summary>
+        /// Digits in the verification code that <c>RegisterWithPasswordAsync</c>
+        /// made the server email. It is 6 unless the app sets another length, and
+        /// 12 while someone is guessing codes for this address. Null when no code
+        /// was made, from other routes, and from an older server.
+        /// </summary>
+        public int? CodeLength { get; }
 
         public SessionResponse(string token, string? userId, long? expiresAt, bool guest)
+            : this(token, userId, expiresAt, guest, null) { }
+
+        public SessionResponse(string token, string? userId, long? expiresAt, bool guest, int? codeLength)
         {
             Token = token;
             UserId = userId;
             ExpiresAt = expiresAt;
             Guest = guest;
+            CodeLength = codeLength;
         }
 
         public static SessionResponse FromValue(PylonValue v)
@@ -30,11 +41,13 @@ namespace Pylon
             var token = v["token"].AsStringOr(null);
             if (string.IsNullOrEmpty(token)) throw PylonException.Decoding("session response has no token");
             var exp = v["expires_at"];
+            var length = v["codeLength"];
             return new SessionResponse(
                 token!,
                 v["user_id"].AsStringOr(null),
                 exp.IsNumber ? (long?)(long)exp.AsDouble() : null,
-                v["guest"].Kind == PylonValueKind.Bool && v["guest"].AsBool());
+                v["guest"].Kind == PylonValueKind.Bool && v["guest"].AsBool(),
+                length.IsNumber ? (int?)(int)length.AsDouble() : null);
         }
     }
 

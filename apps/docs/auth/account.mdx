@@ -1,7 +1,33 @@
 ---
-title: Account deletion
-description: "Delete an account and revoke its sessions, API keys, passkeys, OAuth links, and trusted devices in one call."
+title: Account
+description: "List and remove linked sign-in providers, and delete an account with its credentials."
 ---
+
+## Linked sign-in providers
+
+A user can see and remove the OAuth providers linked to their account:
+
+```ts
+import { listLinkedAccounts, unlinkAccount } from "@pylonsync/client"; // or "@pylonsync/react-native"
+
+const accounts = await listLinkedAccounts();
+await unlinkAccount(accounts[0].id);
+```
+
+`GET /api/auth/accounts` answers without the provider's tokens. `created_at` is in Unix seconds:
+
+```json
+{ "accounts": [{ "id": "acc_1", "provider": "google", "account_id": "1080...", "created_at": 1735689600 }] }
+```
+
+`DELETE /api/auth/accounts/<id>` answers `{ "unlinked": true }`. Sessions that the provider started continue; end them with [`DELETE /api/auth/sessions`](/auth/sessions). Both routes need a session. An API key gets `403`.
+
+| Status | Code | Reason |
+| --- | --- | --- |
+| 404 | `ACCOUNT_NOT_FOUND` | No linked account of this user has the id |
+| 409 | `LAST_SIGN_IN_METHOD` | The user has no other way to sign in: no password, passkey, verified email, phone, wallet, or other provider |
+
+## Delete an account
 
 `DELETE /api/auth/account` deletes a user account. It clears the user's auth state in every system Pylon owns: sessions, API keys, passkeys, linked OAuth accounts, connected third-party accounts, trusted-device records, and the User row. If a store fails part way, the call returns `503` and keeps the User row. Call it again to finish. App-owned tables that reference the user are not deleted (see below). The host schema decides what gets purged.
 

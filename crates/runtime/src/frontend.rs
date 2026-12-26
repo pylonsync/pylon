@@ -1498,7 +1498,7 @@ pub fn try_handle(
     {
         let url = request.url().to_string();
         if let Some(matched) = match_form_route(&url, &cfg.ssr_routes) {
-            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+            if !may_open(cfg, &matched.route, &request) {
                 let _ = respond(request, sign_in_required_response(cors_origin));
                 return Ok(());
             }
@@ -1771,7 +1771,7 @@ pub fn try_handle(
                     return Ok(());
                 }
             }
-            if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+            if !may_open(cfg, &matched.route, &request) {
                 let _ = respond(request, sign_in_required_response(cors_origin));
                 return Ok(());
             }
@@ -1936,7 +1936,7 @@ pub fn try_handle(
                         return Ok(());
                     }
                 }
-                if !route_auth_allows(cfg, &matched.route, &request_cookies(&request)) {
+                if !may_open(cfg, &matched.route, &request) {
                     let _ = respond(request, sign_in_required_response(cors_origin));
                     return Ok(());
                 }
@@ -2898,7 +2898,7 @@ fn serve_via_ssr_rpc(
     // upstream); otherwise the request's own session cookie decides.
     let auth = match design.as_ref().and_then(|d| d.viewer.as_deref()) {
         Some(viewer) => resolve_design_viewer_auth(cfg, viewer),
-        None => resolve_request_auth(cfg, &cookies_map),
+        None => resolve_request_auth(cfg, &cookies_map, request_host(&request).as_deref()),
     };
     // Identity-FREE session presence for `props.session.exists` (Phase 0 auth
     // bucketing) — whether the request RESOLVED to a signed-in user, NOT who.
@@ -3182,6 +3182,7 @@ fn serve_via_ssr_rpc(
                 VariantHeaders {
                     content_type: None,
                     alternate_md: md_url.as_deref(),
+                    page_nav: is_page_nav(nav, matched.route.kind.as_deref()),
                 },
             );
             if design_render {
@@ -3436,7 +3437,7 @@ fn respond_markdown(
         false,
         VariantHeaders {
             content_type: Some(md.representation.content_type()),
-            alternate_md: None,
+            ..Default::default()
         },
     ) {
         resp = resp.with_header(h);
@@ -3929,6 +3930,7 @@ fn serve_cached_ssr(
     let variant = VariantHeaders {
         content_type: md.map(|m| m.representation.content_type()),
         alternate_md: md_url.as_deref(),
+        page_nav: md.is_none() && is_page_nav(nav, route_kind),
     };
     let (body, encoding) = encode_cached_ssr_body(&request, &page_headers, entry.body);
     let mut resp = Response::from_data(body).with_status_code(entry.status);
@@ -3968,6 +3970,7 @@ fn serve_cached_bucket_ssr(
     let variant = VariantHeaders {
         content_type: md.map(|m| m.representation.content_type()),
         alternate_md: md_url.as_deref(),
+        page_nav: md.is_none() && is_page_nav(nav, route_kind),
     };
     let (body, encoding) = encode_cached_ssr_body(&request, &page_headers, entry.body);
     let mut resp = Response::from_data(body).with_status_code(entry.status);
@@ -4239,6 +4242,9 @@ fn serve_cached_ssr_stale(
         VariantHeaders {
             content_type: md.map(|m| m.representation.content_type()),
             alternate_md: None,
+            // Only a page render carries a cache proof, so a stored entry is
+            // a page.
+            page_nav: nav && md.is_none(),
         },
     ) {
         // Drop the stored Cache-Control; we re-apply a short one below.
@@ -4382,7 +4388,7 @@ fn serve_via_form_rpc(
     let params_json =
         serde_json::to_value(&matched.params).unwrap_or_else(|_| serde_json::json!({}));
     let search_params_json = parse_query_string(&query);
-    let auth = resolve_request_auth(cfg, &cookies_map);
+    let auth = resolve_request_auth(cfg, &cookies_map, request_host(&request).as_deref());
     if let Some(rt) = cfg.runtime.as_ref() {
         let caller = pylon_auth::AuthContext {
             user_id: auth.user_id.clone(),
@@ -4584,6 +4590,16 @@ fn html_alternate_md_url(
 struct VariantHeaders<'a> {
     content_type: Option<&'static str>,
     alternate_md: Option<&'a str>,
+    /// This response is the navigation payload of a page (see
+    /// [`is_page_nav`]). The client takes page data from no other response.
+    page_nav: bool,
+}
+
+/// Whether a response to a navigation request (`X-Pylon-Nav: 1`) on a route
+/// of `kind` is a page's payload, which the runtime built. A `route.ts`
+/// handler and the data routes (sitemap, images) build their own bodies.
+fn is_page_nav(nav: bool, kind: Option<&str>) -> bool {
+    nav && matches!(kind, None | Some("page") | Some("not-found"))
 }
 
 /// A stored SSR render, compressed when the client accepts it. A cache
@@ -4926,6 +4942,9 @@ fn build_ssr_response_headers(
             cc = "no-store".to_string();
         }
         out.push(Header::from_bytes("Cache-Control", cc.as_bytes()).unwrap());
+    }
+    if variant.page_nav {
+        out.push(Header::from_bytes("X-Pylon-Nav", "1").unwrap());
     }
     if let Some(verdict) = offline_shell.as_deref() {
         if let Ok(h) =
@@ -6025,7 +6044,11 @@ fn session_authenticated(cfg: &FrontendConfig, request: &Request) -> bool {
             }
         }
     }
-    store.resolve(token.as_deref()).user_id.is_some()
+    let host = request_host(request);
+    let used = pylon_auth::SessionUse::Cookie {
+        host: host.as_deref(),
+    };
+    store.resolve_for(token.as_deref(), used).user_id.is_some()
 }
 
 /// Pure: does a `Cookie:` header value contain a non-empty cookie named
@@ -6048,12 +6071,19 @@ fn route_auth_allows(
     cfg: &FrontendConfig,
     route: &pylon_kernel::ManifestRoute,
     cookies: &std::collections::HashMap<String, String>,
+    host: Option<&str>,
 ) -> bool {
     if route.auth.as_deref().unwrap_or("public") == "public" {
         return true;
     }
-    let auth = resolve_request_auth(cfg, cookies);
+    let auth = resolve_request_auth(cfg, cookies, host);
     auth.is_admin || (auth.user_id.is_some() && !auth.is_guest)
+}
+
+/// [`route_auth_allows`] for the session cookie of `request`.
+fn may_open(cfg: &FrontendConfig, route: &pylon_kernel::ManifestRoute, request: &Request) -> bool {
+    let host = request_host(request);
+    route_auth_allows(cfg, route, &request_cookies(request), host.as_deref())
 }
 
 fn request_cookies(request: &Request) -> std::collections::HashMap<String, String> {
@@ -6078,6 +6108,7 @@ fn sign_in_required_response(cors_origin: &str) -> Response<std::io::Cursor<Vec<
 fn resolve_request_auth(
     cfg: &FrontendConfig,
     cookies: &std::collections::HashMap<String, String>,
+    host: Option<&str>,
 ) -> pylon_functions::protocol::AuthInfo {
     let anonymous = pylon_functions::protocol::AuthInfo {
         user_id: None,
@@ -6091,7 +6122,8 @@ fn resolve_request_auth(
         return anonymous;
     };
     let token = cookies.get(&cookie_cfg.name);
-    let mut ctx = store.resolve(token.map(|s| s.as_str()));
+    let used = pylon_auth::SessionUse::Cookie { host };
+    let mut ctx = store.resolve_for(token.map(|s| s.as_str()), used);
     // A Studio operator is no one on the app's pages.
     if let Some(accounts) = cfg.accounts.as_ref() {
         crate::server::drop_operator_identity(accounts, &mut ctx);
@@ -7461,6 +7493,41 @@ mod tests {
         assert!(!looks_like_document_nav("/img/logo.png?v=2"));
     }
 
+    /// Only the navigation payload of a page carries the mark, and a page
+    /// cannot set it.
+    #[test]
+    fn only_a_page_navigation_response_is_marked() {
+        let marks = |headers: &std::collections::HashMap<String, String>, page_nav: bool| {
+            header_pairs(&build_ssr_response_headers(
+                headers,
+                "*",
+                false,
+                false,
+                VariantHeaders {
+                    page_nav,
+                    ..Default::default()
+                },
+            ))
+            .into_iter()
+            .filter(|(k, _)| k == "x-pylon-nav")
+            .collect::<Vec<_>>()
+        };
+        let mut forged = std::collections::HashMap::new();
+        forged.insert("X-Pylon-Nav".to_string(), "1".to_string());
+        assert_eq!(
+            marks(&Default::default(), true),
+            vec![("x-pylon-nav".to_string(), "1".to_string())]
+        );
+        assert_eq!(marks(&forged, false), vec![]);
+
+        assert!(is_page_nav(true, None));
+        assert!(is_page_nav(true, Some("page")));
+        assert!(!is_page_nav(false, None));
+        for kind in ["route", "sitemap", "robots", "og-image"] {
+            assert!(!is_page_nav(true, Some(kind)), "{kind}");
+        }
+    }
+
     // --- SSR response_start header construction (build_ssr_response_headers) ---
 
     fn header_pairs(hdrs: &[Header]) -> Vec<(String, String)> {
@@ -7587,6 +7654,7 @@ mod tests {
             VariantHeaders {
                 content_type: None,
                 alternate_md: Some("/product.md"),
+                ..Default::default()
             },
         ));
         assert!(html
@@ -7606,7 +7674,7 @@ mod tests {
             false,
             VariantHeaders {
                 content_type: Some("text/markdown; charset=utf-8"),
-                alternate_md: None,
+                ..Default::default()
             },
         ));
         assert_eq!(
@@ -7636,7 +7704,7 @@ mod tests {
             false,
             VariantHeaders {
                 content_type: Some("text/plain; charset=utf-8"),
-                alternate_md: None,
+                ..Default::default()
             },
         ));
         let cts: Vec<&String> = pairs
@@ -9003,7 +9071,7 @@ mod tests {
             .with_runtime(runtime);
         let mut cookies = std::collections::HashMap::new();
         cookies.insert("sid".to_string(), session.token.clone());
-        resolve_request_auth(&cfg, &cookies).is_admin
+        resolve_request_auth(&cfg, &cookies, None).is_admin
     }
 
     #[test]
@@ -9031,7 +9099,7 @@ mod tests {
                 .map(|t| ("sid".to_string(), t.to_string()))
                 .into_iter()
                 .collect();
-            route_auth_allows(&cfg, &route(auth), &cookies)
+            route_auth_allows(&cfg, &route(auth), &cookies, None)
         };
         for auth in [None, Some("public")] {
             assert!(allows(auth, None));

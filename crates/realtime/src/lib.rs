@@ -38,6 +38,7 @@
 
 pub mod aoi;
 pub mod dyn_shard;
+pub mod holder;
 pub mod interest;
 pub mod matchmaker;
 pub mod outbound;
@@ -59,6 +60,7 @@ pub mod wire;
 
 pub use aoi::AreaOfInterest;
 pub use dyn_shard::{DynShard, DynShardRegistry, ShardLocation};
+pub use holder::Holder;
 pub use interest::{
     EntityId, EntityPos, InterestArea, InterestConfig, InterestManager, SpatialGrid, Visibility,
 };

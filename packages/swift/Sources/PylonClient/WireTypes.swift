@@ -227,6 +227,11 @@ public struct SessionResponse: Sendable, Codable {
     public var expires_at: Double?
     /// True for a guest session (`/api/auth/guest`).
     public var guest: Bool?
+    /// Digits in the verification code that `registerWithPassword` made the
+    /// server email. It is 6 unless the app sets another length, and 12 while
+    /// someone is guessing codes for this address. Nil when no code was made,
+    /// from other routes, and from an older server.
+    public var codeLength: Int?
 
     /// Historical alias — earlier SDK versions (incorrectly) modeled the
     /// server key as `session_token`.

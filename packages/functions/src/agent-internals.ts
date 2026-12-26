@@ -10,7 +10,7 @@
  * wedge-probe budget.
  */
 
-import type { FnDefinition, MutationCtx, QueryCtx } from "./types";
+import type { AuthInfo, FnDefinition, MutationCtx, QueryCtx } from "./types";
 
 interface RunRow {
   id: string;
@@ -25,6 +25,167 @@ interface RunRow {
  *  replayed into model context, so it is billed. */
 const MAX_PENDING_INPUTS = 32;
 const MAX_PENDING_CHARS = 32 * 1024;
+
+/** The rights a run's current generation executes with, one row per run.
+ *  The runtime adds this entity next to `AgentRun`; no client can read it.
+ *  The loop writes the row when it claims the run and deletes it when the
+ *  run settles, so a live run without a matching row has unknown rights. */
+const GENERATION = "_AgentGeneration";
+
+/** Error code of a write from a loop that no longer owns its run. */
+export const RUN_SUPERSEDED = "RUN_SUPERSEDED";
+
+/** Identifies the loop that claimed a run. */
+export interface AgentLoopId {
+  generation: string | null;
+  streamId: string | null;
+  /** The run's `updatedAt` after this loop's last write. */
+  updatedAt?: string;
+}
+
+/** The version of a run that a continuation read before it claims the run. */
+export interface LoadedRun {
+  updatedAt: string | null;
+  generation: string | null;
+}
+
+interface GenerationRow {
+  id: string;
+  streamId: string | null;
+  userId: string | null;
+  /** The org the run acts in. Not `tenantId`: a field of that name makes an
+   *  entity tenant-scoped, and a caller without an org could not write it. */
+  callerTenant: string | null;
+  isAdmin: boolean;
+  roles: unknown;
+}
+
+/** `null` on a server that does not have the entity. */
+async function readGeneration(
+  ctx: QueryCtx | MutationCtx,
+  runId: string,
+): Promise<GenerationRow | null> {
+  try {
+    const rows = await ctx.db.unsafe.query(GENERATION, { runId, $limit: 1 });
+    return (rows[0] as unknown as GenerationRow | undefined) ?? null;
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENTITY_NOT_FOUND") return null;
+    throw err;
+  }
+}
+
+/** Replace the run's row with one for the generation `ctx.auth` starts.
+ *  Returns the row's id, which names the generation. */
+async function writeGeneration(
+  ctx: MutationCtx,
+  runId: string,
+  streamId: string | null,
+  previous: GenerationRow | null,
+): Promise<string | null> {
+  if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
+  try {
+    return await ctx.db.unsafe.insert(GENERATION, {
+      runId,
+      streamId,
+      userId: ctx.auth.userId ?? null,
+      callerTenant: ctx.auth.tenantId ?? null,
+      isAdmin: ctx.auth.isAdmin === true,
+      roles: ctx.auth.roles ?? [],
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENTITY_NOT_FOUND") return null;
+    throw err;
+  }
+}
+
+/** Whether a caller has every right the generation has. */
+function hasRightsOf(
+  auth: Pick<AuthInfo, "userId" | "tenantId" | "roles" | "isAdmin">,
+  generation: Omit<GenerationRow, "id" | "streamId">,
+): boolean {
+  if (auth.isAdmin) return true;
+  if (generation.isAdmin || generation.userId !== auth.userId) return false;
+  const tenant = generation.callerTenant ?? null;
+  if (tenant !== null && tenant !== auth.tenantId) return false;
+  const roles = Array.isArray(generation.roles) ? generation.roles : [];
+  return roles.every((role) => auth.roles.includes(role));
+}
+
+/** Whether text queued on `run` for the generation `previous` may steer one
+ *  that `auth` starts: the earlier generation had every right of the new one.
+ *  Rights that are not known, or not those of the run's latest generation,
+ *  do not count. */
+function queueMayCarryOver(
+  run: Record<string, unknown>,
+  previous: GenerationRow | null,
+  auth: AuthInfo,
+): boolean {
+  if (!previous || (previous.streamId ?? null) !== (run.streamId ?? null)) {
+    return false;
+  }
+  return hasRightsOf(
+    {
+      userId: previous.userId ?? null,
+      tenantId: previous.callerTenant ?? null,
+      isAdmin: previous.isAdmin,
+      roles: Array.isArray(previous.roles) ? previous.roles : [],
+    },
+    {
+      userId: auth.userId ?? null,
+      callerTenant: auth.tenantId ?? null,
+      isAdmin: auth.isAdmin === true,
+      roles: auth.roles ?? [],
+    },
+  );
+}
+
+function runBusy(message: string): Error {
+  const err = new Error(message);
+  (err as { code?: string }).code = "RUN_BUSY";
+  return err;
+}
+
+/** Whether the loop that sent `args` still owns the run. `loop` holds what
+ *  its claim got: the generation (`null` on a server without the entity) and
+ *  the stream id (`null` when the call does not stream). A later claim
+ *  replaces both. */
+async function ownsRun(
+  ctx: QueryCtx | MutationCtx,
+  run: RunRow,
+  args: Record<string, unknown>,
+): Promise<boolean> {
+  const loop = args.loop as AgentLoopId | undefined;
+  if (!loop || (loop.streamId ?? null) !== (run.streamId ?? null)) return false;
+  const generation = await readGeneration(ctx, run.id);
+  return (
+    (generation?.id ?? null) === (loop.generation ?? null) &&
+    isLatestWriter(run, loop)
+  );
+}
+
+/** Whether the run is unchanged since the loop's last write. Tells two loops
+ *  apart that have neither a generation nor a stream id: a claim takes over
+ *  a run only when `updatedAt` is old, and always moves it forward. */
+function isLatestWriter(run: RunRow, loop: AgentLoopId): boolean {
+  if (loop.generation || loop.streamId) return true;
+  return sameTime(run.updatedAt, loop.updatedAt);
+}
+
+function sameTime(a: unknown, b: unknown): boolean {
+  return Date.parse(String(a)) === Date.parse(String(b));
+}
+
+/** Refuse a write from a loop whose run was taken over. */
+async function requireOwningLoop(
+  ctx: MutationCtx,
+  run: RunRow,
+  args: Record<string, unknown>,
+): Promise<void> {
+  if (await ownsRun(ctx, run, args)) return;
+  const err = new Error("A newer turn took over this run");
+  (err as { code?: string }).code = RUN_SUPERSEDED;
+  throw err;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -70,7 +231,8 @@ export function registerAgentInternals(
         runId,
         $order: { seq: "asc" },
       });
-      return { run: owned, messages };
+      const generation = await readGeneration(ctx, runId);
+      return { run: owned, messages, generation: generation?.id ?? null };
     },
   } as unknown as FnDefinition);
 
@@ -90,6 +252,7 @@ export function registerAgentInternals(
       return {
         status: run.status,
         cancelRequested: run.cancelRequested === true,
+        superseded: !(await ownsRun(ctx, run, args)),
         pending: pendingInputOf(run).length,
       };
     },
@@ -101,6 +264,11 @@ export function registerAgentInternals(
     auth: "user",
     handler: async (ctx: MutationCtx, args: Record<string, unknown>) => {
       const op = String(args.op ?? "");
+      // Each write below reads the run and decides from it. One at a time
+      // per run, so a claim cannot commit between the two.
+      if (op !== "createRun") {
+        await ctx.db.advisoryLock(`pylon_agent_run:${String(args.runId ?? "")}`);
+      }
       switch (op) {
         case "createRun": {
           // Owner-scoped or nothing: a null-owner row would be
@@ -143,9 +311,7 @@ export function registerAgentInternals(
             ctx,
             await ctx.db.get("AgentRun", runId),
           );
-          // Single-writer per run (the loop rejects concurrent turns),
-          // so a read-then-insert seq is race-free in practice; the
-          // mutation's transaction covers the rest.
+          await requireOwningLoop(ctx, run, args);
           const last = await ctx.db.query("AgentMessage", {
             runId,
             $order: { seq: "desc" },
@@ -161,8 +327,9 @@ export function registerAgentInternals(
             content: args.content ?? null,
             createdAt: nowIso(),
           });
-          await ctx.db.update("AgentRun", runId, { updatedAt: nowIso() });
-          return { id, seq };
+          const updatedAt = nowIso();
+          await ctx.db.update("AgentRun", runId, { updatedAt });
+          return { id, seq, updatedAt };
         }
         case "setStatus": {
           const runId = String(args.runId ?? "");
@@ -177,14 +344,13 @@ export function registerAgentInternals(
             const staleMs = Number(args.staleMs) || 0;
             const updatedAt = Date.parse(String(run.updatedAt ?? "")) || 0;
             if (Date.now() - updatedAt < staleMs) {
-              const err = new Error(
+              throw runBusy(
                 "This run is already generating — wait for it to finish",
               );
-              (err as { code?: string }).code = "RUN_BUSY";
-              throw err;
             }
           }
           const status = String(args.status ?? "idle");
+          if (status !== "running") await requireOwningLoop(ctx, run, args);
           const patch: Record<string, unknown> = {
             status,
             updatedAt: nowIso(),
@@ -199,8 +365,38 @@ export function registerAgentInternals(
           if (status === "running" || status === "cancelled") {
             patch.cancelRequested = false;
           }
+          let generation: string | null = null;
+          if (status === "running") {
+            const previous = await readGeneration(ctx, runId);
+            // The caller read the transcript, and checked who may use its
+            // context, before this. All of that must still be current.
+            const loaded = args.loaded as LoadedRun | undefined;
+            if (
+              loaded &&
+              (!sameTime(run.updatedAt, loaded.updatedAt) ||
+                (previous?.id ?? null) !== loaded.generation)
+            ) {
+              throw runBusy(
+                "Another turn changed this run in the meantime. Send the message again",
+              );
+            }
+            if (
+              pendingInputOf(run).length > 0 &&
+              !queueMayCarryOver(run, previous, ctx.auth)
+            ) {
+              patch.pendingInput = [];
+            }
+            const streamId =
+              typeof args.streamId === "string" ? args.streamId : null;
+            generation = await writeGeneration(ctx, runId, streamId, previous);
+          } else if (status !== "failed" && pendingInputOf(run).length === 0) {
+            // While text is queued, the next claim needs to know whose
+            // rights it was typed for.
+            const previous = await readGeneration(ctx, runId);
+            if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
+          }
           const updated = await ctx.db.update("AgentRun", runId, patch);
-          return { updated };
+          return { updated, generation, updatedAt: patch.updatedAt };
         }
         case "enqueueInput": {
           // Steering: the caller sent a message while a generation was
@@ -209,6 +405,30 @@ export function registerAgentInternals(
           // boundary, where the message order stays replayable.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
+          const generation = await readGeneration(ctx, runId);
+          // The caller saw a live generation and was checked against it.
+          // Text queued for one that has ended is never read.
+          if (
+            run.status !== "running" ||
+            (generation?.id ?? null) !== (args.generation ?? null) ||
+            (run.streamId ?? null) !== (args.streamId ?? null)
+          ) {
+            throw runBusy(
+              "The turn that was generating has ended. Send the message again",
+            );
+          }
+          // The running loop acts on this text with its own rights, not the
+          // caller's, so the caller must have at least those.
+          if (
+            !ctx.auth.isAdmin &&
+            (!generation ||
+              (generation.streamId ?? null) !== (run.streamId ?? null) ||
+              !hasRightsOf(ctx.auth, generation))
+          ) {
+            throw runBusy(
+              "This run is generating with other access rights. Wait for it to finish",
+            );
+          }
           const input = String(args.input ?? "");
           if (input === "") {
             const err = new Error("Steering input must not be empty");
@@ -242,6 +462,7 @@ export function registerAgentInternals(
           // between the last turn and the completed write.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
+          await requireOwningLoop(ctx, run, args);
           const queue = pendingInputOf(run);
           const cancelRequested = run.cancelRequested === true;
           const patch: Record<string, unknown> = { updatedAt: nowIso() };
@@ -255,9 +476,18 @@ export function registerAgentInternals(
           ) {
             patch.status = "completed";
             completed = true;
+            const generation = await readGeneration(ctx, runId);
+            if (generation) {
+              await ctx.db.unsafe.delete(GENERATION, generation.id);
+            }
           }
           await ctx.db.update("AgentRun", runId, patch);
-          return { input: queue, cancelRequested, completed };
+          return {
+            input: queue,
+            cancelRequested,
+            completed,
+            updatedAt: patch.updatedAt,
+          };
         }
         case "requestCancel": {
           const runId = String(args.runId ?? "");

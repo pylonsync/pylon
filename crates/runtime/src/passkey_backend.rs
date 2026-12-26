@@ -367,8 +367,7 @@ mod pg {
 
     impl PostgresPasskeyBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(
+            conn.create_schema(
                     "CREATE TABLE IF NOT EXISTS _pylon_passkeys (
                         id TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
@@ -386,9 +385,7 @@ mod pg {
                         expires_at BIGINT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS _pylon_passkey_challenges_exp_idx ON _pylon_passkey_challenges(expires_at);",
-                )
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                )?;
             Ok(Self {
                 conn,
                 max_pending_challenges: MAX_PENDING_CHALLENGES,

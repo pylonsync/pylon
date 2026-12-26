@@ -124,7 +124,8 @@ Pylon validates:
 
 - **Signature recovery:** secp256k1 ECDSA and a Keccak-256 hash of the EIP-191 prefix (`\x19Ethereum Signed Message:\n<len>`) followed by the message recover a 20-byte address. It must match `message.address`, case-insensitive.
 - **Nonce:** the nonce must exist in the nonce store, bind to `message.address`, and be single-use. Pylon consumes it on first verify.
-- **Domain:** `message.domain` must be one of the app's own domains: the host of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or `PYLON_TRUSTED_ORIGINS` entry, or a platform domain of the app. Include the port when the site has one. In dev mode, `localhost` on any port is accepted. The request's `Host` header is not used.
+- **Domain:** `message.domain` must be one of the app's own domains: the host of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or `PYLON_TRUSTED_ORIGINS` entry, or a platform domain of the app. Include the port when the site has one. In dev mode, `localhost` on any port is accepted.
+- **Customer domains:** on a [customer domain](/ssr/customer-domains), the message must name the host that receives the request, with the port when it is not 443. A message for one customer domain does not sign in on another domain or on your own hosts. For your own hosts, the sign-in page and the API can be on two of them.
 - **Issued and expiration:** if `message.expirationTime` is set, it must be in the future. If `message.notBefore` is set, it must be in the past.
 
 Pylon lowercases the recovered address before lookup and storage. This makes checksummed `0x742d35Cc...` and lowercase `0x742d35cc...` addresses resolve to the same User row.

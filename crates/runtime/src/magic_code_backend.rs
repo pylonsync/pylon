@@ -7,11 +7,9 @@
 //!   `DATABASE_URL=postgres://...`. Magic codes are short-lived (10 min)
 //!   so a row-level pkey is sufficient — no GIN/index gymnastics needed.
 //!
-//! Both back the [`pylon_auth::MagicCodeBackend`] trait. The store layer
-//! in pylon-auth keeps an in-memory cache as the authoritative read path;
-//! these backends are write-through + load-on-startup so a server
-//! restart between "send magic code" and "verify" doesn't kill the
-//! user's pending login.
+//! Both back the [`pylon_auth::MagicCodeBackend`] trait. The stored row is
+//! the truth: a code survives a restart, and one server verifies a code that
+//! another one sent.
 
 use std::sync::{Arc, Mutex};
 
@@ -62,25 +60,43 @@ impl SqliteMagicCodeBackend {
 }
 
 impl MagicCodeBackend for SqliteMagicCodeBackend {
-    fn put(&self, email: &str, code: &MagicCode) {
-        if let Ok(guard) = self.conn.lock() {
-            let _ = guard.execute(
+    fn replace(
+        &self,
+        email: &str,
+        seen: Option<&MagicCode>,
+        code: &MagicCode,
+    ) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?;
+        let (expires_at, attempts) = (code.expires_at as i64, code.attempts as i64);
+        let changed = match seen {
+            None => guard.execute(
                 &format!(
                     "INSERT INTO {SQLITE_TABLE} (email, code, expires_at, attempts)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(email) DO UPDATE SET
-                       code=excluded.code,
-                       expires_at=excluded.expires_at,
-                       attempts=excluded.attempts"
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(email) DO NOTHING"
+                ),
+                rusqlite::params![email, code.code, expires_at, attempts],
+            ),
+            Some(seen) => guard.execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET code = ?2, expires_at = ?3, attempts = ?4
+                     WHERE email = ?1 AND code = ?5 AND expires_at = ?6"
                 ),
                 rusqlite::params![
                     email,
                     code.code,
-                    code.expires_at as i64,
-                    code.attempts as i64
+                    expires_at,
+                    attempts,
+                    seen.code,
+                    seen.expires_at as i64
                 ],
-            );
-        }
+            ),
+        };
+        changed
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite magic-code replace failed: {e}"))
     }
     fn get(&self, email: &str) -> Option<MagicCode> {
         let guard = self.conn.lock().ok()?;
@@ -108,6 +124,17 @@ impl MagicCodeBackend for SqliteMagicCodeBackend {
                 rusqlite::params![email],
             );
         }
+    }
+    fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?
+            .execute(
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE email = ?1 AND code = ?2"),
+                rusqlite::params![email, code],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite magic-code consume failed: {e}"))
     }
     fn bump_attempts(&self, email: &str) {
         if let Ok(guard) = self.conn.lock() {
@@ -158,44 +185,53 @@ mod pg {
 
     impl PostgresMagicCodeBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         email TEXT PRIMARY KEY,
                         code TEXT NOT NULL,
                         expires_at BIGINT NOT NULL,
                         attempts INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }
 
     impl MagicCodeBackend for PostgresMagicCodeBackend {
-        fn put(&self, email: &str, code: &MagicCode) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
+        fn replace(
+            &self,
+            email: &str,
+            seen: Option<&MagicCode>,
+            code: &MagicCode,
+        ) -> Result<bool, String> {
+            let (expires_at, attempts) = (code.expires_at as i64, code.attempts as i32);
+            let changed = self.conn.with_client(|c| match seen {
+                None => c.execute(
                     &format!(
                         "INSERT INTO {PG_TABLE} (email, code, expires_at, attempts)
-                         VALUES ($1, $2, $3, $4)
-                         ON CONFLICT (email) DO UPDATE SET
-                           code = EXCLUDED.code,
-                           expires_at = EXCLUDED.expires_at,
-                           attempts = EXCLUDED.attempts"
+                         VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING"
+                    ),
+                    &[&email, &code.code, &expires_at, &attempts],
+                ),
+                Some(seen) => c.execute(
+                    &format!(
+                        "UPDATE {PG_TABLE} SET code = $2, expires_at = $3, attempts = $4
+                         WHERE email = $1 AND code = $5 AND expires_at = $6"
                     ),
                     &[
                         &email,
                         &code.code,
-                        &(code.expires_at as i64),
-                        &(code.attempts as i32),
+                        &expires_at,
+                        &attempts,
+                        &seen.code,
+                        &(seen.expires_at as i64),
                     ],
-                )
-            }) {
-                tracing::warn!("[pg] magic-code put failed: {e}");
-            }
+                ),
+            });
+            changed
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg magic-code replace failed: {e}"))
         }
         fn get(&self, email: &str) -> Option<MagicCode> {
             let row = match self.conn.with_client(|c| {
@@ -228,6 +264,17 @@ mod pg {
             }) {
                 tracing::warn!("[pg] magic-code remove failed: {e}");
             }
+        }
+        fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE email = $1 AND code = $2"),
+                        &[&email, &code],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg magic-code consume failed: {e}"))
         }
         fn bump_attempts(&self, email: &str) {
             if let Err(e) = self.conn.with_client(|c| {
@@ -269,7 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sqlite_roundtrip_put_get_remove() {
+    fn sqlite_roundtrip_replace_get_remove() {
         let b = SqliteMagicCodeBackend::in_memory().unwrap();
         let mc = MagicCode {
             email: "a@b.com".into(),
@@ -277,11 +324,15 @@ mod tests {
             expires_at: 9999999999,
             attempts: 0,
         };
-        b.put(&mc.email, &mc);
+        assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
         let got = b.get(&mc.email).unwrap();
         assert_eq!(got.code, "123456");
         b.bump_attempts(&mc.email);
         assert_eq!(b.get(&mc.email).unwrap().attempts, 1);
+        assert_eq!(b.consume(&mc.email, "000000"), Ok(false));
+        assert_eq!(b.consume(&mc.email, "123456"), Ok(true));
+        assert_eq!(b.consume(&mc.email, "123456"), Ok(false));
+        assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
         b.remove(&mc.email);
         assert!(b.get(&mc.email).is_none());
     }

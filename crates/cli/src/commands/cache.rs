@@ -12,19 +12,22 @@
 //! The RESP server binds to `127.0.0.1` by default and accepts unauthenticated
 //! commands from loopback. To expose it on the network you MUST pair
 //! `--bind` / `--bind-all` with `--requirepass` (or `PYLON_RESP_REQUIREPASS`).
-//! The HTTP cache server can be gated with `PYLON_CACHE_REQUIRE_TOKEN=<token>`
-//! to require `Authorization: Bearer <token>` on every endpoint.
+//! The HTTP server listens on localhost unless `PYLON_CACHE_REQUIRE_TOKEN` is
+//! set. With a token it listens on every interface, or on `--http-bind`, and
+//! clients send `Authorization: Bearer <token>`.
 //!
 //! # Usage
 //!
 //! ```text
-//! pylon cache [--port 6380] [--resp-port 6379] [--resp-only]
+//! pylon cache [--port 6380] [--http-bind localhost] [--resp-port 6379] [--resp-only]
 //!             [--bind 127.0.0.1] [--bind-all] [--requirepass <pw>]
 //!             [--max-keys 100000] [--max-history 100]
 //! ```
 
 use crate::output::print_error;
 use pylon_kernel::ExitCode;
+use pylon_runtime::cache_server::{start_cache_server, CacheServerOptions};
+use pylon_runtime::listen::ListenScope;
 
 const DEFAULT_PORT: u16 = 6380;
 const DEFAULT_RESP_PORT: u16 = 6379;
@@ -66,6 +69,41 @@ pub fn run(args: &[String], _json_mode: bool) -> ExitCode {
         .or_else(|| std::env::var("PYLON_RESP_REQUIREPASS").ok())
         .filter(|s| !s.is_empty());
 
+    let http_bind = match parse_flag_string(args, "--http-bind") {
+        None => None,
+        Some(v) => match ListenScope::parse(&v) {
+            Ok(scope) => Some(scope),
+            Err(_) => {
+                print_error(&format!(
+                    "--http-bind {v} is not a listen address. Use localhost, 0.0.0.0, or one IP address."
+                ));
+                return ExitCode::Usage;
+            }
+        },
+    };
+    let options = CacheServerOptions {
+        http_bind,
+        http_token: std::env::var("PYLON_CACHE_REQUIRE_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        resp_port,
+        resp_only,
+        resp_bind: resp_bind.clone(),
+        resp_requirepass: resp_requirepass.clone(),
+        ..CacheServerOptions::new(port, max_keys, max_history)
+    };
+    let http_host = if resp_only {
+        None
+    } else {
+        match options.http_scope() {
+            Ok(scope) => Some(scope.display_host()),
+            Err(e) => {
+                print_error(&e);
+                return ExitCode::Usage;
+            }
+        }
+    };
+
     eprintln!("Starting standalone cache server...");
     eprintln!("  port:        {port}");
     eprintln!("  max-keys:    {max_keys}");
@@ -86,8 +124,8 @@ pub fn run(args: &[String], _json_mode: bool) -> ExitCode {
     }
     eprintln!();
 
-    if !resp_only {
-        eprintln!("  HTTP:  http://localhost:{port}/cache");
+    if let Some(host) = http_host {
+        eprintln!("  HTTP:  http://{host}:{port}/cache");
     }
     if let Some(rp) = resp_port {
         let bind_display = resp_bind.as_deref().unwrap_or(DEFAULT_RESP_BIND);
@@ -95,15 +133,7 @@ pub fn run(args: &[String], _json_mode: bool) -> ExitCode {
     }
     eprintln!();
 
-    match pylon_runtime::cache_server::start_cache_server_with_options(
-        port,
-        max_keys,
-        max_history,
-        resp_port,
-        resp_only,
-        resp_bind,
-        resp_requirepass,
-    ) {
+    match start_cache_server(options) {
         Ok(()) => ExitCode::Ok,
         Err(e) => {
             print_error(&e);
@@ -120,6 +150,8 @@ fn print_usage() {
     println!();
     println!("Options:");
     println!("  --port <port>          HTTP listen port (default: {DEFAULT_PORT})");
+    println!("  --http-bind <addr>     HTTP listen address (default: localhost without a token,");
+    println!("                         every interface with one)");
     println!("  --resp-port <port>     RESP (Redis protocol) port (default: {DEFAULT_RESP_PORT})");
     println!("  --resp-only            Only start the RESP server, no HTTP");
     println!(
@@ -137,9 +169,11 @@ fn print_usage() {
     println!("  The RESP server binds to {DEFAULT_RESP_BIND} by default. To expose it on the");
     println!("  network you MUST also set --requirepass (or PYLON_RESP_REQUIREPASS).");
     println!("  Without a password, anyone with network reach can run FLUSHALL,");
-    println!("  KEYS *, etc. The HTTP server can be gated by setting");
-    println!("  PYLON_CACHE_REQUIRE_TOKEN=<token>; clients then must send");
+    println!("  KEYS *, etc., so the server does not start.");
+    println!("  The HTTP server listens on localhost until you set");
+    println!("  PYLON_CACHE_REQUIRE_TOKEN=<token>. Clients then send");
     println!("  `Authorization: Bearer <token>` on every endpoint (except /health).");
+    println!("  It refuses requests that carry an Origin header.");
     println!();
     println!("HTTP endpoints:");
     println!("  POST /cache            Execute a cache command");

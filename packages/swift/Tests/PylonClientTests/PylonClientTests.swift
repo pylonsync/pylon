@@ -27,10 +27,19 @@ final class PylonClientTests: XCTestCase {
         }
         let storage = MemoryStorage()
         let client = makeClient(transport: transport, storage: storage)
-        try await client.startMagicCode(email: "alice@example.com")
+        let olderServer = try await client.startMagicCode(email: "alice@example.com")
+        XCTAssertNil(olderServer)
         let resp = try await client.verifyMagicCode(email: "alice@example.com", code: "123456")
         XCTAssertEqual(resp.token, "tok_abc")
         XCTAssertEqual(storage.get(StorageKeys.token()), "tok_abc")
+    }
+
+    func testStartMagicCodeReturnsTheCodeLength() async throws {
+        let transport = MockTransport()
+        transport.setHandler { _ in (200, Data("{\"sent\":true,\"codeLength\":12}".utf8)) }
+        let client = makeClient(transport: transport, storage: MemoryStorage())
+        let length = try await client.startMagicCode(email: "alice@example.com")
+        XCTAssertEqual(length, 12)
     }
 
     func testAppleAndGoogleSignInUseTheNativeRoutes() async throws {
@@ -165,7 +174,7 @@ final class PylonClientTests: XCTestCase {
                 // must tolerate (dev_code, verification_email_sent).
                 let body: [String: Any] = [
                     "token": "tok_new", "user_id": "u3", "expires_at": 1785864905,
-                    "dev_code": "411527", "verification_email_sent": true,
+                    "dev_code": "411527", "verification_email_sent": true, "codeLength": 12,
                 ]
                 return try jsonResponse(body)
             }
@@ -176,6 +185,7 @@ final class PylonClientTests: XCTestCase {
         let client = makeClient(transport: transport, storage: storage)
         let resp = try await client.registerWithPassword(email: "new@b.c", password: "hunter2hunter2")
         XCTAssertEqual(resp.token, "tok_new")
+        XCTAssertEqual(resp.codeLength, 12)
         XCTAssertEqual(storage.get(StorageKeys.token()), "tok_new")
     }
 

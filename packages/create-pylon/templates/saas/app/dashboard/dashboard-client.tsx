@@ -8,6 +8,7 @@ import {
   deleteOrg,
   listInvites,
   listOrgMembers,
+  persistSession,
   removeMember,
   renameOrg,
   revokeInvite,
@@ -448,8 +449,13 @@ function AccountSettings({ me }: { me: AccountInfo }) {
         credentials: "include",
         body: JSON.stringify({ currentPassword: current, newPassword: next }),
       });
-      const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+      const data = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        error?: { message?: string };
+      };
       if (!res.ok) throw new Error(data.error?.message ?? "Couldn't change the password.");
+      // The change ends every session, so store the one that replaces it.
+      if (data.token) persistSession({ token: data.token, user_id: me.id });
       setCurrent("");
       setNext("");
       setPwNote("Password updated.");

@@ -8,6 +8,8 @@
 //! reviewer can audit one file instead of scrolling through 6000+
 //! lines of unrelated handlers.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod account_credentials;
 pub mod actions;
 pub mod admin_data;
 pub mod ai;
@@ -23,10 +25,14 @@ pub mod auth;
 pub mod auth_admin;
 pub mod crdt;
 pub mod entities;
+#[cfg(not(target_arch = "wasm32"))]
+mod federated_token;
 pub mod files;
 pub mod functions;
 pub mod infra;
 pub mod links;
+#[cfg(not(target_arch = "wasm32"))]
+mod oidc_second_factor;
 pub mod ops_admin;
 pub mod queries;
 pub mod rooms;

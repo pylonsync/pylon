@@ -418,6 +418,46 @@ fn ensure_cron_lease_entity(manifest: &mut AppManifest) {
         .push(crate::datastore::cron_lease_entity());
 }
 
+/// The framework entity that records, per agent run, the rights its current
+/// generation executes with (packages/functions/src/agent-internals.ts).
+/// Added next to `AgentRun`, so it also exists for an app whose manifest was
+/// built by an older SDK or that declares its own `AgentRun`. It has no
+/// policy, so no client can read or write it.
+const AGENT_GENERATION_ENTITY: &str = "_AgentGeneration";
+
+fn ensure_agent_generation_entity(manifest: &mut AppManifest) {
+    let has = |name: &str| manifest.entities.iter().any(|e| e.name == name);
+    if !has("AgentRun") || has(AGENT_GENERATION_ENTITY) {
+        return;
+    }
+    let field = |name: &str, ty: &str, optional: bool| pylon_kernel::ManifestField {
+        name: name.into(),
+        field_type: ty.into(),
+        optional,
+        server_only: true,
+        ..Default::default()
+    };
+    manifest.entities.push(ManifestEntity {
+        name: AGENT_GENERATION_ENTITY.into(),
+        fields: vec![
+            field("runId", "string", false),
+            field("streamId", "string", true),
+            field("userId", "string", true),
+            field("callerTenant", "string", true),
+            field("isAdmin", "bool", false),
+            field("roles", "json", true),
+        ],
+        indexes: vec![pylon_kernel::ManifestIndex {
+            name: "_AgentGeneration_run".into(),
+            fields: vec!["runId".into()],
+            unique: true,
+            where_clause: None,
+        }],
+        crdt: false,
+        ..Default::default()
+    });
+}
+
 /// Inject the entities the org surface keeps besides the app's own (see
 /// `pylon_auth::org::framework_entities`). Idempotent.
 fn ensure_org_entities(manifest: &mut AppManifest) {
@@ -426,7 +466,8 @@ fn ensure_org_entities(manifest: &mut AppManifest) {
 }
 
 /// Bootstrap a framework-injected entity's table on Postgres
-/// (`_CronLease`, `_Connection`, `_OrgFormerMember`, `_OrgMirror`).
+/// (`_CronLease`, `_Connection`, `_OrgFormerMember`, `_OrgMirror`,
+/// `_AgentGeneration`).
 ///
 /// `open_postgres` deliberately does NOT auto-create app tables — schema is
 /// applied from the app's `pylon.manifest.json` (`pylon start`, `pylon
@@ -1277,6 +1318,7 @@ impl Runtime {
         ensure_connection_entity(&mut manifest);
         ensure_cron_lease_entity(&mut manifest);
         ensure_org_entities(&mut manifest);
+        ensure_agent_generation_entity(&mut manifest);
         manifest.ensure_relation_indexes();
         force_vector_fields_server_only(&mut manifest);
         validate_manifest_org_roles(&manifest)?;
@@ -1333,6 +1375,7 @@ impl Runtime {
             [
                 pylon_auth::org::FORMER_MEMBER_ENTITY,
                 pylon_auth::org::ORG_MIRROR_ENTITY,
+                AGENT_GENERATION_ENTITY,
             ]
             .contains(&e.name.as_str())
         }) {
@@ -2162,6 +2205,7 @@ impl Runtime {
         ensure_connection_entity(&mut manifest);
         ensure_cron_lease_entity(&mut manifest);
         ensure_org_entities(&mut manifest);
+        ensure_agent_generation_entity(&mut manifest);
         manifest.ensure_relation_indexes();
         force_vector_fields_server_only(&mut manifest);
         validate_manifest_org_roles(&manifest)?;

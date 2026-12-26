@@ -1,8 +1,8 @@
 //! Email template customization with safe variable substitution.
 //!
-//! Pylon's auth flows send 6 transactional emails: magic code,
-//! magic link, password reset, email change confirmation, org
-//! invite, and email verification. Apps that want branded copy
+//! Pylon's auth flows send 8 transactional emails: magic code,
+//! magic link, password reset, email change code, email change
+//! confirmation, email change notice, org invite, and email verification. Apps that want branded copy
 //! override the subject + body via env vars
 //! (`PYLON_EMAIL_TEMPLATE_<KIND>_{SUBJECT,BODY}`). Every template may
 //! use `{{app_name}}`, from `PYLON_EMAIL_APP_NAME`; the defaults do not
@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 
-/// The five built-in transactional emails.
+/// The built-in transactional emails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmailTemplate {
     /// Numeric magic code (`/api/auth/magic/send`), 6 digits by default
@@ -45,6 +45,15 @@ pub enum EmailTemplate {
     /// (`/api/auth/email/change/request`). Vars: `{{url}}`,
     /// `{{account}}` (the account's current email address).
     EmailChangeConfirm,
+    /// Code sent to the CURRENT address before an email change
+    /// (`/api/auth/email/change/send-code`). Vars: `{{code}}`.
+    EmailChangeCode,
+    /// Code sent to the user's address before TOTP is turned on
+    /// (`/api/auth/totp/enroll/send-code`). Vars: `{{code}}`.
+    TotpEnrollCode,
+    /// Notice to the OLD address after an email change. Vars:
+    /// `{{new_email}}` (the new address with most of the local part hidden).
+    EmailChanged,
     /// Org invite (`/api/auth/orgs/:id/invites`). Vars:
     /// `{{org_name}}`, `{{url}}`.
     OrgInvite,
@@ -60,6 +69,9 @@ impl EmailTemplate {
             Self::MagicLink => "MAGIC_LINK",
             Self::PasswordReset => "PASSWORD_RESET",
             Self::EmailChangeConfirm => "EMAIL_CHANGE",
+            Self::EmailChangeCode => "EMAIL_CHANGE_CODE",
+            Self::TotpEnrollCode => "TOTP_ENROLL_CODE",
+            Self::EmailChanged => "EMAIL_CHANGED",
             Self::OrgInvite => "ORG_INVITE",
             Self::EmailVerify => "EMAIL_VERIFY",
         }
@@ -73,6 +85,9 @@ impl EmailTemplate {
             Self::MagicLink => "Sign in to your account",
             Self::PasswordReset => "Reset your password",
             Self::EmailChangeConfirm => "Confirm your email change",
+            Self::EmailChangeCode => "Your code to change your email address",
+            Self::TotpEnrollCode => "Your code to add an authenticator app",
+            Self::EmailChanged => "Your email address changed",
             Self::OrgInvite => "You've been invited to {{org_name}}",
             Self::EmailVerify => "Verify your email address",
         }
@@ -101,6 +116,23 @@ impl EmailTemplate {
                  the change:\n\n{{url}}\n\nThis link expires in 24 hours. If you \
                  didn't request this change, ignore the email."
             }
+            Self::EmailChangeCode => {
+                "Someone who is signed in to your account asked to change its email \
+                 address. To allow the change, enter this code: {{code}}\n\nThis code \
+                 will expire in 10 minutes. If you didn't request it, do not share the \
+                 code. End your other sessions and change your password."
+            }
+            Self::TotpEnrollCode => {
+                "Someone who is signed in to your account asked to add an authenticator \
+                 app to it. To allow this, enter this code: {{code}}\n\nThis code will \
+                 expire in 10 minutes. If you didn't request it, do not share the code. \
+                 End your other sessions."
+            }
+            Self::EmailChanged => {
+                "The email address of your account changed to {{new_email}}. This \
+                 address can no longer sign in to the account.\n\nIf you didn't make \
+                 this change, contact support."
+            }
             Self::OrgInvite => {
                 "You've been invited to join {{org_name}}.\n\nAccept here: \
                  {{url}}\n\nThis link expires in 7 days."
@@ -117,7 +149,10 @@ impl EmailTemplate {
     /// to end users on misconfigured templates).
     pub fn allowed_vars(&self) -> &'static [&'static str] {
         match self {
-            Self::MagicCode | Self::EmailVerify => &["code", "app_name"],
+            Self::MagicCode | Self::EmailVerify | Self::EmailChangeCode | Self::TotpEnrollCode => {
+                &["code", "app_name"]
+            }
+            Self::EmailChanged => &["new_email", "app_name"],
             Self::MagicLink | Self::PasswordReset => &["url", "app_name"],
             Self::EmailChangeConfirm => &["account", "url", "app_name"],
             Self::OrgInvite => &["org_name", "url", "app_name"],
@@ -480,6 +515,9 @@ mod tests {
             EmailTemplate::MagicLink,
             EmailTemplate::PasswordReset,
             EmailTemplate::EmailChangeConfirm,
+            EmailTemplate::EmailChangeCode,
+            EmailTemplate::TotpEnrollCode,
+            EmailTemplate::EmailChanged,
             EmailTemplate::OrgInvite,
             EmailTemplate::EmailVerify,
         ] {

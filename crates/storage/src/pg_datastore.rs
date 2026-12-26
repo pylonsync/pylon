@@ -47,6 +47,9 @@ fn map_storage_err(e: crate::StorageError) -> DataError {
     }
 }
 
+/// Advisory lock of [`PgPool::create_schema`].
+const SCHEMA_LOCK_ID: i64 = 0x5059_5343;
+
 /// A shareable pool of live Postgres connections.
 ///
 /// Owns the connection pool, the DSN (to heal a dropped slot in place), and
@@ -144,6 +147,16 @@ impl PgPool {
                 }
             }
         }
+    }
+
+    /// Run the statements in `sql` that create or extend the tables of one
+    /// store. They are one transaction. Servers that start at the same time
+    /// take turns: `CREATE TABLE IF NOT EXISTS` on its own fails when another
+    /// connection creates the same table at that moment.
+    pub fn create_schema(&self, sql: &str) -> Result<(), String> {
+        let sql = format!("SELECT pg_advisory_xact_lock({SCHEMA_LOCK_ID});\n{sql}");
+        self.with_client(|c| c.batch_execute(&sql))
+            .map_err(|e| format!("PG init schema: {e}"))
     }
 
     /// Run one operation without replaying it after a mid-flight connection

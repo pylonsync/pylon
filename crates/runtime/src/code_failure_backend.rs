@@ -1,5 +1,5 @@
-//! Durable ledgers of wrong sign-in code guesses, for the per-identifier
-//! limit in [`pylon_auth::code_policy`].
+//! Durable ledgers of wrong sign-in code guesses and of sends, for the
+//! limits in [`pylon_auth::code_policy`].
 //!
 //! - [`SqliteCodeFailureLedger`]: same SQLite file as sessions and magic
 //!   codes (`PYLON_SESSION_DB`).
@@ -9,8 +9,8 @@
 //! The count must survive a restart or deploy. An in-memory count would
 //! reset to zero and give an attacker a new daily budget each time.
 //!
-//! One row per wrong guess. Rows older than the 24-hour window are pruned
-//! on every write, so a table holds at most one window of failures.
+//! One row per event. Rows older than the 24-hour window are pruned
+//! on every write, so a table holds at most one window of events.
 
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +77,25 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
             rusqlite::params![key, at as i64],
         );
     }
+    fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool {
+        let Ok(guard) = self.conn.lock() else {
+            tracing::warn!("[sqlite] code-failure record: lock poisoned");
+            return true;
+        };
+        guard
+            .execute(
+                &format!(
+                    "INSERT INTO {TABLE} (key, at) SELECT ?1, ?2
+                     WHERE NOT EXISTS (SELECT 1 FROM {TABLE} WHERE key = ?1 AND at >= ?3)"
+                ),
+                rusqlite::params![key, at as i64, since as i64],
+            )
+            .map(|n| n > 0)
+            .unwrap_or_else(|e| {
+                tracing::warn!("[sqlite] code-failure record failed: {e}");
+                true
+            })
+    }
     fn count_since(&self, key: &str, since: u64) -> u32 {
         let Ok(guard) = self.conn.lock() else {
             return 0;
@@ -93,17 +112,27 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
                 0
             })
     }
-    fn oldest_since(&self, key: &str, since: u64) -> Option<u64> {
+    fn newest_since(&self, key: &str, since: u64) -> Option<u64> {
         let guard = self.conn.lock().ok()?;
         guard
             .query_row(
-                &format!("SELECT MIN(at) FROM {TABLE} WHERE key = ?1 AND at >= ?2"),
+                &format!("SELECT MAX(at) FROM {TABLE} WHERE key = ?1 AND at >= ?2"),
                 rusqlite::params![key, since as i64],
                 |row| row.get::<_, Option<i64>>(0),
             )
             .ok()
             .flatten()
             .map(|t| t as u64)
+    }
+    fn forget(&self, key: &str, at: u64) {
+        self.exec(
+            "forget",
+            &format!(
+                "DELETE FROM {TABLE} WHERE rowid =
+                     (SELECT rowid FROM {TABLE} WHERE key = ?1 AND at = ?2 LIMIT 1)"
+            ),
+            rusqlite::params![key, at as i64],
+        );
     }
     fn clear(&self, key: &str) {
         self.exec(
@@ -137,17 +166,14 @@ mod pg {
 
     impl PostgresCodeFailureLedger {
         pub fn with_pool(conn: Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {TABLE} (
                         key TEXT NOT NULL,
                         at BIGINT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS {TABLE}_key_at_idx ON {TABLE}(key, at);
                     CREATE INDEX IF NOT EXISTS {TABLE}_at_idx ON {TABLE}(at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }
@@ -163,6 +189,30 @@ mod pg {
                 tracing::warn!("[pg] code-failure record failed: {e}");
             }
         }
+        fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool {
+            let recorded = self.conn.with_client(|c| {
+                let mut tx = c.transaction()?;
+                // A second statement, so it sees what the previous holder of
+                // the lock committed.
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('pylon:code:' || $1::text, 0))",
+                    &[&key],
+                )?;
+                let recorded = tx.execute(
+                    &format!(
+                        "INSERT INTO {TABLE} (key, at) SELECT $1::text, $2::bigint
+                         WHERE NOT EXISTS (SELECT 1 FROM {TABLE} WHERE key = $1 AND at >= $3)"
+                    ),
+                    &[&key, &(at as i64), &(since as i64)],
+                )?;
+                tx.commit()?;
+                Ok(recorded > 0)
+            });
+            recorded.unwrap_or_else(|e| {
+                tracing::warn!("[pg] code-failure record failed: {e}");
+                true
+            })
+        }
         fn count_since(&self, key: &str, since: u64) -> u32 {
             match self.conn.with_client(|c| {
                 c.query_one(
@@ -177,18 +227,31 @@ mod pg {
                 }
             }
         }
-        fn oldest_since(&self, key: &str, since: u64) -> Option<u64> {
+        fn newest_since(&self, key: &str, since: u64) -> Option<u64> {
             match self.conn.with_client(|c| {
                 c.query_one(
-                    &format!("SELECT MIN(at) FROM {TABLE} WHERE key = $1 AND at >= $2"),
+                    &format!("SELECT MAX(at) FROM {TABLE} WHERE key = $1 AND at >= $2"),
                     &[&key, &(since as i64)],
                 )
             }) {
                 Ok(row) => row.get::<_, Option<i64>>(0).map(|t| t as u64),
                 Err(e) => {
-                    tracing::warn!("[pg] code-failure oldest failed: {e}");
+                    tracing::warn!("[pg] code-failure newest failed: {e}");
                     None
                 }
+            }
+        }
+        fn forget(&self, key: &str, at: u64) {
+            if let Err(e) = self.conn.with_client(|c| {
+                c.execute(
+                    &format!(
+                        "DELETE FROM {TABLE} WHERE ctid =
+                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1)"
+                    ),
+                    &[&key, &(at as i64)],
+                )
+            }) {
+                tracing::warn!("[pg] code-failure forget failed: {e}");
             }
         }
         fn clear(&self, key: &str) {
@@ -215,7 +278,7 @@ mod pg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pylon_auth::code_policy::{CodeGuard, CodePolicy, FAILURE_WINDOW_SECS};
+    use pylon_auth::code_policy::{CodeGuard, CodePolicy, SendPlan, FAILURE_WINDOW_SECS};
 
     #[test]
     fn sqlite_records_counts_clears_and_prunes() {
@@ -225,8 +288,8 @@ mod tests {
         l.record("phone:+15551234567", 150);
         assert_eq!(l.count_since("email:a@b.com", 0), 2);
         assert_eq!(l.count_since("email:a@b.com", 150), 1);
-        assert_eq!(l.oldest_since("email:a@b.com", 0), Some(100));
-        assert_eq!(l.oldest_since("email:none@b.com", 0), None);
+        assert_eq!(l.newest_since("email:a@b.com", 0), Some(200));
+        assert_eq!(l.newest_since("email:none@b.com", 0), None);
         l.prune(160);
         assert_eq!(l.count_since("email:a@b.com", 0), 1);
         assert_eq!(l.count_since("phone:+15551234567", 0), 0);
@@ -247,36 +310,13 @@ mod tests {
         }
         let l = SqliteCodeFailureLedger::open(path).unwrap();
         assert_eq!(l.count_since("email:a@b.com", 0), 10);
+        // The next code is long, until the guesses leave the window.
         let guard = CodeGuard::new(CodePolicy::new(4).unwrap(), Arc::new(l));
-        assert!(guard.locked_for("email:a@b.com", 2_000).is_some());
-        assert_eq!(
-            guard.locked_for("email:a@b.com", 1_001 + FAILURE_WINDOW_SECS),
-            None
-        );
-    }
-
-    #[test]
-    fn sqlite_ledger_locks_a_magic_code_store() {
-        let ledger: Arc<dyn CodeFailureLedger> =
-            Arc::new(SqliteCodeFailureLedger::in_memory().unwrap());
-        let store = pylon_auth::MagicCodeStore::new()
-            .with_guard(CodeGuard::new(CodePolicy::new(4).unwrap(), ledger.clone()));
-        let code = store.try_create("a@b.com").unwrap();
-        let bad = if code == "0000" { "0001" } else { "0000" };
-        for _ in 0..5 {
-            let _ = store.try_verify("a@b.com", bad);
-        }
-        assert_eq!(ledger.count_since("email:a@b.com", 0), 5);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        for _ in 0..5 {
-            ledger.record("email:a@b.com", now);
-        }
-        assert!(matches!(
-            store.try_create("a@b.com"),
-            Err(pylon_auth::MagicCodeError::Locked { .. })
-        ));
+        let digits = |now| match guard.plan_send("email:a@b.com", None, None, 60, now) {
+            SendPlan::Issue(code) => code.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(digits(2_000), 12);
+        assert_eq!(digits(1_001 + FAILURE_WINDOW_SECS), 4);
     }
 }

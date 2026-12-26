@@ -244,8 +244,7 @@ mod pg {
             // up front for new installs, and idempotent ALTER TABLEs
             // for ones that predate the callback URL fields. Postgres'
             // IF NOT EXISTS on ADD COLUMN is fine here.
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
+            conn.create_schema(&format!(
                     "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         token TEXT PRIMARY KEY,
                         provider TEXT NOT NULL,
@@ -264,9 +263,7 @@ mod pg {
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS guest_binding TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS client_binding TEXT;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                ))?;
 
             // Roundtrip probe: write a sentinel row, read it back, delete
             // it. Catches the failure mode where connecting succeeds and

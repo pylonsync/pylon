@@ -310,6 +310,157 @@ async fn peek_head(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
     }
 }
 
+/// The request head sent to the machine that runs the shard: a WebSocket
+/// upgrade for `target_url` with the client's headers and `forwarded`. `host`
+/// is used when the client sent no `Host`. None unless `lines` (the client's
+/// headers) are well formed, name one host at most, and ask for a WebSocket. Each name and value goes through the header parser, so nothing
+/// in them can start another header or another request.
+fn owner_upgrade_head<'a>(
+    target_url: &str,
+    host: &str,
+    lines: impl Iterator<Item = &'a str>,
+    forwarded: &str,
+) -> Option<String> {
+    use crate::http_transport::Header;
+    target_url.parse::<http::uri::PathAndQuery>().ok()?;
+    let mut client_host: Option<String> = None;
+    let mut rest = String::new();
+    let mut upgrade = false;
+    let mut key = false;
+    for line in lines.filter(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(':')?;
+        let header = Header::from_bytes(name, value.trim()).ok()?;
+        let (name, value) = (header.field.as_str(), header.value.as_str());
+        upgrade |= name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket");
+        key |= name.eq_ignore_ascii_case("sec-websocket-key");
+        if name.eq_ignore_ascii_case("host") {
+            if client_host.replace(value.to_string()).is_some() {
+                return None;
+            }
+            continue;
+        }
+        // An upgrade request has no body, and no interim response.
+        let dropped = [
+            "content-length",
+            "transfer-encoding",
+            "expect",
+            crate::shard_cluster::FORWARDED_HEADER,
+        ];
+        if !dropped.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+            rest.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    (upgrade && key).then(|| {
+        format!(
+            "GET {target_url} HTTP/1.1\r\nHost: {}\r\n{rest}{}: {forwarded}\r\n\r\n",
+            client_host.as_deref().unwrap_or(host),
+            crate::shard_cluster::FORWARDED_HEADER
+        )
+    })
+}
+
+/// Answer a proxied connection that does not become a WebSocket.
+async fn refuse(client: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    use tokio::io::AsyncWriteExt;
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = client.write_all(response.as_bytes()).await;
+    let _ = client.shutdown().await;
+}
+
+/// The owner's answer to the upgrade request: its status, its head, and the
+/// bytes that came after the head.
+async fn read_owner_head(
+    upstream: &mut tokio::net::TcpStream,
+) -> Result<(u16, Vec<u8>, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(1024);
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > MAX_OWNER_HEAD {
+            return Err("the response head is too large".into());
+        }
+        let n = upstream
+            .read_buf(&mut buf)
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("the machine closed the connection".into());
+        }
+    };
+    let rest = buf.split_off(end);
+    let status = String::from_utf8_lossy(&buf)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("bad status line")?;
+    Ok((status, buf, rest))
+}
+
+const MAX_OWNER_HEAD: usize = 16 * 1024;
+
+/// Send `request` (an upgrade request's head) to the owner and relay the
+/// connection once the owner accepts it with a 101. Any other answer goes to
+/// the client as this connection's one response, and both sockets close: the
+/// client never writes to a socket the owner still reads HTTP requests from.
+async fn proxy_upgrade(
+    mut client: tokio::net::TcpStream,
+    mut upstream: tokio::net::TcpStream,
+    request: &str,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        upstream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        read_owner_head(&mut upstream).await
+    })
+    .await
+    .unwrap_or_else(|_| Err("the machine did not answer".into()));
+    let (status, head, mut rest) = match answer {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("[shard-ws] proxied upgrade failed: {e}");
+            refuse(&mut client, "502 Bad Gateway", "").await;
+            return;
+        }
+    };
+    if status == 101 {
+        if client.write_all(&head).await.is_ok() && client.write_all(&rest).await.is_ok() {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+        return;
+    }
+    // The owner's error bodies are short JSON with a length.
+    let length = String::from_utf8_lossy(&head)
+        .split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_OWNER_HEAD);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while rest.len() < length {
+            if !matches!(upstream.read_buf(&mut rest).await, Ok(n) if n > 0) {
+                break;
+            }
+        }
+    })
+    .await;
+    rest.truncate(length);
+    drop(upstream);
+    let status = http::StatusCode::from_u16(status)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "502 Bad Gateway".into());
+    refuse(&mut client, &status, &String::from_utf8_lossy(&rest)).await;
+}
+
 /// For a connection to a shard another machine runs (see `shard_cluster`),
 /// proxy it to that machine's `/shard` and return None; otherwise hand the
 /// stream back, unread, for this machine to serve.
@@ -318,7 +469,7 @@ async fn route_to_owner(
     registry: &Arc<dyn DynShardRegistry>,
     client_ip: std::net::IpAddr,
 ) -> Option<tokio::net::TcpStream> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     let Some(head) = peek_head(&stream).await else {
         return Some(stream);
     };
@@ -352,29 +503,22 @@ async fn route_to_owner(
         &target_url,
         &machine_id,
     )?;
-    let mut out = format!("GET {target_url} HTTP/1.1\r\nHost: {host}\r\n");
-    for line in lines.filter(|l| !l.is_empty()) {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let k = k.trim();
-        if k.eq_ignore_ascii_case("host")
-            || k.eq_ignore_ascii_case(crate::shard_cluster::FORWARDED_HEADER)
-        {
-            continue;
-        }
-        out.push_str(&format!("{k}: {}\r\n", v.trim()));
-    }
-    out.push_str(&format!(
-        "{}: {forwarded}\r\n\r\n",
-        crate::shard_cluster::FORWARDED_HEADER
-    ));
+    let request = owner_upgrade_head(&target_url, &host, lines, &forwarded);
     let mut client = stream;
     let mut consumed = vec![0u8; head.len()];
     if client.read_exact(&mut consumed).await.is_err() {
         return None;
     }
-    let mut upstream = match tokio::time::timeout(
+    let Some(request) = request else {
+        refuse(
+            &mut client,
+            "400 Bad Request",
+            r#"{"error":{"code":"BAD_UPGRADE","message":"This port accepts only WebSocket connections."}}"#,
+        )
+        .await;
+        return None;
+    };
+    let upstream = match tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(host.as_str()),
     )
@@ -383,19 +527,12 @@ async fn route_to_owner(
         Ok(Ok(s)) => s,
         _ => {
             tracing::warn!("[shard-ws] could not reach machine {machine_id} at {address}");
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            refuse(&mut client, "502 Bad Gateway", "").await;
             return None;
         }
     };
     let _ = upstream.set_nodelay(true);
-    if upstream.write_all(out.as_bytes()).await.is_err() {
-        return None;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    proxy_upgrade(client, upstream, &request).await;
     None
 }
 
@@ -1100,6 +1237,116 @@ mod tests {
         assert_eq!(pong_rtt(&pings, b"pong", at(9_000)), None);
     }
     use super::*;
+
+    const UPGRADE: [&str; 4] = [
+        "Host: shards.example",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    ];
+
+    #[test]
+    fn only_a_well_formed_upgrade_goes_to_the_owner() {
+        let head = |lines: &[&str]| {
+            owner_upgrade_head(
+                "/shard?shard=a",
+                "10.0.0.2:4321",
+                lines.iter().copied(),
+                "sig",
+            )
+        };
+        let ok = head(&UPGRADE).unwrap();
+        // The owner sees the host the client connected to.
+        assert!(ok.starts_with("GET /shard?shard=a HTTP/1.1\r\nHost: shards.example\r\n"));
+        assert_eq!(ok.matches("\r\n\r\n").count(), 1);
+        assert!(!ok.contains("10.0.0.2"));
+        let no_host = head(&UPGRADE[1..]).unwrap();
+        assert!(no_host.starts_with("GET /shard?shard=a HTTP/1.1\r\nHost: 10.0.0.2:4321\r\n"));
+        assert_eq!(head(&[&UPGRADE[..], &["Host: b.example"]].concat()), None);
+        // A plain request, and an upgrade without its key.
+        assert_eq!(head(&UPGRADE[..2]), None);
+        assert_eq!(head(&UPGRADE[..3]), None);
+        // A bare line feed would end the head for a lenient parser.
+        let smuggled = [
+            &UPGRADE[..],
+            &["X-A: 1\n\nGET /api/auth/me HTTP/1.1\nHost: x"],
+        ]
+        .concat();
+        assert_eq!(head(&smuggled), None);
+        assert_eq!(head(&[&UPGRADE[..], &["no colon"]].concat()), None);
+        let with_body = head(&[&UPGRADE[..], &["Content-Length: 9"]].concat()).unwrap();
+        assert!(!with_body.contains("Content-Length"));
+        assert_eq!(
+            owner_upgrade_head("/shard?a\nb", "h", UPGRADE.iter().copied(), "sig"),
+            None
+        );
+    }
+
+    /// Run [`proxy_upgrade`] against an owner that answers `answer` to the
+    /// first request. The client sends `later` after it. Returns what the
+    /// client read and what the owner read after the first request.
+    async fn proxied(answer: &'static str, later: &'static str) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (owner_at, front_at) = (owner.local_addr().unwrap(), front.local_addr().unwrap());
+        let owner = tokio::spawn(async move {
+            let (mut s, _) = owner.accept().await.unwrap();
+            let mut first = [0u8; 7];
+            s.read_exact(&mut first).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 256];
+            // Keep-alive: the owner reads on until the proxy closes, or it
+            // has read what the client sent.
+            while seen.len() < later.len() {
+                match s.read(&mut chunk).await {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8(seen).unwrap()
+        });
+        tokio::spawn(async move {
+            let (client, _) = front.accept().await.unwrap();
+            let upstream = tokio::net::TcpStream::connect(owner_at).await.unwrap();
+            proxy_upgrade(client, upstream, "REQUEST").await;
+        });
+        let mut client = tokio::net::TcpStream::connect(front_at).await.unwrap();
+        client.write_all(later.as_bytes()).await.unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(10), owner)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = client.read_to_end(&mut got).await;
+        (String::from_utf8(got).unwrap(), seen)
+    }
+
+    #[tokio::test]
+    async fn a_refused_upgrade_is_one_response_and_no_tunnel() {
+        let (got, seen) = proxied(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\nX-Internal: 1\r\n\r\nnope",
+            "GET /api/auth/me HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        .await;
+        assert_eq!(seen, "");
+        // The client may see a reset after its unread bytes; what it did
+        // read is the one response.
+        if !got.is_empty() {
+            assert!(got.starts_with("HTTP/1.1 400 "), "{got}");
+            assert!(got.ends_with("\r\n\r\nnope"), "{got}");
+            assert!(got.contains("Connection: close"), "{got}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_upgrade_relays_both_ways() {
+        let accepted = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nearly";
+        let (got, seen) = proxied(accepted, "frame").await;
+        assert_eq!(seen, "frame");
+        assert_eq!(got, accepted);
+    }
 
     #[test]
     fn the_handshake_reads_the_token_and_ticket_and_picks_one_subprotocol() {

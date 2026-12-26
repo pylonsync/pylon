@@ -49,7 +49,8 @@ Both subdomains (`sell.acme.com`) and apex domains (`acme.com`) work:
 Then poll `ctx.domains.status(hostname)`. When `status` is `"ready"`, the
 certificate is active and your app accepts requests for the host. Pylon
 refreshes the list of ready hosts every 30 seconds, so there is no deploy per
-domain. `ctx.domains.remove(hostname)` detaches a domain.
+domain. `ctx.domains.remove(hostname)` detaches a domain. The next refresh ends
+the sessions made on it (see [below](#a-session-works-on-one-domain)).
 
 Keep your own record of which customer owns which hostname. The control plane
 only knows that the hostname belongs to your app.
@@ -87,7 +88,7 @@ Links inside a customer's site must stay on that host. Use root-relative paths
 A session cookie belongs to one host. Pylon sets it on the host that asked for
 it:
 
-- **Email and password, magic codes, passkeys.** These run on the customer's
+- **Email and password, magic codes, passkeys, wallets.** These run on the customer's
   domain directly. The session cookie is host-only on that domain, also when
   `PYLON_COOKIE_DOMAIN` is set for your own domain, because a browser drops a
   cookie whose `Domain=` does not cover the host.
@@ -140,3 +141,39 @@ The handoff errors are:
 
 The handoff codes are stored with the other auth state (SQLite or Postgres), so
 a sign-in that starts on one machine can finish on another.
+
+### A session works on one domain
+
+A session made on a customer's domain works only on that domain. This holds for
+the session cookie, a bearer token, the sync WebSocket, a token from
+`/api/auth/refresh` or `/api/auth/native-session`, and a JWT made from the
+session. On another host, also on your own, the request has no user.
+
+- A native app or a script that signs in on a customer's domain must send its
+  requests to that domain. If the app calls your own host, sign in on your own
+  host.
+- A session made on your own host works on every host of the app.
+- When you detach a domain, its sessions end. They do not come back when the
+  domain is attached again, to the same customer or to another one.
+- When the list of domains cannot be loaded, no session ends.
+- A session from a Pylon version without this rule keeps working. It is tied to
+  the customer's domain the first time a browser sends its cookie there.
+
+Your own hosts are the hosts of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`,
+`PYLON_TRUSTED_HOSTS` and `auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`),
+and the hosts that share your session cookie through `PYLON_COOKIE_DOMAIN`.
+On Pylon Cloud, your project's own domains count too when they are ready. If
+a session made on another host of yours must work on all your hosts, add that
+host to `PYLON_TRUSTED_HOSTS`.
+
+A new domain can get requests before the next refresh. A session made on a host
+that Pylon does not know yet works on that host only. If the host becomes a
+customer's domain, the session ends when you detach it. If it does not (your
+app's `<app>.fly.dev` address, for example), the session stays, but works on that
+host only.
+
+### Requests from a customer's domain to another host
+
+A page on a customer's domain can use the session cookie only with that same
+domain, over https. The CORS, CSRF, WebSocket and SSE checks use this one rule.
+Call the API with relative URLs (`/api/...`) from these pages.

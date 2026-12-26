@@ -236,21 +236,28 @@ fn request_info(
 
 /// The HTTP response for a webhook action's return value. A value built by
 /// `ctx.response(...)` is sent as that raw response; any other value is
-/// JSON-encoded with status 200. A malformed raw response is a server-side
+/// JSON-encoded with status 200, also when it has the same fields. A malformed raw response is a server-side
 /// bug in the action, so it answers 500 and logs the reason.
 fn webhook_response(
     ctx: &RouterContext,
     action_name: &str,
     value: &serde_json::Value,
+    origin: pylon_functions::trace::RawResponseOrigin,
 ) -> (u16, String) {
-    if !crate::raw_response::is_raw_response(value) {
+    let Some(raw) = crate::raw_response::from_result(value, origin) else {
         return (
             200,
             serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
         );
-    }
-    match crate::raw_response::parse(value) {
+    };
+    match raw {
         Ok(raw) => {
+            if origin == pylon_functions::trace::RawResponseOrigin::Unknown {
+                tracing::warn!(
+                    "webhook action \"{action_name}\" sent a raw response through an old \
+                     @pylonsync/functions. Its extra headers were left out. Update the package."
+                );
+            }
             ctx.set_response_content_type(raw.content_type);
             for (name, value) in raw.headers {
                 ctx.add_response_header(name, value);
@@ -411,7 +418,9 @@ pub(crate) fn handle(
 
             return Some(
                 match fn_ops.call(action_name, args, auth, None, Some(request), None) {
-                    Ok((value, _trace)) => webhook_response(ctx, action_name, &value),
+                    Ok((value, trace)) => {
+                        webhook_response(ctx, action_name, &value, trace.raw_response)
+                    }
                     Err(e) => (400, json_error(&e.code, &e.message)),
                 },
             );

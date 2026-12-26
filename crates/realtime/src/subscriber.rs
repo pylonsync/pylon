@@ -71,6 +71,9 @@ pub struct Subscriber<T> {
     /// subscriber id get different values.
     instance: u64,
     delivery: Delivery,
+    /// The caller this connection was authorized as. None for one added
+    /// without the authorization hook.
+    auth: Option<crate::ShardAuth>,
     /// When `delta_mode` is on, the previous encoded snapshot bytes are kept
     /// here; subsequent `send()` calls emit only the JSON patch from the
     /// previous to current snapshot.
@@ -103,6 +106,7 @@ impl<T: EncodeSnapshot> Subscriber<T> {
             id,
             instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             delivery,
+            auth: None,
             last_snapshot: Mutex::new(None),
             delta_mode: false,
             sent_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -121,6 +125,15 @@ impl<T: EncodeSnapshot> Subscriber<T> {
 
     pub fn id(&self) -> &SubscriberId {
         &self.id
+    }
+
+    /// The caller this connection was authorized as.
+    pub fn auth(&self) -> Option<&crate::ShardAuth> {
+        self.auth.as_ref()
+    }
+
+    pub(crate) fn set_auth(&mut self, auth: crate::ShardAuth) {
+        self.auth = Some(auth);
     }
 
     /// This subscription's process-unique number.

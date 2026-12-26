@@ -12,6 +12,13 @@
 //!   third-party accounts the user connected.
 //! - A password change does not undo one that ran at the same time.
 //! - A phone number nobody proved signs nobody in to the account that has it.
+//! - A password reset, a password change and an email change remove what an
+//!   intruder with a session could have added.
+//! - A session alone cannot change the email address.
+//! - TOTP stays on while its secret is replaced.
+//! - Wrong codes from a stranger do not keep the owner of an address out.
+//!
+//! The auth stores are SQLite, or Postgres when `DATABASE_URL` is set.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -46,6 +53,13 @@ fn datetime_field(name: &str, optional: bool) -> ManifestField {
     }
 }
 
+fn typed_field(name: &str, field_type: &str) -> ManifestField {
+    ManifestField {
+        field_type: field_type.into(),
+        ..string_field(name, true)
+    }
+}
+
 fn entity(name: &str, fields: Vec<ManifestField>) -> ManifestEntity {
     ManifestEntity {
         name: name.into(),
@@ -72,6 +86,9 @@ fn manifest() -> AppManifest {
                     string_field("phone", true),
                     datetime_field("phoneVerified", true),
                     string_field("avatarColor", true),
+                    string_field("totpSecret", true),
+                    typed_field("totpVerified", "bool"),
+                    typed_field("totpBackupCodes", "json"),
                     datetime_field("createdAt", true),
                 ],
             ),
@@ -120,6 +137,79 @@ fn manifest() -> AppManifest {
 const ADMIN_TOKEN: &str = "account-takeover-admin-token";
 const MINT_SECRET: &str = "account-takeover-mint-secret-0123456789";
 
+const BUNDLE_ID: &str = "com.example.takeover";
+
+/// The mails the servers of this binary sent, as (to, subject, text).
+static MAILS: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// A mail provider that keeps what it gets in [`MAILS`]. Returns its URL.
+fn start_mail_provider() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/send", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0; 4096];
+            let mail = loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                if let Ok(mail) = serde_json::from_str::<serde_json::Value>(body) {
+                    break mail;
+                }
+                assert!(n > 0, "not a mail: {text}");
+            };
+            let field = |name: &str| mail[name].as_str().unwrap_or("").to_string();
+            MAILS
+                .lock()
+                .unwrap()
+                .push((field("to"), field("subject"), field("text")));
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    url
+}
+
+/// The last mail to `to` whose subject contains `subject`.
+fn mail(to: &str, subject: &str) -> Option<String> {
+    let mails = MAILS.lock().unwrap();
+    mails
+        .iter()
+        .rev()
+        .find(|(address, line, _)| address == to && line.contains(subject))
+        .map(|(_, _, text)| text.clone())
+}
+
+/// The token of the link in [`mail`].
+fn mailed_token(to: &str, subject: &str) -> String {
+    let text = mail(to, subject).unwrap_or_else(|| panic!("no \"{subject}\" mail to {to}"));
+    let token = text.split_once("token=").expect("a link").1;
+    token.split_whitespace().next().unwrap().to_string()
+}
+
+fn session_db() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pylon-takeover-{}.db", std::process::id()))
+}
+
+/// Run a statement in the auth stores, to make something older than it is.
+fn change_auth_store(sql: &str) {
+    let changed = match std::env::var("DATABASE_URL") {
+        Ok(url) => {
+            let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            db.execute(sql, &[]).expect(sql) as usize
+        }
+        Err(_) => {
+            let db = rusqlite::Connection::open(session_db()).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute(sql, []).expect(sql)
+        }
+    };
+    assert!(changed > 0, "{sql}");
+}
+
 fn start() -> (u16, Arc<Runtime>) {
     static ENV: std::sync::Once = std::sync::Once::new();
     // SAFETY: every test calls `start` first and waits here, so this runs
@@ -137,6 +227,13 @@ fn start() -> (u16, Arc<Runtime>) {
         std::env::set_var("PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR", "5");
         std::env::set_var("PYLON_ENCRYPTION_KEY", "5".repeat(64));
         std::env::set_var("PYLON_DISABLE_HIBP", "1");
+        std::env::set_var("PYLON_AUTH_LOGIN_ACCOUNT_PER_HOUR", "1000");
+        std::env::set_var("PYLON_AUTH_SEND_ACCOUNT_PER_HOUR", "1000");
+        std::env::set_var("PYLON_APPLE_NATIVE_CLIENT_IDS", BUNDLE_ID);
+        std::env::set_var("PYLON_SESSION_DB", session_db());
+        std::env::set_var("PYLON_EMAIL_PROVIDER", "webhook");
+        std::env::set_var("PYLON_EMAIL_API_KEY", "k");
+        std::env::set_var("PYLON_EMAIL_ENDPOINT", start_mail_provider());
     });
     let port = loop {
         let base = 20_000 + rand::random::<u16>() % 8_000;
@@ -147,7 +244,9 @@ fn start() -> (u16, Arc<Runtime>) {
     let rt = Arc::new(Runtime::in_memory(manifest()).unwrap());
     let server_rt = Arc::clone(&rt);
     std::thread::spawn(move || {
-        let _ = pylon_runtime::server::start(server_rt, port);
+        if let Err(e) = pylon_runtime::server::start(server_rt, port) {
+            panic!("server did not start: {e:?}");
+        }
     });
     for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -243,6 +342,7 @@ fn register_with_code(port: u16, email: &str) -> (String, String) {
     );
     assert_eq!(status, 200, "{reply}");
     let code = reply["dev_code"].as_str().expect("dev_code").to_string();
+    assert_eq!(reply["codeLength"], code.len());
     (token_of(&reply), code)
 }
 
@@ -995,4 +1095,997 @@ fn an_org_admin_cannot_take_over_from_an_owner() {
         (status, &reply["error"]["code"]),
         (400, &"LAST_OWNER".into())
     );
+}
+
+/// Sign in with an Apple id_token for a verified `email`.
+fn apple_sign_in(port: u16, sub: &str, email: &str) -> (u16, serde_json::Value) {
+    use pylon_auth::native_id_token::{seed_jwks_cache, NativeProvider};
+    use rsa::traits::PublicKeyParts;
+    use sha2::{Digest, Sha256};
+    static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let public = key.to_public_key();
+        let jwks = serde_json::json!({ "keys": [{
+            "kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig",
+            "n": b64(&public.n().to_bytes_be()), "e": b64(&public.e().to_bytes_be()),
+        }] });
+        seed_jwks_cache(NativeProvider::Apple.jwks_url(), &jwks.to_string());
+        key
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = serde_json::json!({
+        "iss": "https://appleid.apple.com", "aud": BUNDLE_ID, "exp": now + 600, "iat": now,
+        "sub": sub, "email": email, "email_verified": "true",
+    });
+    let input = format!(
+        "{}.{}",
+        b64(br#"{"alg":"RS256","kid":"test-key"}"#),
+        b64(claims.to_string().as_bytes())
+    );
+    let signature = key
+        .sign(
+            rsa::Pkcs1v15Sign::new::<Sha256>(),
+            &Sha256::digest(input.as_bytes()),
+        )
+        .unwrap();
+    post(
+        port,
+        "/api/auth/native/apple",
+        None,
+        serde_json::json!({ "id_token": format!("{input}.{}", b64(&signature)) }),
+    )
+}
+
+/// A session of a new account with a proven address and [`PASSWORD`].
+fn verified_account(port: u16, email: &str) -> (String, String) {
+    let (session, code) = register_with_code(port, email);
+    let (status, reply) = post(
+        port,
+        "/api/auth/email/verify",
+        Some(&session),
+        serde_json::json!({ "code": code }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let id = user_of(port, &session).unwrap();
+    (session, id)
+}
+
+fn password_sign_in(port: u16, email: &str, password: &str) -> (u16, serde_json::Value) {
+    post(
+        port,
+        "/api/auth/password/login",
+        None,
+        serde_json::json!({ "email": email, "password": password }),
+    )
+}
+
+fn linked_accounts(port: u16, session: &str) -> Vec<serde_json::Value> {
+    let (status, reply) = call(port, "GET", "/api/auth/accounts", Some(session), "");
+    assert_eq!(status, 200, "{reply}");
+    reply["accounts"].as_array().unwrap().clone()
+}
+
+/// Turn TOTP on. Returns its secret.
+fn enroll_totp(port: u16, session: &str, code: Option<&str>) -> Vec<u8> {
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/enroll",
+        Some(session),
+        serde_json::json!({ "code": code, "currentPassword": PASSWORD }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    pylon_auth::totp::base32_decode(reply["secret"].as_str().unwrap()).unwrap()
+}
+
+fn verify_totp(port: u16, session: &str, code: &str, trust: bool) -> (u16, serde_json::Value) {
+    post(
+        port,
+        "/api/auth/totp/verify",
+        Some(session),
+        serde_json::json!({ "code": code, "trust_device": trust }),
+    )
+}
+
+fn trusted_devices(port: u16, session: &str) -> usize {
+    let (status, reply) = call(port, "GET", "/api/auth/trusted-devices", Some(session), "");
+    assert_eq!(status, 200, "{reply}");
+    reply["devices"].as_array().unwrap().len()
+}
+
+fn ask_for_email_change(
+    port: u16,
+    session: &str,
+    new_email: &str,
+    proof: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let mut body = proof;
+    body["newEmail"] = new_email.into();
+    post(port, "/api/auth/email/change/request", Some(session), body)
+}
+
+fn confirm_email_change(port: u16, session: &str, token: &str) -> (u16, serde_json::Value) {
+    post(
+        port,
+        "/api/auth/email/change/confirm",
+        Some(session),
+        serde_json::json!({ "token": token }),
+    )
+}
+
+fn with_password() -> serde_json::Value {
+    serde_json::json!({ "currentPassword": PASSWORD })
+}
+
+/// A session with an API key, a passkey, an Apple link, a connection and a
+/// trusted device next to it.
+struct Intruder {
+    session: String,
+    key: String,
+    passkey: Passkey,
+}
+
+impl Intruder {
+    fn settle_in(port: u16, rt: &Runtime, email: &str, user_id: &str) -> Self {
+        let (status, reply) = password_sign_in(port, email, PASSWORD);
+        assert_eq!(status, 200, "{reply}");
+        let session = token_of(&reply);
+        let key = api_key(port, &session);
+        let passkey = Passkey::new();
+        let (status, reply) = passkey.register(port, &session);
+        assert_eq!(status, 200, "{reply}");
+        let (status, reply) = apple_sign_in(port, &format!("sub-{email}"), email);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["user_id"], user_id);
+        connect(rt, user_id);
+        let secret = enroll_totp(port, &session, None);
+        let code = pylon_auth::totp::compute_now(&secret);
+        let (status, reply) = verify_totp(port, &session, &code, true);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(trusted_devices(port, &session), 1);
+        assert_eq!(linked_accounts(port, &session).len(), 1);
+        Self {
+            session,
+            key,
+            passkey,
+        }
+    }
+}
+
+const NEW_PASSWORD: &str = "a-quite-unusual-one-3";
+
+#[test]
+fn a_password_reset_removes_every_other_way_in() {
+    let (port, rt) = start();
+    let email = "recovers@corp.test";
+    let (session, id) = verified_account(port, email);
+    let request_reset = || {
+        let (status, reply) = post(
+            port,
+            "/api/auth/password/reset/request",
+            None,
+            serde_json::json!({ "email": email }),
+        );
+        assert_eq!(status, 200, "{reply}");
+        mailed_token(email, "Reset your password")
+    };
+    let complete = |token: &str| {
+        post(
+            port,
+            "/api/auth/password/reset/complete",
+            None,
+            serde_json::json!({ "token": token, "newPassword": NEW_PASSWORD }),
+        )
+    };
+    let (status, reply) =
+        ask_for_email_change(port, &session, "intruder@evil.test", with_password());
+    assert_eq!(status, 200, "{reply}");
+    let change = mailed_token("intruder@evil.test", "Confirm your email change");
+    let intruder = Intruder::settle_in(port, &rt, email, &id);
+    let (_, link) = post(
+        port,
+        "/api/auth/magic-link/send",
+        None,
+        serde_json::json!({ "email": email }),
+    );
+    let other_reset = request_reset();
+    let reset = request_reset();
+
+    let (status, reply) = complete(&reset);
+    assert_eq!(status, 200, "{reply}");
+    let owner = token_of(&reply);
+    assert_eq!(reply["reset"], true);
+    for (name, count) in [
+        ("revoked_sessions", 3),
+        ("revoked_trusted_devices", 1),
+        ("revoked_api_keys", 1),
+        ("revoked_passkeys", 1),
+        ("unlinked_accounts", 1),
+        ("removed_connections", 1),
+        // The email change, the other reset and the magic link.
+        ("revoked_pending_tokens", 3),
+        ("revoked_oidc_grants", 0),
+    ] {
+        assert_eq!(reply[name], count, "{name}: {reply}");
+    }
+    assert_eq!(user_of(port, &owner).as_deref(), Some(id.as_str()));
+    assert_eq!(user_of(port, &session), None);
+    assert_eq!(user_of(port, &intruder.session), None);
+    assert_eq!(user_of(port, &intruder.key), None);
+    assert_eq!(intruder.passkey.sign_in(port).0, 401);
+    assert_eq!(connections(&rt, &id), 0);
+    assert_eq!(trusted_devices(port, &owner), 0);
+    assert!(linked_accounts(port, &owner).is_empty());
+    assert!(!password_works(port, email));
+    assert_eq!(complete(&other_reset).0, 401);
+    assert_eq!(confirm_email_change(port, &owner, &change).0, 401);
+    let (status, _) = post(
+        port,
+        "/api/auth/magic-link/verify",
+        None,
+        serde_json::json!({ "token": link["dev_token"] }),
+    );
+    assert_eq!(status, 401);
+
+    // Signing in with the provider again links it again: it verified the
+    // address of the account.
+    let (status, reply) = apple_sign_in(port, &format!("sub-{email}"), email);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["user_id"], id);
+    assert_eq!(linked_accounts(port, &owner).len(), 1);
+    assert_eq!(password_sign_in(port, email, NEW_PASSWORD).0, 200);
+}
+
+/// The account of a reset that was never verified: the counts include what
+/// the first proof of the address removed.
+#[test]
+fn a_reset_of_an_unproven_account_counts_what_it_removed() {
+    let (port, _rt) = start();
+    let email = "unproven@corp.test";
+    let session = register(port, email);
+    api_key(port, &session);
+    post(
+        port,
+        "/api/auth/password/reset/request",
+        None,
+        serde_json::json!({ "email": email }),
+    );
+    let (status, reply) = post(
+        port,
+        "/api/auth/password/reset/complete",
+        None,
+        serde_json::json!({
+            "token": mailed_token(email, "Reset your password"), "newPassword": NEW_PASSWORD,
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["revoked_sessions"], 1, "{reply}");
+    assert_eq!(reply["revoked_api_keys"], 1, "{reply}");
+}
+
+/// An intruder who keeps making credentials while the owner resets the
+/// password ends up with none.
+#[test]
+fn nothing_an_intruder_makes_during_a_reset_survives() {
+    let (port, _rt) = start();
+    let email = "contested@corp.test";
+    let (session, _) = verified_account(port, email);
+    post(
+        port,
+        "/api/auth/password/reset/request",
+        None,
+        serde_json::json!({ "email": email }),
+    );
+    let reset = mailed_token(email, "Reset your password");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let makers: Vec<_> = (0..4)
+        .map(|n| {
+            let (done, session) = (done.clone(), session.clone());
+            std::thread::spawn(move || {
+                let mut made = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (status, reply) = if n % 2 == 0 {
+                        post(
+                            port,
+                            "/api/auth/api-keys",
+                            Some(&session),
+                            serde_json::json!({ "name": "k" }),
+                        )
+                    } else {
+                        password_sign_in(port, email, PASSWORD)
+                    };
+                    if status == 200 {
+                        let mut values = reply.as_object().unwrap().values();
+                        let token = reply["token"].as_str().or_else(|| {
+                            values.find_map(|v| v.as_str().filter(|v| v.starts_with("pk.")))
+                        });
+                        made.push(token.expect("a credential").to_string());
+                    }
+                }
+                made
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, reply) = post(
+        port,
+        "/api/auth/password/reset/complete",
+        None,
+        serde_json::json!({ "token": reset, "newPassword": NEW_PASSWORD }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    std::thread::sleep(Duration::from_millis(300));
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let made: Vec<String> = makers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    assert!(!made.is_empty());
+    let alive = made.iter().filter(|t| user_of(port, t).is_some()).count();
+    assert_eq!(alive, 0, "of {}", made.len());
+}
+
+#[test]
+fn a_password_change_ends_sign_ins_and_removes_credentials_on_request() {
+    let (port, rt) = start();
+    let email = "changes@corp.test";
+    let (session, id) = verified_account(port, email);
+    let (status, reply) = ask_for_email_change(port, &session, "later@evil.test", with_password());
+    assert_eq!(status, 200, "{reply}");
+    let change = mailed_token("later@evil.test", "Confirm your email change");
+    let intruder = Intruder::settle_in(port, &rt, email, &id);
+    let (status, reply) = post(
+        port,
+        "/api/auth/password/change",
+        Some(&session),
+        serde_json::json!({ "currentPassword": PASSWORD, "newPassword": NEW_PASSWORD }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let owner = token_of(&reply);
+    for (name, count) in [
+        ("revoked_sessions", 3),
+        ("revoked_trusted_devices", 1),
+        ("revoked_pending_tokens", 1),
+        ("revoked_api_keys", 0),
+        ("remaining_api_keys", 1),
+        ("remaining_passkeys", 1),
+        ("remaining_accounts", 1),
+    ] {
+        assert_eq!(reply[name], count, "{name}: {reply}");
+    }
+    assert_eq!(user_of(port, &intruder.session), None);
+    assert_eq!(trusted_devices(port, &owner), 0);
+    assert_eq!(confirm_email_change(port, &owner, &change).0, 401);
+    assert_eq!(user_of(port, &intruder.key).as_deref(), Some(id.as_str()));
+
+    let (status, reply) = post(
+        port,
+        "/api/auth/password/change",
+        Some(&owner),
+        serde_json::json!({
+            "currentPassword": NEW_PASSWORD, "newPassword": PASSWORD, "revokeCredentials": true,
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    for (name, count) in [
+        ("revoked_api_keys", 1),
+        ("revoked_passkeys", 1),
+        ("unlinked_accounts", 1),
+        ("remaining_api_keys", 0),
+        ("remaining_passkeys", 0),
+        ("remaining_accounts", 0),
+    ] {
+        assert_eq!(reply[name], count, "{name}: {reply}");
+    }
+    assert_eq!(user_of(port, &intruder.key), None);
+    assert_eq!(intruder.passkey.sign_in(port).0, 401);
+}
+
+#[test]
+fn signing_out_everywhere_voids_pending_email_changes() {
+    let (port, _rt) = start();
+    let (session, _) = verified_account(port, "leaves@corp.test");
+    let (status, reply) = ask_for_email_change(port, &session, "gone@evil.test", with_password());
+    assert_eq!(status, 200, "{reply}");
+    let change = mailed_token("gone@evil.test", "Confirm your email change");
+    let (status, reply) = call(port, "DELETE", "/api/auth/sessions", Some(&session), "");
+    assert_eq!(status, 200, "{reply}");
+    let (_, reply) = password_sign_in(port, "leaves@corp.test", PASSWORD);
+    let (status, reply) = confirm_email_change(port, &token_of(&reply), &change);
+    assert_eq!(status, 401, "{reply}");
+}
+
+/// The code and `method` of a refused request.
+fn refusal(reply: &serde_json::Value) -> (&str, &str) {
+    (
+        reply["error"]["code"].as_str().unwrap_or(""),
+        reply["error"]["method"].as_str().unwrap_or(""),
+    )
+}
+
+#[test]
+fn a_session_alone_cannot_change_the_email_address() {
+    let (port, rt) = start();
+    let nothing = || serde_json::json!({});
+
+    // Password.
+    let (session, id) = verified_account(port, "with-password@corp.test");
+    let ask = |proof| ask_for_email_change(port, &session, "new-1@corp.test", proof);
+    let (status, reply) = ask(nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "password"))
+    );
+    let (status, reply) = ask(serde_json::json!({ "currentPassword": "wrong" }));
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("WRONG_PASSWORD", "password"))
+    );
+    let (status, reply) = post(
+        port,
+        "/api/auth/email/change/send-code",
+        Some(&session),
+        nothing(),
+    );
+    assert_eq!(
+        (status, refusal(&reply)),
+        (400, ("EMAIL_CODE_NOT_ACCEPTED", "password"))
+    );
+    assert!(mail("new-1@corp.test", "").is_none());
+    assert_eq!(ask(with_password()).0, 200);
+    assert!(mail("new-1@corp.test", "Confirm your email change").is_some());
+
+    // TOTP, or a backup code. The password is then not enough.
+    let secret = enroll_totp(port, &session, None);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, false).0, 200);
+    use sha2::{Digest, Sha256};
+    let backup = format!("{:x}", Sha256::digest(b"ABCD-1234"));
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "totpBackupCodes": [backup] }),
+    )
+    .unwrap();
+    let (status, reply) = ask(with_password());
+    assert_eq!((status, refusal(&reply)), (401, ("PROOF_REQUIRED", "totp")));
+    let (status, reply) = ask(serde_json::json!({ "code": "not-it" }));
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("INVALID_TOTP_CODE", "totp"))
+    );
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(ask(serde_json::json!({ "code": code })).0, 200);
+    assert_eq!(ask(serde_json::json!({ "code": "ABCD-1234" })).0, 200);
+    assert_eq!(ask(serde_json::json!({ "code": "ABCD-1234" })).0, 401);
+
+    // A code sent to the current address.
+    let email = "no-password@corp.test";
+    let (status, reply) = apple_sign_in(port, "sub-no-password", email);
+    assert_eq!(status, 200, "{reply}");
+    let session = token_of(&reply);
+    let ask = |proof| ask_for_email_change(port, &session, "new-2@corp.test", proof);
+    let (status, reply) = ask(nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "email_code"))
+    );
+    let (status, sent) = post(
+        port,
+        "/api/auth/email/change/send-code",
+        Some(&session),
+        nothing(),
+    );
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["email"], email);
+    assert_eq!(sent["codeLength"], 6);
+    let code = sent["dev_code"].as_str().unwrap();
+    assert!(mail(email, "change your email address")
+        .expect("a mail to the current address")
+        .contains(code));
+    // It is not a sign-in code.
+    assert_eq!(magic_code_sign_in(port, email, code, None).0, 401);
+    let (status, reply) = ask(serde_json::json!({ "emailCode": "000" }));
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("INVALID_CODE", "email_code"))
+    );
+    assert_eq!(ask(serde_json::json!({ "emailCode": code })).0, 200);
+    assert_eq!(ask(serde_json::json!({ "emailCode": code })).0, 401);
+
+    // Nothing to ask for: the sign-in must be recent, and a refreshed session
+    // is as old as the sign-in it came from.
+    let phone = "+15550107788";
+    let (_, sent) = post(
+        port,
+        "/api/auth/phone/send-code",
+        None,
+        serde_json::json!({ "phone": phone }),
+    );
+    let (status, reply) = post(
+        port,
+        "/api/auth/phone/verify",
+        None,
+        serde_json::json!({ "phone": phone, "code": sent["dev_code"] }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let session = token_of(&reply);
+    let ask = |session: &str| ask_for_email_change(port, session, "new-3@corp.test", nothing());
+    let (status, reply) = ask(&session);
+    assert_eq!(status, 200, "{reply}");
+    let user = user_of(port, &session).unwrap();
+    change_auth_store(&format!(
+        "UPDATE _pylon_sessions SET created_at = created_at - 660 WHERE user_id = '{user}'"
+    ));
+    let (status, reply) = ask(&session);
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "recent_sign_in"))
+    );
+    let (status, reply) = post(port, "/api/auth/refresh", Some(&session), nothing());
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(ask(&token_of(&reply)).0, 401);
+}
+
+#[test]
+fn a_session_alone_cannot_add_an_authenticator_app() {
+    let (port, rt) = start();
+    let ask = |session: &str, path: &str, body: serde_json::Value| {
+        post(
+            port,
+            &format!("/api/auth/totp/enroll{path}"),
+            Some(session),
+            body,
+        )
+    };
+    let nothing = || serde_json::json!({});
+    let no_secret = |id: &str| rt.get_by_id("User", id).unwrap().unwrap()["totpSecret"].is_null();
+
+    let (session, id) = verified_account(port, "enrolls@corp.test");
+    let (status, reply) = ask(&session, "", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "password"))
+    );
+    let wrong = serde_json::json!({ "currentPassword": "wrong" });
+    let (status, reply) = ask(&session, "", wrong);
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("WRONG_PASSWORD", "password"))
+    );
+    let (status, reply) = ask(&session, "/send-code", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (400, ("EMAIL_CODE_NOT_ACCEPTED", "password"))
+    );
+    assert!(no_secret(&id));
+    let secret = enroll_totp(port, &session, None);
+    // A secret that is not confirmed is replaced only with the proof.
+    assert_eq!(ask(&session, "", nothing()).0, 401);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, false).0, 200);
+
+    // A code works for the action it was sent for.
+    let email = "enrolls-by-mail@corp.test";
+    let (_, reply) = apple_sign_in(port, "sub-enrolls", email);
+    let session = token_of(&reply);
+    let id = user_of(port, &session).unwrap();
+    let (status, reply) = ask(&session, "", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "email_code"))
+    );
+    let (status, sent) = post(
+        port,
+        "/api/auth/email/change/send-code",
+        Some(&session),
+        nothing(),
+    );
+    assert_eq!(status, 200, "{sent}");
+    let change_code = sent["dev_code"].clone();
+    let (status, sent) = ask(&session, "/send-code", nothing());
+    assert_eq!(status, 200, "{sent}");
+    let enroll_code = sent["dev_code"].clone();
+    assert!(mail(email, "add an authenticator app")
+        .expect("a mail to the current address")
+        .contains(enroll_code.as_str().unwrap()));
+    if change_code != enroll_code {
+        let (status, reply) = ask(
+            &session,
+            "",
+            serde_json::json!({ "emailCode": change_code }),
+        );
+        assert_eq!(
+            (status, refusal(&reply)),
+            (401, ("INVALID_CODE", "email_code"))
+        );
+        let (status, reply) = ask_for_email_change(
+            port,
+            &session,
+            "elsewhere@corp.test",
+            serde_json::json!({ "emailCode": enroll_code }),
+        );
+        assert_eq!(status, 401, "{reply}");
+    }
+    assert!(no_secret(&id));
+    let proof = serde_json::json!({ "emailCode": enroll_code });
+    let (status, reply) = ask(&session, "", proof);
+    assert_eq!(status, 200, "{reply}");
+    assert!(!no_secret(&id));
+}
+
+/// A session that did not enter the code cannot make a passkey, which would
+/// sign in without it.
+#[test]
+fn a_passkey_needs_the_second_factor_of_the_account() {
+    let (port, _rt) = start();
+    let email = "two-factors@corp.test";
+    let (session, _) = verified_account(port, email);
+    let secret = enroll_totp(port, &session, None);
+    let code = || pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code(), false).0, 200);
+    let (status, reply) = Passkey::new().register(port, &session);
+    assert_eq!(status, 200, "{reply}");
+
+    let (_, reply) = password_sign_in(port, email, PASSWORD);
+    let one_factor = token_of(&reply);
+    for step in ["begin", "finish"] {
+        let (status, reply) = post(
+            port,
+            &format!("/api/auth/passkey/register/{step}"),
+            Some(&one_factor),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            (status, refusal(&reply).0),
+            (401, "SECOND_FACTOR_REQUIRED"),
+            "{step}"
+        );
+    }
+    assert_eq!(verify_totp(port, &one_factor, &code(), false).0, 200);
+    let (status, reply) = Passkey::new().register(port, &one_factor);
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// A made-up reset token costs less than a password hash.
+#[test]
+fn a_bad_reset_token_is_refused_before_the_password_is_hashed() {
+    let (port, _rt) = start();
+    let fastest = |run: &dyn Fn()| {
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let hash = fastest(&|| {
+        pylon_auth::password::hash_password(NEW_PASSWORD);
+    });
+    let refused = fastest(&|| {
+        let (status, reply) = post(
+            port,
+            "/api/auth/password/reset/complete",
+            None,
+            serde_json::json!({ "token": "made-up-token", "newPassword": NEW_PASSWORD }),
+        );
+        assert_eq!((status, refusal(&reply).0), (401, "INVALID_TOKEN"));
+    });
+    assert!(refused < hash / 2, "refused {refused:?}, hash {hash:?}");
+}
+
+#[test]
+fn a_finished_email_change_tells_the_old_address_and_voids_earlier_ones() {
+    let (port, _rt) = start();
+    let old = "before@corp.test";
+    let (session, id) = verified_account(port, old);
+    let secret = enroll_totp(port, &session, None);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, true).0, 200);
+    let ask = |session: &str, address: &str| {
+        let code = pylon_auth::totp::compute_now(&secret);
+        let (status, reply) =
+            ask_for_email_change(port, session, address, serde_json::json!({ "code": code }));
+        assert_eq!(status, 200, "{reply}");
+        mailed_token(address, "Confirm your email change")
+    };
+    let first = ask(&session, "first@corp.test");
+    let second = ask(&session, "after@corp.test");
+    assert_eq!(confirm_email_change(port, &session, &first).0, 401);
+
+    let (status, reply) = confirm_email_change(port, &session, &second);
+    assert_eq!(status, 200, "{reply}");
+    let current = token_of(&reply);
+    assert_eq!(user_of(port, &session), None);
+    assert_eq!(user_of(port, &current).as_deref(), Some(id.as_str()));
+    assert_eq!(trusted_devices(port, &current), 0);
+    let notice = mail(old, "Your email address changed").expect("a notice");
+    assert!(notice.contains("af***@corp.test"), "{notice}");
+    assert!(!notice.contains("after@corp.test"), "{notice}");
+    assert_eq!(confirm_email_change(port, &current, &second).0, 401);
+}
+
+#[test]
+fn totp_stays_on_while_its_secret_is_replaced() {
+    let (port, rt) = start();
+    let (session, id) = verified_account(port, "rotates@corp.test");
+    let first = enroll_totp(port, &session, None);
+    let now = pylon_auth::totp::compute_now;
+    let (status, reply) = verify_totp(port, &session, &now(&first), false);
+    assert_eq!((status, &reply["enrolled"]), (200, &true.into()));
+    let row = || rt.get_by_id("User", &id).unwrap().unwrap();
+    let stored = row()["totpSecret"].clone();
+
+    let (status, _) = post(
+        port,
+        "/api/auth/totp/enroll",
+        Some(&session),
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 401);
+    let second = enroll_totp(port, &session, Some(&now(&first)));
+    assert_eq!(row()["totpSecret"], stored);
+    assert_eq!(row()["totpVerified"], true);
+    let (status, reply) = verify_totp(port, &session, &now(&first), false);
+    assert_eq!((status, &reply["enrolled"]), (200, &false.into()));
+
+    let (status, reply) = verify_totp(port, &session, &now(&second), false);
+    assert_eq!((status, &reply["enrolled"]), (200, &true.into()));
+    assert_eq!(row()["totpVerified"], true);
+    assert_eq!(verify_totp(port, &session, &now(&first), false).0, 401);
+    let (status, reply) = verify_totp(port, &session, &now(&second), false);
+    assert_eq!((status, &reply["enrolled"]), (200, &false.into()));
+
+    // A rotation that nobody finished ends with TOTP.
+    let third = enroll_totp(port, &session, Some(&now(&second)));
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/disable",
+        Some(&session),
+        serde_json::json!({ "code": now(&second) }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(verify_totp(port, &session, &now(&third), false).0, 400);
+}
+
+#[test]
+fn backup_codes_end_with_their_enrollment() {
+    let (port, rt) = start();
+    let (session, id) = verified_account(port, "backup-ends@corp.test");
+    let now = pylon_auth::totp::compute_now;
+    let codes = serde_json::json!(["a-hash"]);
+    let stored = || rt.get_by_id("User", &id).unwrap().unwrap()["totpBackupCodes"].clone();
+    let give_codes = || {
+        rt.update(
+            "User",
+            &id,
+            &serde_json::json!({ "totpBackupCodes": codes }),
+        )
+        .unwrap();
+    };
+
+    let first = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&first), false).0, 200);
+    give_codes();
+    // A new secret for the same enrollment keeps them.
+    let second = enroll_totp(port, &session, Some(&now(&first)));
+    assert_eq!(verify_totp(port, &session, &now(&second), false).0, 200);
+    assert_eq!(stored(), codes);
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/disable",
+        Some(&session),
+        serde_json::json!({ "code": now(&second) }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(stored().is_null());
+
+    // Codes that an earlier version left behind.
+    give_codes();
+    enroll_totp(port, &session, None);
+    assert!(stored().is_null());
+}
+
+/// A new secret replaces only the secret whose code allowed it.
+#[test]
+fn a_pending_totp_secret_works_only_for_the_secret_it_replaces() {
+    let (port, rt) = start();
+    let (session, id) = verified_account(port, "rotates-twice@corp.test");
+    let now = pylon_auth::totp::compute_now;
+    let first = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&first), false).0, 200);
+    let stored = || rt.get_by_id("User", &id).unwrap().unwrap()["totpSecret"].clone();
+    let refused = |secret: &[u8]| {
+        let before = stored();
+        let (status, reply) = verify_totp(port, &session, &now(secret), false);
+        assert_eq!((status, refusal(&reply).0), (409, "TOTP_RACE"), "{reply}");
+        assert_eq!(stored(), before);
+    };
+
+    // Another rotation finished on another server.
+    let late = enroll_totp(port, &session, Some(&now(&first)));
+    let second = pylon_auth::totp::generate_secret();
+    let sealed = pylon_auth::totp::base32_encode(&second);
+    rt.update("User", &id, &serde_json::json!({ "totpSecret": sealed }))
+        .unwrap();
+    refused(&late);
+    change_auth_store(&format!(
+        "DELETE FROM _pylon_verification_tokens WHERE user_id = '{id}'"
+    ));
+
+    // TOTP went off and on again.
+    let survivor = enroll_totp(port, &session, Some(&now(&second)));
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/disable",
+        Some(&session),
+        serde_json::json!({ "code": now(&second) }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let third = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&third), false).0, 200);
+    // Turning TOTP off voided the pending secret. One stored right after that
+    // does not work either.
+    assert_eq!(verify_totp(port, &session, &now(&survivor), false).0, 401);
+    change_auth_store(&format!(
+        "UPDATE _pylon_verification_tokens SET consumed_at = NULL WHERE user_id = '{id}'"
+    ));
+    refused(&survivor);
+    assert_eq!(verify_totp(port, &session, &now(&third), false).0, 200);
+}
+
+/// A session that ended on another server passes nothing and costs nothing.
+#[test]
+fn a_backup_code_is_not_used_up_for_a_session_that_ended() {
+    let (port, rt) = start();
+    let email = "backup@corp.test";
+    let (session, id) = verified_account(port, email);
+    let secret = enroll_totp(port, &session, None);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, false).0, 200);
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(b"ABCD-1234"));
+    let codes = serde_json::json!([hash]);
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "totpBackupCodes": codes }),
+    )
+    .unwrap();
+    // This server just read the session and still has it in memory.
+    assert_eq!(user_of(port, &session).as_deref(), Some(id.as_str()));
+    change_auth_store(&format!(
+        "DELETE FROM _pylon_sessions WHERE user_id = '{id}'"
+    ));
+    let (status, reply) = verify_totp(port, &session, "ABCD-1234", false);
+    assert_eq!((status, refusal(&reply).0), (401, "AUTH_REQUIRED"));
+    let row = rt.get_by_id("User", &id).unwrap().unwrap();
+    assert_eq!(row["totpBackupCodes"], codes);
+
+    let (_, reply) = password_sign_in(port, email, PASSWORD);
+    let session = token_of(&reply);
+    assert_eq!(verify_totp(port, &session, "ABCD-1234", false).0, 200);
+    assert_eq!(verify_totp(port, &session, "ABCD-1234", false).0, 401);
+}
+
+/// Somebody who guessed codes for an address makes the next one long, also
+/// the one a new account gets.
+#[test]
+fn a_registration_tells_the_length_of_the_code() {
+    let (port, _rt) = start();
+    let email = "long-code@corp.test";
+    register(port, "makes-the-tables@corp.test");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let guesses = vec![format!("('email:{email}', {now})"); 50].join(", ");
+    change_auth_store(&format!(
+        "INSERT INTO _pylon_code_failures (key, at) VALUES {guesses}"
+    ));
+    let (session, code) = register_with_code(port, email);
+    assert_eq!(code.len(), 12);
+    let (status, reply) = post(
+        port,
+        "/api/auth/email/verify",
+        Some(&session),
+        serde_json::json!({ "code": code }),
+    );
+    assert_eq!(status, 200, "{reply}");
+}
+
+#[test]
+fn a_linked_account_can_be_removed_while_another_way_to_sign_in_is_left() {
+    let (port, rt) = start();
+    let email = "links@corp.test";
+    let (session, id) = verified_account(port, email);
+    assert_eq!(apple_sign_in(port, "sub-links", email).0, 200);
+    let accounts = linked_accounts(port, &session);
+    assert_eq!(accounts.len(), 1);
+    let account = accounts[0].as_object().unwrap();
+    let mut names: Vec<_> = account.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["account_id", "created_at", "id", "provider"]);
+    assert_eq!(account["provider"], "apple");
+    assert_eq!(account["account_id"], "sub-links");
+    let path = format!("/api/auth/accounts/{}", account["id"].as_str().unwrap());
+    let unlink = |token: &str| call(port, "DELETE", &path, Some(token), "");
+
+    // Not with an API key, and not by another user.
+    let key = api_key(port, &session);
+    assert_eq!(unlink(&key).0, 403);
+    assert_eq!(
+        call(port, "GET", "/api/auth/accounts", Some(&key), "").0,
+        403
+    );
+    let (other, _) = verified_account(port, "no-links@corp.test");
+    assert_eq!(unlink(&other).0, 404);
+
+    let keep = rt.get_by_id("User", &id).unwrap().unwrap();
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "passwordHash": null, "emailVerified": null }),
+    )
+    .unwrap();
+    let (status, reply) = unlink(&session);
+    assert_eq!((status, refusal(&reply).0), (409, "LAST_SIGN_IN_METHOD"));
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "passwordHash": keep["passwordHash"] }),
+    )
+    .unwrap();
+    let (status, reply) = unlink(&session);
+    assert_eq!((status, &reply["unlinked"]), (200, &true.into()));
+    assert!(linked_accounts(port, &session).is_empty());
+    assert_eq!(unlink(&session).0, 404);
+}
+
+/// A stranger who sends wrong codes all day neither gets in nor keeps the
+/// owner out.
+#[test]
+fn wrong_codes_from_a_stranger_do_not_keep_the_owner_out() {
+    let (port, _rt) = start();
+    let email = "guessed@corp.test";
+    let send = || {
+        let (status, sent) = post(
+            port,
+            "/api/auth/magic/send",
+            None,
+            serde_json::json!({ "email": email }),
+        );
+        assert_eq!(status, 200, "{sent}");
+        sent
+    };
+    let first = send();
+    assert_eq!(first["codeLength"], 6);
+    let code = first["dev_code"].as_str().unwrap().to_string();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..60 {
+        let (status, reply) = magic_code_sign_in(port, email, wrong, None);
+        assert!(status == 401 || status == 429, "{status} {reply}");
+    }
+    assert_eq!(magic_code_sign_in(port, email, &code, None).0, 429);
+    // The owner asks for a code and signs in, whatever the stranger sends.
+    // Two mails to one address are a minute apart.
+    let a_minute_passes = || {
+        change_auth_store(&format!(
+            "UPDATE _pylon_code_failures SET at = at - 61 WHERE key LIKE '%{email}%'"
+        ));
+    };
+    a_minute_passes();
+    let sent = send();
+    let code = sent["dev_code"].as_str().unwrap().to_string();
+    assert_eq!(sent["codeLength"], code.len());
+    for _ in 0..60 {
+        magic_code_sign_in(port, email, wrong, None);
+    }
+    a_minute_passes();
+    let latest = send();
+    let code = latest["dev_code"].as_str().unwrap();
+    let (status, reply) = magic_code_sign_in(port, email, code, None);
+    assert_eq!(status, 200, "{latest} {reply}");
 }

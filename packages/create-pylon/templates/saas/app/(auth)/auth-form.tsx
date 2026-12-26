@@ -25,6 +25,8 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [codeSent, setCodeSent] = useState(false);
+  // The server sends a longer code while someone is guessing codes for the address.
+  const [codeLength, setCodeLength] = useState(6);
   const [method, setMethod] = useState<"password" | "code">("password");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -56,7 +58,8 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
     try {
       if (method === "code") {
         if (!codeSent) {
-          await postJson("/api/auth/magic/send", { email });
+          const sent = await postJson<{ codeLength?: number }>("/api/auth/magic/send", { email });
+          setCodeLength(sent.codeLength ?? 6);
           setCodeSent(true);
           setPending(false);
           return;
@@ -137,14 +140,14 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
           />
         ) : codeSent ? (
           <IconField
-            label="6-digit code"
+            label={`${codeLength}-digit code`}
             type="text"
             icon={<Lock className="size-[15px]" strokeWidth={1.75} />}
             value={code}
-            onChange={(v) => setCode(v.replace(/\D/g, "").slice(0, 6))}
+            onChange={(v) => setCode(v.replace(/\D/g, "").slice(0, codeLength))}
             required
             autoComplete="one-time-code"
-            placeholder="123456"
+            placeholder={"123456789012".slice(0, codeLength)}
             hint={`We emailed a code to ${email}.`}
           />
         ) : null}
@@ -163,7 +166,7 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
         ) : null}
         <button
           type="submit"
-          disabled={pending || (method === "code" && codeSent && code.length !== 6)}
+          disabled={pending || (method === "code" && codeSent && code.length !== codeLength)}
           className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-zinc-900 text-sm font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-60"
         >
           {pending

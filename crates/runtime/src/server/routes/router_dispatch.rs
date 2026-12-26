@@ -293,6 +293,11 @@ pub(super) fn handle_studio_and_router(
     let auth_token = &authed.auth_token;
     let bearer_rejected = authed.bearer_rejected;
     let auth_ctx = &authed.auth_ctx;
+    let host: Option<String> = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str().to_string());
 
     // Studio route (returns HTML, not JSON).
     //
@@ -334,7 +339,7 @@ pub(super) fn handle_studio_and_router(
             .unwrap_or_default();
         match consume_studio_ticket(&ticket) {
             Some(user_id) => {
-                let session = session_store.create(user_id);
+                let session = session_store.create_on(host.as_deref(), user_id, None);
                 tracing::info!(target: "pylon::auth", "[studio] ticket sign-in");
                 let response = with_security_headers(
                     Response::from_string("")
@@ -439,7 +444,7 @@ pub(super) fn handle_studio_and_router(
 
         match pylon_auth::operator::verify(&account_store, &username, &password) {
             Some(op) => {
-                let session = session_store.create(op.user_id.clone());
+                let session = session_store.create_on(host.as_deref(), op.user_id.clone(), None);
                 tracing::info!(
                     target: "pylon::auth",
                     "[studio] operator {} signed in", op.username

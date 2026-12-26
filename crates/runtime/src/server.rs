@@ -24,6 +24,7 @@ mod auth_stores;
 mod client_ip;
 mod cluster_wiring;
 mod context;
+mod crdt_subscribe;
 mod http_security;
 mod limits;
 mod routes;
@@ -255,12 +256,6 @@ fn start_server(
     // these are set per-machine at provision time so every customer
     // app ships request rows to the central workspace.
     crate::metrics::init_tinybird_logger();
-
-    // Dynamic trusted-host set for platform (tenant) domains. Refreshes the
-    // app's per-customer custom hostnames from the control plane so the CORS /
-    // WS-CSWSH / redirect / SSR-origin gates trust them without a restart per
-    // domain. No-op on self-host (PYLON_CLOUD_URL / PYLON_DOMAINS_TOKEN unset).
-    crate::tenant_hosts::init();
 
     // In-process request-log ring buffer. Backs the
     // /admin/logs/tail endpoint, which the Pylon Cloud dashboard
@@ -1614,6 +1609,17 @@ fn start_server(
             combined.push(m.clone());
         }
     }
+    // The app's platform (tenant) domains, refreshed from the control plane:
+    // which origins are trusted for them, and the sessions made on them.
+    // No-op on self-host (PYLON_CLOUD_URL / PYLON_DOMAINS_TOKEN unset).
+    crate::tenant_hosts::start(
+        &session_store,
+        crate::tenant_hosts::OwnHosts::new(
+            &pylon_router::public_url::PublicOriginConfig::from_env(),
+            &combined,
+            &cookie_config,
+        ),
+    );
     // The app's own public origin (PYLON_PUBLIC_URL) is always trusted:
     // it's the origin this server advertises for its OAuth callbacks and
     // email links, so redirecting the user back to it can't be an open
@@ -1664,50 +1670,14 @@ fn start_server(
     let snapshot_fetcher: crate::ws::SnapshotFetcher = {
         let runtime_for_fetcher = Arc::clone(&runtime);
         let pe_for_fetcher = Arc::clone(&policy_engine);
-        let auth_user_for_fetcher = runtime.manifest().auth.user.clone();
         Arc::new(move |auth_ctx, entity, row_id| {
-            use pylon_http::DataStore;
-            // Framework entities have no policies of their own; the entity
-            // routes refuse them to everyone but admins, and so does this.
-            if entity.starts_with('_') && !auth_ctx.is_admin {
-                return None;
-            }
-            // Raw snapshots include document history. Entity-level denial
-            // also protects documents stored before a field became private.
-            if runtime_for_fetcher.has_private_crdt_history(entity)
-                || !pylon_router::supports_crdt_replication(
-                    runtime_for_fetcher.manifest(),
-                    &auth_user_for_fetcher,
-                    entity,
-                )
-            {
-                return None;
-            }
-            // Fetch the row first so the policy engine can evaluate
-            // row-level predicates (`data.authorId == auth.userId`
-            // etc). Missing row → deny silently; the client just
-            // never gets a frame and can't probe existence.
-            let row = match runtime_for_fetcher.get_by_id(entity, row_id) {
-                Ok(Some(v)) => v,
-                _ => return None,
-            };
-            if !matches!(
-                pe_for_fetcher.check_entity_read(entity, auth_ctx, Some(&row)),
-                pylon_policy::PolicyResult::Allowed
-            ) {
-                return None;
-            }
-            let snap = match runtime_for_fetcher.crdt_snapshot(entity, row_id) {
-                Ok(Some(bytes)) => bytes,
-                _ => return None,
-            };
-            pylon_router::encode_crdt_frame(
-                pylon_router::CRDT_FRAME_SNAPSHOT,
+            crdt_subscribe::subscribe_frame(
+                runtime_for_fetcher.as_ref(),
+                &pe_for_fetcher,
+                auth_ctx,
                 entity,
                 row_id,
-                &snap,
             )
-            .ok()
         })
     };
     {

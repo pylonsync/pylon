@@ -27,7 +27,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::{Account, AccountBackend};
+use pylon_auth::{Account, AccountBackend, Unlink};
 use rusqlite::Connection;
 
 const SQLITE_TABLE: &str = "_pylon_accounts";
@@ -133,6 +133,17 @@ fn row_to_account(
         external_orgs,
         created_at: created_at as u64,
         updated_at: updated_at as u64,
+    }
+}
+
+/// What to do with the link `id` of a user who has `links`.
+fn unlink_outcome(links: &[String], id: &str, has_other_way: bool) -> Unlink {
+    if !links.iter().any(|link| link == id) {
+        Unlink::NotFound
+    } else if links.len() == 1 && !has_other_way {
+        Unlink::LastWay
+    } else {
+        Unlink::Removed
     }
 }
 
@@ -364,6 +375,32 @@ impl AccountBackend for SqliteAccountBackend {
             .unwrap_or(false)
     }
 
+    fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?;
+        let mut unlink = || -> rusqlite::Result<Unlink> {
+            let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let links = tx
+                .prepare(&format!("SELECT id FROM {SQLITE_TABLE} WHERE user_id = ?1"))?
+                .query_map([user_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let outcome = unlink_outcome(&links, id, has_other_way);
+            if outcome == Unlink::Removed {
+                tx.execute(&format!("DELETE FROM {SQLITE_TABLE} WHERE id = ?1"), [id])?;
+            }
+            tx.commit()?;
+            Ok(outcome)
+        };
+        unlink().map_err(|e| format!("sqlite account unlink failed: {e}"))
+    }
+
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         let guard = self
             .conn
@@ -402,9 +439,8 @@ mod pg {
 
     impl PostgresAccountBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         id TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
                         provider_id TEXT NOT NULL,
@@ -425,9 +461,7 @@ mod pg {
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS avatar_url TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS external_orgs TEXT;"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }
@@ -665,6 +699,45 @@ mod pg {
                     false
                 }
             }
+        }
+
+        fn unlink_unless_last(
+            &self,
+            user_id: &str,
+            id: &str,
+            has_other_way: bool,
+        ) -> Result<Unlink, String> {
+            // The pool runs this again after a lost connection. The link that
+            // is then gone may be the one the first run removed.
+            let mut committing = false;
+            self.conn
+                .with_client(|c| {
+                    let mut tx = c.transaction()?;
+                    // Another call for this user waits here, and then does not
+                    // see the links this one removes.
+                    let links: Vec<String> = tx
+                        .query(
+                            &format!(
+                                "SELECT id FROM {PG_TABLE} WHERE user_id = $1
+                                 ORDER BY id FOR UPDATE"
+                            ),
+                            &[&user_id],
+                        )?
+                        .iter()
+                        .map(|row| row.get(0))
+                        .collect();
+                    let outcome = unlink_outcome(&links, id, has_other_way);
+                    if outcome == Unlink::NotFound && committing {
+                        return Ok(Unlink::Removed);
+                    }
+                    if outcome == Unlink::Removed {
+                        tx.execute(&format!("DELETE FROM {PG_TABLE} WHERE id = $1"), &[&id])?;
+                        committing = true;
+                    }
+                    tx.commit()?;
+                    Ok(outcome)
+                })
+                .map_err(|e| format!("pg account unlink failed: {e}"))
         }
 
         fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {

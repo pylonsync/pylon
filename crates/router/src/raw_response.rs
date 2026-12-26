@@ -2,7 +2,7 @@
 //!
 //! An action invoked through `/api/webhooks/<name>` can return
 //! `ctx.response({ status, headers, body })` (packages/functions). The
-//! helper produces a marked object:
+//! result value is then an object of this form:
 //!
 //! ```json
 //! { "__pylonResponse": 1, "status": 200,
@@ -11,17 +11,27 @@
 //!
 //! The webhook route sends that status, content type, headers, and body as
 //! the HTTP response instead of JSON-encoding the value. Every other route
-//! returns the marked object as ordinary JSON data.
+//! returns the object as ordinary JSON data.
+//!
+//! The fields do not make a value a raw response, because a function can
+//! return data that somebody else wrote. The runtime reports next to the
+//! value whether the helper built it ([`RawResponseOrigin`]). A runtime from
+//! before that report gives [`RawResponseOrigin::Unknown`]: an object with
+//! the marker is then sent in the form of [`parse_unconfirmed`], which cannot
+//! redirect, set headers, or run script on the app's origin.
 //!
 //! The server computes framing and connection headers, CORS headers, and its
 //! security headers itself, so an action may not set them. `Set-Cookie` is
 //! refused too: a webhook caller is a server, and a public webhook endpoint
-//! must not be able to write cookies on the app's domain.
+//! must not be able to write cookies on the app's domain. So is `X-Pylon-Nav`:
+//! the client router takes page data from a response with that header.
 //!
 //! The TypeScript helper applies the same rules so the error surfaces where
 //! the handler builds the response. This module is the enforcement point,
-//! because a handler can return a hand-built marked object. The two lists
+//! because a handler can change the object after it is built. The two lists
 //! MUST stay in sync (`packages/functions/src/response.ts`).
+
+use pylon_functions::trace::RawResponseOrigin;
 
 /// The marker key. Its value must be the number 1.
 pub const MARKER: &str = "__pylonResponse";
@@ -50,6 +60,8 @@ const RESERVED_HEADERS: &[&str] = &[
     "x-content-type-options",
     "x-frame-options",
     "x-xss-protection",
+    // Marks the navigation response of a page. Only the page renderer sends it.
+    "x-pylon-nav",
 ];
 
 /// Header name prefixes the server owns (CORS).
@@ -65,17 +77,51 @@ pub struct RawResponse {
     pub body: String,
 }
 
-/// True when `value` carries the raw-response marker.
-pub fn is_raw_response(value: &serde_json::Value) -> bool {
+/// True when `value` has the marker. That alone does not make it a raw
+/// response (see the module docs).
+fn has_marker(value: &serde_json::Value) -> bool {
     value
         .get(MARKER)
         .and_then(|m| m.as_u64())
         .is_some_and(|m| m == 1)
 }
 
-/// Validate a marked value. `Err` carries a message for the operator log
-/// and the error response.
-pub fn parse(value: &serde_json::Value) -> Result<RawResponse, String> {
+/// The raw response in a function's result, or `None` when the result is
+/// data. `Err` carries a message for the operator log and the error response.
+pub fn from_result(
+    value: &serde_json::Value,
+    origin: RawResponseOrigin,
+) -> Option<Result<RawResponse, String>> {
+    match origin {
+        RawResponseOrigin::Data => None,
+        RawResponseOrigin::Helper => Some(parse(value)),
+        RawResponseOrigin::Unknown => has_marker(value).then(|| parse_unconfirmed(value)),
+    }
+}
+
+/// The policy sent with an unconfirmed response. `sandbox` gives a document
+/// an origin of its own and turns off its scripts and forms.
+const UNCONFIRMED_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+
+/// A response that can be data from somebody else: the status, content type
+/// and body are sent, a redirect is refused, and the other headers are left
+/// out.
+fn parse_unconfirmed(value: &serde_json::Value) -> Result<RawResponse, String> {
+    let mut response = parse(value)?;
+    if (300..400).contains(&response.status) {
+        return Err(
+            "this version of @pylonsync/functions cannot confirm a redirect; update it".to_string(),
+        );
+    }
+    response.headers = vec![(
+        "content-security-policy".to_string(),
+        UNCONFIRMED_CSP.to_string(),
+    )];
+    Ok(response)
+}
+
+/// Validate a raw response.
+fn parse(value: &serde_json::Value) -> Result<RawResponse, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "a raw response must be an object".to_string())?;
@@ -182,11 +228,44 @@ mod tests {
 
     #[test]
     fn marker_requires_the_number_one() {
-        assert!(is_raw_response(&json!({ "__pylonResponse": 1 })));
-        assert!(!is_raw_response(&json!({ "__pylonResponse": true })));
-        assert!(!is_raw_response(&json!({ "__pylonResponse": "1" })));
-        assert!(!is_raw_response(&json!({ "status": 200 })));
-        assert!(!is_raw_response(&json!([1])));
+        assert!(has_marker(&json!({ "__pylonResponse": 1 })));
+        assert!(!has_marker(&json!({ "__pylonResponse": true })));
+        assert!(!has_marker(&json!({ "__pylonResponse": "1" })));
+        assert!(!has_marker(&json!({ "status": 200 })));
+        assert!(!has_marker(&json!([1])));
+    }
+
+    #[test]
+    fn only_the_reported_origin_makes_a_raw_response() {
+        let value = json!({
+            "__pylonResponse": 1,
+            "headers": { "Content-Type": "text/html", "X-A": "1" },
+            "body": "<b>hi</b>",
+        });
+        assert_eq!(from_result(&value, RawResponseOrigin::Data), None);
+        let helper = from_result(&value, RawResponseOrigin::Helper)
+            .unwrap()
+            .unwrap();
+        assert_eq!(helper.headers, vec![("x-a".into(), "1".into())]);
+
+        let unknown = |value| from_result(value, RawResponseOrigin::Unknown);
+        let sent = unknown(&value).unwrap().unwrap();
+        assert_eq!(sent.body, "<b>hi</b>");
+        assert_eq!(sent.content_type, "text/html");
+        assert_eq!(
+            sent.headers,
+            vec![(
+                "content-security-policy".to_string(),
+                UNCONFIRMED_CSP.to_string()
+            )]
+        );
+        let redirect = json!({
+            "__pylonResponse": 1,
+            "status": 302,
+            "headers": { "Location": "https://elsewhere.example" },
+        });
+        assert!(unknown(&redirect).unwrap().is_err());
+        assert_eq!(unknown(&json!({ "status": 200 })), None);
     }
 
     #[test]
@@ -267,6 +346,7 @@ mod tests {
             "Set-Cookie",
             "Access-Control-Allow-Origin",
             "X-Frame-Options",
+            "X-Pylon-Nav",
         ] {
             let err =
                 parse(&json!({ "__pylonResponse": 1, "headers": { name: "v" } })).unwrap_err();
