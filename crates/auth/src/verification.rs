@@ -474,20 +474,26 @@ impl VerificationStore {
 
     /// Drop the pending TOTP secret of `user_id`.
     pub fn discard_pending_totp(&self, user_id: &str) -> Result<(), String> {
-        self.discard(user_id, TokenKind::TotpEnroll)
+        self.discard(user_id, |t| t.kind == TokenKind::TotpEnroll)
     }
 
-    /// Void the email changes `user_id` asked for.
-    pub fn discard_email_changes(&self, user_id: &str) -> Result<(), String> {
-        self.discard(user_id, TokenKind::EmailChange)
+    /// Void `minted`, a token of [`Self::mint_only`]. One that replaced it
+    /// stays.
+    pub fn discard_minted(&self, minted: &MintedToken) -> Result<(), String> {
+        let user_id = minted.token.user_id.as_deref().unwrap_or("");
+        self.discard(user_id, |t| t.id == minted.token.id)
     }
 
-    /// Void the pending tokens of one kind of `user_id`. An error means one
-    /// may still work.
-    fn discard(&self, user_id: &str, kind: TokenKind) -> Result<(), String> {
+    /// Void the pending tokens of `user_id` that `which` selects. An error
+    /// means one may still work.
+    fn discard(
+        &self,
+        user_id: &str,
+        which: impl Fn(&VerificationToken) -> bool,
+    ) -> Result<(), String> {
         let pending = || {
             let mut tokens = self.backend.unconsumed_for_user(user_id)?;
-            tokens.retain(|t| t.kind == kind);
+            tokens.retain(&which);
             Ok::<_, String>(tokens)
         };
         let now = now_secs();
@@ -502,7 +508,7 @@ impl VerificationStore {
                 .iter()
                 .any(|left| tokens.iter().any(|t| t.id == left.id))
         {
-            return Err(format!("a {} token could not be voided", kind.as_str()));
+            return Err("a token could not be voided".into());
         }
         Ok(())
     }

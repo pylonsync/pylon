@@ -67,7 +67,9 @@ pub mod totp;
 pub mod webauthn;
 
 pub use cookie::{extract_token as extract_session_cookie, CookieConfig, SameSite};
-pub use session_host::{HostBinding, HostChange, SessionUse, TenantHost, TenantHostLookup};
+pub use session_host::{
+    AttachedHosts, HostBinding, HostChange, SessionUse, TenantHost, TenantHostLookup,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -2882,6 +2884,32 @@ fn generate_token() -> String {
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// A change to a live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionChange {
+    Device(String),
+    /// The active tenant. `None` clears it.
+    Tenant(Option<String>),
+    /// The time a second factor was proved.
+    SecondFactor(u64),
+    /// Another user, who has not proved a second factor.
+    User(String),
+}
+
+impl SessionChange {
+    pub fn apply(&self, session: &mut Session) {
+        match self {
+            Self::Device(device) => session.device = Some(device.clone()),
+            Self::Tenant(tenant) => session.tenant_id = tenant.clone(),
+            Self::SecondFactor(at) => session.second_factor_at = Some(*at),
+            Self::User(user_id) => {
+                session.user_id = user_id.clone();
+                session.second_factor_at = None;
+            }
+        }
+    }
+}
+
 /// Pluggable storage backend for sessions. The default is in-memory; apps
 /// deploying for real should supply a persistent backend (SQLite or
 /// Postgres) so users don't log out on server restart.
@@ -2898,19 +2926,20 @@ pub trait SessionBackend: Send + Sync {
     fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String>;
     /// Store a new session.
     fn insert(&self, session: &Session) -> Result<(), String>;
-    /// Write a changed session over its stored row. `false` when the row is
-    /// gone: the session was revoked, and MUST NOT be stored again.
-    fn update(&self, session: &Session) -> Result<bool, String>;
+    /// Write one change to the stored row, and only the columns it names:
+    /// another request may change others at the same time. `false` when the
+    /// row is gone: the session was revoked, and MUST NOT be stored again.
+    fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String>;
     /// Bind the stored session to a host. `false` when the row is gone or
     /// has a host. No other write changes the host of a row.
     fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String>;
-    /// Apply [`HostBinding::change`] for `attached` to every bound session:
+    /// Apply [`AttachedHosts::change`] of `attached` to every bound session:
     /// store the attachments it names, and remove the sessions it ends that
     /// were created before `created_before`. Returns the token and the user id
     /// of each removed one.
     fn apply_attached(
         &self,
-        attached: &[HostBinding],
+        attached: &AttachedHosts,
         created_before: u64,
     ) -> Result<Vec<(String, String)>, String>;
     /// Replace the row of `old_token` with `new` in one step: at no time do
@@ -2969,9 +2998,9 @@ struct SessionCache {
     /// Tokens known to have no session. A removed token never comes back,
     /// so an entry here never goes stale.
     absent: std::collections::HashSet<String>,
-    /// Counts removals of sessions in memory. A read of the backend that
-    /// overlaps one may have seen the row before it went, so its answer is
-    /// not kept.
+    /// Counts removals and changes of sessions in memory. A read of the
+    /// backend that overlaps one may have seen the row before it, so its
+    /// answer is not kept.
     removals: u64,
 }
 
@@ -2987,6 +3016,13 @@ impl SessionCache {
                 unsaved: false,
             },
         );
+    }
+
+    /// The next lookup of `token` reads the stored row.
+    fn recheck(&mut self, token: &str) {
+        if let Some(cached) = self.by_token.get_mut(token) {
+            cached.checked_at = 0;
+        }
     }
 
     /// `token` has no stored session from now on.
@@ -3465,7 +3501,7 @@ impl SessionStore {
         // the guest flag and the id carry over: without the tenant, a
         // refreshed client would lose its org, and its policy-filtered reads
         // would return no rows.
-        let new = Session {
+        let mut new = Session {
             id: old.id.clone(),
             device: old.device.clone(),
             tenant_id: old.tenant_id.clone(),
@@ -3476,40 +3512,41 @@ impl SessionStore {
             ..Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs)
         };
         // Only the caller that replaces the old row keeps the new session.
-        let removals = self.sessions.lock().unwrap().removals;
         if let Some(b) = &self.backend {
             if !b.rotate(old_token, old_host.as_deref(), &new)? {
                 return Ok(None);
             }
         }
-        let (removed, others_ended) = {
+        let removed = {
             let mut cache = self.sessions.lock().unwrap();
-            let others_ended = cache.removals != removals;
-            // With no backend, the map is the store.
+            // With no backend, the map is the store. The session may have
+            // changed since it was read.
             if self.backend.is_none() {
-                let stored = cache.by_token.get(old_token);
-                if stored.is_none_or(|c| host_of(&c.session) != old_host) {
+                let stored = cache.by_token.get(old_token).map(|c| &c.session);
+                let Some(stored) = stored.filter(|s| host_of(s) == old_host) else {
                     return Ok(None);
-                }
+                };
+                new.user_id = stored.user_id.clone();
+                new.device = stored.device.clone();
+                new.tenant_id = stored.tenant_id.clone();
+                new.second_factor_at = stored.second_factor_at;
             }
             cache.remove(old_token);
             // A revocation by id may already have removed the new token.
             let removed = !cache.absent.contains(&new.token);
             if removed {
                 cache.insert(new.clone());
-                if let (true, Some(cached)) = (others_ended, cache.by_token.get_mut(&new.token)) {
-                    cached.checked_at = 0;
-                }
+                cache.recheck(&new.token);
             }
-            (removed, others_ended)
+            removed
         };
         self.sessions_ended([old.user_id.as_str()], SessionEnd::Revoked);
         if !removed {
             return Ok(Some(None));
         }
-        // A revocation that overlapped the rotation may have removed the new
-        // row before the new session was in memory.
-        if others_ended && self.backend.is_some() {
+        // The row has the changes other requests made since `old` was read. A
+        // revocation may already have removed it.
+        if self.backend.is_some() {
             return Ok(Some(self.get_stored(&new.token)));
         }
         Ok(Some(Some(new)))
@@ -3616,33 +3653,33 @@ impl SessionStore {
     /// Change a live session. `Ok(false)` when it has ended, on this server
     /// or on another one. `Err` when the change could not be stored; the
     /// session is then unchanged.
-    fn change(&self, token: &str, apply: impl FnOnce(&mut Session)) -> Result<bool, String> {
-        let Some(mut session) = self.get_stored(token) else {
+    fn change(&self, token: &str, change: SessionChange) -> Result<bool, String> {
+        let Some(session) = self.get_stored(token) else {
             return Ok(false);
         };
-        apply(&mut session);
         if let Some(b) = &self.backend {
-            if !b.update(&session)? {
+            if !b.update(token, &change)? {
                 self.sessions.lock().unwrap().remove(token);
                 self.sessions_ended([session.user_id.as_str()], SessionEnd::Observed);
                 return Ok(false);
             }
         }
         let mut cache = self.sessions.lock().unwrap();
-        // A revocation may have removed it since.
-        let Some(cached) = cache.by_token.get(token) else {
-            return Ok(false);
+        // A read that is under way may have seen the row without the change.
+        cache.removals += 1;
+        let Some(cached) = cache.by_token.get_mut(token) else {
+            // Removed since, or stored but not in memory.
+            return Ok(self.backend.is_some() && !cache.absent.contains(token));
         };
-        // So may another request have bound it to its host.
-        if session.bound_host.is_none() {
-            session.bound_host = cached.session.bound_host.clone();
-        }
-        cache.insert(session);
+        change.apply(&mut cached.session);
+        // Another change of the same field may have been stored after this one
+        // and be in memory before it.
+        cache.recheck(token);
         Ok(true)
     }
 
-    fn change_or_log(&self, token: &str, apply: impl FnOnce(&mut Session)) -> bool {
-        self.change(token, apply).unwrap_or_else(|e| {
+    fn change_or_log(&self, token: &str, change: SessionChange) -> bool {
+        self.change(token, change).unwrap_or_else(|e| {
             tracing::error!("[auth] storing a session change failed: {e}");
             false
         })
@@ -3650,21 +3687,18 @@ impl SessionStore {
 
     /// Attach a device label to a session (typically on login from a browser).
     pub fn set_device(&self, token: &str, device: String) -> bool {
-        self.change_or_log(token, |s| s.device = Some(device))
+        self.change_or_log(token, SessionChange::Device(device))
     }
 
     /// Upgrade a guest session to a real user. Replaces the user_id.
     pub fn upgrade(&self, token: &str, real_user_id: String) -> bool {
-        self.change_or_log(token, |s| {
-            s.user_id = real_user_id;
-            s.second_factor_at = None;
-        })
+        self.change_or_log(token, SessionChange::User(real_user_id))
     }
 
     /// Record that this session just proved a second factor. `Ok(false)`
     /// when it has ended.
     pub fn mark_second_factor(&self, token: &str) -> Result<bool, String> {
-        self.change(token, |s| s.second_factor_at = Some(now_secs()))
+        self.change(token, SessionChange::SecondFactor(now_secs()))
     }
 
     /// Switch the session's active tenant (organization). `None` clears it.
@@ -3672,12 +3706,12 @@ impl SessionStore {
     /// tenant BEFORE invoking this — the session store takes the value on
     /// trust. Returns true if the session exists, false otherwise.
     pub fn set_tenant(&self, token: &str, tenant_id: Option<String>) -> bool {
-        self.change_or_log(token, |s| s.tenant_id = tenant_id)
+        self.change_or_log(token, SessionChange::Tenant(tenant_id))
     }
 
     /// [`Self::set_tenant`] that reports a change that could not be stored.
     pub fn try_set_tenant(&self, token: &str, tenant_id: Option<String>) -> Result<bool, String> {
-        self.change(token, |s| s.tenant_id = tenant_id)
+        self.change(token, SessionChange::Tenant(tenant_id))
     }
 
     /// Remove a session. A backend failure is logged; see
@@ -5501,7 +5535,7 @@ mod tests {
             fn insert(&self, _: &Session) -> Result<(), String> {
                 Ok(())
             }
-            fn update(&self, _: &Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &SessionChange) -> Result<bool, String> {
                 Err("disk full".into())
             }
             fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
@@ -5509,7 +5543,7 @@ mod tests {
             }
             fn apply_attached(
                 &self,
-                _: &[HostBinding],
+                _: &AttachedHosts,
                 _: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 Err("disk full".into())
@@ -5587,8 +5621,10 @@ mod tests {
                 self.0.rows()?.insert(s.token.clone(), s.clone());
                 Ok(())
             }
-            fn update(&self, s: &Session) -> Result<bool, String> {
-                Ok(self.0.rows()?.insert(s.token.clone(), s.clone()).is_some())
+            fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
+                let mut rows = self.0.rows()?;
+                let row = rows.get_mut(token);
+                Ok(row.map(|s| change.apply(s)).is_some())
             }
             fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
                 let mut rows = self.0.rows()?;
@@ -5600,7 +5636,7 @@ mod tests {
             }
             fn apply_attached(
                 &self,
-                attached: &[HostBinding],
+                attached: &AttachedHosts,
                 created_before: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 let mut rows = self.0.rows()?;
@@ -5609,7 +5645,7 @@ mod tests {
                     let Some(bound) = &mut s.bound_host else {
                         continue;
                     };
-                    match bound.change(attached) {
+                    match attached.change(bound) {
                         HostChange::Keep => {}
                         HostChange::Attach(id) => bound.attachment = id,
                         HostChange::End if s.created_at < created_before => {
@@ -5706,7 +5742,7 @@ mod tests {
             fn insert(&self, _: &Session) -> Result<(), String> {
                 Ok(())
             }
-            fn update(&self, _: &Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &SessionChange) -> Result<bool, String> {
                 Ok(true)
             }
             fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
@@ -5714,7 +5750,7 @@ mod tests {
             }
             fn apply_attached(
                 &self,
-                _: &[HostBinding],
+                _: &AttachedHosts,
                 _: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 Err("disk full".into())

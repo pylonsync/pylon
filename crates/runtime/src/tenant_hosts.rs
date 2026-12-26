@@ -38,7 +38,7 @@ use std::thread;
 use std::time::Duration;
 
 use pylon_auth::session_handoff::normalize_host;
-use pylon_auth::{CookieConfig, HostBinding, SessionStore, TenantHost};
+use pylon_auth::{AttachedHosts, CookieConfig, HostBinding, SessionStore, TenantHost};
 use pylon_router::public_url::{configured_hosts, is_loopback_host, PublicOriginConfig};
 
 /// How often the background thread re-pulls the list. Tenant provisioning
@@ -142,8 +142,8 @@ impl HostList {
         Ok(Self { hosts, tenants })
     }
 
-    /// Every host on the list, as [`HostBinding::change`] takes them.
-    fn attached(&self, own: &OwnHosts) -> Vec<HostBinding> {
+    /// Every host on the list, with its attachment.
+    fn attached(&self, own: &OwnHosts) -> AttachedHosts {
         self.hosts
             .iter()
             .map(|host| match &self.tenants {

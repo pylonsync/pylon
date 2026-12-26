@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pylon_auth::{
-    HostBinding, Session, SessionBackend, SessionEnd, SessionStore, SessionUse, TenantHost,
+    AttachedHosts, HostBinding, Session, SessionBackend, SessionEnd, SessionStore, SessionUse,
+    TenantHost,
 };
 use pylon_runtime::session_backend::{PostgresSessionBackend, SqliteSessionBackend};
 use pylon_storage::pg_datastore::PgPool;
@@ -192,9 +193,12 @@ fn a_session_of_a_tenant_host_is_bound_on_every_server() {
 
         // Still attached: nothing ends.
         let later = own.created_at + 3600;
-        let attached = |id: &str| [HostBinding::new(&host, Some(id.into()))];
-        assert_eq!(a.end_detached(&attached("1"), later), Ok(0));
-        assert_eq!(b.end_detached(&attached("2"), later), Ok(3));
+        let none = AttachedHosts::default();
+        let list = |host: &str, id: &str| {
+            AttachedHosts::from_iter([HostBinding::new(host, Some(id.into()))])
+        };
+        assert_eq!(a.end_detached(&list(&host, "1"), later), Ok(0));
+        assert_eq!(b.end_detached(&list(&host, "2"), later), Ok(3));
         forget(&a, user);
         for store in [&a, &b, &restarted, &watching()] {
             assert!(store.get(&own.token).is_some());
@@ -216,15 +220,41 @@ fn a_session_of_a_tenant_host_is_bound_on_every_server() {
         }));
         let early = a.create_on(Some(&new_host), user.into(), None);
         assert!(b.get_for(&early.token, elsewhere).is_none());
-        assert_eq!(b.end_detached(&[], later), Ok(0));
+        assert_eq!(b.end_detached(&none, later), Ok(0));
         let named = HostBinding::new(&new_host, Some("7".into()));
-        assert_eq!(b.end_detached(std::slice::from_ref(&named), later), Ok(0));
+        assert_eq!(b.end_detached(&list(&new_host, "7"), later), Ok(0));
         for store in [&b, &server()] {
             let stored = store.get_current(&early.token).unwrap();
             assert_eq!(stored.bound_host, Some(named.clone()));
         }
-        assert_eq!(b.end_detached(&[], later), Ok(1));
+        assert_eq!(b.end_detached(&none, later), Ok(1));
         assert!(server().get(&early.token).is_none());
+
+        // Many hosts: each session follows its own one.
+        let on = |i: usize, id: &str| HostBinding::new(&format!("{i}.{user}"), Some(id.into()));
+        let many = server();
+        many.set_tenant_host_lookup(Arc::new({
+            let suffix = format!(".{user}");
+            move |h: &str| {
+                h.ends_with(&suffix).then(|| TenantHost {
+                    binding: HostBinding::new(h, Some("1".into())),
+                    listed: true,
+                })
+            }
+        }));
+        let sessions: Vec<Session> = (0..40)
+            .map(|i| many.create_on(Some(&on(i, "1").host), user.into(), None))
+            .collect();
+        // Every fourth host is detached, and every fourth attached again.
+        let hosts = (0..2000).filter(|i| i % 4 != 0);
+        let now = hosts.map(|i| on(i, if i % 4 == 1 { "2" } else { "1" }));
+        assert_eq!(many.end_detached(&now.collect(), later), Ok(20));
+        for store in [&many, &server()] {
+            for (i, session) in sessions.iter().enumerate() {
+                assert_eq!(store.get(&session.token).is_some(), i % 4 > 1, "host {i}");
+            }
+        }
+        assert_eq!(many.end_detached(&none, later), Ok(20));
     });
 }
 
@@ -343,15 +373,15 @@ impl SessionBackend for BindsFirst {
         self.other_server();
         self.inner.insert(session)
     }
-    fn update(&self, session: &Session) -> Result<bool, String> {
-        self.inner.update(session)
+    fn update(&self, token: &str, change: &pylon_auth::SessionChange) -> Result<bool, String> {
+        self.inner.update(token, change)
     }
     fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
         self.inner.bind_host(token, binding)
     }
     fn apply_attached(
         &self,
-        attached: &[HostBinding],
+        attached: &AttachedHosts,
         created_before: u64,
     ) -> Result<Vec<(String, String)>, String> {
         self.inner.apply_attached(attached, created_before)

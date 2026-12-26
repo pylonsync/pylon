@@ -156,17 +156,14 @@ mod pg {
 
     impl PostgresCodeFailureLedger {
         pub fn with_pool(conn: Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {TABLE} (
                         key TEXT NOT NULL,
                         at BIGINT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS {TABLE}_key_at_idx ON {TABLE}(key, at);
                     CREATE INDEX IF NOT EXISTS {TABLE}_at_idx ON {TABLE}(at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

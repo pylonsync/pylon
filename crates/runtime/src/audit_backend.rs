@@ -304,9 +304,8 @@ mod pg {
 
     impl PostgresAuditBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         id TEXT PRIMARY KEY,
                         created_at BIGINT NOT NULL,
                         action TEXT NOT NULL,
@@ -331,9 +330,7 @@ mod pg {
                         ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_entity_idx
                         ON {PG_TABLE}(entity, entity_id, created_at DESC);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

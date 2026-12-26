@@ -5924,7 +5924,7 @@ mod auth_gate_tests {
             fn insert(&self, _: &pylon_auth::Session) -> Result<(), String> {
                 Ok(())
             }
-            fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &pylon_auth::SessionChange) -> Result<bool, String> {
                 Ok(true)
             }
             fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
@@ -5932,7 +5932,7 @@ mod auth_gate_tests {
             }
             fn apply_attached(
                 &self,
-                _: &[pylon_auth::HostBinding],
+                _: &pylon_auth::AttachedHosts,
                 _: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 Ok(Vec::new())
@@ -7026,6 +7026,130 @@ mod auth_gate_tests {
         });
     }
 
+    const NEW_EMAIL: &str = "/api/auth/email/change/request";
+
+    /// The code of a user stays good when the mail limit refuses the request.
+    #[test]
+    fn a_full_send_limit_does_not_use_up_the_proof() {
+        use pylon_auth::code_policy::CodePurpose;
+        use pylon_auth::rate_limit::{AuthBucket, AuthRateLimiter, RateLimitDecision};
+        let user = "u-send-limit";
+        let auth = AuthContext::authenticated(user.into());
+        with_user_ctx(true, &auth, |ctx, store, email, codes| {
+            *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                "id": user,
+                "email": "alice@example.com",
+                "emailVerified": "2026-01-01T00:00:00Z",
+            }));
+            let session = ctx.session_store.create(user.into());
+            let limiter = AuthRateLimiter::shared();
+            while limiter.check(AuthBucket::Send, ctx.peer_ip, None) == RateLimitDecision::Allow {}
+            let code = codes
+                .try_create_for(CodePurpose::EmailChange, user, "alice@example.com", "")
+                .unwrap();
+            let ask = |ctx: &RouterContext, code: &str| {
+                let body = serde_json::json!({ "newEmail": "new@example.com", "emailCode": code });
+                let token = Some(session.token.as_str());
+                route(ctx, HttpMethod::Post, NEW_EMAIL, &body.to_string(), token)
+            };
+            let (status, body, _) = ask(ctx, &code);
+            assert_eq!(status, 429, "{body}");
+            assert!(body.contains("Too many email-change requests"), "{body}");
+
+            // The limit of another address has room. Wrong codes and requests
+            // without one do not fill it.
+            let elsewhere = RouterContext {
+                peer_ip: "10.78.0.1",
+                response_headers: RefCell::new(Vec::new()),
+                ..*ctx
+            };
+            for given in ["", "no", "no", "no"] {
+                assert_eq!(ask(&elsewhere, given).0, 401);
+            }
+            let (status, body, _) = ask(&elsewhere, &code);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(email.sent.lock().unwrap().len(), 1);
+            assert_eq!(ask(&elsewhere, &code).0, 401);
+        });
+    }
+
+    /// A session that ends while its email change is stored takes back that
+    /// change, and not one that another session asked for since.
+    #[test]
+    fn a_refused_email_change_leaves_a_later_one() {
+        use pylon_auth::verification::{
+            InMemoryVerificationBackend, TokenKind, VerificationBackend, VerificationStore,
+            VerificationToken,
+        };
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Tokens {
+            inner: Arc<InMemoryVerificationBackend>,
+            sessions: Arc<SessionStore>,
+            /// The link of the later request.
+            later: Arc<Mutex<Option<String>>>,
+        }
+        impl VerificationBackend for Tokens {
+            fn put(&self, t: &VerificationToken) -> Result<(), String> {
+                self.inner.put(t)
+            }
+            fn put_only(&self, t: &VerificationToken, now: u64) -> Result<(), String> {
+                self.inner.put_only(t, now)?;
+                if self.later.lock().unwrap().is_none() {
+                    *self.later.lock().unwrap() = Some(String::new());
+                    let user = t.user_id.as_deref().unwrap();
+                    self.sessions.revoke_all_for_user(user);
+                    let minted = VerificationStore::with_backend(Box::new(self.clone()))
+                        .mint_only(TokenKind::EmailChange, "b@example.com", user, None)?;
+                    *self.later.lock().unwrap() = Some(minted.plaintext);
+                }
+                Ok(())
+            }
+            fn get(&self, id: &str) -> Option<VerificationToken> {
+                self.inner.get(id)
+            }
+            fn by_prefix(&self, prefix: &str) -> Vec<VerificationToken> {
+                self.inner.by_prefix(prefix)
+            }
+            fn mark_consumed(&self, id: &str, now: u64) -> bool {
+                self.inner.mark_consumed(id, now)
+            }
+            fn consume_all_for_user(&self, user: &str, now: u64) -> Result<usize, String> {
+                self.inner.consume_all_for_user(user, now)
+            }
+            fn consume_all_for_email(&self, email: &str, now: u64) -> Result<usize, String> {
+                self.inner.consume_all_for_email(email, now)
+            }
+            fn unconsumed_for_user(&self, user: &str) -> Result<Vec<VerificationToken>, String> {
+                self.inner.unconsumed_for_user(user)
+            }
+            fn purge_expired(&self, now: u64) {
+                self.inner.purge_expired(now)
+            }
+        }
+        let user = "u-two-changes";
+        let auth = AuthContext::authenticated(user.into());
+        let tokens = Tokens::default();
+        let verification = VerificationStore::with_backend(Box::new(tokens.clone()));
+        with_user_ctx(true, &auth, |base, store, email, _| {
+            *store.row_override.lock().unwrap() = Some(serde_json::json!({ "id": user }));
+            let session = tokens.sessions.create(user.into());
+            let ctx = RouterContext {
+                session_store: &tokens.sessions,
+                verification: &verification,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let body = r#"{"newEmail":"a@example.com"}"#;
+            let token = Some(session.token.as_str());
+            let (status, body, _) = route(&ctx, HttpMethod::Post, NEW_EMAIL, body, token);
+            assert_eq!(status, 401, "{body}");
+            assert!(email.sent.lock().unwrap().is_empty());
+            let later = tokens.later.lock().unwrap().clone().unwrap();
+            assert_eq!(verification.check(&later, TokenKind::EmailChange), Ok(()));
+        });
+    }
+
     #[test]
     fn backup_code_storage_errors_do_not_grant_trust() {
         let auth = AuthContext::authenticated("backup-storage-error".into());
@@ -7184,7 +7308,7 @@ mod auth_gate_tests {
             fn insert(&self, _: &pylon_auth::Session) -> Result<(), String> {
                 Err("connection closed".into())
             }
-            fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
+            fn update(&self, _: &str, _: &pylon_auth::SessionChange) -> Result<bool, String> {
                 Err("connection closed".into())
             }
             fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
@@ -7192,7 +7316,7 @@ mod auth_gate_tests {
             }
             fn apply_attached(
                 &self,
-                _: &[pylon_auth::HostBinding],
+                _: &pylon_auth::AttachedHosts,
                 _: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 Err("connection closed".into())

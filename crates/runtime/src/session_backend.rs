@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::{HostBinding, HostChange, Session, SessionBackend};
+use pylon_auth::{AttachedHosts, HostBinding, HostChange, Session, SessionBackend, SessionChange};
 use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_sessions";
@@ -122,6 +122,59 @@ impl SqliteSessionBackend {
             .execute(sql, params)
             .map_err(|e| format!("sqlite session write failed: {e}"))
     }
+
+    /// The hosts that sessions are bound to, each with its attachments.
+    fn bound_hosts(&self) -> Result<Vec<HostBinding>, String> {
+        let conn = self.conn()?;
+        let read = || -> rusqlite::Result<Vec<HostBinding>> {
+            conn.prepare_cached(&format!(
+                "SELECT DISTINCT bound_host, bound_attachment FROM {TABLE}
+                 WHERE bound_host IS NOT NULL"
+            ))?
+            .query_map([], |row| {
+                Ok(HostBinding {
+                    host: row.get(0)?,
+                    attachment: row.get(1)?,
+                })
+            })?
+            .collect()
+        };
+        read().map_err(|e| format!("sqlite session read failed: {e}"))
+    }
+
+    /// Remove the sessions of a binding that were created before
+    /// `created_before`. Returns their tokens and user ids.
+    fn remove_bound(
+        &self,
+        binding: &HostBinding,
+        created_before: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn()?;
+        let remove = || -> rusqlite::Result<Vec<(String, String)>> {
+            conn.prepare_cached(&format!(
+                "DELETE FROM {TABLE}
+                 WHERE bound_host = ?1 AND bound_attachment IS ?2 AND created_at < ?3
+                 RETURNING token, user_id"
+            ))?
+            .query_map(
+                rusqlite::params![binding.host, binding.attachment, created_before as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+        };
+        remove().map_err(|e| format!("sqlite session write failed: {e}"))
+    }
+}
+
+/// Writes `change` to the row of token `$2`. `$1` is its value.
+fn update_sql(change: &SessionChange) -> String {
+    let set = match change {
+        SessionChange::Device(_) => "device = $1",
+        SessionChange::Tenant(_) => "tenant_id = $1",
+        SessionChange::SecondFactor(_) => "second_factor_at = $1",
+        SessionChange::User(_) => "user_id = $1, second_factor_at = NULL",
+    };
+    format!("UPDATE {TABLE} SET {set} WHERE token = $2")
 }
 
 /// Selects one session of user `$1` by its id `$2`. `$3` is its token when the
@@ -195,23 +248,17 @@ impl SessionBackend for SqliteSessionBackend {
         .map(|_| ())
     }
 
-    fn update(&self, session: &Session) -> Result<bool, String> {
-        self.execute(
-            &format!(
-                "UPDATE {TABLE} SET user_id = ?2, expires_at = ?3, device = ?4,
-                     tenant_id = ?5, is_guest = ?6, second_factor_at = ?7
-                 WHERE token = ?1"
-            ),
-            rusqlite::params![
-                session.token,
-                session.user_id,
-                session.expires_at as i64,
-                session.device,
-                session.tenant_id,
-                session.is_guest as i64,
-                session.second_factor_at.map(|n| n as i64),
-            ],
-        )
+    fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
+        let sql = update_sql(change);
+        match change {
+            SessionChange::Device(value) | SessionChange::User(value) => {
+                self.execute(&sql, rusqlite::params![value, token])
+            }
+            SessionChange::Tenant(value) => self.execute(&sql, rusqlite::params![value, token]),
+            SessionChange::SecondFactor(at) => {
+                self.execute(&sql, rusqlite::params![*at as i64, token])
+            }
+        }
         .map(|n| n > 0)
     }
 
@@ -228,57 +275,28 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn apply_attached(
         &self,
-        attached: &[HostBinding],
+        attached: &AttachedHosts,
         created_before: u64,
     ) -> Result<Vec<(String, String)>, String> {
-        let conn = self.conn()?;
-        let remove = || -> rusqlite::Result<Vec<(String, String)>> {
-            let bound: Vec<HostBinding> = conn
-                .prepare_cached(&format!(
-                    "SELECT DISTINCT bound_host, bound_attachment FROM {TABLE}
-                     WHERE bound_host IS NOT NULL"
-                ))?
-                .query_map([], |row| {
-                    Ok(HostBinding {
-                        host: row.get(0)?,
-                        attachment: row.get(1)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut removed = Vec::new();
-            for binding in bound {
-                match binding.change(attached) {
-                    HostChange::Keep => continue,
-                    HostChange::Attach(attachment) => {
-                        conn.prepare_cached(&format!(
+        let mut removed = Vec::new();
+        // Each write takes the connection for itself: requests that wait for
+        // it get their turn in between.
+        for binding in self.bound_hosts()? {
+            match attached.change(&binding) {
+                HostChange::Keep => {}
+                HostChange::Attach(attachment) => {
+                    self.execute(
+                        &format!(
                             "UPDATE {TABLE} SET bound_attachment = ?3
                              WHERE bound_host = ?1 AND bound_attachment IS ?2"
-                        ))?
-                        .execute(rusqlite::params![
-                            binding.host,
-                            binding.attachment,
-                            attachment
-                        ])?;
-                        continue;
-                    }
-                    HostChange::End => {}
+                        ),
+                        rusqlite::params![binding.host, binding.attachment, attachment],
+                    )?;
                 }
-                let mut delete = conn.prepare_cached(&format!(
-                    "DELETE FROM {TABLE}
-                     WHERE bound_host = ?1 AND bound_attachment IS ?2 AND created_at < ?3
-                     RETURNING token, user_id"
-                ))?;
-                let rows = delete.query_map(
-                    rusqlite::params![binding.host, binding.attachment, created_before as i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                for row in rows {
-                    removed.push(row?);
-                }
+                HostChange::End => removed.extend(self.remove_bound(&binding, created_before)?),
             }
-            Ok(removed)
-        };
-        remove().map_err(|e| format!("sqlite session apply_attached failed: {e}"))
+        }
+        Ok(removed)
     }
 
     fn rotate(
@@ -372,8 +390,7 @@ mod pg {
 
     impl PostgresSessionBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
+            conn.create_schema(&format!(
                     "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         token TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
@@ -396,9 +413,7 @@ mod pg {
                         ON {PG_TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                ))?;
             Ok(Self { conn })
         }
     }
@@ -491,23 +506,15 @@ mod pg {
             .map(|_| ())
         }
 
-        fn update(&self, session: &Session) -> Result<bool, String> {
-            self.execute(
-                &format!(
-                    "UPDATE {PG_TABLE} SET user_id = $2, expires_at = $3, device = $4,
-                         tenant_id = $5, is_guest = $6, second_factor_at = $7
-                     WHERE token = $1"
-                ),
-                &[
-                    &session.token,
-                    &session.user_id,
-                    &(session.expires_at as i64),
-                    &session.device,
-                    &session.tenant_id,
-                    &session.is_guest,
-                    &session.second_factor_at.map(|n| n as i64),
-                ],
-            )
+        fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
+            let sql = update_sql(change);
+            match change {
+                SessionChange::Device(value) | SessionChange::User(value) => {
+                    self.execute(&sql, &[value, &token])
+                }
+                SessionChange::Tenant(value) => self.execute(&sql, &[value, &token]),
+                SessionChange::SecondFactor(at) => self.execute(&sql, &[&(*at as i64), &token]),
+            }
             .map(|n| n > 0)
         }
 
@@ -524,7 +531,7 @@ mod pg {
 
         fn apply_attached(
             &self,
-            attached: &[HostBinding],
+            attached: &AttachedHosts,
             created_before: u64,
         ) -> Result<Vec<(String, String)>, String> {
             self.conn
@@ -542,7 +549,7 @@ mod pg {
                             host: row.get(0),
                             attachment: row.get(1),
                         };
-                        match binding.change(attached) {
+                        match attached.change(&binding) {
                             HostChange::Keep => continue,
                             HostChange::Attach(attachment) => {
                                 c.execute(
@@ -770,13 +777,23 @@ mod tests {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let mut session = Session::new("u".to_string());
         backend.insert(&session).unwrap();
-        session.device = Some("Safari on Mac".into());
-        assert_eq!(backend.update(&session), Ok(true));
+        for change in [
+            SessionChange::Device("Safari on Mac".into()),
+            SessionChange::Tenant(Some("org".into())),
+            SessionChange::User("v".into()),
+            SessionChange::SecondFactor(7),
+            SessionChange::Tenant(None),
+        ] {
+            change.apply(&mut session);
+            assert_eq!(backend.update(&session.token, &change), Ok(true));
+            assert_eq!(backend.load(&session.token), Ok(Some(session.clone())));
+        }
         let loaded = backend.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0], session);
         backend.remove(&session.token).unwrap();
-        assert_eq!(backend.update(&session), Ok(false));
+        let change = SessionChange::Tenant(None);
+        assert_eq!(backend.update(&session.token, &change), Ok(false));
         assert!(backend.load_all().unwrap().is_empty());
     }
 
@@ -796,7 +813,8 @@ mod tests {
             assert_eq!(backend.bind_host(&session.token, binding), Ok(true));
             assert_eq!(backend.bind_host(&session.token, &other), Ok(false));
             // No other write changes the host.
-            assert_eq!(backend.update(&session), Ok(true));
+            let change = SessionChange::Tenant(None);
+            assert_eq!(backend.update(&session.token, &change), Ok(true));
             let new = Session::new("u".to_string());
             assert_eq!(
                 backend.rotate(&session.token, Some(&binding.host), &new),
@@ -816,23 +834,28 @@ mod tests {
             left.sort_by_key(|b| b.clone().map(|b| (b.host, b.attachment)));
             left
         };
+        let none = AttachedHosts::default();
         // Sessions younger than the list stay.
-        assert_eq!(backend.apply_attached(&[], own.created_at), Ok(Vec::new()));
+        assert_eq!(
+            backend.apply_attached(&none, own.created_at),
+            Ok(Vec::new())
+        );
         assert_eq!(bound().len(), 6);
         let later = own.created_at + 60;
         let removed = backend
-            .apply_attached(std::slice::from_ref(&again), later)
+            .apply_attached(&AttachedHosts::from_iter([again.clone()]), later)
             .unwrap();
         assert_eq!(removed.len(), 2);
         // The binding without a name got the one on the list.
         let kept = vec![None, Some(again.clone()), Some(again), Some(unlisted)];
         assert_eq!(bound(), kept);
         // An unlisted host stays until it was on a list.
-        assert_eq!(backend.apply_attached(&[], later).unwrap().len(), 2);
-        let now = [HostBinding::new("c.test", Some("3".into()))];
-        assert_eq!(backend.apply_attached(&now, later), Ok(Vec::new()));
-        assert_eq!(bound(), vec![None, Some(now[0].clone())]);
-        assert_eq!(backend.apply_attached(&[], later).unwrap().len(), 1);
+        assert_eq!(backend.apply_attached(&none, later).unwrap().len(), 2);
+        let now = HostBinding::new("c.test", Some("3".into()));
+        let list = AttachedHosts::from_iter([now.clone()]);
+        assert_eq!(backend.apply_attached(&list, later), Ok(Vec::new()));
+        assert_eq!(bound(), vec![None, Some(now)]);
+        assert_eq!(backend.apply_attached(&none, later).unwrap().len(), 1);
         assert_eq!(backend.load_all().unwrap(), vec![own]);
     }
 }

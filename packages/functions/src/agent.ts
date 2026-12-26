@@ -448,6 +448,7 @@ async function runAgentLoop(
         status: string;
         updatedAt?: string;
         steps?: number;
+        streamId?: string | null;
         userId?: string | null;
         context?: unknown;
       };
@@ -498,7 +499,8 @@ async function runAgentLoop(
             op: "enqueueInput",
             runId: loaded.run.id,
             input,
-            ...(loaded.generation ? { generation: loaded.generation } : {}),
+            generation: loaded.generation ?? null,
+            streamId: loaded.run.streamId ?? null,
           },
         );
         ctx.stream.writeEvent(
@@ -534,12 +536,14 @@ async function runAgentLoop(
   // Sent with every write after the claim. The server refuses a write from
   // a loop whose run was taken over as stale.
   const loop: AgentLoopId = { generation: null, streamId: ctx.stream.id ?? null };
-  const write = (op: Record<string, unknown>) =>
-    ctx.runMutation<Record<string, unknown>>("__pylon_agent_write", {
-      ...op,
-      runId,
-      loop,
-    });
+  const write = async (op: Record<string, unknown>) => {
+    const written = await ctx.runMutation<Record<string, unknown>>(
+      "__pylon_agent_write",
+      { ...op, runId, loop },
+    );
+    if (typeof written.updatedAt === "string") loop.updatedAt = written.updatedAt;
+    return written;
+  };
 
   // 2. Claim the run FIRST (guarded inside the mutation's transaction —
   // the pre-flight check above races between concurrent turns), then

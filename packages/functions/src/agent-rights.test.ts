@@ -3,7 +3,7 @@
  * functions run against an in-memory store, so the rows they write are the
  * ones the checks read.
  */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { AGENT_INVOCATION, agent, type AgentDefinition } from "./agent";
 import { registerAgentInternals } from "./agent-internals";
 import type { FnDefinition } from "./types";
@@ -176,6 +176,48 @@ describe("steering", () => {
     );
   });
 
+  test("text for a turn that has just ended is refused for everyone", async () => {
+    for (const caller of [
+      { userId: "u1" },
+      { userId: "boss", isAdmin: true },
+    ] as Caller[]) {
+      for (const withoutGenerations of [false, true]) {
+        for (const again of [false, true]) {
+          const s = store({ withoutGenerations });
+          const streamId = "one";
+          await call(s, {}, { userId: "u1" }, { input: "go" }, {
+            streamId,
+            model: async () => {
+              const run = s.rows("AgentRun")[0];
+              const auth = { isAdmin: false, tenantId: null, roles: [], ...caller };
+              const send = (op: Record<string, unknown>) =>
+                (internals.get("__pylon_agent_write")!.handler as unknown as Handler)(
+                  { db: s.db, auth },
+                  { runId: run.id, ...op },
+                );
+              const seen = {
+                generation: withoutGenerations ? null : s.rows("_AgentGeneration")[0].id,
+                streamId,
+              };
+              // Between the caller's read and its write the turn ends, and
+              // perhaps the next one starts.
+              await send({ op: "setStatus", status: "failed", loop: seen });
+              if (again) await send({ op: "setStatus", status: "running", streamId: "two" });
+              await expect(
+                send({ op: "enqueueInput", input: "lost", ...seen }),
+              ).rejects.toMatchObject({
+                code: "RUN_BUSY",
+                message: "The turn that was generating has ended. Send the message again",
+              });
+              expect(run.pendingInput).toEqual([]);
+              return undefined;
+            },
+          });
+        }
+      }
+    }
+  });
+
   test("a live run with unknown rights takes no text from a user", async () => {
     const s = store({ withoutGenerations: true });
     const result = await whileRunning(s, { userId: "u1" }, async (runId) => {
@@ -252,6 +294,10 @@ describe("steering", () => {
 });
 
 describe("a run that a newer turn took over", () => {
+  afterEach(() => {
+    setSystemTime();
+  });
+
   const u1 = { userId: "u1" };
   const reply = (content: unknown[], stop_reason = "end_turn") => ({
     model: "m",
@@ -266,22 +312,24 @@ describe("a run that a newer turn took over", () => {
   async function takenOver(
     s: ReturnType<typeof store>,
     finish: () => unknown,
-    def: AgentDefinition = {},
+    streaming = true,
   ) {
+    const def: AgentDefinition = {};
     let newerDone!: () => void;
     const hold = new Promise<void>((r) => (newerDone = r));
     let newer!: Promise<unknown>;
     let before: Record<string, unknown> = {};
     let calls = 0;
     const older = await call(s, def, u1, { input: "first" }, {
-      streamId: "old",
+      streamId: streaming ? "old" : undefined,
       model: async () => {
         calls += 1;
         const run = s.rows("AgentRun")[0];
-        run.updatedAt = new Date(0).toISOString();
+        // Longer than the agent's timeout: the run counts as dead.
+        setSystemTime(new Date(Date.now() + 3_600_000));
         await new Promise<void>((generating) => {
           newer = call(s, def, u1, { input: "second", runId: run.id }, {
-            streamId: "new",
+            streamId: streaming ? "new" : undefined,
             model: async () => {
               generating();
               await hold;
@@ -318,12 +366,15 @@ describe("a run that a newer turn took over", () => {
     ],
   ];
   for (const withoutGenerations of [false, true]) {
-    for (const [name, finish] of endings) {
-      const where = withoutGenerations ? "on an older server" : "";
-      test(`the old loop ${name} and writes nothing ${where}`, async () => {
-        const s = store({ withoutGenerations });
-        expect(await takenOver(s, finish)).toMatchObject({ cancelled: true });
-      });
+    for (const streaming of [true, false]) {
+      for (const [name, finish] of endings) {
+        const where = withoutGenerations ? ", on an older server" : "";
+        const how = streaming ? "" : ", without a stream";
+        test(`the old loop ${name} and writes nothing${how}${where}`, async () => {
+          const s = store({ withoutGenerations });
+          expect(await takenOver(s, finish, streaming)).toMatchObject({ cancelled: true });
+        });
+      }
     }
   }
 

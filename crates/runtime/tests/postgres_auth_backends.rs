@@ -389,7 +389,7 @@ fn verification_store_keeps_a_pending_totp_secret_and_voids_inbox_tokens() {
     store()
         .store_pending_totp(&user, "sealed-3", "old")
         .unwrap();
-    store().discard_email_changes(&user).unwrap();
+    store().discard_minted(&change).unwrap();
     assert!(store()
         .consume(&change.plaintext, TokenKind::EmailChange)
         .is_err());
@@ -759,6 +759,53 @@ fn a_session_ends_during_its_refresh(store: &pylon_auth::SessionStore, rounds: u
     }
 }
 
+/// Requests that change one session at the same time, on one server or on
+/// two, keep each other's changes, also while it is refreshed.
+fn session_changes_add_up(
+    one: &pylon_auth::SessionStore,
+    two: &pylon_auth::SessionStore,
+    rounds: usize,
+) {
+    for _ in 0..rounds {
+        let user = format!("u-{:x}", rand::random::<u64>());
+        let session = one.create(user.clone());
+        let token = session.token.as_str();
+        assert!(two.get(token).is_some());
+        let org = || Some("org-1".to_string());
+        together(
+            || {
+                assert_eq!(one.mark_second_factor(token), Ok(true));
+                assert!(one.set_device(token, "phone".into()));
+            },
+            || assert_eq!(two.try_set_tenant(token, org()), Ok(true)),
+        );
+        for store in [one, two] {
+            let stored = store.get_current(token).unwrap();
+            assert_eq!(stored.tenant_id, org());
+            assert_eq!(stored.device.as_deref(), Some("phone"));
+            assert!(stored.second_factor_at.is_some());
+        }
+        // The server that made a change answers with it from memory too.
+        assert_eq!(two.get(token).unwrap().tenant_id, org());
+
+        let (refreshed, changed) = together(
+            || one.refresh(token).unwrap().unwrap(),
+            || two.try_set_tenant(token, None).unwrap(),
+        );
+        let stored = one.get(&refreshed.token).unwrap();
+        assert!(stored.second_factor_at.is_some());
+        if changed {
+            assert_eq!(stored.tenant_id, None);
+        }
+
+        assert!(one.upgrade(&refreshed.token, format!("{user}-real")));
+        let stored = two.get_current(&refreshed.token).unwrap();
+        assert_eq!(stored.user_id, format!("{user}-real"));
+        assert_eq!(stored.second_factor_at, None);
+        assert_eq!(stored.device.as_deref(), Some("phone"));
+    }
+}
+
 /// Of two requests that remove the last two links, one is refused.
 fn the_last_link_stays(accounts: &dyn AccountBackend, rounds: usize) {
     use pylon_auth::Unlink;
@@ -823,6 +870,17 @@ fn one_email_change_is_left(tokens: &pylon_auth::verification::VerificationStore
         let works = |t: &str| tokens.check(t, EmailChange).is_ok();
         assert!(works(&a) != works(&b));
         let live = if works(&a) { &a } else { &b };
+        // Giving up on one that was replaced leaves the later one.
+        let earlier = tokens
+            .mint_only(TotpEnroll, "", &format!("{user}-2"), None)
+            .unwrap();
+        let later = tokens
+            .mint_only(TotpEnroll, "", &format!("{user}-2"), None)
+            .unwrap();
+        tokens.discard_minted(&earlier).unwrap();
+        assert!(tokens.check(&later.plaintext, TotpEnroll).is_ok());
+        tokens.discard_minted(&later).unwrap();
+        assert!(tokens.check(&later.plaintext, TotpEnroll).is_err());
         assert!(tokens.check(live, TotpEnroll).is_err());
         assert!(tokens.consume(live, EmailChange).is_ok());
         assert!(tokens.check(live, EmailChange).is_err());
@@ -971,6 +1029,17 @@ fn in_process_stores_decide_and_write_in_one_step() {
         )),
         500,
     );
+    let store = pylon_auth::SessionStore::new();
+    session_changes_add_up(&store, &store, 500);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sessions.db");
+    let server = || {
+        let backend = SqliteSessionBackend::open(file.to_str().unwrap()).unwrap();
+        pylon_auth::SessionStore::with_backend(Box::new(backend))
+    };
+    let (one, two) = (server(), server());
+    session_changes_add_up(&one, &two, 200);
+    session_changes_add_up(&one, &one, 200);
     the_last_link_stays(&pylon_auth::InMemoryAccountBackend::new(), 200);
     the_last_link_stays(&SqliteAccountBackend::in_memory().unwrap(), 200);
     one_email_change_is_left(&VerificationStore::new(), 200);
@@ -992,6 +1061,13 @@ fn postgres_stores_decide_and_write_in_one_step() {
         )),
         200,
     );
+    let server = || {
+        let backend = PostgresSessionBackend::with_pool(pool.clone()).unwrap();
+        pylon_auth::SessionStore::with_backend(Box::new(backend))
+    };
+    let (one, two) = (server(), server());
+    session_changes_add_up(&one, &two, 100);
+    session_changes_add_up(&one, &one, 100);
     the_last_link_stays(
         &PostgresAccountBackend::with_pool(pool.clone()).unwrap(),
         100,
@@ -1002,4 +1078,41 @@ fn postgres_stores_decide_and_write_in_one_step() {
         )),
         100,
     );
+}
+
+/// Servers that start for the first time on one empty database.
+#[test]
+fn servers_that_start_together_create_the_tables() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let admin = pool(&url);
+    let joined = if url.contains('?') { '&' } else { '?' };
+    for round in 0..5 {
+        let schema = format!("start_together_{}_{round}", std::process::id());
+        admin
+            .with_client(|c| c.batch_execute(&format!("CREATE SCHEMA {schema}")))
+            .unwrap();
+        let empty = format!("{url}{joined}options=-csearch_path%3D{schema}");
+        let ready = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let pool = PgPool::connect(&empty, 1, Duration::from_secs(10)).unwrap();
+                    ready.wait();
+                    PostgresSessionBackend::with_pool(Arc::clone(&pool)).unwrap();
+                    PostgresAccountBackend::with_pool(pool).unwrap();
+                });
+            }
+        });
+        let tables: i64 = admin
+            .with_client(|c| {
+                let count = "SELECT count(*) FROM pg_tables WHERE schemaname = $1";
+                let row = c.query_one(count, &[&schema])?;
+                c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))?;
+                Ok(row.get(0))
+            })
+            .unwrap();
+        assert!(tables >= 2, "{tables} tables");
+    }
 }

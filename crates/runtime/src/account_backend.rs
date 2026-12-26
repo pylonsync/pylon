@@ -439,9 +439,8 @@ mod pg {
 
     impl PostgresAccountBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         id TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
                         provider_id TEXT NOT NULL,
@@ -462,9 +461,7 @@ mod pg {
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS avatar_url TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS external_orgs TEXT;"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

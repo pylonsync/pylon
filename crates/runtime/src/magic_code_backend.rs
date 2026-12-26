@@ -185,18 +185,15 @@ mod pg {
 
     impl PostgresMagicCodeBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {PG_TABLE} (
                         email TEXT PRIMARY KEY,
                         code TEXT NOT NULL,
                         expires_at BIGINT NOT NULL,
                         attempts INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

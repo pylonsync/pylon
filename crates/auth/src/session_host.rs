@@ -25,6 +25,7 @@
 //! lookup with [`SessionStore::set_tenant_host_lookup`]. Without one, no
 //! session is bound.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -72,28 +73,45 @@ impl HostBinding {
         let differs = matches!((self.named(), other.named()), (Some(a), Some(b)) if a != b);
         self.host == other.host && !differs
     }
+}
 
-    /// What a new list of hosts means for a session with this binding.
-    /// `attached` has every host on the list; an own host of the app is
-    /// [`HostBinding::unlisted`] in it.
-    pub fn change(&self, attached: &[HostBinding]) -> HostChange {
-        let Some(now) = attached.iter().find(|a| a.host == self.host) else {
-            return match self.attachment.as_deref() {
-                Some(Self::UNLISTED) => HostChange::Keep,
+/// A list of hosts, with the attachment of each. An own host of the app is
+/// [`HostBinding::unlisted`] in it.
+#[derive(Debug, Clone, Default)]
+pub struct AttachedHosts(HashMap<String, Option<String>>);
+
+impl FromIterator<HostBinding> for AttachedHosts {
+    /// The first entry of a host counts.
+    fn from_iter<I: IntoIterator<Item = HostBinding>>(hosts: I) -> Self {
+        let mut by_host = HashMap::new();
+        for HostBinding { host, attachment } in hosts {
+            by_host.entry(host).or_insert(attachment);
+        }
+        Self(by_host)
+    }
+}
+
+impl AttachedHosts {
+    /// What this list means for a session that is bound to `bound`. One
+    /// lookup, however long the list is.
+    pub fn change(&self, bound: &HostBinding) -> HostChange {
+        let Some(now) = self.0.get(&bound.host) else {
+            return match bound.attachment.as_deref() {
+                Some(HostBinding::UNLISTED) => HostChange::Keep,
                 _ => HostChange::End,
             };
         };
-        match self.named() {
-            _ if now.attachment == self.attachment => HostChange::Keep,
-            None => HostChange::Attach(now.attachment.clone()),
+        match bound.named() {
+            _ if *now == bound.attachment => HostChange::Keep,
+            None => HostChange::Attach(now.clone()),
             // The list names no attachments.
-            Some(_) if now.attachment.is_none() => HostChange::Keep,
+            Some(_) if now.is_none() => HostChange::Keep,
             Some(_) => HostChange::End,
         }
     }
 }
 
-/// See [`HostBinding::change`].
+/// See [`AttachedHosts::change`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostChange {
     Keep,
@@ -279,19 +297,21 @@ impl SessionStore {
         })
     }
 
-    /// Apply a new list of hosts to the bound sessions ([`HostBinding::change`]):
-    /// end those whose host was detached, on every server. Only sessions created before `created_before` (Unix
+    /// Apply a new list of hosts to the bound sessions
+    /// ([`AttachedHosts::change`]): end those whose host was detached, on
+    /// every server. Only sessions created before `created_before` (Unix
     /// seconds) end: `attached` may be older than a later one. Returns how
     /// many ended. `Err` when the backend keeps them; safe to call again.
     pub fn end_detached(
         &self,
-        attached: &[HostBinding],
+        attached: &AttachedHosts,
         created_before: u64,
     ) -> Result<usize, String> {
         let mut ended: Vec<(String, String)> = match &self.backend {
             Some(backend) => backend.apply_attached(attached, created_before)?,
             None => Vec::new(),
         };
+        let mut detached = Vec::new();
         {
             let mut cache = self.sessions.lock().unwrap();
             for cached in cache.by_token.values_mut() {
@@ -299,21 +319,22 @@ impl SessionStore {
                 let Some(bound) = &mut session.bound_host else {
                     continue;
                 };
-                match bound.change(attached) {
+                match attached.change(bound) {
                     HostChange::Keep => {}
                     HostChange::Attach(attachment) => bound.attachment = attachment,
                     HostChange::End if session.created_at < created_before => {
-                        ended.push((session.token.clone(), session.user_id.clone()));
+                        detached.push((session.token.clone(), session.user_id.clone()));
                     }
                     HostChange::End => {}
                 }
             }
-            ended.sort();
-            ended.dedup();
-            for (token, _) in &ended {
+            for (token, _) in ended.iter().chain(&detached) {
                 cache.remove(token);
             }
         }
+        ended.append(&mut detached);
+        ended.sort();
+        ended.dedup();
         self.sessions_ended(ended.iter().map(|(_, u)| u.as_str()), SessionEnd::Revoked);
         Ok(ended.len())
     }
@@ -424,11 +445,12 @@ mod tests {
         let bound = store.create_on(Some(TENANT), "u".into(), None);
         let own = store.create("u".into());
         let later = crate::now_secs() + 1;
-        let attached = [HostBinding::new(TENANT, None)];
+        let attached = AttachedHosts::from_iter([HostBinding::new(TENANT, None)]);
+        let none = AttachedHosts::default();
         assert_eq!(store.end_detached(&attached, later), Ok(0));
         // Created after the list was requested.
-        assert_eq!(store.end_detached(&[], bound.created_at), Ok(0));
-        assert_eq!(store.end_detached(&[], later), Ok(1));
+        assert_eq!(store.end_detached(&none, bound.created_at), Ok(0));
+        assert_eq!(store.end_detached(&none, later), Ok(1));
         assert_eq!(store.end_detached(&attached, later), Ok(0));
         assert!(store.get(&bound.token).is_none());
         assert!(store.get(&own.token).is_some());
@@ -455,7 +477,8 @@ mod tests {
             // The host is now the app's own.
             (&on(Some("1")), vec![unlisted.clone()], end),
         ] {
-            assert_eq!(bound.change(&list), change, "{bound:?} with {list:?}");
+            let list = AttachedHosts::from_iter(list);
+            assert_eq!(list.change(bound), change, "{bound:?} with {list:?}");
         }
     }
 
@@ -468,7 +491,8 @@ mod tests {
         let new = store.create_on(Some(TENANT), "u".into(), None);
         assert!(store.get_for(&old.token, token(TENANT)).is_none());
         assert!(store.get_for(&new.token, token(TENANT)).is_some());
-        let attached = [HostBinding::new(TENANT, Some("dom_2".into()))];
+        let now = HostBinding::new(TENANT, Some("dom_2".into()));
+        let attached = AttachedHosts::from_iter([now]);
         assert_eq!(store.end_detached(&attached, crate::now_secs() + 1), Ok(1));
         assert!(store.get(&old.token).is_none());
         assert!(store.get(&new.token).is_some());

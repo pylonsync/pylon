@@ -1545,8 +1545,29 @@ pub(super) fn rate_limited(
     account: Option<&str>,
     message: &str,
 ) -> Option<(u16, String)> {
-    use pylon_auth::rate_limit::{AuthRateLimiter, RateLimitDecision};
-    match AuthRateLimiter::shared().check(bucket, ctx.peer_ip, account) {
+    let limiter = pylon_auth::rate_limit::AuthRateLimiter::shared();
+    limit_refusal(ctx, limiter.check(bucket, ctx.peer_ip, account), message)
+}
+
+/// The answer [`rate_limited`] would give, without counting this request. For
+/// a check before something single-use is used up.
+pub(super) fn would_be_rate_limited(
+    ctx: &RouterContext,
+    bucket: pylon_auth::rate_limit::AuthBucket,
+    account: Option<&str>,
+    message: &str,
+) -> Option<(u16, String)> {
+    let limiter = pylon_auth::rate_limit::AuthRateLimiter::shared();
+    limit_refusal(ctx, limiter.peek(bucket, ctx.peer_ip, account), message)
+}
+
+fn limit_refusal(
+    ctx: &RouterContext,
+    decision: pylon_auth::rate_limit::RateLimitDecision,
+    message: &str,
+) -> Option<(u16, String)> {
+    use pylon_auth::rate_limit::RateLimitDecision;
+    match decision {
         RateLimitDecision::Allow => None,
         RateLimitDecision::Deny { retry_after_secs } => {
             ctx.add_response_header("Retry-After", retry_after_secs.to_string());

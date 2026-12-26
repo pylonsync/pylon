@@ -252,6 +252,41 @@ impl AuthRateLimiter {
         RateLimitDecision::Allow
     }
 
+    /// What [`Self::check`] would answer now, without counting the request.
+    pub fn peek(
+        &self,
+        bucket: AuthBucket,
+        ip: &str,
+        account_key: Option<&str>,
+    ) -> RateLimitDecision {
+        self.peek_at(bucket, ip, account_key, now_secs())
+    }
+
+    fn peek_at(
+        &self,
+        bucket: AuthBucket,
+        ip: &str,
+        account_key: Option<&str>,
+        now: u64,
+    ) -> RateLimitDecision {
+        let (ip_cap, acct_cap) = bucket.caps();
+        let ip = (bucket, ip_key(ip));
+        let account = account_key.map(|key| (bucket, account_key_digest(key)));
+        let retry = blocked(&self.per_ip, &ip, IP_WINDOW_SECS, ip_cap, now).or_else(|| {
+            blocked(
+                &self.per_account,
+                &account?,
+                ACCOUNT_WINDOW_SECS,
+                acct_cap,
+                now,
+            )
+        });
+        match retry {
+            Some(retry_after_secs) => RateLimitDecision::Deny { retry_after_secs },
+            None => RateLimitDecision::Allow,
+        }
+    }
+
     /// Drop the windows that have ended, at most once a minute (the check
     /// that does it pays one pass over each map).
     fn sweep_expired(&self, now: u64) {
@@ -351,6 +386,20 @@ fn bump(
     None
 }
 
+/// Seconds until `key` has room again, when its window is full.
+fn blocked(
+    map: &Mutex<HashMap<(AuthBucket, String), Counter>>,
+    key: &(AuthBucket, String),
+    window_secs: u64,
+    cap: u32,
+    now: u64,
+) -> Option<u64> {
+    let counters = map.lock().unwrap();
+    let counter = counters.get(key)?;
+    let ends = counter.window_start + window_secs;
+    (now < ends && counter.count >= cap).then(|| ends - now)
+}
+
 fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -362,6 +411,39 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peek_answers_like_the_check_and_counts_nothing() {
+        let rl = AuthRateLimiter::new();
+        let bucket = AuthBucket::Send;
+        let (ip_cap, acct_cap) = bucket.caps();
+        let allow = RateLimitDecision::Allow;
+        let peek = |ip: &str, account, now| rl.peek_at(bucket, ip, account, now);
+        for _ in 0..ip_cap {
+            for _ in 0..2 * ip_cap {
+                assert_eq!(peek("1.2.3.4", Some("a"), 100), allow);
+            }
+            assert_eq!(rl.check_at(bucket, "1.2.3.4", Some("a"), 100), allow);
+        }
+        let denied = peek("1.2.3.4", Some("b"), 130);
+        assert_eq!(denied, rl.check_at(bucket, "1.2.3.4", Some("b"), 130));
+        assert_eq!(
+            denied,
+            RateLimitDecision::Deny {
+                retry_after_secs: 30
+            }
+        );
+        assert_eq!(peek("1.2.3.4", None, 160), allow);
+        for n in ip_cap..acct_cap {
+            let ip = format!("5.6.7.{n}");
+            assert_eq!(rl.check_at(bucket, &ip, Some("a"), 100), allow);
+        }
+        assert!(matches!(
+            peek("5.6.8.1", Some("a"), 100),
+            RateLimitDecision::Deny { .. }
+        ));
+        assert_eq!(peek("5.6.8.1", Some("a"), 100 + 3600), allow);
+    }
 
     #[test]
     fn allows_within_cap() {

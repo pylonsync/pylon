@@ -341,9 +341,8 @@ mod pg {
 
     impl PostgresOidcTokenBackend {
         pub fn with_pool(conn: Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {TABLE} (
+            conn.create_schema(&format!(
+                "CREATE TABLE IF NOT EXISTS {TABLE} (
                         token_hash TEXT PRIMARY KEY,
                         kind TEXT NOT NULL,
                         grant_id TEXT NOT NULL,
@@ -370,9 +369,7 @@ mod pg {
                     );
                     CREATE INDEX IF NOT EXISTS {CODE_TABLE}_user_idx ON {CODE_TABLE}(user_id);
                     CREATE INDEX IF NOT EXISTS {CODE_TABLE}_exp_idx ON {CODE_TABLE}(expires_at);"
-                ))
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+            ))?;
             Ok(Self { conn })
         }
     }

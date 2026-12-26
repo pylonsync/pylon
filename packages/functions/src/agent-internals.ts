@@ -39,6 +39,8 @@ export const RUN_SUPERSEDED = "RUN_SUPERSEDED";
 export interface AgentLoopId {
   generation: string | null;
   streamId: string | null;
+  /** The run's `updatedAt` after this loop's last write. */
+  updatedAt?: string;
 }
 
 interface GenerationRow {
@@ -139,7 +141,8 @@ function runBusy(message: string): Error {
 
 /** Whether the loop that sent `args` still owns the run. `loop` holds what
  *  its claim got: the generation (`null` on a server without the entity) and
- *  the stream id. A later claim replaces both. */
+ *  the stream id (`null` when the call does not stream). A later claim
+ *  replaces both. */
 async function ownsRun(
   ctx: QueryCtx | MutationCtx,
   run: RunRow,
@@ -151,13 +154,24 @@ async function ownsRun(
   return (generation?.id ?? null) === (loop.generation ?? null);
 }
 
+/** Whether the run is unchanged since the loop's last write. Tells two loops
+ *  apart that have neither a generation nor a stream id: a claim takes over
+ *  a run only when `updatedAt` is old, and always moves it forward. */
+function isLatestWriter(run: RunRow, args: Record<string, unknown>): boolean {
+  const loop = args.loop as AgentLoopId;
+  if (loop.generation || loop.streamId) return true;
+  return (
+    Date.parse(String(run.updatedAt)) === Date.parse(String(loop.updatedAt))
+  );
+}
+
 /** Refuse a write from a loop whose run was taken over. */
 async function requireOwningLoop(
   ctx: MutationCtx,
   run: RunRow,
   args: Record<string, unknown>,
 ): Promise<void> {
-  if (await ownsRun(ctx, run, args)) return;
+  if ((await ownsRun(ctx, run, args)) && isLatestWriter(run, args)) return;
   const err = new Error("A newer turn took over this run");
   (err as { code?: string }).code = RUN_SUPERSEDED;
   throw err;
@@ -303,8 +317,9 @@ export function registerAgentInternals(
             content: args.content ?? null,
             createdAt: nowIso(),
           });
-          await ctx.db.update("AgentRun", runId, { updatedAt: nowIso() });
-          return { id, seq };
+          const updatedAt = nowIso();
+          await ctx.db.update("AgentRun", runId, { updatedAt });
+          return { id, seq, updatedAt };
         }
         case "setStatus": {
           const runId = String(args.runId ?? "");
@@ -359,7 +374,7 @@ export function registerAgentInternals(
             if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
           }
           const updated = await ctx.db.update("AgentRun", runId, patch);
-          return { updated, generation };
+          return { updated, generation, updatedAt: patch.updatedAt };
         }
         case "enqueueInput": {
           // Steering: the caller sent a message while a generation was
@@ -368,15 +383,23 @@ export function registerAgentInternals(
           // boundary, where the message order stays replayable.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
+          const generation = await readGeneration(ctx, runId);
+          // The caller saw a live generation and was checked against it.
+          // Text queued for one that has ended is never read.
+          if (
+            run.status !== "running" ||
+            (generation?.id ?? null) !== (args.generation ?? null) ||
+            (run.streamId ?? null) !== (args.streamId ?? null)
+          ) {
+            throw runBusy(
+              "The turn that was generating has ended. Send the message again",
+            );
+          }
           // The running loop acts on this text with its own rights, not the
           // caller's, so the caller must have at least those.
-          const generation = await readGeneration(ctx, runId);
           if (
             !ctx.auth.isAdmin &&
             (!generation ||
-              // The caller was checked against an earlier generation.
-              (typeof args.generation === "string" &&
-                generation.id !== args.generation) ||
               (generation.streamId ?? null) !== (run.streamId ?? null) ||
               !hasRightsOf(ctx.auth, generation))
           ) {
@@ -437,7 +460,12 @@ export function registerAgentInternals(
             }
           }
           await ctx.db.update("AgentRun", runId, patch);
-          return { input: queue, cancelRequested, completed };
+          return {
+            input: queue,
+            cancelRequested,
+            completed,
+            updatedAt: patch.updatedAt,
+          };
         }
         case "requestCancel": {
           const runId = String(args.runId ?? "");

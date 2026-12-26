@@ -316,8 +316,7 @@ mod pg {
 
     impl PostgresPhoneCodeBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
-            conn.with_client(|c| {
-                c.batch_execute(
+            conn.create_schema(
                     "CREATE TABLE IF NOT EXISTS _pylon_phone_codes (
                         phone TEXT PRIMARY KEY,
                         code TEXT NOT NULL,
@@ -326,9 +325,7 @@ mod pg {
                         attempts BIGINT NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS _pylon_phone_codes_exp_idx ON _pylon_phone_codes(expires_at);",
-                )
-            })
-            .map_err(|e| format!("PG init schema: {e}"))?;
+                )?;
             let sweeper = SweeperStop::new();
             let pool_weak = Arc::downgrade(&conn);
             spawn_sweeper(sweeper.clone_signal(), move |now| {
