@@ -7073,6 +7073,109 @@ mod auth_gate_tests {
         });
     }
 
+    /// The request that has a place under the mail limit keeps it while its
+    /// proof is checked, whatever else comes from the same address.
+    #[test]
+    fn a_send_place_is_held_while_the_proof_is_checked() {
+        use pylon_auth::code_policy::CodePurpose;
+        use pylon_auth::rate_limit::{AuthBucket, AuthRateLimiter, RateLimitDecision};
+        use pylon_auth::{InMemoryMagicCodeBackend, MagicCode, MagicCodeBackend, MagicCodeStore};
+        const PEER: &str = "10.78.0.2";
+        fn fill_limit() {
+            let limiter = AuthRateLimiter::shared();
+            while limiter.check(AuthBucket::Send, PEER, None) == RateLimitDecision::Allow {}
+        }
+        /// Other requests take every free place while a code is used up.
+        struct Busy(InMemoryMagicCodeBackend);
+        impl MagicCodeBackend for Busy {
+            fn replace(
+                &self,
+                email: &str,
+                seen: Option<&MagicCode>,
+                code: &MagicCode,
+            ) -> Result<bool, String> {
+                self.0.replace(email, seen, code)
+            }
+            fn get(&self, email: &str) -> Option<MagicCode> {
+                self.0.get(email)
+            }
+            fn remove(&self, email: &str) {
+                self.0.remove(email)
+            }
+            fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+                fill_limit();
+                self.0.consume(email, code)
+            }
+            fn bump_attempts(&self, email: &str) {
+                self.0.bump_attempts(email)
+            }
+            fn load_all(&self) -> Vec<MagicCode> {
+                self.0.load_all()
+            }
+        }
+        let user = "u-send-place";
+        let auth = AuthContext::authenticated(user.into());
+        with_user_ctx(true, &auth, |ctx, store, email, _| {
+            *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                "id": user,
+                "email": "alice@example.com",
+                "emailVerified": "2026-01-01T00:00:00Z",
+            }));
+            let session = ctx.session_store.create(user.into());
+            let codes = MagicCodeStore::with_backend(Box::new(Busy(Default::default())));
+            let code = codes
+                .try_create_for(CodePurpose::EmailChange, user, "alice@example.com", "")
+                .unwrap();
+            let ctx = RouterContext {
+                peer_ip: PEER,
+                magic_codes: &codes,
+                response_headers: RefCell::new(Vec::new()),
+                ..*ctx
+            };
+            let body = serde_json::json!({ "newEmail": "new@example.com", "emailCode": code });
+            let token = Some(session.token.as_str());
+            let (status, body, _) =
+                route(&ctx, HttpMethod::Post, NEW_EMAIL, &body.to_string(), token);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(email.sent.lock().unwrap().len(), 1);
+        });
+    }
+
+    /// Every character of a password counts, also when all are spaces.
+    #[test]
+    fn a_password_of_spaces_is_a_password() {
+        let user = "u-spaces";
+        let auth = AuthContext::authenticated(user.into());
+        with_user_ctx(true, &auth, |ctx, store, _, _| {
+            *store.row_override.lock().unwrap() = Some(serde_json::json!({
+                "id": user,
+                "email": "alice@example.com",
+                "passwordHash": pylon_auth::password::hash_password("          "),
+            }));
+            let session = ctx.session_store.create(user.into());
+            let ctx = RouterContext {
+                peer_ip: "10.78.0.3",
+                response_headers: RefCell::new(Vec::new()),
+                ..*ctx
+            };
+            let change = |password: &str| {
+                let body = serde_json::json!({
+                    "newEmail": "new@example.com",
+                    "currentPassword": password,
+                });
+                let token = Some(session.token.as_str());
+                route(&ctx, HttpMethod::Post, NEW_EMAIL, &body.to_string(), token)
+            };
+            for (password, refused) in [("", "PROOF_REQUIRED"), ("  ", "WRONG_PASSWORD")] {
+                let (status, body, _) = change(password);
+                assert_eq!(status, 401);
+                assert!(body.contains(refused), "{body}");
+            }
+            let (status, body, _) = change("          ");
+            assert_eq!(status, 200, "{body}");
+        });
+    }
+
     /// A session that ends while its email change is stored takes back that
     /// change, and not one that another session asked for since.
     #[test]

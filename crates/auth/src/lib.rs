@@ -2741,7 +2741,11 @@ impl MagicCodeStore {
                     expires_at: now + CODE_TTL_SECS,
                     attempts: 0,
                 };
-                match self.backend.replace(slot, seen.as_ref(), &issued) {
+                let stored = self.backend.replace(slot, seen.as_ref(), &issued);
+                if stored != Ok(true) {
+                    self.guard.not_sent(key, now);
+                }
+                match stored {
                     Ok(true) => Ok(code),
                     // Another server sent a code, and that one stays.
                     Ok(false) => Err(MagicCodeError::Throttled {

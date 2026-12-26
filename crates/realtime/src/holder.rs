@@ -5,7 +5,7 @@
 //! for (spectators, say). When the player moves to another shard, its new
 //! ticket goes only to the connections of the same caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::{ShardAuth, SubscriberId};
@@ -86,39 +86,60 @@ fn rank(id: &SubscriberId, auth: &ShardAuth) -> u8 {
 /// The holders of ids whose last connection ended, so a player whose
 /// connection is down when it moves still gets its ticket.
 #[derive(Default)]
-pub(crate) struct Departed(HashMap<SubscriberId, (ShardAuth, Instant)>);
+pub(crate) struct Departed {
+    holders: HashMap<SubscriberId, (ShardAuth, Instant)>,
+    /// Every insert, oldest first. One whose time is not the holder's is out
+    /// of date: the id was removed or inserted again since.
+    expiry: VecDeque<(Instant, SubscriberId)>,
+}
 
 impl Departed {
     pub(crate) fn insert(&mut self, id: &SubscriberId, auth: &ShardAuth) {
         self.insert_at(id, auth, Instant::now());
     }
 
+    /// The caller holds the shard's locks, so this does constant work on
+    /// average, also when the map is full.
     fn insert_at(&mut self, id: &SubscriberId, auth: &ShardAuth, now: Instant) {
-        if let Some((known, at)) = self.0.get(id) {
+        self.drop_expired(now);
+        match self.holders.get(id) {
             // Another caller that used the id later does not take it over.
-            let live = now.duration_since(*at) < DEPARTED_TTL;
-            if live && rank(id, known) > rank(id, auth) {
-                return;
-            }
-        } else if self.0.len() >= MAX_DEPARTED {
-            self.0
-                .retain(|_, (_, at)| now.duration_since(*at) < DEPARTED_TTL);
-            if self.0.len() >= MAX_DEPARTED {
-                return;
-            }
+            Some((known, _)) if rank(id, known) > rank(id, auth) => return,
+            None if self.holders.len() >= MAX_DEPARTED => return,
+            _ => {}
         }
-        self.0.insert(id.clone(), (auth.clone(), now));
+        // At most half of a full queue is current, so this runs once in at
+        // least `MAX_DEPARTED` inserts.
+        if self.expiry.len() >= 2 * MAX_DEPARTED {
+            let holders = &self.holders;
+            self.expiry
+                .retain(|(at, id)| holders.get(id).is_some_and(|(_, t)| t == at));
+        }
+        self.holders.insert(id.clone(), (auth.clone(), now));
+        self.expiry.push_back((now, id.clone()));
+    }
+
+    fn drop_expired(&mut self, now: Instant) {
+        while let Some((at, id)) = self.expiry.front() {
+            if now.duration_since(*at) < DEPARTED_TTL {
+                break;
+            }
+            if self.holders.get(id).is_some_and(|(_, t)| t == at) {
+                self.holders.remove(id);
+            }
+            self.expiry.pop_front();
+        }
     }
 
     pub(crate) fn get(&self, id: &SubscriberId) -> Option<&ShardAuth> {
-        self.0
+        self.holders
             .get(id)
             .filter(|(_, at)| at.elapsed() < DEPARTED_TTL)
             .map(|(auth, _)| auth)
     }
 
     pub(crate) fn remove(&mut self, id: &SubscriberId) {
-        self.0.remove(id);
+        self.holders.remove(id);
     }
 }
 
@@ -194,5 +215,48 @@ mod tests {
         assert_eq!(d.get(&p1).unwrap().user_id.as_deref(), Some("p1"));
         d.remove(&p1);
         assert!(d.get(&p1).is_none());
+    }
+
+    #[test]
+    fn departed_holders_expire_in_order_within_the_size_limit() {
+        let start = Instant::now();
+        let id = |n: usize| SubscriberId::new(format!("p{n}"));
+        let ms = Duration::from_millis;
+        let mut d = Departed::default();
+        for n in 0..MAX_DEPARTED {
+            d.insert_at(&id(n), &session("u"), start + ms(n as u64));
+        }
+        // Full: a new id is not recorded, a known one is recorded again.
+        let late = start + DEPARTED_TTL - ms(1);
+        d.insert_at(&id(MAX_DEPARTED), &session("u"), late);
+        d.insert_at(&id(0), &session("v"), late);
+        assert_eq!(d.holders.len(), MAX_DEPARTED);
+        assert!(!d.holders.contains_key(&id(MAX_DEPARTED)));
+
+        // The time of p1 is over, that of p0 started again, and p2 is live.
+        d.insert_at(
+            &id(MAX_DEPARTED),
+            &session("u"),
+            start + DEPARTED_TTL + ms(1),
+        );
+        assert_eq!(d.holders.len(), MAX_DEPARTED);
+        assert!(d.holders.contains_key(&id(MAX_DEPARTED)));
+        assert!(!d.holders.contains_key(&id(1)));
+        assert!(d.holders.contains_key(&id(0)) && d.holders.contains_key(&id(2)));
+    }
+
+    #[test]
+    fn a_player_that_keeps_reconnecting_does_not_grow_the_queue() {
+        let p1 = SubscriberId::new("p1");
+        let start = Instant::now();
+        let mut d = Departed::default();
+        for n in 0..5 * MAX_DEPARTED as u64 {
+            d.insert_at(&p1, &session("p1"), start + Duration::from_micros(n));
+            assert!(d.expiry.len() <= 2 * MAX_DEPARTED);
+        }
+        assert_eq!(d.holders.len(), 1);
+        // The current entry survives: the holder still expires.
+        d.drop_expired(start + DEPARTED_TTL + Duration::from_secs(1));
+        assert!(d.holders.is_empty() && d.expiry.is_empty());
     }
 }

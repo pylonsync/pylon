@@ -43,6 +43,12 @@ export interface AgentLoopId {
   updatedAt?: string;
 }
 
+/** The version of a run that a continuation read before it claims the run. */
+export interface LoadedRun {
+  updatedAt: string | null;
+  generation: string | null;
+}
+
 interface GenerationRow {
   id: string;
   streamId: string | null;
@@ -151,18 +157,22 @@ async function ownsRun(
   const loop = args.loop as AgentLoopId | undefined;
   if (!loop || (loop.streamId ?? null) !== (run.streamId ?? null)) return false;
   const generation = await readGeneration(ctx, run.id);
-  return (generation?.id ?? null) === (loop.generation ?? null);
+  return (
+    (generation?.id ?? null) === (loop.generation ?? null) &&
+    isLatestWriter(run, loop)
+  );
 }
 
 /** Whether the run is unchanged since the loop's last write. Tells two loops
  *  apart that have neither a generation nor a stream id: a claim takes over
  *  a run only when `updatedAt` is old, and always moves it forward. */
-function isLatestWriter(run: RunRow, args: Record<string, unknown>): boolean {
-  const loop = args.loop as AgentLoopId;
+function isLatestWriter(run: RunRow, loop: AgentLoopId): boolean {
   if (loop.generation || loop.streamId) return true;
-  return (
-    Date.parse(String(run.updatedAt)) === Date.parse(String(loop.updatedAt))
-  );
+  return sameTime(run.updatedAt, loop.updatedAt);
+}
+
+function sameTime(a: unknown, b: unknown): boolean {
+  return Date.parse(String(a)) === Date.parse(String(b));
 }
 
 /** Refuse a write from a loop whose run was taken over. */
@@ -171,7 +181,7 @@ async function requireOwningLoop(
   run: RunRow,
   args: Record<string, unknown>,
 ): Promise<void> {
-  if ((await ownsRun(ctx, run, args)) && isLatestWriter(run, args)) return;
+  if (await ownsRun(ctx, run, args)) return;
   const err = new Error("A newer turn took over this run");
   (err as { code?: string }).code = RUN_SUPERSEDED;
   throw err;
@@ -358,6 +368,18 @@ export function registerAgentInternals(
           let generation: string | null = null;
           if (status === "running") {
             const previous = await readGeneration(ctx, runId);
+            // The caller read the transcript, and checked who may use its
+            // context, before this. All of that must still be current.
+            const loaded = args.loaded as LoadedRun | undefined;
+            if (
+              loaded &&
+              (!sameTime(run.updatedAt, loaded.updatedAt) ||
+                (previous?.id ?? null) !== loaded.generation)
+            ) {
+              throw runBusy(
+                "Another turn changed this run in the meantime. Send the message again",
+              );
+            }
             if (
               pendingInputOf(run).length > 0 &&
               !queueMayCarryOver(run, previous, ctx.auth)

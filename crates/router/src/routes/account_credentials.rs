@@ -11,8 +11,8 @@ use super::auth::{
     accept_invites_for_verified_email, audit, auth_link_base, claim_account_by_email_proof,
     code_refused, code_send_refused, create_session_with_device, lock_email_claim,
     merge_guest_into, pwned_password_error, rate_limited, refuse_delegated, request_user_agent,
-    require_current_session, revoke_credentials, session_store_failure, stamp_user_fields,
-    store_failure, totp_rate_limited, try_revoke_oidc_grants_for_user, would_be_rate_limited,
+    require_current_session, reserve_place, revoke_credentials, session_store_failure,
+    stamp_user_fields, store_failure, totp_rate_limited, try_revoke_oidc_grants_for_user,
     GuestMerge,
 };
 use crate::{is_email_unverified, json_error, json_error_safe, redact_email, RouterContext};
@@ -545,7 +545,11 @@ fn check_proof(
             Err(method.required(purpose))
         };
     };
-    let given = text(data, field).trim();
+    let given = match method {
+        // A password may start or end with a space.
+        FreshProof::Password => text(data, field),
+        _ => text(data, field).trim(),
+    };
     if given.is_empty() {
         return Err(method.required(purpose));
     }
@@ -566,9 +570,7 @@ fn check_proof(
             }
         }
         FreshProof::Password => {
-            // Not trimmed: a password may start or end with a space.
-            let password = text(data, field);
-            if !pylon_auth::password::verify_password(password, text(row, "passwordHash")) {
+            if !pylon_auth::password::verify_password(given, text(row, "passwordHash")) {
                 return Err(method.refused(401, "WRONG_PASSWORD", "Current password is incorrect"));
             }
         }
@@ -655,13 +657,16 @@ fn request_email_change(
         return Err((400, json_error("INVALID_EMAIL", "valid newEmail required")));
     }
     let row = user_row(ctx, user_id)?;
-    // The limit counts mails, so it is counted after the proof. It is looked
-    // at before, because the proof can use up a code.
-    const TOO_MANY: &str = "Too many email-change requests";
-    let send = AuthBucket::Send;
-    refuse(would_be_rate_limited(ctx, send, Some(user_id), TOO_MANY))?;
+    // Before the proof, because the proof can use up a code. A request without
+    // a good proof sends no mail and gives the place back.
+    let send = reserve_place(
+        ctx,
+        AuthBucket::Send,
+        Some(user_id),
+        "Too many email-change requests",
+    )?;
     check_proof(ctx, CodePurpose::EmailChange, &session, &row, &data)?;
-    refuse(rate_limited(ctx, send, Some(user_id), TOO_MANY))?;
+    send.keep();
     let accepted = (200, json!({ "sent": true }).to_string());
     // The answer does not tell that the address belongs to somebody else, and
     // takes about as long.

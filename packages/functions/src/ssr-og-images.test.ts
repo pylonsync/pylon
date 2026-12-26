@@ -128,6 +128,45 @@ describe("fetchPublicImage", () => {
 	});
 });
 
+describe("withGuardedImages", () => {
+	test("ends a render that waits on something else, and refuses its later requests", async () => {
+		const request = spyOn(http, "request");
+		let resume = () => {};
+		let later: Promise<unknown> | undefined;
+		try {
+			const render = withGuardedImages(async () => {
+				// A lookup of Satori's own that does not answer in time.
+				await new Promise<void>((done) => {
+					resume = done;
+				});
+				later = fetch("http://1.1.1.1/a.png").catch((e) => e.message);
+				return later;
+			}, 50);
+			expect(await render.catch((e) => e.message)).toContain("too long");
+			resume();
+			await new Promise((r) => setTimeout(r, 10));
+			expect(await later).toBe("Image request timed out");
+			expect(request).not.toHaveBeenCalled();
+		} finally {
+			request.mockRestore();
+		}
+	});
+
+	test("an image that does not load in time leaves time to draw the card", async () => {
+		const request = spyOn(http, "request").mockImplementation(() => {
+			throw new Error("no network in this test");
+		});
+		const card = await withGuardedImages(async () => {
+			for (let tries = 0; tries < 200; tries++) {
+				const failed = await fetch("http://1.1.1.1/a.png").catch((e) => e.message);
+				if (failed === "Image request timed out") return "drawn";
+				await new Promise((r) => setTimeout(r, 5));
+			}
+		}, 500).finally(() => request.mockRestore());
+		expect(card).toBe("drawn");
+	});
+});
+
 describe("renderOgImage", () => {
 	const card = (child: React.ReactNode) =>
 		React.createElement("div", { style: { display: "flex", width: "100%" } }, child);

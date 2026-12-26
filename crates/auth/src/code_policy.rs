@@ -193,6 +193,8 @@ pub trait CodeFailureLedger: Send + Sync {
     fn count_since(&self, key: &str, since: u64) -> u32;
     /// The latest event for `key` at or after `since`, if any.
     fn newest_since(&self, key: &str, since: u64) -> Option<u64>;
+    /// Forget one event for `key` at `at`.
+    fn forget(&self, key: &str, at: u64);
     /// Forget every event for `key`.
     fn clear(&self, key: &str);
     /// Drop records older than `before`. Called opportunistically.
@@ -247,6 +249,15 @@ impl CodeFailureLedger for InMemoryCodeFailureLedger {
             .copied()
             .filter(|t| *t >= since)
             .max()
+    }
+    fn forget(&self, key: &str, at: u64) {
+        if let Ok(mut m) = self.failures.lock() {
+            if let Some(events) = m.get_mut(key) {
+                if let Some(i) = events.iter().position(|t| *t == at) {
+                    events.remove(i);
+                }
+            }
+        }
     }
     fn clear(&self, key: &str) {
         if let Ok(mut m) = self.failures.lock() {
@@ -350,10 +361,11 @@ impl CodeGuard {
         })
     }
 
-    /// Decide what a request for a code does, and record the send. Of several
-    /// servers that share the ledger, one sends and the others wait. `live` is
-    /// the stored code, if it has not expired; `spacing` is the shortest time
-    /// between two sends.
+    /// Decide what a request for a code does, and record the send. The caller
+    /// takes the record back with [`Self::not_sent`] when it cannot store the
+    /// code. Of several servers that share the ledger, one sends and the others
+    /// wait. `live` is the stored code, if it has not expired; `spacing` is the
+    /// shortest time between two sends.
     pub fn plan_send(
         &self,
         key: &str,
@@ -404,6 +416,11 @@ impl CodeGuard {
         }
         self.ledger.prune(now.saturating_sub(FAILURE_WINDOW_SECS));
         plan
+    }
+
+    /// Take back the send that [`Self::plan_send`] recorded for `key` at `now`.
+    pub fn not_sent(&self, key: &str, now: u64) {
+        self.ledger.forget(&send_key(key), now);
     }
 
     /// Check one guess against the live code, and record a wrong one.

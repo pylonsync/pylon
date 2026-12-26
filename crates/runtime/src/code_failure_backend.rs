@@ -124,6 +124,16 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
             .flatten()
             .map(|t| t as u64)
     }
+    fn forget(&self, key: &str, at: u64) {
+        self.exec(
+            "forget",
+            &format!(
+                "DELETE FROM {TABLE} WHERE rowid =
+                     (SELECT rowid FROM {TABLE} WHERE key = ?1 AND at = ?2 LIMIT 1)"
+            ),
+            rusqlite::params![key, at as i64],
+        );
+    }
     fn clear(&self, key: &str) {
         self.exec(
             "clear",
@@ -229,6 +239,19 @@ mod pg {
                     tracing::warn!("[pg] code-failure newest failed: {e}");
                     None
                 }
+            }
+        }
+        fn forget(&self, key: &str, at: u64) {
+            if let Err(e) = self.conn.with_client(|c| {
+                c.execute(
+                    &format!(
+                        "DELETE FROM {TABLE} WHERE ctid =
+                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1)"
+                    ),
+                    &[&key, &(at as i64)],
+                )
+            }) {
+                tracing::warn!("[pg] code-failure forget failed: {e}");
             }
         }
         fn clear(&self, key: &str) {

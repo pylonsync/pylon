@@ -6,6 +6,7 @@
 // that fetch resolves the name again, and it has no time or size limit. While
 // Satori renders, its fetches go to `fetchPublicImage` instead: it resolves
 // the name once, connects to the address it checked, and stops at the limits.
+// Satori's own lookups have no time limit, so the render has one too.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -13,8 +14,11 @@ import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
 
-/** Time for all remote images of one card. */
-const IMAGES_TIMEOUT_MS = 10_000;
+/** Time for Satori to render one card, its remote images included. */
+const RENDER_TIMEOUT_MS = 10_000;
+/** The part of that time kept for drawing the card without an image that did
+ *  not load in time. */
+const DRAW_SHARE = 0.1;
 /** Largest remote image. */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -72,6 +76,7 @@ export async function fetchPublicImage(
 	source: string,
 	options: ImageFetchOptions,
 ): Promise<Response> {
+	if (Date.now() >= options.deadline) throw new Error("Image request timed out");
 	const url = new URL(source);
 	if (url.protocol !== "http:" && url.protocol !== "https:") {
 		throw new Error(`Image URL is not http or https: ${source}`);
@@ -103,10 +108,14 @@ function timeLeft(deadline: number): number {
 	return Math.max(1, deadline - Date.now());
 }
 
-function withDeadline<T>(work: Promise<T>, deadline: number): Promise<T> {
+function withDeadline<T>(
+	work: Promise<T>,
+	deadline: number,
+	message = "Image request timed out",
+): Promise<T> {
 	let timer: ReturnType<typeof setTimeout>;
 	const late = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error("Image request timed out")), timeLeft(deadline));
+		timer = setTimeout(() => reject(new Error(message)), timeLeft(deadline));
 	});
 	return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
@@ -191,10 +200,19 @@ function installGuardedFetch(): void {
 	globalThis.fetch = guardedFetch;
 }
 
-/** Run `render` (Satori, and no app code) with its image fetches guarded. */
-export function withGuardedImages<T>(render: () => Promise<T>): Promise<T> {
+/**
+ * Run `render` (Satori) with its image fetches guarded. It fails when the
+ * render takes longer than `timeoutMs`. Image requests end a little earlier,
+ * and one that starts after that is refused, also from a render that failed.
+ */
+export function withGuardedImages<T>(
+	render: () => Promise<T>,
+	timeoutMs = RENDER_TIMEOUT_MS,
+): Promise<T> {
 	installGuardedFetch();
-	return rendering.run({ deadline: Date.now() + IMAGES_TIMEOUT_MS }, render);
+	const now = Date.now();
+	const card = { deadline: now + timeoutMs * (1 - DRAW_SHARE) };
+	return withDeadline(rendering.run(card, render), now + timeoutMs, "The card took too long to render");
 }
 
 /** `fn` (an app callback that Satori calls) with the app's own fetch. */

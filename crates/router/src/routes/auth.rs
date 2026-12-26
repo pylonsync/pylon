@@ -1545,42 +1545,38 @@ pub(super) fn rate_limited(
     account: Option<&str>,
     message: &str,
 ) -> Option<(u16, String)> {
-    let limiter = pylon_auth::rate_limit::AuthRateLimiter::shared();
-    limit_refusal(ctx, limiter.check(bucket, ctx.peer_ip, account), message)
+    use pylon_auth::rate_limit::{AuthRateLimiter, RateLimitDecision};
+    match AuthRateLimiter::shared().check(bucket, ctx.peer_ip, account) {
+        RateLimitDecision::Allow => None,
+        RateLimitDecision::Deny { retry_after_secs } => {
+            Some(too_many(ctx, retry_after_secs, message))
+        }
+    }
 }
 
-/// The answer [`rate_limited`] would give, without counting this request. For
-/// a check before something single-use is used up.
-pub(super) fn would_be_rate_limited(
+/// [`rate_limited`] for a request that counts only after the caller keeps the
+/// reservation. For a limit on what follows a single-use proof.
+pub(super) fn reserve_place(
     ctx: &RouterContext,
     bucket: pylon_auth::rate_limit::AuthBucket,
     account: Option<&str>,
     message: &str,
-) -> Option<(u16, String)> {
-    let limiter = pylon_auth::rate_limit::AuthRateLimiter::shared();
-    limit_refusal(ctx, limiter.peek(bucket, ctx.peer_ip, account), message)
+) -> Result<pylon_auth::rate_limit::Reservation<'static>, (u16, String)> {
+    pylon_auth::rate_limit::AuthRateLimiter::shared()
+        .reserve(bucket, ctx.peer_ip, account)
+        .map_err(|retry_after_secs| too_many(ctx, retry_after_secs, message))
 }
 
-fn limit_refusal(
-    ctx: &RouterContext,
-    decision: pylon_auth::rate_limit::RateLimitDecision,
-    message: &str,
-) -> Option<(u16, String)> {
-    use pylon_auth::rate_limit::RateLimitDecision;
-    match decision {
-        RateLimitDecision::Allow => None,
-        RateLimitDecision::Deny { retry_after_secs } => {
-            ctx.add_response_header("Retry-After", retry_after_secs.to_string());
-            Some((
-                429,
-                json_error_with_hint(
-                    "RATE_LIMITED",
-                    message,
-                    &format!("Try again in {retry_after_secs}s"),
-                ),
-            ))
-        }
-    }
+fn too_many(ctx: &RouterContext, retry_after_secs: u64, message: &str) -> (u16, String) {
+    ctx.add_response_header("Retry-After", retry_after_secs.to_string());
+    (
+        429,
+        json_error_with_hint(
+            "RATE_LIMITED",
+            message,
+            &format!("Try again in {retry_after_secs}s"),
+        ),
+    )
 }
 
 /// [`rate_limited`] for a guess of the user's TOTP code.

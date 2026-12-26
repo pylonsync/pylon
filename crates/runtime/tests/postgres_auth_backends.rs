@@ -951,6 +951,139 @@ fn one_code_is_sent(server: impl Fn() -> CodeServer, rounds: usize) {
     }
 }
 
+/// A code that could not be stored was not sent, so the next request does not
+/// wait. The sends before it still count.
+fn a_code_that_is_not_stored_is_not_a_send(
+    ledger: std::sync::Arc<dyn pylon_auth::code_policy::CodeFailureLedger>,
+) {
+    use pylon_auth::code_policy::{email_key, phone_key, purpose_key, CodeGuard, CodePolicy};
+    use pylon_auth::code_policy::{CodePurpose, FAST_SENDS_PER_HOUR, SLOW_SEND_SECS};
+    use pylon_auth::phone::{InMemoryPhoneCodeBackend, PhoneCode, PhoneCodeBackend};
+    use pylon_auth::{phone::PhoneCodeStore, InMemoryMagicCodeBackend, MagicCodeStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Refuses the first two writes: one fails, one finds a newer code.
+    struct Refusing<T>(T, AtomicUsize);
+    impl<T> Refusing<T> {
+        fn new(inner: T) -> Box<Self> {
+            Box::new(Self(inner, AtomicUsize::new(0)))
+        }
+        fn refusal(&self) -> Option<Result<(), String>> {
+            match self.1.fetch_add(1, Ordering::Relaxed) {
+                0 => Some(Err("disk full".into())),
+                1 => Some(Ok(())),
+                _ => None,
+            }
+        }
+    }
+    impl MagicCodeBackend for Refusing<InMemoryMagicCodeBackend> {
+        fn replace(
+            &self,
+            email: &str,
+            seen: Option<&MagicCode>,
+            code: &MagicCode,
+        ) -> Result<bool, String> {
+            match self.refusal() {
+                Some(refused) => refused.map(|()| false),
+                None => self.0.replace(email, seen, code),
+            }
+        }
+        fn get(&self, email: &str) -> Option<MagicCode> {
+            self.0.get(email)
+        }
+        fn remove(&self, email: &str) {
+            self.0.remove(email)
+        }
+        fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+            self.0.consume(email, code)
+        }
+        fn bump_attempts(&self, email: &str) {
+            self.0.bump_attempts(email)
+        }
+        fn load_all(&self) -> Vec<MagicCode> {
+            self.0.load_all()
+        }
+    }
+    impl PhoneCodeBackend for Refusing<InMemoryPhoneCodeBackend> {
+        fn put(
+            &self,
+            phone: &str,
+            code: &PhoneCode,
+            throttle_secs: u64,
+            now: u64,
+        ) -> Result<Result<(), u64>, String> {
+            match self.refusal() {
+                Some(refused) => refused.map(|()| Err(1)),
+                None => self.0.put(phone, code, throttle_secs, now),
+            }
+        }
+        fn get(&self, phone: &str) -> Result<Option<PhoneCode>, String> {
+            self.0.get(phone)
+        }
+        fn remove(&self, phone: &str) {
+            self.0.remove(phone)
+        }
+        fn consume(&self, phone: &str, code: &str, now: u64) -> Result<bool, String> {
+            self.0.consume(phone, code, now)
+        }
+        fn put_attempts(&self, phone: &str, attempts: u32) {
+            self.0.put_attempts(phone, attempts)
+        }
+        fn prune_expired(&self, now: u64) {
+            self.0.prune_expired(now)
+        }
+    }
+
+    let guard = CodeGuard::new(CodePolicy::default(), ledger.clone());
+    let magic = || {
+        MagicCodeStore::with_backend(Refusing::new(InMemoryMagicCodeBackend::new()))
+            .with_guard(guard.clone())
+    };
+    let phones = PhoneCodeStore::with_backend(Refusing::new(InMemoryPhoneCodeBackend::default()))
+        .with_guard(guard.clone());
+    let email = format!("{:x}@corp.test", rand::random::<u64>());
+    let phone = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+    let purpose = CodePurpose::EmailChange;
+    let (sign_in, confirm) = (magic(), magic());
+    type Ask<'a> = Box<dyn Fn() -> bool + 'a>;
+    let asks: [(String, Ask); 3] = [
+        (
+            email_key(&email),
+            Box::new(|| sign_in.try_create(&email).is_ok()),
+        ),
+        (
+            purpose_key(purpose, "u-1", &email),
+            Box::new(|| confirm.try_create_for(purpose, "u-1", &email, "").is_ok()),
+        ),
+        (
+            phone_key(&phone),
+            Box::new(|| phones.try_create(&phone).is_ok()),
+        ),
+    ];
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for (key, ask) in asks {
+        let sends = format!("sent:{key}");
+        // Enough sends that the next two are minutes apart.
+        for _ in 0..FAST_SENDS_PER_HOUR {
+            ledger.record(&sends, now - SLOW_SEND_SECS - 60);
+        }
+        assert_eq!([ask(), ask(), ask(), ask()], [false, false, true, false]);
+        assert_eq!(ledger.count_since(&sends, 0), FAST_SENDS_PER_HOUR + 1);
+    }
+
+    // One event goes, also when another one has the same time.
+    let key = format!("sent:{:x}", rand::random::<u64>());
+    let other = format!("{key}-other");
+    for (key, at) in [(&key, now), (&key, now), (&key, now + 1), (&other, now)] {
+        ledger.record(key, at);
+    }
+    ledger.forget(&key, now);
+    ledger.forget(&key, now - 1);
+    assert_eq!(ledger.count_since(&key, 0), 2);
+    assert_eq!(ledger.newest_since(&key, 0), Some(now + 1));
+    assert_eq!(ledger.count_since(&other, 0), 1);
+}
+
 /// A code replaces the one that was read, not one stored since.
 fn a_code_replaces_what_was_read(codes: &dyn MagicCodeBackend) {
     let email = format!("{:x}@corp.test", rand::random::<u64>());
@@ -990,6 +1123,12 @@ fn two_servers_on_one_sqlite_file_send_one_code() {
     );
     a_code_replaces_what_was_read(&SqliteMagicCodeBackend::open(path).unwrap());
     a_code_replaces_what_was_read(&pylon_auth::InMemoryMagicCodeBackend::new());
+    a_code_that_is_not_stored_is_not_a_send(std::sync::Arc::new(
+        SqliteCodeFailureLedger::open(path).unwrap(),
+    ));
+    a_code_that_is_not_stored_is_not_a_send(std::sync::Arc::new(
+        pylon_auth::code_policy::InMemoryCodeFailureLedger::new(),
+    ));
 }
 
 #[test]
@@ -1012,7 +1151,10 @@ fn two_servers_on_one_postgres_database_send_one_code() {
         },
         60,
     );
-    a_code_replaces_what_was_read(&PostgresMagicCodeBackend::with_pool(pool).unwrap());
+    a_code_replaces_what_was_read(&PostgresMagicCodeBackend::with_pool(pool.clone()).unwrap());
+    a_code_that_is_not_stored_is_not_a_send(std::sync::Arc::new(
+        PostgresCodeFailureLedger::with_pool(pool).unwrap(),
+    ));
 }
 
 #[test]

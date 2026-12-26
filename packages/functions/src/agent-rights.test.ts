@@ -71,8 +71,10 @@ function call(
   args: Record<string, unknown>,
   opts: {
     server?: { context: unknown };
-    model?: () => Promise<unknown>;
+    model?: (signal: AbortSignal) => Promise<unknown>;
     streamId?: string;
+    /** Runs after each internal write, before the loop sees the answer. */
+    written?: (op: unknown) => Promise<void>;
   } = {},
 ) {
   const auth = { isAdmin: false, tenantId: null, roles: [], ...caller };
@@ -82,16 +84,21 @@ function call(
     auth,
     stream: { id: opts.streamId ?? null, write() {}, writeEvent() {} },
     llm: {
-      stream: async () =>
-        (await opts.model?.()) ?? {
+      stream: async (_req: unknown, _on: unknown, { signal }: { signal: AbortSignal }) =>
+        (await opts.model?.(signal)) ?? {
           model: "m",
           content: [{ type: "text", text: "done" }],
           stop_reason: "end_turn",
           usage: { input_tokens: 1, output_tokens: 1 },
         },
     },
-    runQuery: run,
-    runMutation: run,
+    runQuery: async (name: string, a: Record<string, unknown>) =>
+      structuredClone(await run(name, a)),
+    runMutation: async (name: string, a: Record<string, unknown>) => {
+      const result = await run(name, structuredClone(a));
+      await opts.written?.(a.op);
+      return result;
+    },
     error: (code: string, message: string) => Object.assign(new Error(message), { code }),
     ...(opts.server ? { [AGENT_INVOCATION]: opts.server } : {}),
   };
@@ -378,6 +385,46 @@ describe("a run that a newer turn took over", () => {
     }
   }
 
+  for (const withoutGenerations of [false, true]) {
+    const where = withoutGenerations ? " on an older server" : "";
+    test(`the old model call is aborted without a stream${where}`, async () => {
+      const s = store({ withoutGenerations });
+      const older = await call(s, {}, u1, { input: "first" }, {
+        model: async (signal) => {
+          const runId = s.rows("AgentRun")[0].id;
+          // Its own writes do not stop it.
+          await new Promise((r) => setTimeout(r, 2_500));
+          expect(signal.aborted).toBe(false);
+          setSystemTime(new Date(Date.now() + 3_600_000));
+          await call(s, {}, u1, { input: "second", runId });
+          await new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason));
+          });
+        },
+      });
+      expect(older).toMatchObject({ cancelled: true });
+      expect(s.rows("AgentRun")[0].status).toBe("completed");
+    }, 15_000);
+  }
+
+  test("a poll during one of the loop's own writes does not stop it", async () => {
+    const s = store({ withoutGenerations: true });
+    const result = await call(s, {}, u1, { input: "first" }, {
+      // The row has changed, the loop does not know it yet, and polls run.
+      written: async (op) => {
+        // The opening message gets a later time than the claim.
+        if (op === "setStatus") await new Promise((r) => setTimeout(r, 10));
+        if (op === "appendMessage") await new Promise((r) => setTimeout(r, 2_500));
+      },
+      model: async (signal) => {
+        expect(signal.aborted).toBe(false);
+        return undefined;
+      },
+    });
+    expect(result).toMatchObject({ text: "done" });
+    expect(result).not.toHaveProperty("cancelled");
+  }, 15_000);
+
   test("every write of the old loop is refused", async () => {
     const s = store();
     const auth = { ...u1, isAdmin: false, tenantId: null, roles: [] };
@@ -452,6 +499,36 @@ describe("the stored context", () => {
       call(s, def, { userId: "u1" }, { input: "steer", runId }),
     ).rejects.toMatchObject(denied);
     expect(s.rows("AgentRun")[0].pendingInput).toEqual([]);
+  });
+
+  test("a turn that changed the run during the access check wins", async () => {
+    for (const withoutGenerations of [false, true]) {
+      const s = store({ withoutGenerations });
+      const u1 = { userId: "u1" };
+      await call(s, {}, u1, { input: "go" }, { server: { context } });
+      const runId = s.rows("AgentRun")[0].id;
+      const next = { projectId: "p2" };
+      let checks = 0;
+      const def: AgentDefinition = {
+        canUseContext: async () => {
+          checks += 1;
+          if (checks > 1) return true;
+          setSystemTime(new Date(Date.now() + 1_000));
+          await call(s, {}, u1, { input: "server turn", runId }, { server: { context: next } });
+          return true;
+        },
+      };
+      const before = s.rows("AgentMessage").length;
+      await expect(
+        call(s, def, u1, { input: "from the UI", runId }),
+      ).rejects.toMatchObject({ code: "RUN_BUSY" });
+      expect(s.rows("AgentRun")[0]).toMatchObject({ status: "completed", context: next });
+      expect(s.rows("AgentMessage").length).toBe(before + 2);
+      // Sent again, it reads the new state and is checked again.
+      await call(s, def, u1, { input: "from the UI", runId });
+      expect(checks).toBe(2);
+      setSystemTime();
+    }
   });
 
   test("without a check only server code and admins continue the run", async () => {

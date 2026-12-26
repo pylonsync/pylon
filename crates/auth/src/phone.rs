@@ -256,10 +256,13 @@ impl PhoneCodeStore {
             attempts: 0,
         };
         // Another server can have stored a code since the read above.
-        match self
+        let stored = self
             .backend
-            .put(&normalized, &pc, Self::RESEND_THROTTLE_SECS, now)
-        {
+            .put(&normalized, &pc, Self::RESEND_THROTTLE_SECS, now);
+        if !matches!(stored, Ok(Ok(()))) {
+            self.guard.not_sent(&key, now);
+        }
+        match stored {
             Ok(Ok(())) => Ok(code),
             Ok(Err(retry_after_secs)) => Err(PhoneCodeError::Throttled { retry_after_secs }),
             Err(_) => Err(PhoneCodeError::StorageError),

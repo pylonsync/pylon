@@ -36,7 +36,11 @@
  * including tool calls, with zero extra plumbing.
  */
 
-import { RUN_SUPERSEDED, type AgentLoopId } from "./agent-internals";
+import {
+  RUN_SUPERSEDED,
+  type AgentLoopId,
+  type LoadedRun,
+} from "./agent-internals";
 import { action } from "./define";
 import { v, validateArgs } from "./validators";
 import type {
@@ -337,6 +341,7 @@ function watchCancel(
   ctx: ActionCtx,
   runId: string,
   loop: AgentLoopId,
+  writeMark: () => number | null,
 ): CancelWatch {
   const controller = new AbortController();
   let polling = false;
@@ -344,13 +349,18 @@ function watchCancel(
     // Skip rather than stack: a slow poll must not queue more.
     if (polling || controller.signal.aborted) return;
     polling = true;
+    const mark = writeMark();
     void ctx
       .runQuery<{ cancelRequested: boolean; superseded?: boolean }>(
         "__pylon_agent_poll",
-        { runId, loop },
+        { runId, loop: { ...loop } },
       )
       .then((s) => {
-        if ((s.cancelRequested || s.superseded) && !controller.signal.aborted) {
+        // A write of this loop during the poll also changes the run. Only
+        // the next poll can tell then.
+        const superseded =
+          s.superseded === true && mark !== null && mark === writeMark();
+        if ((s.cancelRequested || superseded) && !controller.signal.aborted) {
           controller.abort(new Error("agent run cancelled"));
         }
       })
@@ -440,6 +450,7 @@ async function runAgentLoop(
   let runId: string;
   let history: LlmMessage[] = [];
   let priorSteps = 0;
+  let loadedVersion: LoadedRun | null = null;
   if (args.runId) {
     const loaded = await ctx.runQuery<{
       run: {
@@ -517,6 +528,10 @@ async function runAgentLoop(
       }
     }
     runId = loaded.run.id;
+    loadedVersion = {
+      updatedAt: loaded.run.updatedAt ?? null,
+      generation: loaded.generation ?? null,
+    };
     priorSteps = Number(loaded.run.steps) || 0;
     history = loaded.messages.map(storedToLlmMessage);
     runContext ??= storedContext;
@@ -536,14 +551,26 @@ async function runAgentLoop(
   // Sent with every write after the claim. The server refuses a write from
   // a loop whose run was taken over as stale.
   const loop: AgentLoopId = { generation: null, streamId: ctx.stream.id ?? null };
+  let writesStarted = 0;
+  let writesOpen = 0;
   const write = async (op: Record<string, unknown>) => {
-    const written = await ctx.runMutation<Record<string, unknown>>(
-      "__pylon_agent_write",
-      { ...op, runId, loop },
-    );
-    if (typeof written.updatedAt === "string") loop.updatedAt = written.updatedAt;
-    return written;
+    writesStarted += 1;
+    writesOpen += 1;
+    try {
+      const written = await ctx.runMutation<Record<string, unknown>>(
+        "__pylon_agent_write",
+        { ...op, runId, loop },
+      );
+      if (typeof written.updatedAt === "string") {
+        loop.updatedAt = written.updatedAt;
+      }
+      return written;
+    } finally {
+      writesOpen -= 1;
+    }
   };
+  /** Changes with every write, and is `null` while one is open. */
+  const writeMark = () => (writesOpen > 0 ? null : writesStarted);
 
   // 2. Claim the run FIRST (guarded inside the mutation's transaction —
   // the pre-flight check above races between concurrent turns), then
@@ -554,6 +581,7 @@ async function runAgentLoop(
     streamId: loop.streamId,
     guardNotRunning: true,
     staleMs,
+    ...(loadedVersion ? { loaded: loadedVersion } : {}),
     ...(args.runId && invocationContext ? { context: invocationContext } : {}),
   });
   loop.generation = typeof claim.generation === "string" ? claim.generation : null;
@@ -616,7 +644,7 @@ async function runAgentLoop(
     cancelled: true,
   });
 
-  const watch = watchCancel(ctx, runId, loop);
+  const watch = watchCancel(ctx, runId, loop, writeMark);
   const streamSignal = anySignal(ctx.signal, watch.signal);
   const toolCtx = ctxWithSignal(ctx, watch.signal);
 
