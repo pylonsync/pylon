@@ -1173,6 +1173,9 @@ impl FnRunner {
         headers: std::collections::HashMap<String, String>,
         cookies: std::collections::HashMap<String, String>,
         auth: crate::protocol::AuthInfo,
+        // The identity the page's `serverData` reads run as. It is `auth`,
+        // except for a user who may not read data yet.
+        data_auth: crate::protocol::AuthInfo,
         session_present: bool,
         initial_status: Option<u16>,
         design: bool,
@@ -1191,6 +1194,7 @@ impl FnRunner {
             headers,
             cookies,
             auth,
+            data_auth,
             session_present,
             initial_status,
             design,
@@ -1214,6 +1218,7 @@ impl FnRunner {
         headers: std::collections::HashMap<String, String>,
         cookies: std::collections::HashMap<String, String>,
         auth: crate::protocol::AuthInfo,
+        ssr_auth: crate::protocol::AuthInfo,
         session_present: bool,
         initial_status: Option<u16>,
         design: bool,
@@ -1238,11 +1243,10 @@ impl FnRunner {
         // The page can reach the DB mid-render via the `serverData` handle
         // (React 19 `use()` + Suspense). Those arrive as `{type:"db",...}`
         // frames on this same pipe and are answered by the Db arm below.
-        // Auth is captured once (the request's auth) and re-checked per op
+        // They run as `ssr_auth`, captured once and re-checked per op
         // by the policy gate — reads only, never writes (a GET render must
         // not mutate). Snapshot the gate + strict flag once, same as the
         // call loop (runner.rs call_inner).
-        let ssr_auth = auth.clone();
         let policy_gate_snapshot = self.policy_gate.lock().unwrap().clone();
         let strict_policies =
             std::env::var("PYLON_STRICT_FN_POLICIES").ok().as_deref() == Some("1");

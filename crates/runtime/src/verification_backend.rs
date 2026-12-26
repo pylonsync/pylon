@@ -171,7 +171,7 @@ impl VerificationBackend for SqliteVerificationBackend {
             let _ = c.execute(
                 &format!(
                     "DELETE FROM {SQLITE_TABLE}
-                     WHERE expires_at <= ?1 AND consumed_at IS NOT NULL"
+                     WHERE expires_at <= ?1"
                 ),
                 rusqlite::params![now as i64],
             );
@@ -342,7 +342,7 @@ mod pg {
                 c.execute(
                     &format!(
                         "DELETE FROM {PG_TABLE}
-                         WHERE expires_at <= $1 AND consumed_at IS NOT NULL"
+                         WHERE expires_at <= $1"
                     ),
                     &[&(now as i64)],
                 )
@@ -426,21 +426,29 @@ mod tests {
     }
 
     #[test]
-    fn purge_drops_expired_consumed() {
+    fn purge_drops_every_expired_token() {
         let b = SqliteVerificationBackend::in_memory().unwrap();
-        b.put(&VerificationToken {
-            id: "vt_done".into(),
-            kind: TokenKind::MagicLink,
-            email: "a@b.com".into(),
-            user_id: None,
-            payload: None,
-            token_hash: "h".into(),
-            token_prefix: "p".into(),
-            created_at: 1,
-            expires_at: 2,
-            consumed_at: Some(2),
-        });
+        for (id, expires_at, consumed_at) in [
+            ("vt_done", 2, Some(2)),
+            ("vt_unused", 2, None),
+            ("vt_live", 200, None),
+        ] {
+            b.put(&VerificationToken {
+                id: id.into(),
+                kind: TokenKind::MagicLink,
+                email: "a@b.com".into(),
+                user_id: None,
+                payload: None,
+                token_hash: format!("h-{id}"),
+                token_prefix: "p".into(),
+                created_at: 1,
+                expires_at,
+                consumed_at,
+            });
+        }
         b.purge_expired(100);
         assert!(b.get("vt_done").is_none());
+        assert!(b.get("vt_unused").is_none());
+        assert!(b.get("vt_live").is_some());
     }
 }

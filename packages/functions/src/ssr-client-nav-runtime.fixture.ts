@@ -415,6 +415,28 @@ async function staleManifest() {
   }
 }
 
+/** `navigate()` with links that leave the site, and links no page may open. */
+async function leavingTheSite() {
+  const errors: string[] = [];
+  const error = console.error;
+  console.error = (...args: any[]) => errors.push(args.map(String).join(" "));
+  try {
+    for (const href of [
+      "https://pay.example/checkout",
+      "mailto:a@example.com",
+      "javascript:globalThis.__ran=true",
+      " java\nscript:globalThis.__ran=true",
+      "data:text/html,x",
+      "blob:http://localhost/x",
+    ]) {
+      await win.__pylon.navigate(href, { replace: true });
+    }
+    return { fullLoads: fullLoads.splice(0), refused: errors.length };
+  } finally {
+    console.error = error;
+  }
+}
+
 async function defaultFlow() {
   await setUp();
   report.hydrated = observe();
@@ -435,6 +457,7 @@ async function defaultFlow() {
   report.forward1 = observe();
   await traverse("forward");
   report.forward2 = observe();
+  report.leaving = await leavingTheSite();
   report.prefetch = await prefetchTiming();
   report.deploy = await afterDeploy();
 }

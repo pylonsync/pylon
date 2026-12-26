@@ -307,6 +307,9 @@ pub fn html_to_markdown(html: &str, url: Option<&str>) -> String {
         // Nothing useful to say in markdown; the caller falls back to HTML.
         Err(_) => return String::new(),
     };
+    if is_deeper_than(&tree, MAX_TREE_DEPTH) {
+        return String::new();
+    }
     let meta = extract_head_meta(&tree);
     let root = content_root(&tree).unwrap_or_else(|| Rc::clone(&tree));
     let body = converter.tree_to_markdown(&root);
@@ -320,6 +323,26 @@ pub fn html_to_markdown(html: &str, url: Option<&str>) -> String {
     out.push_str(body.trim());
     out.push('\n');
     out
+}
+
+/// Nested elements a page may have. The converter calls itself once per
+/// level, on a request thread's stack.
+const MAX_TREE_DEPTH: usize = 256;
+
+fn is_deeper_than(tree: &Rc<Node>, limit: usize) -> bool {
+    let mut pending = vec![(Rc::clone(tree), 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > limit {
+            return true;
+        }
+        pending.extend(
+            node.children
+                .borrow()
+                .iter()
+                .map(|child| (Rc::clone(child), depth + 1)),
+        );
+    }
+    false
 }
 
 /// YAML frontmatter carrying the page's identity. Omitted entirely when the
@@ -697,6 +720,19 @@ mod tests {
         let md = html_to_markdown(html, None);
         assert!(md.contains("## Scoped"), "{md}");
         assert!(!md.contains("Outside"), "{md}");
+    }
+
+    #[test]
+    fn a_page_nested_too_deeply_has_no_markdown() {
+        let nested = |n: usize| {
+            format!(
+                "<main>{}text{}</main>",
+                "<div>".repeat(n),
+                "</div>".repeat(n)
+            )
+        };
+        assert!(html_to_markdown(&nested(100), None).contains("text"));
+        assert_eq!(html_to_markdown(&nested(50_000), None), "");
     }
 
     #[test]

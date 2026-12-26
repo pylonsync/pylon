@@ -317,6 +317,8 @@ The data directory is kept. Changes that `setup` makes outside the directory of 
 await ctx.services.destroy("editor", film.id);
 ```
 
+After you delete a row, `ctx.services.instance` throws `SERVICE_INSTANCE_DELETING` for its id until the instance is deleted. This is also true when a new row has the same id. The new row then gets a new instance.
+
 A deleted instance loses its files. The next `ctx.services.instance` call for that key makes a new instance with an empty data directory.
 
 ### Instance limits and errors
@@ -340,6 +342,7 @@ A deleted instance loses its files. The next `ctx.services.instance` call for th
 | `INVALID_KEY` | The key is not 1 to 64 letters, digits, `_`, or `-`. |
 | `SERVICE_NOT_FOUND` | The app declares no service with that name and `per`. |
 | `SERVICE_INSTANCE_FAILED` | The host could not make or start the instance. |
+| `SERVICE_INSTANCE_DELETING` | The row with this id was deleted, and its instance is not deleted yet. Try again later. |
 | `SERVICE_INSTANCE_TIMEOUT` | The instance was not ready in 2 minutes. |
 | `SERVICES_ACTIONS_ONLY` | The call is not in an action. |
 

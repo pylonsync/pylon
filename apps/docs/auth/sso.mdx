@@ -92,11 +92,11 @@ Errors:
 ## OIDC sign-in flow
 
 1. The client redirects the user to `GET /api/auth/orgs/org_acme/sso/start?callback=<success_url>&error_callback=<error_url>`.
-2. Pylon validates both URLs against `manifest.auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`). It mints a single-use state, a PKCE verifier, and a nonce, and stores them. Then it redirects (302) to the IdP's authorization endpoint with `scope=openid email profile`, `response_type=code`, and `code_challenge_method=S256`.
+2. Pylon validates both URLs against `manifest.auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`). It mints a single-use state, a PKCE verifier, and a nonce, stores them, and sets a sign-in cookie that lasts 10 minutes. Then it redirects (302) to the IdP's authorization endpoint with `scope=openid email profile`, `response_type=code`, and `code_challenge_method=S256`.
 3. The IdP authenticates the user and redirects (302) back to `/api/auth/orgs/org_acme/sso/callback?code=...&state=...`.
-4. Pylon consumes the state, which is single-use. It exchanges `code` for tokens at the IdP's token endpoint, using the PKCE verifier. It validates the id_token's `nonce` claim under OIDC §3.1.2.1, then fetches `email` and `name` from userinfo.
+4. Pylon consumes the state, which is single-use, and checks the sign-in cookie. It exchanges `code` for tokens at the IdP's token endpoint, using the PKCE verifier. It validates the id_token's `nonce` claim under OIDC §3.1.2.1, then fetches `email` and `name` from userinfo.
 5. Pylon matches the user's email to an existing User row, or creates a new one. It stamps `emailVerified` to the current time, since the IdP has already verified it.
-6. If the user is not already a member of the org, Pylon adds them with the configured `default_role`. This step is idempotent. Signing in again through SSO does not downgrade an existing admin.
+6. If the user is not already a member of the org, Pylon adds them with the configured `default_role`. Signing in again through SSO does not change the role of a member. A member who was removed comes back with the role they had last, or with `default_role` when that is lower.
 7. Pylon mints a session and writes the auth cookie. It records a `SignIn` audit event with `method=org_sso`, then redirects (302) to the caller's `callback` URL.
 
 On error, Pylon redirects (302) to the `error_callback` URL with the query parameters `?sso_error=<code>&sso_error_message=<msg>`. The client can use these to show the user a clear message.
@@ -136,10 +136,12 @@ Errors:
 ## SAML sign-in flow
 
 1. The client redirects to `GET /api/auth/orgs/org_acme/saml/start?callback=<success_url>&error_callback=<error_url>`.
-2. Pylon builds a SAML `AuthnRequest`, then deflates and base64-encodes it for the HTTP-Redirect binding. It redirects (302) to the IdP's SSO URL with `SAMLRequest=...&RelayState=<state>`.
+2. Pylon sets a sign-in cookie that lasts 10 minutes. It builds a SAML `AuthnRequest`, then deflates and base64-encodes it for the HTTP-Redirect binding. It redirects (302) to the IdP's SSO URL with `SAMLRequest=...&RelayState=<state>`.
 3. The IdP authenticates the user and posts a `SAMLResponse` to `POST /api/auth/orgs/org_acme/saml/acs`.
-4. Pylon parses the XML and verifies the digital signature against the configured `idp_x509_cert_pem`, using `xmlsec1`. It validates the assertions and extracts the email and display name from the configured attributes.
+4. Pylon checks that this browser has the sign-in cookie. It parses the XML and verifies the digital signature against the configured `idp_x509_cert_pem`, using `xmlsec1`. It validates the assertions and extracts the email and display name from the configured attributes.
 5. Pylon then runs the same user-lookup, auto-join, and session-mint flow as OIDC.
+
+A sign-in must start at `/saml/start`. Pylon refuses a response that the IdP sends on its own (IdP-initiated sign-in).
 
 The prebuilt binaries and the Pylon Docker image include `xmlsec1` and `libxml2`. A from-source build links them from the system. Install them first:
 
@@ -186,6 +188,7 @@ Pylon checks OIDC first. If both protocols claim the same domain, OIDC wins.
 ## Security guarantees
 
 - **State, PKCE, and nonce.** OIDC uses all three. State is single-use and scoped to the org. A reused or wrong-org state returns `403 INVALID_SSO_STATE`.
+- **Same browser.** OIDC and SAML sign-ins finish only in the browser that opened the start URL. Another browser goes to the error callback with `SIGN_IN_OTHER_BROWSER`. Open the start URL in the browser itself; a server that requests it and passes on the `Location` breaks the sign-in. The cookie belongs to the `PYLON_PUBLIC_URL` host, and a start on another host is first redirected there.
 - **PKCE S256.** This binds the token exchange to the client that started the flow. A leaked authorization code cannot be redeemed without the matching `code_verifier`.
 - **Nonce binding.** Under OIDC §3.1.2.1, this stops an id_token from being replayed across different sign-in attempts.
 - **Redirect-URL allowlist.** Pylon validates both `callback` and `error_callback` against `manifest.auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`) before the IdP sees them. Pylon trusts loopback addresses automatically.
@@ -196,7 +199,8 @@ Pylon checks OIDC first. If both protocols claim the same domain, OIDC wins.
 - **Private addresses refused.** Discovery, token, userinfo, JWKS and DNS-over-HTTPS requests refuse loopback, private and link-local addresses, on every redirect.
 - **Default role can never be `owner`.** This stops an IdP misconfiguration from silently handing over org control through IdP-driven role promotion.
 - **`client_secret` encrypted at rest** when `PYLON_SECRET` is set.
-- **Auto-join is idempotent.** Signing in again through SSO does not change an existing member's role. To re-apply the IdP's default role, remove the membership first and let the next sign-in re-add it.
+- **Sign-in raises no role.** Signing in again through SSO does not change an existing member's role. A demoted member who is removed and signs in again does not get `default_role` back when it is higher than their last role. An owner or admin gives them another role with an invite or in the member list.
+- **Removal needs the IdP too.** A removed member who can still sign in at the IdP joins the org again. To keep someone out, remove their access at the IdP.
 
 ## Configuration
 

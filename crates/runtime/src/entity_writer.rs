@@ -167,6 +167,7 @@ impl EntityWriter {
             plugin_hooks: &self.plugins,
             auth: &auth,
             bypass_policy: true,
+            router: None,
         };
         match mutate::apply_mutation(&ctx, op) {
             Ok(_) => Ok(()),

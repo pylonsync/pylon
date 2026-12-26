@@ -65,6 +65,8 @@ len(data.bio)                       // string length in characters
 exists(Entity where field (==|!=) <expr> [and field (==|!=) <expr>]*)   // correlated subquery
 ```
 
+An `auth.*` value that is `null` equals nothing. `data.userId == auth.userId` is false for a signed-out caller, also for a row with no owner, and `data.orgId == auth.tenantId` is false for a user with no active organization. `auth.userId == null` with the literal `null` still tests for a signed-out caller.
+
 Ordering (`<` `<=` `>` `>=`) compares **numbers** numerically, two **strings** chronologically when both are valid ISO-8601 timestamps (else lexicographically), and is **deny-safe** otherwise: comparing null, a boolean, or a number against a non-numeric string is always false. This is what makes `data.publishAt <= now` deny rows that aren't published yet.
 
 There is still **no `in`, no `ends_with`/`starts_with`, and no arithmetic (`+ - * /`).** Membership is expressed with `exists(...)`, not `in`. String prefix/suffix matching belongs in a [function](/concepts/functions).

@@ -18,6 +18,9 @@
 //!     but that is absent from the claim loses the membership. The Org
 //!     row is never deleted — other members may still hold it.
 //!
+//! Each pass over a claim stores its time ([`OrgStore::mirrored_at`]), which
+//! limits how long a membership holds without the provider's word.
+//!
 //! A `None` claim (provider sent nothing) is a no-op. An empty claim is
 //! a statement — the user belongs to no upstream org — and with
 //! `remove_missing` it removes every mirrored membership.
@@ -254,6 +257,13 @@ pub fn mirror_external_orgs(
                 }
             }
         }
+    }
+    if let Err(e) = orgs.record_mirrored(user_id) {
+        tracing::warn!(
+            "[org] storing the mirror time of user={user_id} failed: {} {}",
+            e.code,
+            e.message
+        );
     }
     if report != MirrorReport::default() {
         tracing::info!(

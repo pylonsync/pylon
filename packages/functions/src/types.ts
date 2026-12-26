@@ -484,6 +484,9 @@ export interface Scheduler {
    * Cancel a scheduled function that has not started. Pass the id
    * `runAfter` or `runAt` returned.
    *
+   * Any function that has the id can cancel the job. Read the id from a
+   * row that the function already checked, not from a client's arguments.
+   *
    * Resolves `{ cancelled: true }` when the job will not run, and
    * `{ cancelled: false }` when the id is unknown or the job already
    * started or finished (a running job is not interrupted). Rejects with
@@ -1449,7 +1452,8 @@ export interface Services {
    * it answers its health path (up to 2 minutes). Later calls return at
    * once. Throws with `code` `SERVICE_INSTANCE_LIMIT`,
    * `SERVICE_INSTANCE_ORG_LIMIT`, `SERVICE_INSTANCE_RATE_LIMIT`,
-   * `SERVICE_INSTANCE_FAILED`, `SERVICE_INSTANCE_TIMEOUT`, `INVALID_KEY` or
+   * `SERVICE_INSTANCE_FAILED`, `SERVICE_INSTANCE_DELETING`,
+   * `SERVICE_INSTANCE_TIMEOUT`, `INVALID_KEY` or
    * `SERVICE_NOT_FOUND`.
    */
   instance(name: string, key: string): Promise<ServiceInstance>;

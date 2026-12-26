@@ -48,6 +48,8 @@ Content-Type: application/json
 
 `<provider>` is the app's OIDC provider name (`PYLON_OAUTH_<NAME>_OIDC_ISSUER`). The app checks the token against the IdP's published keys: signature, issuer, audience (its own client id) and expiry. The email must be verified. The sign-in then runs the same path as the browser callback, including the org federation mirror from the `orgs` claim. The answer is `{ token, user_id, expires_at, provider }`; send the token as `Authorization: Bearer`.
 
+Unless `auth.org.federation` sets `removeMissing: false`, a membership that came from the IdP needs the IdP to keep confirming it. The app asks the IdP at most every 5 minutes while the user is active. The membership ends when the IdP no longer lists the org, or when the IdP ends the user's grant. When the IdP cannot be reached, the membership counts for 7 days after the last answer.
+
 In Swift: `exchangeSession(forClient:)` on a client for the IdP, then `signInFederated(provider:idToken:accessToken:)` on a client for the app.
 
 ## Steam

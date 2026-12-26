@@ -40,6 +40,9 @@ pub(in crate::server) fn handle_request(
     let Some((request, authed)) = run_middleware_and_auth(&ctx, &meta, request) else {
         return;
     };
+    let Some(request) = refuse_unverified_email(&ctx, &meta, &authed, request) else {
+        return;
+    };
     let Some(request) = router_dispatch::try_handle_test_reset(&ctx, &meta, &authed, request)
     else {
         return;
@@ -57,6 +60,45 @@ pub(in crate::server) fn handle_request(
         return;
     };
     router_dispatch::handle_studio_and_router(&ctx, &meta, &authed, &body, request);
+}
+
+/// The email verification gate, before any API route. The routes that do not
+/// go through the router (files, streamed functions, AI, connections) have no
+/// check of their own.
+fn refuse_unverified_email(
+    ctx: &ServerContext,
+    meta: &RequestMeta,
+    authed: &AuthedRequest,
+    request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
+    if !meta.url.starts_with("/api/") {
+        return Some(request);
+    }
+    let (status, body) = match pylon_router::email_verification_gate(
+        &*ctx.runtime,
+        &authed.auth_ctx,
+        pylon_http::HttpMethod::from_str(meta.method.as_str()),
+        &meta.url,
+    ) {
+        Some(denied) => denied,
+        None => return Some(request),
+    };
+    let mut response = Response::from_string(&body).with_status_code(status);
+    let mut headers = vec![
+        ("Content-Type", "application/json"),
+        ("Access-Control-Allow-Origin", meta.cors_origin.as_str()),
+    ];
+    if meta.allow_credentials {
+        headers.push(("Access-Control-Allow-Credentials", "true"));
+    }
+    for (name, value) in headers {
+        if let Ok(header) = Header::from_bytes(name, value) {
+            response = response.with_header(header);
+        }
+    }
+    let _ = request.respond(with_security_headers(response));
+    ctx.metrics.record_request(meta.method.as_str(), status);
+    None
 }
 
 fn build_request_meta(

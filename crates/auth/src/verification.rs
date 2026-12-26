@@ -79,6 +79,8 @@ pub enum VerificationError {
     /// attacker tricking a victim into clicking a magic-link URL
     /// pointed at the password-reset endpoint.
     KindMismatch,
+    /// Token belongs to another user. It is not consumed.
+    WrongUser,
 }
 
 impl std::fmt::Display for VerificationError {
@@ -88,6 +90,7 @@ impl std::fmt::Display for VerificationError {
             Self::Expired => "verification token expired",
             Self::AlreadyConsumed => "verification token already consumed",
             Self::KindMismatch => "verification token is for a different flow",
+            Self::WrongUser => "verification token belongs to another user",
         })
     }
 }
@@ -104,8 +107,7 @@ pub trait VerificationBackend: Send + Sync {
     /// Mark every unconsumed token bound to `user_id` as consumed. Returns
     /// how many there were.
     fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String>;
-    /// Best-effort sweep of expired-and-consumed rows. Called
-    /// opportunistically — never blocking the hot path.
+    /// Best-effort delete of every expired row. A background tick calls it.
     fn purge_expired(&self, now: u64);
 }
 
@@ -164,7 +166,7 @@ impl VerificationBackend for InMemoryVerificationBackend {
     }
     fn purge_expired(&self, now: u64) {
         let mut map = self.tokens.lock().unwrap();
-        map.retain(|_, t| t.expires_at > now || t.consumed_at.is_none());
+        map.retain(|_, t| t.expires_at > now);
     }
 }
 
@@ -248,6 +250,25 @@ impl VerificationStore {
         plaintext: &str,
         expected_kind: TokenKind,
     ) -> Result<VerificationToken, VerificationError> {
+        self.consume_checked(plaintext, expected_kind, None)
+    }
+
+    /// [`consume`](Self::consume) a token that must belong to `user_id`.
+    pub fn consume_for_user(
+        &self,
+        plaintext: &str,
+        expected_kind: TokenKind,
+        user_id: &str,
+    ) -> Result<VerificationToken, VerificationError> {
+        self.consume_checked(plaintext, expected_kind, Some(user_id))
+    }
+
+    fn consume_checked(
+        &self,
+        plaintext: &str,
+        expected_kind: TokenKind,
+        user_id: Option<&str>,
+    ) -> Result<VerificationToken, VerificationError> {
         let prefix: String = plaintext.chars().take(8).collect();
         // Constant-set HMAC prevents timing distinction from the
         // narrow prefix lookup. Per-row hash compare is also
@@ -268,6 +289,9 @@ impl VerificationStore {
             }
             if t.expires_at <= now {
                 return Err(VerificationError::Expired);
+            }
+            if user_id.is_some() && t.user_id.as_deref() != user_id {
+                return Err(VerificationError::WrongUser);
             }
             // Atomic mark-consumed; loses the race if another
             // concurrent verify already did it.
@@ -404,6 +428,28 @@ mod tests {
             .unwrap();
         assert_eq!(consumed.payload.as_deref(), Some("new@example.com"));
         assert_eq!(consumed.user_id.as_deref(), Some("user-1"));
+    }
+
+    #[test]
+    fn another_user_cannot_consume_a_token() {
+        let store = VerificationStore::new();
+        let minted = store.mint(
+            TokenKind::EmailChange,
+            "new@example.com",
+            Some("user-1".into()),
+            Some("new@example.com".into()),
+        );
+        let consume =
+            |user: &str| store.consume_for_user(&minted.plaintext, TokenKind::EmailChange, user);
+        assert_eq!(consume("user-2"), Err(VerificationError::WrongUser));
+        assert!(consume("user-1").is_ok());
+        assert_eq!(consume("user-1"), Err(VerificationError::AlreadyConsumed));
+        // A token bound to nobody belongs to no user.
+        let unbound = store.mint(TokenKind::MagicLink, "a@b.com", None, None);
+        assert_eq!(
+            store.consume_for_user(&unbound.plaintext, TokenKind::MagicLink, "user-1"),
+            Err(VerificationError::WrongUser)
+        );
     }
 
     #[test]

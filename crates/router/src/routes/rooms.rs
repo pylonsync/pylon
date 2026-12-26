@@ -8,6 +8,34 @@
 use crate::{json_error, json_error_safe, require_auth, RouterContext};
 use pylon_http::HttpMethod;
 
+/// Bytes of a room name.
+pub const MAX_ROOM_NAME_BYTES: usize = 512;
+
+/// JSON bytes of a member's presence data (`data` of join and presence).
+/// The server keeps it for as long as the member stays in the room.
+pub const MAX_PRESENCE_BYTES: usize = 16 * 1024;
+
+/// JSON bytes of one room message: the topic and its data. The WebSocket
+/// relay applies the same limit.
+pub const MAX_ROOM_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Rooms one user can be in at the same time. A server admin has no limit.
+pub const MAX_ROOMS_PER_USER: usize = 100;
+
+/// Refuse a payload over `max` JSON bytes.
+fn too_large(value: &serde_json::Value, extra: usize, max: usize) -> Option<(u16, String)> {
+    let bytes = serde_json::to_vec(value).map_or(usize::MAX, |json| json.len());
+    (bytes.saturating_add(extra) > max).then(|| {
+        (
+            413,
+            json_error(
+                "ROOM_DATA_TOO_LARGE",
+                &format!("The room data is larger than {} KB.", max / 1024),
+            ),
+        )
+    })
+}
+
 pub(crate) fn handle(
     ctx: &RouterContext,
     method: HttpMethod,
@@ -55,8 +83,15 @@ pub(crate) fn handle(
             }
         };
         let user_data = data.get("data").cloned();
+        if let Some(refused) = user_data
+            .as_ref()
+            .and_then(|value| too_large(value, 0, MAX_PRESENCE_BYTES))
+        {
+            return Some(refused);
+        }
+        let max_rooms = (!ctx.auth_ctx.is_unscoped_admin()).then_some(MAX_ROOMS_PER_USER);
 
-        let (snapshot, join_event) = match ctx.rooms.join(room, user_id, user_data) {
+        let (snapshot, join_event) = match ctx.rooms.join(room, user_id, user_data, max_rooms) {
             Ok(result) => result,
             Err(e) => return Some((429, json_error(&e.code, &e.message))),
         };
@@ -166,6 +201,9 @@ pub(crate) fn handle(
             }
         };
         let presence_data = data.get("data").cloned().unwrap_or(serde_json::json!({}));
+        if let Some(refused) = too_large(&presence_data, 0, MAX_PRESENCE_BYTES) {
+            return Some(refused);
+        }
         if let Err(denied) = room_access(ctx, room) {
             return Some(denied.response());
         }
@@ -281,6 +319,9 @@ pub(crate) fn handle(
             ctx.auth_ctx.user_id.as_deref()
         };
         let broadcast_data = data.get("data").cloned().unwrap_or(serde_json::json!({}));
+        if let Some(refused) = too_large(&broadcast_data, topic.len(), MAX_ROOM_MESSAGE_BYTES) {
+            return Some(refused);
+        }
         if let Err(denied) = room_access(ctx, room) {
             return Some(denied.response());
         }
@@ -330,10 +371,24 @@ pub(crate) fn handle(
         }
         let room_names = ctx.rooms.list_rooms();
         // A room tied to a row names the row: list it only to callers who
-        // may read the row.
+        // may read the row. A free room is open to anyone who knows its
+        // name, so its name goes only to its members and a server admin.
+        let in_room = |name: &str| {
+            ctx.auth_ctx
+                .user_id
+                .as_deref()
+                .is_some_and(|user| ctx.rooms.is_in_room(name, user))
+        };
         let rooms: Vec<serde_json::Value> = room_names
             .iter()
-            .filter(|name| room_access(ctx, name).is_ok())
+            .filter(|name| {
+                ctx.auth_ctx.is_unscoped_admin()
+                    || if name.starts_with('@') {
+                        room_access(ctx, name).is_ok()
+                    } else {
+                        in_room(name)
+                    }
+            })
             .map(|name| {
                 serde_json::json!({
                     "name": name,
@@ -394,8 +449,9 @@ pub fn row_room(room: &str) -> Option<(&str, &str)> {
 /// Why a caller may not use a room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomDenied {
-    /// A name starting with `@` that does not name a row. `@` is reserved
-    /// for rooms tied to a row, so a typo cannot make a free room.
+    /// A name starting with `@` that does not name a row, or a name over
+    /// [`MAX_ROOM_NAME_BYTES`]. `@` is reserved for rooms tied to a row, so
+    /// a typo cannot make a free room.
     InvalidName,
     /// The row does not exist, or the caller may not read it. One answer for
     /// both, so a caller cannot probe for rows.
@@ -416,7 +472,7 @@ impl RoomDenied {
                 400,
                 json_error(
                     "INVALID_ROOM",
-                    "A room name starting with @ must be @Entity/rowId",
+                    "A room name has at most 512 bytes, and a name starting with @ must be @Entity/rowId",
                 ),
             ),
             Self::Forbidden => (
@@ -438,6 +494,9 @@ pub fn check_room_access(
     auth: &pylon_auth::AuthContext,
     room: &str,
 ) -> Result<(), RoomDenied> {
+    if room.len() > MAX_ROOM_NAME_BYTES {
+        return Err(RoomDenied::InvalidName);
+    }
     if !room.starts_with('@') {
         return Ok(());
     }

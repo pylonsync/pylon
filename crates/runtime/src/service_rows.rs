@@ -1,12 +1,15 @@
-//! Deletes the instance of a deleted row.
+//! Deletes the instances of deleted rows.
 //!
 //! A service with `per: "Film"` has one instance per Film row, with the
-//! row's id as its key. When a Film row is deleted, the afterEdit
-//! dispatcher (see `after_edit.rs`) puts `(service, row id)` in the table
-//! `_pylon_service_destroy`, in the step that takes the row's outbox
-//! entry. The worker here calls `destroy` for each queued row and removes
-//! it when the call succeeds. A failed call is tried again later, with a
-//! longer wait each time, and survives a restart.
+//! row's id as its key. The transaction that deletes a Film row puts
+//! `(service, row id)` in the table `_pylon_service_destroy`. The worker
+//! here calls `destroy` for each queued row and removes it when the call
+//! succeeds. A failed call is tried again later, with a longer wait each
+//! time, and survives a restart.
+//!
+//! While a key is in the queue, `ctx.services` gives out no instance for
+//! it. A new row that takes the id of a deleted one starts with a new
+//! instance, not with the files of the old row.
 //!
 //! A row whose id cannot be an instance key never had an instance and is
 //! not queued. Destroying a key that has no instance is not an error.
@@ -17,11 +20,6 @@ use rusqlite::params;
 
 use crate::services::Services;
 
-/// Queue one destroy (Postgres). `$3` is now. A pair already queued stays
-/// as it is.
-const QUEUE_PG: &str = "INSERT INTO _pylon_service_destroy (service, key, next_at) \
-     VALUES ($1, $2, $3) ON CONFLICT (service, key) DO NOTHING";
-
 /// Rows taken per pass.
 const BATCH: i64 = 20;
 /// How long a taken row is left alone by other machines and later passes.
@@ -29,84 +27,57 @@ const BATCH: i64 = 20;
 const LEASE_SECS: i64 = 300;
 const MAX_RETRY_SECS: i64 = 3600;
 
-/// The services whose instance for this row must go if the row is gone.
-pub(crate) fn services_of_deleted_row(
+/// Queue the deletion of the deleted row's service instances, in the
+/// delete's own transaction (SQLite). The Postgres twin is
+/// `queue_service_destroys` in `pylon_storage::pg_tx_store`.
+pub(crate) fn queue_sqlite(
+    conn: &rusqlite::Connection,
     manifest: &pylon_kernel::AppManifest,
     entity: &str,
     row_id: &str,
-) -> Vec<String> {
-    if !pylon_kernel::is_service_instance_key(row_id) {
-        return Vec::new();
-    }
-    manifest
-        .services_per(entity)
-        .map(|s| s.name.clone())
-        .collect()
-}
-
-/// Queue the destroys when the row is gone (Postgres). The afterEdit
-/// dispatcher calls it inside the transaction that takes the outbox row.
-pub(crate) fn queue_if_deleted_pg<C: postgres::GenericClient>(
-    client: &mut C,
-    entity: &str,
-    row_id: &str,
-    services: &[String],
-    now: i64,
-) -> Result<(), pylon_http::DataError> {
-    let table = pylon_storage::postgres::quote_ident_pub(entity);
-    let exists = client
-        .query_opt(&format!("SELECT 1 FROM {table} WHERE id = $1"), &[&row_id])
-        .map_err(pylon_storage::pg_tx_store::pg_err_to_data)?
-        .is_some();
-    if exists {
-        return Ok(());
-    }
-    for service in services {
-        client
-            .execute(QUEUE_PG, &[service, &row_id, &now])
-            .map_err(pylon_storage::pg_tx_store::pg_err_to_data)?;
-    }
-    Ok(())
-}
-
-/// The other path of the dispatcher: queue the destroys when the row is gone.
-pub(crate) fn queue_if_deleted(
-    runtime: &crate::Runtime,
-    entity: &str,
-    row_id: &str,
-    now: i64,
-) -> Result<(), String> {
-    let services = services_of_deleted_row(runtime.manifest(), entity, row_id);
-    if services.is_empty() {
-        return Ok(());
-    }
-    if let Some(pg) = runtime.pg_data_store_pub() {
-        // Postgres data with a queue that is not the Postgres one
-        // (PYLON_JOBS_IN_MEMORY).
-        return pg
-            .with_client(|c| queue_if_deleted_pg(c, entity, row_id, &services, now))
-            .map_err(|e| e.message);
-    }
-    let conn = runtime.lock_conn_pub().map_err(|e| e.message)?;
-    let table = entity.replace('"', "\"\"");
-    let exists: bool = conn
-        .query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE id = ?1)"),
-            params![row_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("look for the {entity} row: {e}"))?;
-    if exists {
-        return Ok(());
-    }
-    for service in &services {
+) -> Result<(), crate::RuntimeError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for service in manifest.services_of_row(entity, row_id) {
         conn.execute(
             "INSERT OR IGNORE INTO _pylon_service_destroy (service, key, next_at) VALUES (?1, ?2, ?3)",
             params![service, row_id, now],
         )
-        .map_err(|e| format!("queue the instance for deletion: {e}"))?;
+        .map_err(|e| crate::RuntimeError {
+            code: "SERVICE_DESTROY_QUEUE_FAILED".into(),
+            message: format!("queue the instance of {entity}/{row_id} for deletion: {e}"),
+        })?;
     }
     Ok(())
+}
+
+/// Whether the instance for `key` is queued for deletion.
+pub(crate) fn is_queued(
+    runtime: &crate::Runtime,
+    service: &str,
+    key: &str,
+) -> Result<bool, String> {
+    if let Some(pg) = runtime.pg_data_store_pub() {
+        return pg
+            .with_client(|c| -> Result<bool, pylon_http::DataError> {
+                Ok(c.query_opt(
+                    "SELECT 1 FROM _pylon_service_destroy WHERE service = $1 AND key = $2",
+                    &[&service, &key],
+                )
+                .map_err(pylon_storage::pg_tx_store::pg_err_to_data)?
+                .is_some())
+            })
+            .map_err(|e| e.message);
+    }
+    let conn = runtime.lock_read_conn().map_err(|e| e.message)?;
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM _pylon_service_destroy WHERE service = ?1 AND key = ?2)",
+        params![service, key],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 type Queued = (String, String, i64);
@@ -247,6 +218,7 @@ pub fn run_due(runtime: &crate::Runtime, services: &Services, now: i64) -> Resul
 /// has no service with `per`.
 pub fn start_worker(runtime: &Arc<crate::Runtime>, services: Option<Arc<Services>>) {
     let Some(services) = services else { return };
+    services.refuse_queued_keys(runtime);
     let runtime = Arc::downgrade(runtime);
     let services = Arc::downgrade(&services);
     let _ = std::thread::Builder::new()
@@ -277,25 +249,5 @@ mod tests {
         assert_eq!(retry_secs(5), 320);
         assert_eq!(retry_secs(9), 3600);
         assert_eq!(retry_secs(500), 3600);
-    }
-
-    #[test]
-    fn only_a_row_whose_id_can_be_a_key_is_queued() {
-        let manifest = pylon_kernel::AppManifest {
-            services: serde_json::from_value(serde_json::json!([
-                { "name": "editor", "dir": "s/e", "start": "run", "per": "Film", "maxInstances": 5 },
-                { "name": "render", "dir": "s/r", "start": "run", "per": "Film", "maxInstances": 5 },
-                { "name": "worker", "dir": "s/w", "start": "run", "urlEnv": "W" }
-            ]))
-            .unwrap(),
-            ..Default::default()
-        };
-        assert_eq!(
-            services_of_deleted_row(&manifest, "Film", "film_1"),
-            vec!["editor", "render"]
-        );
-        assert!(services_of_deleted_row(&manifest, "Note", "n1").is_empty());
-        assert!(services_of_deleted_row(&manifest, "Film", "a/b").is_empty());
-        assert!(services_of_deleted_row(&manifest, "Film", &"a".repeat(65)).is_empty());
     }
 }

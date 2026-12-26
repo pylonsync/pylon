@@ -6,6 +6,10 @@
 //! to the pre-split inline handlers in `lib.rs`; this is a pure
 //! mechanical extraction so security audits can scope to one file.
 
+use super::sign_in_browser::{
+    bind_client, browser_callback, client_callback, oauth_start_url, start_url_on_callback_host,
+    BrowserCallback, CallbackSite, ClientCallback, OTHER_BROWSER_CODE, OTHER_BROWSER_MESSAGE,
+};
 use crate::{
     complete_oauth_login_pkce, json_error, json_error_safe, json_error_with_hint, parse_query,
     redact_email, url_encode, RouterContext,
@@ -154,15 +158,6 @@ fn check_sign_in_redirect(ctx: &RouterContext, target: &str) -> Result<(), Strin
     }
 }
 
-/// A cookie from the request, by name.
-fn request_cookie(ctx: &RouterContext, name: &str) -> Option<String> {
-    ctx.request_headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        .find_map(|(_, v)| pylon_auth::extract_session_cookie(v, name))
-        .filter(|v| !v.is_empty())
-}
-
 /// Finish a browser OAuth sign-in. Normally: set the session cookie and
 /// redirect to the callback. When the callback is on a tenant host other than
 /// this one, revoke the session minted here and redirect to that host's
@@ -208,6 +203,51 @@ fn finish_browser_sign_in(
     Ok(())
 }
 
+/// The callback URL registered with `provider`. Empty when it is not
+/// configured.
+fn oauth_redirect_uri(provider: &str) -> &'static str {
+    pylon_auth::OAuthRegistry::shared()
+        .get(provider)
+        .map(|c| c.redirect_uri.as_str())
+        .unwrap_or("")
+}
+
+/// Where to send a browser OAuth callback that must not finish here: back to
+/// the start when it has to sign in again from this browser, or to the error
+/// callback when another browser started it. `None` when it may finish.
+///
+/// A sign-in that hands off to a tenant host finishes there, where the cookie
+/// is: `/api/auth/handoff` checks it before it creates a session.
+fn other_browser_location(
+    ctx: &RouterContext,
+    provider: &str,
+    state: &pylon_auth::OAuthState,
+) -> Option<String> {
+    if let Some(host) = tenant_redirect_host(ctx, &state.callback_url) {
+        if request_host_normalized(ctx).as_deref() != Some(host.as_str()) {
+            return None;
+        }
+    }
+    let redirect_uri = oauth_redirect_uri(provider);
+    match browser_callback(ctx, &CallbackSite::of(ctx, redirect_uri), state) {
+        BrowserCallback::Finish => None,
+        BrowserCallback::Restart => Some(start_url_on_callback_host(
+            &oauth_start_url(redirect_uri, provider)
+                .unwrap_or_else(|| format!("/api/auth/login/{provider}")),
+            &state.callback_url,
+            &state.error_callback_url,
+        )),
+        BrowserCallback::Refuse => {
+            tracing::warn!("[oauth] callback {provider} refused: another browser started it");
+            Some(sign_in_error_location(
+                &state.error_callback_url,
+                OTHER_BROWSER_CODE,
+                OTHER_BROWSER_MESSAGE,
+            ))
+        }
+    }
+}
+
 /// The redirect for a failed browser sign-in: the error callback with the
 /// code and message appended.
 fn sign_in_error_location(error_callback_url: &str, code: &str, message: &str) -> String {
@@ -233,10 +273,9 @@ enum GuestMerge<'a> {
     /// A link or redirect flow finished in this request. Its start
     /// recorded the guest session that began it (`None` when no guest
     /// did). The caller's guest session merges only when it is that one:
-    /// an attacker who hands a victim their own magic link, or a callback
-    /// URL from a flow the attacker started, signs the victim in to the
-    /// attacker's account but does not move the victim's guest rows into
-    /// it.
+    /// an attacker who hands a victim their own magic link signs the victim
+    /// in to the attacker's account but does not move the victim's guest
+    /// rows into it.
     StartedBy(Option<&'a str>),
 }
 
@@ -350,6 +389,30 @@ fn handle_org_sso_start(ctx: &RouterContext, org_id: &str, raw: &str) -> (u16, S
             ),
         );
     }
+    // Build redirect URI matching the callback endpoint we'll hit.
+    // Apps configure the IdP with this exact URL on their end.
+    let redirect_uri = match build_sso_redirect_uri(ctx, org_id) {
+        Some(u) => u,
+        None => {
+            return (
+                500,
+                json_error(
+                    "REDIRECT_URI_UNAVAILABLE",
+                    "set PYLON_PUBLIC_URL so SSO callbacks can reach the server",
+                ),
+            )
+        }
+    };
+    let site = CallbackSite::of(ctx, &redirect_uri);
+    if site.start_there(ctx, &params) {
+        let start = redirect_uri.trim_end_matches("callback").to_string() + "start";
+        ctx.add_response_header(
+            "Location",
+            start_url_on_callback_host(&start, &callback, &error_callback),
+        );
+        return (302, String::new());
+    }
+    let (_, browser_binding) = site.bind(ctx);
     let pkce = pylon_auth::generate_pkce();
     let state = pylon_auth::org_sso::random_state();
     // OIDC §3.1.2.1: nonce binds the id_token to this specific
@@ -370,21 +433,8 @@ fn handle_org_sso_start(ctx: &RouterContext, org_id: &str, raw: &str) -> (u16, S
             error_callback_url: error_callback,
             created_at: now,
             guest_binding: guest_binding(ctx),
+            browser_binding: Some(browser_binding),
         });
-    // Build redirect URI matching the callback endpoint we'll hit.
-    // Apps configure the IdP with this exact URL on their end.
-    let redirect_uri = match build_sso_redirect_uri(ctx, org_id) {
-        Some(u) => u,
-        None => {
-            return (
-                500,
-                json_error(
-                    "REDIRECT_URI_UNAVAILABLE",
-                    "set PYLON_PUBLIC_URL so SSO callbacks can reach the server",
-                ),
-            )
-        }
-    };
     // OIDC authorization request: response_type=code, scope=openid email
     // profile, S256 PKCE, nonce per §3.1.2.1.
     let target = format!(
@@ -459,6 +509,16 @@ fn handle_org_sso_callback(ctx: &RouterContext, org_id: &str, raw: &str) -> (u16
             )
         }
     };
+    if !CallbackSite::of(ctx, &redirect_uri).is_bound(ctx, state_record.browser_binding.as_deref())
+    {
+        tracing::warn!("[auth] org sso: callback refused: another browser started it");
+        return sso_error_redirect(
+            ctx,
+            &state_record.error_callback_url,
+            OTHER_BROWSER_CODE,
+            OTHER_BROWSER_MESSAGE,
+        );
+    }
     let (email, name) = match pylon_auth::org_sso::complete_oidc_login(
         &config,
         &code,
@@ -564,13 +624,13 @@ pub(crate) fn sso_sign_in_user(
                 )
             })?,
     };
-    // Idempotent: an existing member keeps their role (an admin is not
-    // downgraded to member by signing in through SSO again).
-    if ctx.orgs.role_of(org_id, &user_id).is_none() {
-        let role = pylon_auth::org::OrgRole::from_str(default_role)
-            .unwrap_or(pylon_auth::org::OrgRole::Member);
-        ctx.orgs.add_member(org_id, &user_id, role);
-    }
+    let role = ctx
+        .orgs
+        .parse_role(default_role)
+        .unwrap_or(pylon_auth::org::OrgRole::Member);
+    ctx.orgs
+        .join_by_sso(org_id, &user_id, role)
+        .map_err(|e| (e.code().to_string(), e.to_string()))?;
     accept_invites_for_verified_email(ctx, &user_id, email);
     Ok(user_id)
 }
@@ -819,6 +879,16 @@ fn handle_saml_start(ctx: &RouterContext, org_id: &str, raw: &str) -> (u16, Stri
             );
         }
     };
+    let site = CallbackSite::of(ctx, &acs_url);
+    if site.start_there(ctx, &params) {
+        let start = acs_url.trim_end_matches("acs").to_string() + "start";
+        ctx.add_response_header(
+            "Location",
+            start_url_on_callback_host(&start, &callback, &error_callback),
+        );
+        return (302, String::new());
+    }
+    let (_, browser_binding) = site.bind(ctx);
     let (request_id, xml) =
         pylon_auth::saml::build_authn_request(&sp_entity_id, &config.idp_sso_url, &acs_url);
     use rand::RngCore;
@@ -838,6 +908,7 @@ fn handle_saml_start(ctx: &RouterContext, org_id: &str, raw: &str) -> (u16, Stri
         error_callback_url: error_callback,
         created_at: now,
         guest_binding: guest_binding(ctx),
+        browser_binding: Some(browser_binding),
     });
     let qs = pylon_auth::saml::encode_redirect_binding(&xml, &relay_state);
     let target = format!("{}?{qs}", config.idp_sso_url);
@@ -922,6 +993,15 @@ fn handle_saml_acs(ctx: &RouterContext, org_id: &str, body: &str) -> (u16, Strin
             );
         }
     };
+    if !CallbackSite::of(ctx, &acs_url).is_bound(ctx, state_record.browser_binding.as_deref()) {
+        tracing::warn!("[auth] saml: response refused: another browser started the sign-in");
+        return saml_error_redirect(
+            ctx,
+            &state_record.error_callback_url,
+            OTHER_BROWSER_CODE,
+            OTHER_BROWSER_MESSAGE,
+        );
+    }
     let assertion = match pylon_auth::saml::verify_and_parse_response(
         &config,
         &sp_entity_id,
@@ -1271,14 +1351,16 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// Anyone can register an address they do not own, so until the first proof
 /// every credential on the row may belong to somebody else. The first proof
 /// removes them all (password, second factor, phone, wallet, sessions, API
-/// keys, passkeys, linked accounts, trusted devices, OIDC grants, pending
-/// email changes) and stamps `emailVerified`.
+/// keys, passkeys, linked accounts, connected third-party accounts, trusted
+/// devices, OIDC grants, pending email changes) and stamps `emailVerified`.
 ///
 /// Credentials stay when the request already carries a session of this user:
 /// one person then holds both the account and the inbox.
 ///
-/// `emailVerified` is written last, so a failure part way leaves the row
-/// unverified and the next sign-in runs this again. Claims of one user run one
+/// `emailVerified` is written after them, so a failure part way leaves the
+/// row unverified and the next sign-in runs this again. Connections go once
+/// more after it: a connect request that ran at the same time stores its row
+/// only while the address is unproven (`connections::AccountState`). Claims of one user run one
 /// at a time (see [`lock_email_claim`]), on a fresh read of the row: of
 /// two proofs that arrive together, the second must not end the session the
 /// first one made. No-op for a verified row,
@@ -1321,10 +1403,7 @@ pub(crate) fn claim_account_by_email_proof(
         return Ok(());
     }
 
-    let holds_session = ctx.auth_ctx.is_authenticated()
-        && !ctx.auth_ctx.is_api_key_auth()
-        && !ctx.auth_ctx.is_jwt_auth()
-        && ctx.auth_ctx.user_id.as_deref() == Some(user_id);
+    let holds_session = holds_session_of(ctx, user_id);
     if !holds_session {
         remove_credentials(ctx, &row, user_id, fields)?;
     }
@@ -1334,10 +1413,83 @@ pub(crate) fn claim_account_by_email_proof(
         user_id,
         &serde_json::json!({ "emailVerified": verified_value(verified_field) }),
     )?;
+    if !holds_session {
+        crate::delete_user_connections(ctx.store, user_id)?;
+    }
     Ok(())
 }
 
-/// The value of an `emailVerified` field for an address proven now.
+/// The account a caller who proved `row`'s phone number signs in to, for a
+/// row found by that number. `None`: the number belongs to no account.
+///
+/// Phone sign-in stamps `phoneVerified` on the accounts it creates. A number
+/// without it was written some other way and says nothing about who holds the
+/// account:
+///
+/// - The request carries a session of the account: the number is theirs, and
+///   gets its stamp.
+/// - The account has no other sign-in identity (`email`, `walletAddress`): it
+///   was made for this number. The proof removes every credential on it, as
+///   [`claim_account_by_email_proof`] does, and stamps it.
+/// - Otherwise the account belongs to somebody else. The number is taken off
+///   it.
+fn claim_account_by_phone_proof(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    fields: &[pylon_kernel::ManifestField],
+) -> Result<Option<String>, pylon_http::DataError> {
+    let empty = |row: &serde_json::Value, name: &str| match row.get(name) {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    let entity = ctx.store.manifest().auth.user.entity.as_str();
+    let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if !empty(row, "phoneVerified") {
+        return Ok(Some(user_id.to_string()));
+    }
+    let _claim = lock_email_claim(user_id);
+    let Some(current) = ctx.store.get_by_id(entity, user_id)? else {
+        return Ok(None);
+    };
+    if current.get("phone") != row.get("phone") {
+        return Ok(None);
+    }
+    if !empty(&current, "phoneVerified") {
+        return Ok(Some(user_id.to_string()));
+    }
+    let field = |name: &str| fields.iter().find(|f| f.name == name);
+    if !holds_session_of(ctx, user_id) {
+        if !empty(&current, "email") || !empty(&current, "walletAddress") {
+            let cleared = cleared_value(field("phone"), user_id).unwrap_or_default();
+            ctx.store
+                .update(entity, user_id, &serde_json::json!({ "phone": cleared }))?;
+            return Ok(None);
+        }
+        let mut others = current.clone();
+        others["phone"] = serde_json::Value::Null;
+        remove_credentials(ctx, &others, user_id, fields)?;
+    }
+    if let Some(stamp) = field("phoneVerified").map(verified_value) {
+        ctx.store.update(
+            entity,
+            user_id,
+            &serde_json::json!({ "phoneVerified": stamp }),
+        )?;
+    }
+    Ok(Some(user_id.to_string()))
+}
+
+/// Whether the request carries a session of `user_id`, not an API key or a
+/// JWT.
+fn holds_session_of(ctx: &RouterContext, user_id: &str) -> bool {
+    ctx.auth_ctx.is_authenticated()
+        && !ctx.auth_ctx.is_api_key_auth()
+        && !ctx.auth_ctx.is_jwt_auth()
+        && ctx.auth_ctx.user_id.as_deref() == Some(user_id)
+}
+
+/// The value of an `emailVerified` or `phoneVerified` field proven now.
 pub(crate) fn verified_value(field: &pylon_kernel::ManifestField) -> serde_json::Value {
     if field.field_type == "bool" {
         serde_json::json!(true)
@@ -1376,6 +1528,41 @@ fn cleared_value(
     }
 }
 
+/// The 429 for a caller over the limit of `bucket`, which counts per IP and,
+/// with `account`, per account.
+fn rate_limited(
+    ctx: &RouterContext,
+    bucket: pylon_auth::rate_limit::AuthBucket,
+    account: Option<&str>,
+    message: &str,
+) -> Option<(u16, String)> {
+    use pylon_auth::rate_limit::{AuthRateLimiter, RateLimitDecision};
+    match AuthRateLimiter::shared().check(bucket, ctx.peer_ip, account) {
+        RateLimitDecision::Allow => None,
+        RateLimitDecision::Deny { retry_after_secs } => {
+            ctx.add_response_header("Retry-After", retry_after_secs.to_string());
+            Some((
+                429,
+                json_error_with_hint(
+                    "RATE_LIMITED",
+                    message,
+                    &format!("Try again in {retry_after_secs}s"),
+                ),
+            ))
+        }
+    }
+}
+
+/// [`rate_limited`] for a guess of the user's TOTP code.
+fn totp_rate_limited(ctx: &RouterContext, user_id: &str) -> Option<(u16, String)> {
+    rate_limited(
+        ctx,
+        pylon_auth::rate_limit::AuthBucket::Login,
+        Some(user_id),
+        "Too many TOTP attempts",
+    )
+}
+
 /// How many of each credential [`revoke_credentials`] removed.
 struct RevokedCredentials {
     sessions: usize,
@@ -1387,12 +1574,20 @@ struct RevokedCredentials {
 }
 
 /// Remove every credential Pylon's own stores hold for a user. Fails when a
-/// store cannot be cleared; calling it again finishes the job. Sessions go
-/// last, so a caller that signed in with one can retry and nobody can use
-/// another credential to make a new one afterwards.
+/// store cannot be cleared; calling it again finishes the job.
+///
+/// Sessions go first, so no request that needs one can store a new
+/// credential in a store that is already clear: such a request checks its
+/// session again after the write. They go once more at the end, for a sign-in
+/// that read another credential before it went.
+///
+/// `caller_token` is the session of a caller who may have to retry. It stays
+/// until everything else is gone, and the stores it can write to are cleared
+/// again after it.
 fn revoke_credentials(
     ctx: &RouterContext,
     user_id: &str,
+    caller_token: Option<&str>,
 ) -> Result<RevokedCredentials, pylon_http::DataError> {
     let failed = |store: &str, e: String| {
         tracing::error!("[auth] removing the {store} of user {user_id} failed: {e}");
@@ -1401,17 +1596,44 @@ fn revoke_credentials(
             message: "Temporary storage error; please retry".into(),
         }
     };
-    let api_keys = ctx
-        .api_keys
-        .delete_for_user(user_id)
-        .map_err(|e| failed("API keys", e))?;
-    let passkeys = ctx
-        .passkeys
-        .delete_for_user(user_id)
-        .map_err(|e| failed("passkeys", e))?;
-    ctx.verification
-        .revoke_for_user(user_id)
-        .map_err(|e| failed("verification tokens", e))?;
+    let mut sessions = 0;
+    match caller_token {
+        None => {
+            sessions += ctx
+                .session_store
+                .try_revoke_all_for_user(user_id)
+                .map_err(|e| failed("sessions", e))?;
+        }
+        Some(caller) => {
+            for session in ctx.session_store.list_for_user(user_id) {
+                if session.token != caller
+                    && ctx
+                        .session_store
+                        .try_revoke(&session.token)
+                        .map_err(|e| failed("sessions", e))?
+                {
+                    sessions += 1;
+                }
+            }
+        }
+    }
+    // What a session can create.
+    let clear_created = || {
+        let api_keys = ctx
+            .api_keys
+            .delete_for_user(user_id)
+            .map_err(|e| failed("API keys", e))?;
+        let passkeys = ctx
+            .passkeys
+            .delete_for_user(user_id)
+            .map_err(|e| failed("passkeys", e))?;
+        ctx.verification
+            .revoke_for_user(user_id)
+            .map_err(|e| failed("verification tokens", e))?;
+        crate::delete_user_connections(ctx.store, user_id)?;
+        Ok::<_, pylon_http::DataError>((api_keys, passkeys))
+    };
+    let (mut api_keys, mut passkeys) = clear_created()?;
     let accounts = ctx
         .account_store
         .delete_for_user(user_id)
@@ -1422,10 +1644,15 @@ fn revoke_credentials(
         .map_err(|e| failed("trusted devices", e))?;
     let oidc_grants =
         try_revoke_oidc_grants_for_user(user_id).map_err(|e| failed("OIDC grants", e))?;
-    let sessions = ctx
+    sessions += ctx
         .session_store
         .try_revoke_all_for_user(user_id)
         .map_err(|e| failed("sessions", e))?;
+    if caller_token.is_some() {
+        let (late_keys, late_passkeys) = clear_created()?;
+        api_keys += late_keys;
+        passkeys += late_passkeys;
+    }
     Ok(RevokedCredentials {
         sessions,
         api_keys,
@@ -1445,7 +1672,7 @@ fn remove_credentials(
     fields: &[pylon_kernel::ManifestField],
 ) -> Result<(), pylon_http::DataError> {
     let entity = ctx.store.manifest().auth.user.entity.as_str();
-    // The credentials go first and the sessions second, so nobody can
+    // The credentials on the row go before the sessions, so nobody can
     // sign in again between the two.
     let mut cleared = serde_json::Map::new();
     for name in SIGN_IN_USER_FIELDS {
@@ -1465,7 +1692,7 @@ fn remove_credentials(
         ctx.store
             .update(entity, user_id, &serde_json::Value::Object(cleared))?;
     }
-    let revoked = revoke_credentials(ctx, user_id)?;
+    let revoked = revoke_credentials(ctx, user_id, None)?;
     let removed = revoked.sessions + revoked.api_keys + revoked.passkeys + revoked.accounts;
     if !cleared_fields.is_empty() || removed > 0 {
         ctx.audit.log(
@@ -1499,7 +1726,7 @@ fn siwe_domain_is_trusted(
     is_dev: bool,
 ) -> bool {
     let domain = domain.to_ascii_lowercase();
-    !domain.is_empty()
+    crate::public_url::is_valid_authority(&domain)
         && (config.allows_host(&domain)
             || trusted_origins
                 .iter()
@@ -1625,7 +1852,8 @@ const OPTIONAL_USER_STAMPS: &[&str] = &[
 ];
 
 /// `row` without the [`OPTIONAL_USER_STAMPS`] the User entity does not
-/// declare. A verification time becomes `true` for a boolean `emailVerified`.
+/// declare. A verification time becomes `true` for a boolean `emailVerified`
+/// or `phoneVerified`.
 fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json::Value {
     let manifest = ctx.store.manifest();
     let Some(user) = manifest
@@ -1641,9 +1869,12 @@ fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json:
     obj.retain(|k, _| {
         !OPTIONAL_USER_STAMPS.contains(&k.as_str()) || user.fields.iter().any(|f| &f.name == k)
     });
-    if let Some(field) = user.fields.iter().find(|f| f.name == "emailVerified") {
-        if obj.get("emailVerified").is_some_and(|v| v.is_string()) && field.field_type == "bool" {
-            obj.insert("emailVerified".into(), verified_value(field));
+    for name in ["emailVerified", "phoneVerified"] {
+        let Some(field) = user.fields.iter().find(|f| f.name == name) else {
+            continue;
+        };
+        if obj.get(name).is_some_and(|v| v.is_string()) && field.field_type == "bool" {
+            obj.insert(name.into(), verified_value(field));
         }
     }
     serde_json::Value::Object(obj)
@@ -1922,7 +2153,7 @@ pub(crate) fn handle(
         }
         // Resolve through OrgStore so renamed membership entities and the
         // manifest role allowlist are applied consistently.
-        if ctx.orgs.role_of(&target, user_id).is_some() {
+        if ctx.org_role(&target, user_id).is_some() {
             if let Some(failed) = select_tenant(ctx, token, Some(target.clone())) {
                 return Some(failed);
             }
@@ -2449,6 +2680,16 @@ pub(crate) fn handle(
         if let Err(e) = pylon_auth::password::validate_length(password) {
             return Some((400, json_error("WEAK_PASSWORD", &e.to_string())));
         }
+        // Before the CAPTCHA check, the breach lookup and the hash, which all
+        // cost more than this.
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::SignUp,
+            Some(&email),
+            "Too many sign-up requests",
+        ) {
+            return Some(refused);
+        }
         // CAPTCHA gate (no-op when unconfigured).
         if let Some(cfg) = pylon_auth::captcha::CaptchaConfig::from_env() {
             let token = data
@@ -2776,6 +3017,29 @@ pub(crate) fn handle(
                 }
             }
 
+            let want_redirect = params
+                .get("redirect")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let tenant_host = tenant_redirect_host(ctx, &callback);
+            let site = match &tenant_host {
+                Some(host) => CallbackSite::tenant(host),
+                None => CallbackSite::of(ctx, &config.redirect_uri),
+            };
+            if let (true, None, Some(start)) = (
+                want_redirect,
+                &tenant_host,
+                oauth_start_url(&config.redirect_uri, provider),
+            ) {
+                if site.start_there(ctx, &params) {
+                    ctx.add_response_header(
+                        "Location",
+                        start_url_on_callback_host(&start, &callback, &error_callback),
+                    );
+                    return Some((302, String::new()));
+                }
+            }
+
             // PKCE: when the provider requires it (Twitter/X, Kick), the
             // auth helper mints a verifier; we stash it on the state
             // record so the callback can replay it on token exchange.
@@ -2792,58 +3056,47 @@ pub(crate) fn handle(
                 }
             };
             // A sign-in that returns to a tenant host must start ON that
-            // host, where a random host-only cookie now binds it to this
-            // browser. The handoff after the callback redeems only with it.
-            let handoff_binding = match tenant_redirect_host(ctx, &callback) {
-                Some(host) => {
-                    if request_host_normalized(ctx).as_deref() != Some(host.as_str()) {
-                        return Some((
-                            400,
-                            json_error(
-                                "HANDOFF_WRONG_START_HOST",
-                                &format!("Start a sign-in that returns to {host} from {host}."),
-                            ),
-                        ));
-                    }
-                    let (value, hash) = pylon_auth::session_handoff::new_binding();
-                    ctx.add_response_header(
-                        "Set-Cookie",
-                        ctx.response_cookie_config().set_value_for(
-                            &pylon_auth::session_handoff::binding_cookie_name(
-                                &ctx.cookie_config.name,
-                            ),
-                            &value,
-                            Some(pylon_auth::session_handoff::BINDING_COOKIE_MAX_AGE_SECS),
+            // host, where the cookie now binds it to this browser. The
+            // handoff after the callback redeems only with it.
+            if let Some(host) = &tenant_host {
+                if request_host_normalized(ctx).as_deref() != Some(host.as_str()) {
+                    return Some((
+                        400,
+                        json_error(
+                            "HANDOFF_WRONG_START_HOST",
+                            &format!("Start a sign-in that returns to {host} from {host}."),
                         ),
-                    );
-                    Some(hash)
+                    ));
                 }
-                None => None,
+            }
+            let (handoff_binding, client) = if want_redirect || tenant_host.is_some() {
+                (Some(site.bind(ctx).1), None)
+            } else {
+                (None, Some(bind_client(ctx, &site)))
             };
+            let (client_value, client_binding) = client.unzip();
             let state = ctx.oauth_state.create_with_binding(
                 provider,
                 &callback,
                 &error_callback,
                 pkce_verifier,
                 handoff_binding,
+                client_binding,
                 guest_binding(ctx),
             );
             // auth_url_with_pkce was given an empty state placeholder
             // because we mint the random state token AFTER the URL.
             // Append it now.
             let auth_url = format!("{auth_url}&state={}", url_encode(&state));
-            let want_redirect = params
-                .get("redirect")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
             if want_redirect {
                 ctx.add_response_header("Location", auth_url);
                 return Some((302, String::new()));
             }
-            return Some((
-                200,
-                serde_json::json!({"redirect": auth_url, "state": state}).to_string(),
-            ));
+            let mut body = serde_json::json!({"redirect": auth_url, "state": state});
+            if let Some(value) = client_value {
+                body["binding"] = value.into();
+            }
+            return Some((200, body.to_string()));
         }
     }
 
@@ -2860,15 +3113,10 @@ pub(crate) fn handle(
             let Some(host) = ctx.request_host() else {
                 return Some((400, json_error("MISSING_HOST", "Host header is required")));
             };
-            let binding_name =
-                pylon_auth::session_handoff::binding_cookie_name(&ctx.cookie_config.name);
-            let binding = request_cookie(ctx, &binding_name);
-            // The binding cookie is single-use like the code: clear it in
-            // every outcome. No caching, and no Referer carrying the code.
-            ctx.add_response_header(
-                "Set-Cookie",
-                ctx.response_cookie_config().clear_value_for(&binding_name),
-            );
+            // The cookie stays until it expires: another tab may still be
+            // signing in with it.
+            let binding = CallbackSite::tenant(host).cookie(ctx);
+            // No caching, and no Referer carrying the code.
             ctx.add_response_header("Cache-Control", "no-store".to_string());
             ctx.add_response_header("Referrer-Policy", "no-referrer".to_string());
             use pylon_auth::session_handoff::HandoffError;
@@ -2942,13 +3190,13 @@ pub(crate) fn handle(
                         .starts_with("application/x-www-form-urlencoded")
             });
 
-            let (state, code, dev_email, dev_name, is_browser) = if is_form_post {
+            let (state, code, binding, dev_email, dev_name, is_browser) = if is_form_post {
                 // Apple form-post callback. Body is
                 // `state=…&code=…&id_token=…[&user=…]`.
                 let params = parse_query(body);
                 let state = params.get("state").map(|s| s.as_str().to_string());
                 let code = params.get("code").map(|s| s.as_str().to_string());
-                (state, code, None, None, true)
+                (state, code, None, None, None, true)
             } else {
                 let data: serde_json::Value = match serde_json::from_str(body) {
                     Ok(v) => v,
@@ -2967,7 +3215,11 @@ pub(crate) fn handle(
                 let code = data.get("code").and_then(|v| v.as_str()).map(String::from);
                 let dev_email = data.get("email").and_then(|v| v.as_str()).map(String::from);
                 let dev_name = data.get("name").and_then(|v| v.as_str()).map(String::from);
-                (state, code, dev_email, dev_name, false)
+                let binding = data
+                    .get("binding")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                (state, code, binding, dev_email, dev_name, false)
             };
 
             let state_record = match state
@@ -2985,6 +3237,38 @@ pub(crate) fn handle(
                     ));
                 }
             };
+
+            // Before anything is exchanged, created or linked. A form post
+            // without a code is the provider's error answer and signs nobody
+            // in.
+            let mut client = ClientCallback::Finish;
+            if is_browser {
+                if let Some(location) = code
+                    .is_some()
+                    .then(|| other_browser_location(ctx, provider, &state_record))
+                    .flatten()
+                {
+                    ctx.add_response_header("Location", location);
+                    return Some((302, String::new()));
+                }
+            } else {
+                client = client_callback(
+                    ctx,
+                    &CallbackSite::of(ctx, oauth_redirect_uri(provider)),
+                    &state_record,
+                    binding.as_deref(),
+                );
+                if client == ClientCallback::Refuse {
+                    return Some((
+                        403,
+                        json_error_with_hint(
+                            OTHER_BROWSER_CODE,
+                            OTHER_BROWSER_MESSAGE,
+                            "Request the start URL with credentials: \"include\", or send the `binding` value from its answer with `code` and `state`.",
+                        ),
+                    ));
+                }
+            }
 
             let result = complete_oauth_login_pkce(
                 ctx,
@@ -3054,7 +3338,9 @@ pub(crate) fn handle(
                         &[],
                         GuestMerge::StartedBy(state_record.guest_binding.as_deref()),
                     );
-                    ctx.maybe_set_session_cookie(&login.session.token);
+                    if client == ClientCallback::Finish {
+                        ctx.maybe_set_session_cookie(&login.session.token);
+                    }
                     (
                         200,
                         serde_json::json!({
@@ -3102,6 +3388,18 @@ pub(crate) fn handle(
                     ));
                 }
             };
+
+            // Before anything is exchanged, created or linked. A callback
+            // without a code is the provider's error answer and signs nobody
+            // in.
+            if let Some(location) = code
+                .is_some()
+                .then(|| other_browser_location(ctx, provider, &state_record))
+                .flatten()
+            {
+                ctx.add_response_header("Location", location);
+                return Some((302, String::new()));
+            }
 
             match complete_oauth_login_pkce(
                 ctx,
@@ -4297,6 +4595,11 @@ pub(crate) fn handle(
     //                                     plaintext exactly once)
     // GET  /api/auth/api-keys           — list (no plaintext, prefix only)
     // DELETE /api/auth/api-keys/:id     — revoke
+    /// Limits of the API keys one account can store.
+    const MAX_API_KEYS_PER_USER: usize = 100;
+    const MAX_API_KEY_NAME_BYTES: usize = 200;
+    const MAX_API_KEY_SCOPES_BYTES: usize = 4096;
+
     const API_KEYS_NEED_SESSION: &str =
         "API key management requires a session, not an API key or a JWT";
     if url == "/api/auth/api-keys" {
@@ -4340,6 +4643,29 @@ pub(crate) fn handle(
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let expires_at = data.get("expires_at").and_then(|v| v.as_u64());
+            if name.len() > MAX_API_KEY_NAME_BYTES
+                || scopes
+                    .as_ref()
+                    .is_some_and(|s| s.len() > MAX_API_KEY_SCOPES_BYTES)
+            {
+                return Some((
+                    400,
+                    json_error(
+                        "API_KEY_TOO_LONG",
+                        "The API key name or scopes are too long",
+                    ),
+                ));
+            }
+            if ctx.api_keys.list_for_user(user_id).len() >= MAX_API_KEYS_PER_USER {
+                return Some((
+                    409,
+                    json_error_with_hint(
+                        "API_KEY_LIMIT",
+                        "This account has the maximum number of API keys",
+                        "Delete a key that you do not use, then try again",
+                    ),
+                ));
+            }
             // A key that failed to persist must NOT be returned — the
             // plaintext would look like a live credential but verify
             // against nothing (every use 401s INVALID_API_KEY). Seen in
@@ -4475,6 +4801,14 @@ pub(crate) fn handle(
                 ));
             }
         };
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::Login,
+            Some(&user_id),
+            "Too many password attempts",
+        ) {
+            return Some(refused);
+        }
         // Pull current row to verify old password (security rule:
         // session compromise alone shouldn't let an attacker change
         // the password and lock the user out).
@@ -4511,12 +4845,25 @@ pub(crate) fn handle(
             return Some(err);
         }
         let new_hash = pylon_auth::password::hash_password(new_password);
-        match ctx.store.update(
-            &ctx.store.manifest().auth.user.entity,
+        // The checks above take a while. The session must still be live, and
+        // the password must still be the one that was verified: a reset or an
+        // email proof in between replaced or removed it.
+        if let Err(refused) =
+            require_current_session(ctx, auth_token, "Password change requires a session")
+        {
+            return Some(refused);
+        }
+        const PASSWORD_CHANGED: &str =
+            "The password of this account changed at the same time. Sign in again.";
+        let user_entity = &ctx.store.manifest().auth.user.entity;
+        match ctx.store.update_if_matches(
+            user_entity,
             &user_id,
-            &stamp_user_fields(ctx, serde_json::json!({"passwordHash": new_hash})),
+            &serde_json::json!({ "passwordHash": stored_hash }),
+            &serde_json::json!({ "passwordHash": new_hash }),
         ) {
-            Ok(_) => {}
+            Ok(true) => {}
+            Ok(false) => return Some((409, json_error("PASSWORD_CHANGED", PASSWORD_CHANGED))),
             Err(e) => return Some(store_failure(&e)),
         }
         // P1 fix (codex Wave-2): revoke ALL other sessions on
@@ -4528,6 +4875,20 @@ pub(crate) fn handle(
         let total_revoked = ctx.session_store.revoke_all_for_user(&user_id);
         let oidc_grants = revoke_oidc_grants_for_user(&user_id);
         let session = create_session_with_device(ctx, user_id.clone());
+        // A reset or an email proof writes the row first and ends the
+        // sessions second. If the row still has the new password, one that
+        // runs later finds this session.
+        let current = match ctx.store.get_by_id(user_entity, &user_id) {
+            Ok(row) => row,
+            Err(e) => {
+                ctx.session_store.revoke(&session.token);
+                return Some(store_failure(&e));
+            }
+        };
+        if current.is_none_or(|row| row["passwordHash"] != new_hash.as_str()) {
+            ctx.session_store.revoke(&session.token);
+            return Some((409, json_error("PASSWORD_CHANGED", PASSWORD_CHANGED)));
+        }
         ctx.maybe_set_session_cookie(&session.token);
         return Some((
             200,
@@ -4575,6 +4936,9 @@ pub(crate) fn handle(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if already_verified {
+            if let Some(refused) = totp_rate_limited(ctx, &user_id) {
+                return Some(refused);
+            }
             let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let code = data.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let stored_blob = row.get("totpSecret").and_then(|v| v.as_str()).unwrap_or("");
@@ -4953,6 +5317,9 @@ pub(crate) fn handle(
         if let Some(refused) = refuse_delegated(ctx, "TOTP disable requires a session") {
             return Some(refused);
         }
+        if let Some(refused) = totp_rate_limited(ctx, &user_id) {
+            return Some(refused);
+        }
         // Require a current code to disable — defends against a
         // session-cookie-only attacker silently turning off 2FA.
         let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -5224,7 +5591,7 @@ pub(crate) fn handle(
         let org_id = parts[0];
 
         // Caller must be a member to do anything below.
-        let caller_role = match ctx.orgs.role_of(org_id, &user_id) {
+        let caller_role = match ctx.org_role(org_id, &user_id) {
             Some(r) => r,
             None => return Some((404, json_error("ORG_NOT_FOUND", "Org not found"))),
         };
@@ -5778,6 +6145,14 @@ pub(crate) fn handle(
                         ))
                     }
                 };
+                if let Some(refused) = rate_limited(
+                    ctx,
+                    pylon_auth::rate_limit::AuthBucket::Invite,
+                    Some(&user_id),
+                    "Too many invites",
+                ) {
+                    return Some(refused);
+                }
                 let invited = match ctx.orgs.create_invite(org_id, email, role, &user_id) {
                     Ok(inv) => inv,
                     Err(e) => return Some(member_change_failure(&e)),
@@ -6052,6 +6427,14 @@ pub(crate) fn handle(
     if url == "/api/auth/phone/send-code" && method == HttpMethod::Post {
         let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let phone = data.get("phone").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::Send,
+            pylon_auth::phone::normalize(phone).as_deref(),
+            "Too many sign-in requests",
+        ) {
+            return Some(refused);
+        }
         if let Some(cfg) = pylon_auth::captcha::CaptchaConfig::from_env() {
             let token = data
                 .get("captchaToken")
@@ -6145,6 +6528,30 @@ pub(crate) fn handle(
             .get("displayName")
             .and_then(|v| v.as_str())
             .map(String::from);
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::Verify,
+            None,
+            "Too many sign-in attempts",
+        ) {
+            return Some(refused);
+        }
+        let manifest = ctx.store.manifest();
+        let user_fields = manifest
+            .entities
+            .iter()
+            .find(|e| e.name == manifest.auth.user.entity)
+            .map(|e| e.fields.as_slice())
+            .unwrap_or_default();
+        if !user_fields.iter().any(|f| f.name == "phoneVerified") {
+            return Some((
+                501,
+                json_error(
+                    "PHONE_SIGN_IN_NOT_SET_UP",
+                    "Phone sign-in needs a phoneVerified field on the User entity.",
+                ),
+            ));
+        }
         if let Err(e) = ctx.phone_codes.try_verify(phone, code) {
             if let pylon_auth::phone::PhoneCodeError::Locked { retry_after_secs } = e {
                 return Some(code_locked(retry_after_secs));
@@ -6164,27 +6571,35 @@ pub(crate) fn handle(
         }
         let normalized = pylon_auth::phone::normalize(phone).expect("verified above");
         let entity = &ctx.store.manifest().auth.user.entity;
-        let user_id = match ctx.store.lookup(entity, "phone", &normalized) {
-            Ok(Some(row)) => row
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            _ => {
-                let now = pylon_kernel::util::now_iso();
-                let dn = display_name.unwrap_or_else(|| normalized.clone());
-                match ctx.store.insert(
-                    entity,
-                    &serde_json::json!({
+        let user_id = loop {
+            let row = match ctx.store.lookup(entity, "phone", &normalized) {
+                Ok(row) => row,
+                Err(e) => return Some(store_failure(&e)),
+            };
+            if let Some(row) = row {
+                match claim_account_by_phone_proof(ctx, &row, user_fields) {
+                    Ok(Some(user_id)) => break user_id,
+                    // Taken off that account; another may hold it.
+                    Ok(None) => continue,
+                    Err(e) => return Some(store_failure(&e)),
+                }
+            }
+            let now = pylon_kernel::util::now_iso();
+            let dn = display_name.unwrap_or_else(|| normalized.clone());
+            match ctx.store.insert(
+                entity,
+                &stamp_user_fields(
+                    ctx,
+                    serde_json::json!({
                         "phone": normalized,
                         "displayName": dn,
                         "phoneVerified": now.clone(),
                         "createdAt": now,
                     }),
-                ) {
-                    Ok(id) => id,
-                    Err(e) => return Some((400, json_error(&e.code, &e.message))),
-                }
+                ),
+            ) {
+                Ok(id) => break id,
+                Err(e) => return Some((400, json_error(&e.code, &e.message))),
             }
         };
         let session = create_session_with_device(ctx, user_id.clone());
@@ -6516,6 +6931,12 @@ pub(crate) fn handle(
             created_at: now,
             last_used_at: None,
         }) {
+            if e == pylon_auth::webauthn::CREDENTIAL_TAKEN {
+                return Some((
+                    409,
+                    json_error("PASSKEY_TAKEN", "Another account uses this passkey"),
+                ));
+            }
             tracing::error!(error = %e, "[passkey] failed to store registered passkey");
             return Some((
                 500,
@@ -6524,6 +6945,15 @@ pub(crate) fn handle(
                     "Could not save passkey; please retry registration",
                 ),
             ));
+        }
+        // Removing a user's credentials ends their sessions first and deletes
+        // their passkeys second. A session that still works here means that
+        // the delete, if one is running, has yet to reach this passkey.
+        if let Err(refused) =
+            require_current_session(ctx, auth_token, "Passkey management requires a session")
+        {
+            ctx.passkeys.delete(&cred_id);
+            return Some(refused);
         }
         return Some((
             200,
@@ -7699,7 +8129,7 @@ pub(crate) fn handle(
                 // caller to have an admin/owner role in the active
                 // org. Apps that have their own RBAC layer can
                 // override by giving everyone admin (their call).
-                let role = ctx.orgs.role_of(tid, &user_id);
+                let role = ctx.org_role(tid, &user_id);
                 let is_admin = role.map(|r| r.can_manage_members()).unwrap_or(false);
                 if !is_admin && !ctx.auth_ctx.is_admin {
                     return Some((
@@ -7755,6 +8185,13 @@ pub(crate) fn handle(
             .to_lowercase();
         if email.is_empty() {
             return Some((400, json_error("MISSING_EMAIL", "email is required")));
+        }
+        // Each request stores a token under this text.
+        if !pylon_auth::is_plausible_email(&email) {
+            return Some((
+                400,
+                json_error("INVALID_EMAIL", "email must be well-formed"),
+            ));
         }
         // Rate limit BEFORE the lookup so we don't leak existence
         // via response timing under load.
@@ -8072,8 +8509,10 @@ pub(crate) fn handle(
     //   → mints a token bound to (currentUserId, newEmail), emails
     //     the link to NEW email. New email isn't applied yet — the
     //     verify step is what swaps it.
-    // POST /api/auth/email/change/confirm {token}
-    //   → applies the change, revokes other sessions.
+    // POST /api/auth/email/change/confirm {token}   (auth required)
+    //   → applies the change, revokes other sessions. The caller must be
+    //     signed in as the user who asked for it: opening the link proves the
+    //     inbox, and the session proves the account.
     if url == "/api/auth/email/change/request" && method == HttpMethod::Post {
         let user_id = match ctx.auth_ctx.user_id.as_deref() {
             Some(u) => u.to_string(),
@@ -8141,8 +8580,17 @@ pub(crate) fn handle(
             "{public_url}/email-change/confirm?token={}",
             minted.plaintext
         );
+        let account = ctx
+            .store
+            .get_by_id(entity, &user_id)
+            .ok()
+            .flatten()
+            .and_then(|row| row.get("email")?.as_str().map(str::to_string))
+            .filter(|email| !email.is_empty())
+            .unwrap_or_else(|| "without an email address".into());
         let mut vars = std::collections::HashMap::new();
         vars.insert("url", confirm_url.as_str());
+        vars.insert("account", account.as_str());
         let (subject, body_text) = pylon_auth::email_templates::render(
             pylon_auth::email_templates::EmailTemplate::EmailChangeConfirm,
             &vars,
@@ -8158,6 +8606,14 @@ pub(crate) fn handle(
         return Some((200, serde_json::json!({"sent": true}).to_string()));
     }
     if url == "/api/auth/email/change/confirm" && method == HttpMethod::Post {
+        let session = match require_current_session(
+            ctx,
+            auth_token,
+            "Sign in to the account that asked for the email change, then open the link again.",
+        ) {
+            Ok(session) => session,
+            Err(refused) => return Some(refused),
+        };
         let data: serde_json::Value = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => {
@@ -8171,11 +8627,21 @@ pub(crate) fn handle(
         if token.is_empty() {
             return Some((400, json_error("MISSING_TOKEN", "token required")));
         }
-        let consumed = match ctx
-            .verification
-            .consume(token, pylon_auth::verification::TokenKind::EmailChange)
-        {
+        let consumed = match ctx.verification.consume_for_user(
+            token,
+            pylon_auth::verification::TokenKind::EmailChange,
+            &session.user_id,
+        ) {
             Ok(t) => t,
+            Err(pylon_auth::verification::VerificationError::WrongUser) => {
+                return Some((
+                    403,
+                    json_error(
+                        "WRONG_ACCOUNT",
+                        "Another account asked for this email change. Sign in to that account, then open the link again.",
+                    ),
+                ))
+            }
             Err(e) => return Some((401, json_error("INVALID_TOKEN", &e.to_string()))),
         };
         let user_id = consumed.user_id.unwrap_or_default();
@@ -8188,7 +8654,7 @@ pub(crate) fn handle(
         }
         let entity = &ctx.store.manifest().auth.user.entity;
         let now = pylon_kernel::util::now_iso();
-        if let Err(e) = ctx.store.update(
+        match ctx.store.update(
             entity,
             &user_id,
             &stamp_user_fields(
@@ -8198,7 +8664,14 @@ pub(crate) fn handle(
                 }),
             ),
         ) {
-            return Some((400, json_error(&e.code, &e.message)));
+            Ok(true) => {}
+            Ok(false) => {
+                return Some((
+                    404,
+                    json_error("USER_NOT_FOUND", "Account no longer exists"),
+                ))
+            }
+            Err(e) => return Some((400, json_error(&e.code, &e.message))),
         }
         // Revoke other sessions on email change — same blast-radius
         // posture as password change.
@@ -8374,8 +8847,8 @@ pub(crate) fn handle(
             return Some((status, body));
         }
         // Every credential goes before the row. An account that keeps one is
-        // not deleted, and the session goes last, so the caller can retry.
-        let revoked = match revoke_credentials(ctx, &user_id) {
+        // not deleted, and the caller's session goes last, so they can retry.
+        let revoked = match revoke_credentials(ctx, &user_id, auth_token) {
             Ok(revoked) => revoked,
             Err(e) => return Some((503, json_error(&e.code, &e.message))),
         };

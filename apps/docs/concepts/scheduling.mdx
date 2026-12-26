@@ -104,6 +104,12 @@ await ctx.db.update("Appointment", appointmentId, { reminder24h });
 await ctx.scheduler.cancel(appointment.reminder24h);
 ```
 
+Any function that has the id can cancel the job: a call of another team member, a webhook, or a cron. An id has 128 random bits, so nobody can guess it. Read the id from a row that your function already checked. Do not take it from the arguments of a public function, and keep the field that holds it from clients:
+
+```ts
+reminder24h: field.string().optional().serverOnly(),
+```
+
 Inside a mutation, a cancel commits or rolls back with the mutation,
 like `runAfter`: if the mutation throws, the job stays scheduled. A job
 the same mutation scheduled is removed before it is ever enqueued. From

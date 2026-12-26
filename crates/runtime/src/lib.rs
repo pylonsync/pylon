@@ -118,6 +118,7 @@ pub mod verification_backend;
 pub mod workflow_store;
 pub mod workflows;
 pub mod ws;
+pub mod ws_limits;
 
 /// End-to-end lifecycle harness — boots the real runtime + change-log
 /// wiring against a file-backed SQLite DB and drives it through
@@ -417,8 +418,15 @@ fn ensure_cron_lease_entity(manifest: &mut AppManifest) {
         .push(crate::datastore::cron_lease_entity());
 }
 
+/// Inject the entities the org surface keeps besides the app's own (see
+/// `pylon_auth::org::framework_entities`). Idempotent.
+fn ensure_org_entities(manifest: &mut AppManifest) {
+    let entities = pylon_auth::org::framework_entities(manifest);
+    manifest.entities.extend(entities);
+}
+
 /// Bootstrap a framework-injected entity's table on Postgres
-/// (`_CronLease`, `_Connection`).
+/// (`_CronLease`, `_Connection`, `_OrgFormerMember`, `_OrgMirror`).
 ///
 /// `open_postgres` deliberately does NOT auto-create app tables — schema is
 /// applied from the app's `pylon.manifest.json` (`pylon start`, `pylon
@@ -1268,6 +1276,7 @@ impl Runtime {
         // against the runtime's own manifest — so this only bites Postgres.)
         ensure_connection_entity(&mut manifest);
         ensure_cron_lease_entity(&mut manifest);
+        ensure_org_entities(&mut manifest);
         manifest.ensure_relation_indexes();
         force_vector_fields_server_only(&mut manifest);
         validate_manifest_org_roles(&manifest)?;
@@ -1319,6 +1328,15 @@ impl Runtime {
         }
         if !manifest.connections.is_empty() {
             ensure_framework_table_pg(&store, &connections::connection_entity())?;
+        }
+        for entity in manifest.entities.iter().filter(|e| {
+            [
+                pylon_auth::org::FORMER_MEMBER_ENTITY,
+                pylon_auth::org::ORG_MIRROR_ENTITY,
+            ]
+            .contains(&e.name.as_str())
+        }) {
+            ensure_framework_table_pg(&store, entity)?;
         }
         validate_encrypted_fields(&manifest)?;
         validate_connections(&manifest)?;
@@ -2143,6 +2161,7 @@ impl Runtime {
 
         ensure_connection_entity(&mut manifest);
         ensure_cron_lease_entity(&mut manifest);
+        ensure_org_entities(&mut manifest);
         manifest.ensure_relation_indexes();
         force_vector_fields_server_only(&mut manifest);
         validate_manifest_org_roles(&manifest)?;
@@ -3736,7 +3755,7 @@ impl Runtime {
             // The normal update path: the SQL row and, on a CRDT entity,
             // the document. `new` is already ciphertext, so it is stored
             // as given.
-            self.update_with_conn(&conn, entity, id, &patch)
+            self.update_prepared_with_conn(&conn, entity, id, &patch)
         })
     }
 
@@ -4829,6 +4848,7 @@ impl Runtime {
                         message: e,
                     },
                 )?;
+                crate::service_rows::queue_sqlite(&conn, &self.manifest, entity, id)?;
             }
             Ok(affected > 0)
         })
@@ -5530,9 +5550,20 @@ impl Runtime {
         id: &str,
         data: &serde_json::Value,
     ) -> Result<bool, RuntimeError> {
-        let ent = self.require_entity(entity)?;
         let prepared = self.prepare_write_payload(entity, data, true)?;
-        let data: &serde_json::Value = &prepared;
+        self.update_prepared_with_conn(conn, entity, id, &prepared)
+    }
+
+    /// [`Self::update_with_conn`] for data that went through
+    /// [`Self::prepare_write_payload`].
+    fn update_prepared_with_conn(
+        &self,
+        conn: &Connection,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<bool, RuntimeError> {
+        let ent = self.require_entity(entity)?;
         // The doc from the row as it is now, before the UPDATE changes it.
         let crdt_fields = if ent.crdt {
             let fields = self.crdt_fields_for(ent)?;
@@ -5667,6 +5698,7 @@ impl Runtime {
                     message: e,
                 }
             })?;
+            crate::service_rows::queue_sqlite(conn, &self.manifest, entity, id)?;
         }
         Ok(affected > 0)
     }
@@ -5839,9 +5871,6 @@ impl Runtime {
     }
 
     /// Query with filters using a pre-held connection (for transactions).
-    ///
-    /// Shares the filter-building logic with [`query_filtered`] by executing
-    /// against the provided connection rather than acquiring one.
     pub fn query_filtered_with_conn(
         &self,
         conn: &Connection,
@@ -5850,197 +5879,7 @@ impl Runtime {
     ) -> Result<Vec<serde_json::Value>, RuntimeError> {
         let ent = self.require_entity(entity)?;
         let fields = ent.fields.as_slice();
-        let empty = serde_json::Map::new();
-        let obj = filter.as_object().unwrap_or(&empty);
-
-        let mut where_clauses = Vec::new();
-        let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        let mut order_clause = String::new();
-        // Captured raw, then bounded after the loop (see query_max_limit):
-        // a client $limit is clamped to the cap and a missing one defaults
-        // to it, so an uncapped SELECT can't materialize a whole table.
-        let mut client_limit: Option<u64> = None;
-        let mut client_offset: Option<u64> = None;
-        let mut idx = 1;
-
-        for (key, val) in obj {
-            match key.as_str() {
-                "$order" => {
-                    if let Some(o) = val.as_object() {
-                        let mut parts: Vec<String> = Vec::new();
-                        for (col, dir) in o {
-                            validate_column_name(col, ent)?;
-                            let d = match dir.as_str().unwrap_or("asc") {
-                                "desc" | "DESC" => "DESC",
-                                _ => "ASC",
-                            };
-                            parts.push(format!("{} {d}", quote_ident(col)));
-                        }
-                        if !parts.is_empty() {
-                            order_clause = format!(" ORDER BY {}", parts.join(", "));
-                        }
-                    }
-                }
-                "$limit" => {
-                    if let Some(n) = val.as_u64() {
-                        client_limit = Some(n);
-                    }
-                }
-                "$offset" => {
-                    if let Some(n) = val.as_u64() {
-                        client_offset = Some(n);
-                    }
-                }
-                _ => {
-                    validate_column_name(key, ent)?;
-                    let qk = quote_ident(key);
-                    // Same json whole-value equality rule as the main
-                    // query_filtered loop above.
-                    if entity_field_is_json(ent, key)
-                        && val
-                            .as_object()
-                            .is_some_and(|o| !o.keys().any(|k| k.starts_with('$')))
-                    {
-                        where_clauses.push(format!("{qk} = ?{idx}"));
-                        values.push(json_to_sql_typed(ent, key, val));
-                        idx += 1;
-                    } else if let Some(op_obj) = val.as_object() {
-                        for (op, op_val) in op_obj {
-                            match op.as_str() {
-                                // `{ $not: null }` is "has a value". SQL's
-                                // `!= NULL` is never true.
-                                "$not" if op_val.is_null() => {
-                                    where_clauses.push(format!("{qk} IS NOT NULL"));
-                                }
-                                "$not" => {
-                                    where_clauses.push(format!("{qk} != ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$eq" if op_val.is_null() => {
-                                    where_clauses.push(format!("{qk} IS NULL"));
-                                }
-                                "$eq" => {
-                                    where_clauses.push(format!("{qk} = ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$eqAll" => {
-                                    if let Some(arr) = op_val.as_array() {
-                                        for v in arr {
-                                            if v.is_null() {
-                                                where_clauses.push(format!("{qk} IS NULL"));
-                                            } else {
-                                                where_clauses.push(format!("{qk} = ?{idx}"));
-                                                values.push(json_to_sql_typed(ent, key, v));
-                                                idx += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                                "$distinct" if op_val.is_null() => {
-                                    where_clauses.push(format!("{qk} IS NOT NULL"));
-                                }
-                                "$distinct" => {
-                                    where_clauses.push(format!("{qk} IS NOT ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$distinctAll" => {
-                                    if let Some(arr) = op_val.as_array() {
-                                        for v in arr {
-                                            if v.is_null() {
-                                                where_clauses.push(format!("{qk} IS NOT NULL"));
-                                            } else {
-                                                where_clauses.push(format!("{qk} IS NOT ?{idx}"));
-                                                values.push(json_to_sql_typed(ent, key, v));
-                                                idx += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                                "$gt" => {
-                                    where_clauses.push(format!("{qk} > ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$gte" => {
-                                    where_clauses.push(format!("{qk} >= ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$lt" => {
-                                    where_clauses.push(format!("{qk} < ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$lte" => {
-                                    where_clauses.push(format!("{qk} <= ?{idx}"));
-                                    values.push(json_to_sql_typed(ent, key, op_val));
-                                    idx += 1;
-                                }
-                                "$like" => {
-                                    where_clauses.push(format!("{qk} LIKE ?{idx}"));
-                                    let p = format!("%{}%", op_val.as_str().unwrap_or(""));
-                                    values.push(Box::new(p));
-                                    idx += 1;
-                                }
-                                "$in" => {
-                                    if let Some(arr) = op_val.as_array() {
-                                        let ph: Vec<String> = arr
-                                            .iter()
-                                            .map(|v| {
-                                                let p = format!("?{idx}");
-                                                values.push(json_to_sql_typed(ent, key, v));
-                                                idx += 1;
-                                                p
-                                            })
-                                            .collect();
-                                        if !ph.is_empty() {
-                                            where_clauses
-                                                .push(format!("{qk} IN ({})", ph.join(", ")));
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    } else if val.is_null() {
-                        // `{ field: null }` is "has no value". SQL's
-                        // `= NULL` is never true.
-                        where_clauses.push(format!("{qk} IS NULL"));
-                    } else {
-                        where_clauses.push(format!("{qk} = ?{idx}"));
-                        values.push(json_to_sql_typed(ent, key, val));
-                        idx += 1;
-                    }
-                }
-            }
-        }
-
-        let where_sql = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_clauses.join(" AND "))
-        };
-        if order_clause.is_empty() {
-            order_clause = " ORDER BY \"id\"".into();
-        }
-
-        // Bound the result set: clamp a client $limit and default a missing
-        // one to the cap, so `{}` can't stream the whole table into memory.
-        let effective_limit = pylon_kernel::util::effective_query_limit(client_limit);
-        let limit_clause = match client_offset {
-            Some(off) => format!(" LIMIT {effective_limit} OFFSET {off}"),
-            None => format!(" LIMIT {effective_limit}"),
-        };
-        let sql = format!(
-            "SELECT * FROM {}{}{}{}",
-            quote_ident(entity),
-            where_sql,
-            order_clause,
-            limit_clause
-        );
+        let (sql, values) = build_filtered_query_sql(entity, ent, filter)?;
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|v| v.as_ref()).collect();
         let mut stmt = conn.prepare_cached(&sql).map_err(|e| RuntimeError {
@@ -7429,6 +7268,12 @@ fn build_filtered_sql_with_row_filter(
                     values.push(json_to_sql_typed(ent, key, val));
                     idx += 1;
                 } else if let Some(op_obj) = val.as_object() {
+                    pylon_kernel::util::check_filter_operators(key, op_obj).map_err(|message| {
+                        RuntimeError {
+                            code: "INVALID_FILTER".into(),
+                            message,
+                        }
+                    })?;
                     for (op, op_val) in op_obj {
                         match op.as_str() {
                             "$not" if op_val.is_null() => {
@@ -10854,6 +10699,43 @@ mod tests {
             .count_matching("Nope", &serde_json::json!({}))
             .unwrap_err();
         assert_eq!(err.code, "ENTITY_NOT_FOUND");
+    }
+
+    #[test]
+    fn a_filter_in_a_transaction_reads_the_same_rows_as_outside_one() {
+        let rt = Runtime::in_memory(test_manifest()).unwrap();
+        for name in ["A", "B"] {
+            let email = format!("{name}@b.com");
+            rt.insert(
+                "User",
+                &serde_json::json!({ "email": email, "displayName": name }),
+            )
+            .unwrap();
+        }
+        for (filter, rows) in [
+            (serde_json::json!({ "displayName": { "$in": [] } }), 0),
+            (serde_json::json!({ "displayName": { "$in": ["A"] } }), 1),
+            (serde_json::json!({ "displayName": { "$not": "A" } }), 1),
+            (serde_json::json!({}), 2),
+        ] {
+            assert_eq!(rt.query_filtered("User", &filter).unwrap().len(), rows);
+            let conn = rt.lock_conn_pub().unwrap();
+            let in_tx = rt.query_filtered_with_conn(&conn, "User", &filter).unwrap();
+            assert_eq!(in_tx.len(), rows, "{filter}");
+        }
+        // An operator that would add no condition is an error, not every row.
+        for filter in [
+            serde_json::json!({ "displayName": { "$nin": ["A"] } }),
+            serde_json::json!({ "displayName": { "$in": "A" } }),
+        ] {
+            assert_eq!(
+                rt.query_filtered("User", &filter).unwrap_err().code,
+                "INVALID_FILTER"
+            );
+            let conn = rt.lock_conn_pub().unwrap();
+            let err = rt.query_filtered_with_conn(&conn, "User", &filter);
+            assert_eq!(err.unwrap_err().code, "INVALID_FILTER");
+        }
     }
 
     #[test]

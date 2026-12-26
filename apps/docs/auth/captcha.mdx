@@ -88,7 +88,7 @@ Missing or invalid token returns `400 CAPTCHA_FAILED`:
 
 Pylon logs the provider response (error codes like `missing-input-response`, `invalid-input-response`) server-side with `tracing::warn!`. Operators can debug from logs. The client does not learn which check failed.
 
-The gate runs before the rate limiter and before any DB or email work. Bots that fail the challenge do not consume rate-limit budget or trigger later actions.
+The gate runs after the rate limiter and before any email or SMS. A failed challenge counts toward the rate limit.
 
 ## Where to go next
 

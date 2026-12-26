@@ -96,9 +96,15 @@ pub enum ChallengeKind {
     Assertion,
 }
 
+/// The error of [`PasskeyBackend::put`] for a credential id that another user
+/// registered.
+pub const CREDENTIAL_TAKEN: &str = "another account has a passkey with this credential id";
+
 /// Pluggable storage. Same in-memory default + runtime SQLite/PG
 /// pattern as ApiKeyBackend.
 pub trait PasskeyBackend: Send + Sync {
+    /// Store a passkey. Fails when another user has one with this credential
+    /// id.
     fn put(&self, passkey: &Passkey) -> Result<(), String>;
     fn get(&self, id: &str) -> Result<Option<Passkey>, String>;
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey>;
@@ -138,10 +144,14 @@ impl Default for InMemoryPasskeyBackend {
 
 impl PasskeyBackend for InMemoryPasskeyBackend {
     fn put(&self, p: &Passkey) -> Result<(), String> {
-        self.keys
+        let mut keys = self
+            .keys
             .lock()
-            .map_err(|e| format!("mutex poisoned: {e}"))?
-            .insert(p.id.clone(), p.clone());
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        if keys.get(&p.id).is_some_and(|k| k.user_id != p.user_id) {
+            return Err(CREDENTIAL_TAKEN.into());
+        }
+        keys.insert(p.id.clone(), p.clone());
         Ok(())
     }
     fn get(&self, id: &str) -> Result<Option<Passkey>, String> {

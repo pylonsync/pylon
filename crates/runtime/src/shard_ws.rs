@@ -32,7 +32,7 @@ use pylon_realtime::{
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{
     handshake::server::{ErrorResponse, Request, Response},
-    protocol::{frame::coding::CloseCode, CloseFrame},
+    protocol::{frame::coding::CloseCode, CloseFrame, WebSocketConfig},
     Message,
 };
 
@@ -167,7 +167,7 @@ pub fn serve_upgraded(
         let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
             stream,
             tokio_tungstenite::tungstenite::protocol::Role::Server,
-            None,
+            Some(socket_config()),
         )
         .await;
         let end = run_connection(ws, params, registry, auth).await;
@@ -403,6 +403,17 @@ async fn route_to_owner(
 // Per-connection handler
 // ---------------------------------------------------------------------------
 
+/// A client sends inputs only, and each is far below this.
+const MAX_CLIENT_FRAME: usize = 1024 * 1024;
+
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_CLIENT_FRAME),
+        max_frame_size: Some(MAX_CLIENT_FRAME),
+        ..Default::default()
+    }
+}
+
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     registry: Arc<dyn DynShardRegistry>,
@@ -412,7 +423,7 @@ async fn handle_connection(
     let params = Arc::new(Mutex::new(HandshakeParams::default()));
     let params_clone = Arc::clone(&params);
 
-    let ws = tokio_tungstenite::accept_hdr_async(
+    let ws = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         move |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
             let headers = req
@@ -429,6 +440,7 @@ async fn handle_connection(
             }
             Ok(resp)
         },
+        Some(socket_config()),
     )
     .await;
     let ws = match ws {

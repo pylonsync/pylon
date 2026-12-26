@@ -978,11 +978,21 @@ function renderPendingPlaceholder(pathname, manifest, myEpoch) {
 // scroll to the top.
 let renderedPath = "";
 
+// The kinds of link \`navigate\` opens.
+const LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:", "tel:", "sms:"]);
+
 async function navigate(href, opts) {
   const push = !opts || opts.push !== false;
   const url = new URL(href, location.href);
+  // A \`javascript:\` or \`data:\` URL would run as this page, and \`href\` often
+  // comes from a query parameter.
+  if (!LINK_PROTOCOLS.has(url.protocol)) {
+    console.error("[pylon ssr] refused to open a " + url.protocol + " link");
+    return;
+  }
+  // Another site, or a mail or phone app.
   if (url.origin !== location.origin) {
-    window.location.href = href;
+    window.location.href = url.href;
     return;
   }
   const target = url.pathname + url.search;

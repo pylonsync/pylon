@@ -128,20 +128,33 @@ export const v = {
 // Runtime validation
 // ---------------------------------------------------------------------------
 
+/**
+ * Check `args` against `schema`. When valid, `args` in the result holds only
+ * the declared fields, at every level, and `undeclared` names the fields it
+ * left out. A handler can pass its whole args object to `ctx.db.insert`, so a
+ * caller must not be able to add columns to it. `v.any()` and `v.json()`
+ * values are kept whole.
+ */
 export function validateArgs(
   args: unknown,
   schema: Record<string, Validator>
-): { valid: boolean; errors: string[] } {
+): {
+  valid: boolean;
+  errors: string[];
+  args: Record<string, unknown>;
+  undeclared: string[];
+} {
   const errors: string[] = [];
+  const undeclared: string[] = [];
 
   if (typeof args !== "object" || args === null) {
-    return { valid: false, errors: ["args must be an object"] };
+    return { valid: false, errors: ["args must be an object"], args: {}, undeclared };
   }
 
   const obj = args as Record<string, unknown>;
 
   for (const [key, validator] of Object.entries(schema)) {
-    const value = obj[key];
+    const value = Object.hasOwn(obj, key) ? obj[key] : undefined;
 
     if (value === undefined || value === null) {
       if (!validator.optional) {
@@ -154,7 +167,63 @@ export function validateArgs(
     if (err) errors.push(err);
   }
 
-  return { valid: errors.length === 0, errors };
+  if (errors.length > 0) return { valid: false, errors, args: {}, undeclared };
+  return { valid: true, errors, args: declaredFields(obj, schema, "", undeclared), undeclared };
+}
+
+/** The fields of `value` that `fields` declares. */
+function declaredFields(
+  value: Record<string, unknown>,
+  fields: Record<string, Validator>,
+  path: string,
+  undeclared: string[]
+): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    const at = path ? `${path}.${key}` : key;
+    if (Object.hasOwn(fields, key)) {
+      kept[key] = declaredValue(value[key], fields[key]!, at, undeclared);
+    } else {
+      undeclared.push(at);
+    }
+  }
+  return kept;
+}
+
+/** `value`, which passed `validator`, without undeclared object fields. */
+function declaredValue(
+  value: unknown,
+  validator: Validator,
+  path: string,
+  undeclared: string[]
+): unknown {
+  if (value === undefined || value === null) return value;
+  switch (validator.type) {
+    case "array": {
+      const items = validator.items;
+      if (!items || !Array.isArray(value)) return value;
+      return value.map((item, i) => declaredValue(item, items, `${path}[${i}]`, undeclared));
+    }
+    case "object":
+      if (!validator.fields) return value;
+      return declaredFields(value as Record<string, unknown>, validator.fields, path, undeclared);
+    case "union": {
+      // The matching variant that keeps the most of the value.
+      let best: { value: unknown; undeclared: string[] } | null = null;
+      for (const variant of validator.variants ?? []) {
+        if (validateValue(value, variant, path) !== null) continue;
+        const left: string[] = [];
+        const kept = declaredValue(value, variant, path, left);
+        if (!best || left.length < best.undeclared.length) best = { value: kept, undeclared: left };
+        if (left.length === 0) break;
+      }
+      if (!best) return value;
+      undeclared.push(...best.undeclared);
+      return best.value;
+    }
+    default:
+      return value;
+  }
 }
 
 function validateValue(

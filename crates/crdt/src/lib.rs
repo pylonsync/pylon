@@ -1036,12 +1036,43 @@ pub fn encode_update_since(doc: &LoroDoc, since: &loro::VersionVector) -> Vec<u8
         .unwrap_or_default()
 }
 
-/// Apply a binary update from a peer. Returns `Err` if the bytes aren't
-/// a valid Loro update — corrupted / truncated WS frames trip this.
-pub fn apply_update(doc: &LoroDoc, update: &[u8]) -> Result<(), String> {
-    doc.import(update)
-        .map(|_| ())
-        .map_err(|e| format!("loro import failed: {e}"))
+/// Why [`apply_update`] refused an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The bytes are not a valid Loro update.
+    Decode(String),
+    /// The update builds on edits that `doc` does not hold.
+    MissingEdits,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(m) => f.write_str(m),
+            Self::MissingEdits => {
+                f.write_str("The update builds on earlier edits that are not in the document.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+/// Apply a binary update from a peer. Fails when the bytes are not a valid
+/// Loro update, and when the update builds on edits that `doc` does not
+/// hold.
+///
+/// Loro keeps such edits in memory, applies them when the earlier ones
+/// arrive, and leaves them out of its exports. After an error, `doc` can
+/// hold them (or a part of the update): do not store or reuse it.
+pub fn apply_update(doc: &LoroDoc, update: &[u8]) -> Result<(), UpdateError> {
+    let status = doc
+        .import(update)
+        .map_err(|e| UpdateError::Decode(format!("loro import failed: {e}")))?;
+    match status.pending {
+        Some(_) => Err(UpdateError::MissingEdits),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------

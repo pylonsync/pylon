@@ -14,6 +14,13 @@ test("a typed message parses as a message", () => {
   expect(parseLiveFrame(JSON.stringify({ type: "sync-ready", ordered: 1 })).kind).toBe("message");
 });
 
+test("a peer frame with the fields of a change stays a message", () => {
+  for (const type of ["presence", "topic", "row-revoked"]) {
+    const frame = { type, seq: 3, entity: "Todo", row_id: "t1", kind: "delete", data: {} };
+    expect(parseLiveFrame(JSON.stringify(frame)).kind).toBe("message");
+  }
+});
+
 test("a change with a kind the replica cannot apply is malformed", () => {
   const frame = parseLiveFrame(
     JSON.stringify({ seq: 3, entity: "Todo", row_id: "t1", kind: "upsert", data: {} }),

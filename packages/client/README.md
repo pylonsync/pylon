@@ -125,3 +125,6 @@ the variables yourself.
 `<SignIn />` queries `/api/auth/providers` and renders a button per
 enabled provider. Configure providers via env vars on the Pylon process
 (e.g. `PYLON_OAUTH_GOOGLE_CLIENT_ID` / `PYLON_OAUTH_GOOGLE_CLIENT_SECRET`).
+
+For your own button, navigate the browser to
+`oauthStartUrl("google", window.location.href)`.

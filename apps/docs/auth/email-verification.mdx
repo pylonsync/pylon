@@ -109,11 +109,34 @@ Errors:
 | 400 | `INVALID_JSON` | Body wasn't JSON |
 | 4xx | `INVALID_CODE` | Wrong code, expired, or burned |
 
+## Changing the address
+
+`POST /api/auth/email/change/request` with `{"newEmail": "..."}` emails a link to the new address. The link opens `<public-url>/email-change/confirm?token=<token>`, a page in your app. The email names the account that asked for the change.
+
+The page posts the token from the same signed-in browser:
+
+```ts
+await fetch("/api/auth/email/change/confirm", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ token }),
+});
+```
+
+The link alone changes nothing. The request needs a session of the user who asked for the change. When the user opens the link in a browser where they are signed out, send them to your sign-in page and post the token after they sign in. Pylon then changes `email`, stamps `emailVerified`, ends the user's other sessions, and answers with a new session in `token`.
+
+| Status | Code | Reason |
+| --- | --- | --- |
+| 401 | `AUTH_REQUIRED` | No session |
+| 403 | `WRONG_ACCOUNT` | Another account asked for the change. The link still works for that account |
+| 401 | `INVALID_TOKEN` | Wrong, expired, or used token |
+| 404 | `USER_NOT_FOUND` | The account was deleted |
+
 ## Accounts registered before the address was verified
 
 Anyone can register with an address they do not own. The first sign-in that proves the address therefore removes every other credential from the account, then stamps `emailVerified`. These sign-ins prove an address: a magic code, a magic link, a password reset, OAuth with an address that the provider verified, org SSO and SAML, and a [trusted mint](/auth/trusted-mint).
 
-Pylon removes the password, TOTP secret and backup codes, `phone`, `walletAddress`, sessions, API keys, passkeys, linked OAuth accounts, trusted devices, OIDC grants, and pending email changes. The rows the account owns stay. The audit log records an `email_proof_reset` event.
+Pylon removes the password, TOTP secret and backup codes, `phone`, `walletAddress`, sessions, API keys, passkeys, linked OAuth accounts, trusted devices, OIDC grants, connected third-party accounts (`defineConnection`), and pending email changes. The rows the account owns stay. The audit log records an `email_proof_reset` event.
 
 Nothing is removed when:
 

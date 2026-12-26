@@ -93,12 +93,18 @@ Two modifiers control how a field flows through the HTTP boundary. They are addi
 ```ts
 const Org = entity("Org", {
   name: field.string(),
-  stripeCustomerId: field.string().serverOnly(),   // never returned in HTTP responses
+  stripeCustomerId: field.string().serverOnly(),   // clients cannot read or write it
   authorId: field.id("User").readonly(),           // set on insert, immutable via HTTP after
 });
 ```
 
 **`.serverOnly()`** — the field is stripped from every public response shape: `GET /api/entities/<entity>`, `GET /api/entities/<entity>/<id>`, the session-projection `/api/auth/session`, and sync push deltas. It stays readable from inside server functions via `ctx.db.*` so your handler can do internal work with it (e.g. webhook receivers look up `stripeCustomerId` from the Stripe customer id without leaking the value to clients).
+
+On the User entity, clients cannot write the fields that sign a person in or keep them out: `email` (on update), `emailVerified`, `passwordHash`, `walletAddress`, `totpVerified`, `phoneVerified`, `phone` (when `phoneVerified` is declared), `scimActive`, `scimId`, `scimExternalId`, `disabledAt`, `bannedAt` and `lockedAt`.
+
+Clients cannot write a `serverOnly` field either. An insert or update that contains one returns `403 FORBIDDEN_FIELD`. Set it in a server function. Admin contexts may write it.
+
+A client value must have the JSON type that the field declares. A number for a `bool` field returns `400 INVALID_FIELD_TYPE`.
 
 Public entity queries cannot use private fields for filters, lookups, sorting, or aggregates. These requests return `403 FIELD_NOT_PUBLIC`. The same rule applies to fields hidden by the User `expose` and `hide` settings. Search configuration must name declared public fields.
 

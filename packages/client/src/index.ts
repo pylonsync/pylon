@@ -106,6 +106,7 @@ export {
 	listActiveSessions,
 	listApiKeys,
 	listAuthProviders,
+	oauthStartUrl,
 	listInvites,
 	listOrgMembers,
 	listOrgs,

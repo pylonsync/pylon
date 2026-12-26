@@ -740,13 +740,15 @@ async function runToolBatch(
         isError = true;
       } else {
         try {
+          let input = block.input;
           if (tool.args) {
             const check = validateArgs(block.input, tool.args);
             if (!check.valid) {
               throw new Error(`Invalid tool input: ${check.errors.join("; ")}`);
             }
+            input = check.args;
           }
-          const value = await tool.handler(toolCtx, block.input, run);
+          const value = await tool.handler(toolCtx, input, run);
           content =
             typeof value === "string" ? value : JSON.stringify(value ?? null);
         } catch (err) {

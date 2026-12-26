@@ -44,7 +44,9 @@ impl DispatchLimiter {
         let per_ip_cap = std::env::var("PYLON_HTTP_PER_IP_MAX")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(64u32);
+            .unwrap_or(64u32)
+            // One client never holds more than a quarter of the slots.
+            .min((global_cap / 4).max(1) as u32);
         Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             global_cap,
@@ -217,6 +219,10 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
 /// how long an expired credential or changed role or admin status keeps
 /// one open.
 pub(super) const WS_REVALIDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often expired verification tokens (password resets, magic links) are
+/// deleted.
+pub(super) const TOKEN_PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// HTTP/1.x chunked/close-delimited SSE body framing helper retained for
 /// unit tests of raw upstream/downstream relay framing. Production SSE streams

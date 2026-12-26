@@ -152,6 +152,15 @@ export async function listAuthProviders(): Promise<AuthProvider[]> {
 	}
 }
 
+/**
+ * The URL that starts an OAuth sign-in. Navigate the browser to it. The server
+ * sets a cookie there and finishes the sign-in only in the same browser.
+ */
+export function oauthStartUrl(provider: string, callback: string): string {
+	const params = new URLSearchParams({ callback, redirect: "1" });
+	return `${getBaseUrl()}/api/auth/login/${encodeURIComponent(provider)}?${params}`;
+}
+
 export async function sendMagicLink(
 	email: string,
 	captchaToken?: string,

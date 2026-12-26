@@ -104,11 +104,6 @@ pub enum HandoffError {
     OtherBrowser,
 }
 
-/// Name of the browser-binding cookie, next to the session cookie.
-pub fn binding_cookie_name(session_cookie_name: &str) -> String {
-    format!("{session_cookie_name}_handoff")
-}
-
 /// How long the binding cookie lives: the OAuth state's lifetime.
 pub const BINDING_COOKIE_MAX_AGE_SECS: u64 = 600;
 
@@ -124,6 +119,20 @@ pub fn new_binding() -> (String, String) {
 pub fn reuse_binding(value: &str) -> Option<(String, String)> {
     let ours = value.len() == new_code().len() && value.bytes().all(|b| b.is_ascii_graphic());
     ours.then(|| (value.to_string(), key_for(value)))
+}
+
+/// The value a JSON client gets for the binding cookie `cookie`, so that a
+/// client whose cookies are blocked can still show that it started the
+/// sign-in. One-way: it does not reveal the cookie, and it is not accepted in
+/// place of one.
+pub fn client_binding(cookie: &str) -> String {
+    key_for(&format!("sign-in client:{cookie}"))
+}
+
+/// The hash of a [`client_binding`] value, to keep in the OAuth state. Check
+/// a presented value with [`binding_matches`].
+pub fn client_binding_hash(value: &str) -> String {
+    key_for(value)
 }
 
 /// Whether `value`, a binding cookie, is the one whose hash was kept.
@@ -249,6 +258,17 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_binding_matches_its_own_hash_and_not_the_cookies() {
+        let (cookie, cookie_hash) = new_binding();
+        let value = client_binding(&cookie);
+        let hash = client_binding_hash(&value);
+        assert!(binding_matches(&value, &hash));
+        assert!(!binding_matches(&cookie, &hash));
+        assert!(!binding_matches(&value, &cookie_hash));
+        assert!(reuse_binding(&value).is_none(), "not usable as the cookie");
+    }
 
     #[test]
     fn redeems_once_on_the_bound_host() {

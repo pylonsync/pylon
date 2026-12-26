@@ -178,6 +178,44 @@ impl SqliteAccountBackend {
     }
 }
 
+impl SqliteAccountBackend {
+    /// The account links that `filter` (a `WHERE` clause) selects.
+    fn select(&self, filter: &str, params: impl rusqlite::Params) -> Vec<Account> {
+        let Ok(guard) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match guard.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM {SQLITE_TABLE} {filter}"
+        )) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let iter = match stmt.query_map(params, |row| {
+            Ok(row_to_account(
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get(13)?,
+                row.get(14)?,
+            ))
+        }) {
+            Ok(i) => i,
+            Err(_) => return Vec::new(),
+        };
+        iter.flatten().collect()
+    }
+}
+
 impl AccountBackend for SqliteAccountBackend {
     fn upsert(&self, a: &Account) {
         // ON CONFLICT on the composite key — preserves the original
@@ -340,36 +378,11 @@ impl AccountBackend for SqliteAccountBackend {
     }
 
     fn list_all(&self) -> Vec<Account> {
-        let Ok(guard) = self.conn.lock() else {
-            return Vec::new();
-        };
-        let mut stmt = match guard.prepare(&format!("SELECT {SELECT_COLS} FROM {SQLITE_TABLE}")) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let iter = match stmt.query_map([], |row| {
-            Ok(row_to_account(
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, Option<String>>(12)?,
-                row.get(13)?,
-                row.get(14)?,
-            ))
-        }) {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
-        iter.flatten().collect()
+        self.select("", [])
+    }
+
+    fn list_for_provider(&self, provider_id: &str) -> Vec<Account> {
+        self.select("WHERE provider_id = ?1", [provider_id])
     }
 }
 
@@ -452,6 +465,49 @@ mod pg {
                 })
                 .map(|n| n > 0)
                 .map_err(|e| format!("pg account insert failed: {e}"))
+        }
+    }
+
+    impl PostgresAccountBackend {
+        /// The account links that `filter` (a `WHERE` clause) selects.
+        fn select(
+            &self,
+            filter: &str,
+            params: &[&(dyn postgres::types::ToSql + Sync)],
+        ) -> Vec<Account> {
+            let rows = match self.conn.with_client(|c| {
+                c.query(
+                    &format!("SELECT {SELECT_COLS} FROM {PG_TABLE} {filter}"),
+                    params,
+                )
+            }) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!("[pg] account list failed: {e}");
+                    return Vec::new();
+                }
+            };
+            rows.iter()
+                .map(|row| {
+                    row_to_account(
+                        row.get(0),
+                        row.get(1),
+                        row.get(2),
+                        row.get(3),
+                        row.get::<_, Option<String>>(4),
+                        row.get::<_, Option<String>>(5),
+                        row.get::<_, Option<String>>(6),
+                        row.get::<_, Option<i64>>(7),
+                        row.get::<_, Option<i64>>(8),
+                        row.get::<_, Option<String>>(9),
+                        row.get::<_, Option<String>>(10),
+                        row.get::<_, Option<String>>(11),
+                        row.get::<_, Option<String>>(12),
+                        row.get(13),
+                        row.get(14),
+                    )
+                })
+                .collect()
         }
     }
 
@@ -624,37 +680,11 @@ mod pg {
         }
 
         fn list_all(&self) -> Vec<Account> {
-            let rows = match self
-                .conn
-                .with_client(|c| c.query(&format!("SELECT {SELECT_COLS} FROM {PG_TABLE}"), &[]))
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::warn!("[pg] account list_all failed: {e}");
-                    return Vec::new();
-                }
-            };
-            rows.iter()
-                .map(|row| {
-                    row_to_account(
-                        row.get(0),
-                        row.get(1),
-                        row.get(2),
-                        row.get(3),
-                        row.get::<_, Option<String>>(4),
-                        row.get::<_, Option<String>>(5),
-                        row.get::<_, Option<String>>(6),
-                        row.get::<_, Option<i64>>(7),
-                        row.get::<_, Option<i64>>(8),
-                        row.get::<_, Option<String>>(9),
-                        row.get::<_, Option<String>>(10),
-                        row.get::<_, Option<String>>(11),
-                        row.get::<_, Option<String>>(12),
-                        row.get(13),
-                        row.get(14),
-                    )
-                })
-                .collect()
+            self.select("", &[])
+        }
+
+        fn list_for_provider(&self, provider_id: &str) -> Vec<Account> {
+            self.select("WHERE provider_id = $1", &[&provider_id])
         }
     }
 }

@@ -220,12 +220,14 @@ PYLON_INVITE_URL=/accept-invite?token={token}
 
 Your page then calls `acceptInvite(token)` from `@pylonsync/client` once the user is signed in.
 
-To change the copy, set `PYLON_EMAIL_TEMPLATE_ORG_INVITE_SUBJECT` and `PYLON_EMAIL_TEMPLATE_ORG_INVITE_BODY`. The template can use `{{org_name}}`, `{{url}}`, and `{{app_name}}` (from `PYLON_EMAIL_APP_NAME`). The other auth emails take the same overrides with `MAGIC_CODE`, `MAGIC_LINK`, `PASSWORD_RESET`, `EMAIL_CHANGE`, and `EMAIL_VERIFY` in place of `ORG_INVITE`.
+To change the copy, set `PYLON_EMAIL_TEMPLATE_ORG_INVITE_SUBJECT` and `PYLON_EMAIL_TEMPLATE_ORG_INVITE_BODY`. The template can use `{{org_name}}`, `{{url}}`, and `{{app_name}}` (from `PYLON_EMAIL_APP_NAME`). `{{org_name}}` is one line of at most 60 characters, and a link or address in it is broken up, because any user can name an org. `EMAIL_CHANGE` can also use `{{account}}`, the current address of the account. The other auth emails take the same overrides with `MAGIC_CODE`, `MAGIC_LINK`, `PASSWORD_RESET`, `EMAIL_CHANGE`, and `EMAIL_VERIFY` in place of `ORG_INVITE`.
 
 ```bash
 PYLON_EMAIL_APP_NAME=Miles
 PYLON_EMAIL_TEMPLATE_ORG_INVITE_SUBJECT="Join {{org_name}} on {{app_name}}"
 ```
+
+One user can send 100 invites an hour (`PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR`), and one IP address 30 a minute (`PYLON_AUTH_INVITE_IP_PER_MIN`). Over a limit, the answer is `429 RATE_LIMITED`.
 
 Invites are:
 

@@ -10,11 +10,11 @@ export type LiveFrame =
 const CHANGE_KINDS = new Set(["insert", "update", "delete"]);
 
 /**
- * A change carries a positive `seq`, string `entity` and `row_id`, and a
- * `kind` of insert, update or delete (`type`, when present, is "change").
- * Every other server frame carries a string `type` other than "change".
- * Anything else, including a frame shaped like a change that is missing
- * a field or has another `kind`, is malformed.
+ * A frame with a string `type` other than "change" is a message, whatever
+ * other fields it carries: presence and topic frames hold another client's
+ * data. A change has `type` "change" or no `type`, a positive `seq`, string
+ * `entity` and `row_id`, and a `kind` of insert, update or delete. Anything
+ * else is malformed.
  */
 export function parseLiveFrame(text: string): LiveFrame {
   let value: unknown;
@@ -27,22 +27,17 @@ export function parseLiveFrame(text: string): LiveFrame {
     return { kind: "malformed" };
   }
   const msg = value as Record<string, unknown>;
-  const changeShaped =
-    msg.type === "change" ||
-    (typeof msg.seq === "number" && typeof msg.entity === "string" && typeof msg.kind === "string");
-  if (changeShaped) {
-    const whole =
-      typeof msg.seq === "number" &&
-      Number.isSafeInteger(msg.seq) &&
-      msg.seq > 0 &&
-      typeof msg.entity === "string" &&
-      typeof msg.row_id === "string" &&
-      typeof msg.kind === "string" &&
-      CHANGE_KINDS.has(msg.kind);
-    return whole
-      ? { kind: "change", change: msg as unknown as ChangeEvent }
-      : { kind: "malformed" };
+  if (typeof msg.type === "string" && msg.type !== "change") {
+    return { kind: "message", message: msg };
   }
-  if (typeof msg.type === "string") return { kind: "message", message: msg };
-  return { kind: "malformed" };
+  const whole =
+    (msg.type === undefined || msg.type === "change") &&
+    typeof msg.seq === "number" &&
+    Number.isSafeInteger(msg.seq) &&
+    msg.seq > 0 &&
+    typeof msg.entity === "string" &&
+    typeof msg.row_id === "string" &&
+    typeof msg.kind === "string" &&
+    CHANGE_KINDS.has(msg.kind);
+  return whole ? { kind: "change", change: msg as unknown as ChangeEvent } : { kind: "malformed" };
 }

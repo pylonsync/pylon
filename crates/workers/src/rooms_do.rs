@@ -390,6 +390,9 @@ impl RoomOps for WorkersRooms {
         room: &str,
         user_id: &str,
         data: Option<serde_json::Value>,
+        // Each room is its own object with its own memory, and no object
+        // can count a user's rooms.
+        _max_rooms: Option<usize>,
     ) -> std::result::Result<(serde_json::Value, serde_json::Value), DataError> {
         let body = serde_json::json!({ "user_id": user_id, "data": data });
         let out = self

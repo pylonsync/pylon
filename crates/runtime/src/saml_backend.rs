@@ -68,6 +68,10 @@ impl SqliteSamlBackend {
         let _ = conn.execute_batch(&format!(
             "ALTER TABLE {SQLITE_STATE} ADD COLUMN guest_binding TEXT"
         ));
+        // The browser that started the flow (SamlStateRecord::browser_binding).
+        let _ = conn.execute_batch(&format!(
+            "ALTER TABLE {SQLITE_STATE} ADD COLUMN browser_binding TEXT"
+        ));
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -208,8 +212,8 @@ impl SamlStore for SqliteSamlBackend {
             let _ = c.execute(
                 &format!(
                     "INSERT INTO {SQLITE_STATE}
-                       (relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)
+                       (relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding, browser_binding)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                      ON CONFLICT(relay_state) DO NOTHING"
                 ),
                 rusqlite::params![
@@ -220,6 +224,7 @@ impl SamlStore for SqliteSamlBackend {
                     record.error_callback_url,
                     record.created_at as i64,
                     record.guest_binding,
+                    record.browser_binding,
                 ],
             );
         }
@@ -229,7 +234,7 @@ impl SamlStore for SqliteSamlBackend {
         let c = self.conn.lock().ok()?;
         let mut stmt = c
             .prepare(&format!(
-                "SELECT relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding
+                "SELECT relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding, browser_binding
                  FROM {SQLITE_STATE} WHERE relay_state = ?1"
             ))
             .ok()?;
@@ -284,6 +289,7 @@ fn state_row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SamlStateRec
         error_callback_url: row.get(4)?,
         created_at: row.get::<_, i64>(5)? as u64,
         guest_binding: row.get(6)?,
+        browser_binding: row.get(7)?,
     })
 }
 
@@ -327,7 +333,8 @@ mod pg {
                     );
                     CREATE INDEX IF NOT EXISTS {PG_STATE}_created_idx
                         ON {PG_STATE}(created_at);
-                    ALTER TABLE {PG_STATE} ADD COLUMN IF NOT EXISTS guest_binding TEXT;"
+                    ALTER TABLE {PG_STATE} ADD COLUMN IF NOT EXISTS guest_binding TEXT;
+                    ALTER TABLE {PG_STATE} ADD COLUMN IF NOT EXISTS browser_binding TEXT;"
                 ))
             })
             .map_err(|e| format!("PG init schema: {e}"))?;
@@ -484,8 +491,8 @@ mod pg {
                 c.execute(
                     &format!(
                         "INSERT INTO {PG_STATE}
-                           (relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding)
-                         VALUES ($1,$2,$3,$4,$5,$6,$7)
+                           (relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding, browser_binding)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
                          ON CONFLICT(relay_state) DO NOTHING"
                     ),
                     &[
@@ -496,6 +503,7 @@ mod pg {
                         &record.error_callback_url,
                         &(record.created_at as i64),
                         &record.guest_binding,
+                        &record.browser_binding,
                     ],
                 )
             }) {
@@ -511,7 +519,7 @@ mod pg {
             match self.conn.with_client(|c| {
                 let Some(row) = c.query_opt(
                     &format!(
-                        "SELECT relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding
+                        "SELECT relay_state, org_id, request_id, callback_url, error_callback_url, created_at, guest_binding, browser_binding
                          FROM {PG_STATE} WHERE relay_state = $1"
                     ),
                     &[&relay_state],
@@ -573,6 +581,7 @@ mod pg {
             error_callback_url: row.get(4),
             created_at: row.get::<_, i64>(5) as u64,
             guest_binding: row.get(6),
+            browser_binding: row.get(7),
         }
     }
 }
@@ -661,9 +670,11 @@ mod tests {
             error_callback_url: "https://app/err".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         };
         s.save_state(rec);
-        assert!(s.take_state("rs_1", "acme").is_some());
+        let got = s.take_state("rs_1", "acme").unwrap();
+        assert_eq!(got.browser_binding.as_deref(), Some("b1"));
         assert!(s.take_state("rs_1", "acme").is_none());
     }
 
@@ -682,6 +693,7 @@ mod tests {
             error_callback_url: "u".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         });
         assert!(s.take_state("rs_2", "evil").is_none());
         assert!(s.take_state("rs_2", "acme").is_some());

@@ -124,6 +124,8 @@ pub struct Services {
     http: ureq::Agent,
     /// Set by the runtime once file storage exists.
     files: std::sync::OnceLock<FileStore>,
+    /// Holds the queue of deleted rows. See [`Services::refuse_queued_keys`].
+    rows: std::sync::OnceLock<std::sync::Weak<crate::Runtime>>,
 }
 
 /// One event of a `fetch`, from the worker thread to the event sink.
@@ -153,6 +155,7 @@ impl Services {
             cache: Mutex::new(HashMap::new()),
             making: Mutex::new(HashMap::new()),
             files: std::sync::OnceLock::new(),
+            rows: std::sync::OnceLock::new(),
             http: ureq::AgentBuilder::new()
                 // A redirect would send the instance's token to another host.
                 .redirects(0)
@@ -182,6 +185,34 @@ impl Services {
     /// Where `instance.store` puts files. A second call does nothing.
     pub fn set_file_store(&self, max_bytes: u64, store: Arc<StoreFileFn>) {
         let _ = self.files.set(FileStore { max_bytes, store });
+    }
+
+    /// Give out no instance for a key that is queued for deletion in
+    /// `runtime`'s database: the instance holds the files of a deleted row.
+    /// A second call does nothing.
+    pub fn refuse_queued_keys(&self, runtime: &Arc<crate::Runtime>) {
+        let _ = self.rows.set(Arc::downgrade(runtime));
+    }
+
+    fn check_not_queued(&self, name: &str, key: &str) -> Result<(), OpError> {
+        let Some(rows) = self.rows.get() else {
+            return Ok(());
+        };
+        let queued = rows
+            .upgrade()
+            .ok_or_else(|| "the server is stopping".to_string())
+            .and_then(|runtime| crate::service_rows::is_queued(&runtime, name, key));
+        match queued {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(err(
+                "SERVICE_INSTANCE_DELETING",
+                format!("The row {key} was deleted, and its \"{name}\" instance is not deleted yet. Try again later."),
+            )),
+            Err(e) => Err(err(
+                "SERVICES_BACKEND_ERROR",
+                format!("The server could not read the queue of deleted instances: {e}"),
+            )),
+        }
     }
 
     fn backend(&self) -> Result<&Arc<dyn Backend>, OpError> {
@@ -232,6 +263,7 @@ impl Services {
     pub fn ensure(&self, name: &str, key: &str) -> Result<Instance, OpError> {
         let service = self.service(name)?;
         Self::check_key(key)?;
+        self.check_not_queued(name, key)?;
         if let Some(instance) = self.cached(name, key) {
             return Ok(instance);
         }
@@ -259,6 +291,11 @@ impl Services {
         let mut making = self.making.lock().unwrap_or_else(|p| p.into_inner());
         if Arc::strong_count(&lock) <= 2 {
             making.remove(&id);
+        }
+        // The row can go while the backend makes the instance.
+        if let Err(e) = self.check_not_queued(name, key) {
+            self.forget(name, key);
+            return Err(e);
         }
         result
     }

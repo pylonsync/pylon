@@ -348,13 +348,22 @@ pub(crate) fn handle(
                     ));
                 }
             };
+            // A browser sends a visitor's session cookie with a link from
+            // another site, and the Origin check covers only methods that
+            // write. So a GET (a provider's verification handshake, an
+            // unsubscribe link) runs signed out, whoever sends it.
+            let signed_out = pylon_auth::AuthContext::anonymous();
+            let caller = if method == HttpMethod::Get {
+                &signed_out
+            } else {
+                ctx.auth_ctx
+            };
             // The function's declared `auth` mode applies here exactly as on
             // `/api/fn/<name>`. A webhook receiver (Stripe, Sendblue, ...)
             // declares `auth: "public"` and checks the provider's signature
             // itself; anything else (the default is "user") is refused to a
             // caller without the matching session.
-            if let Some(denial) = fn_auth_denial(action_name, check_fn_auth(def.auth, ctx.auth_ctx))
-            {
+            if let Some(denial) = fn_auth_denial(action_name, check_fn_auth(def.auth, caller)) {
                 return Some(denial);
             }
             // Only actions can be webhook targets — mutations run under
@@ -373,11 +382,11 @@ pub(crate) fn handle(
             }
 
             let auth = pylon_functions::protocol::AuthInfo {
-                user_id: ctx.auth_ctx.user_id.clone(),
-                is_admin: ctx.auth_ctx.is_admin,
-                tenant_id: ctx.auth_ctx.tenant_id.clone(),
-                roles: ctx.auth_ctx.roles.clone(),
-                is_guest: ctx.auth_ctx.is_guest,
+                user_id: caller.user_id.clone(),
+                is_admin: caller.is_admin,
+                tenant_id: caller.tenant_id.clone(),
+                roles: caller.roles.clone(),
+                is_guest: caller.is_guest,
             };
 
             let identity = auth.user_id.as_deref().unwrap_or_else(|| {

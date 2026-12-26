@@ -104,13 +104,15 @@ pub struct ScimEmail {
 impl ScimUser {
     /// Pull the primary email — `primary=true` first, else the first
     /// element, else fall back to `userName`.
-    pub fn primary_email(&self) -> &str {
-        self.emails
+    pub fn primary_email(&self) -> String {
+        let email = self
+            .emails
             .iter()
             .find(|e| e.primary == Some(true))
             .map(|e| e.value.as_str())
             .or_else(|| self.emails.first().map(|e| e.value.as_str()))
-            .unwrap_or(&self.user_name)
+            .unwrap_or(&self.user_name);
+        crate::normalize_email(email)
     }
 
     /// Best-effort display name — `displayName` first, else
@@ -250,6 +252,13 @@ pub fn patch_op_to_field_update(
             .ok_or_else(|| format!("PATCH {kind} requires a value"))?,
         other => return Err(format!("unknown PATCH op: {other}")),
     };
+    // Sign-in looks an address up in its normalized form.
+    let value = match value {
+        serde_json::Value::String(email) if column == "email" => {
+            crate::normalize_email(&email).into()
+        }
+        other => other,
+    };
     Ok((column, value))
 }
 
@@ -329,6 +338,23 @@ mod tests {
         let mut u = alice();
         u.emails.clear();
         assert_eq!(u.primary_email(), "alice@example.com");
+    }
+
+    #[test]
+    fn addresses_are_normalized() {
+        let mut u = alice();
+        u.emails.clear();
+        u.user_name = " Alice@Example.COM".into();
+        assert_eq!(u.primary_email(), "alice@example.com");
+        let op = ScimPatchOp {
+            op: "replace".into(),
+            path: Some("userName".into()),
+            value: Some("Bob@Example.COM".into()),
+        };
+        assert_eq!(
+            patch_op_to_field_update(&op),
+            Ok(("email", "bob@example.com".into()))
+        );
     }
 
     #[test]

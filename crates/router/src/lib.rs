@@ -34,7 +34,7 @@ pub use routes::crdt::{
     apply_crdt_update, publish_crdt_merge, CrdtApplied, CrdtApplyDeps, CrdtApplyError,
 };
 pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuthGate};
-pub use routes::rooms::{check_room_access, row_room, RoomDenied};
+pub use routes::rooms::{check_room_access, row_room, RoomDenied, MAX_ROOM_MESSAGE_BYTES};
 
 pub use logged_write::{
     broadcast_events, transact_logged, write_logged, ChangeRecorder, RecordingStore, StoreResolver,
@@ -307,11 +307,14 @@ pub trait PubSubOps: Send + Sync {
 
 /// Room operations used by the router.
 pub trait RoomOps: Send + Sync {
+    /// Add the user to the room. With `max_rooms`, a user who is already in
+    /// that many other rooms gets an error.
     fn join(
         &self,
         room: &str,
         user_id: &str,
         data: Option<serde_json::Value>,
+        max_rooms: Option<usize>,
     ) -> Result<(serde_json::Value, serde_json::Value), DataError>;
     fn leave(&self, room: &str, user_id: &str) -> Option<serde_json::Value>;
     fn set_presence(
@@ -922,6 +925,25 @@ pub struct RouterContext<'a> {
 }
 
 impl<'a> RouterContext<'a> {
+    /// Remove everything `id` can sign in with, when the deleted row was the
+    /// auth User. A session or an API key works without the row.
+    pub(crate) fn user_row_deleted(&self, entity: &str, id: &str) {
+        if entity == self.store.manifest().auth.user.entity {
+            cascade_clean_user_auth_stores(self, id);
+        }
+    }
+
+    /// The role `user_id` has in `org_id` now. A membership mirrored from an
+    /// identity provider also needs the provider's recent word (see
+    /// [`org_resync`]).
+    pub fn org_role(&self, org_id: &str, user_id: &str) -> Option<pylon_auth::org::OrgRole> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(resync) = self.org_resync {
+            return resync.role_of(org_id, user_id);
+        }
+        self.orgs.role_of(org_id, user_id)
+    }
+
     /// Queue a header to be added to the response built from this request.
     pub fn add_response_header(&self, name: impl Into<String>, value: impl Into<String>) {
         self.response_headers
@@ -1809,7 +1831,7 @@ fn route_inner(
     // Why here vs per-route: this is a session-state gate, not a
     // capability gate. Centralising it means a new route added later
     // doesn't accidentally bypass the check.
-    if let Some((status, err)) = email_verification_gate(ctx, method, url) {
+    if let Some((status, err)) = email_verification_gate(ctx.store, ctx.auth_ctx, method, url) {
         return (status, err);
     }
 
@@ -2454,14 +2476,6 @@ pub(crate) fn handle_delete(ctx: &RouterContext, entity: &str, id: &str) -> (u16
             if outcome.seq > 0 {
                 emit_change_seq_header(ctx, outcome.seq);
             }
-            // Cascade-clean auth-related stores when the deleted row
-            // is the auth User. Keeps deletion semantics aligned with
-            // the self-service `/api/auth/account` DELETE handler.
-            // Stale Account links + sessions otherwise let a deleted
-            // user_id resurrect through OAuth.
-            if entity == ctx.store.manifest().auth.user.entity {
-                cascade_clean_user_auth_stores(ctx, id);
-            }
             (200, serde_json::json!({"deleted": true}).to_string())
         }
         Err(err) => {
@@ -2484,8 +2498,39 @@ fn revoke_oidc_grants_for_user(_user_id: &str) -> usize {
     0
 }
 
-/// Wipe every auth-side row keyed on `user_id`. Called after a
-/// User row is deleted via `/api/entities/<User>/<id>`. The
+/// Delete the third-party accounts `user_id` connected
+/// (`defineConnection`). An operation on one that runs at the same time does
+/// not store it again: a refresh replaces only the row it read, and a connect
+/// checks the account after its write.
+pub(crate) fn delete_user_connections(
+    store: &dyn DataStore,
+    user_id: &str,
+) -> Result<usize, pylon_http::DataError> {
+    const ENTITY: &str = "_Connection";
+    if !store.manifest().entities.iter().any(|e| e.name == ENTITY) {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    // One query returns a limited number of rows.
+    loop {
+        let rows = store.query_filtered(ENTITY, &serde_json::json!({ "userId": user_id }))?;
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        if ids.is_empty() {
+            return Ok(deleted);
+        }
+        let before = deleted;
+        for id in ids {
+            deleted += usize::from(store.delete(ENTITY, id)?);
+        }
+        if deleted == before {
+            return Ok(deleted);
+        }
+    }
+}
+
+/// Wipe every auth-side row keyed on `user_id`. Runs after a client
+/// request or an admin deletes a User row, whatever the route (entity
+/// REST, `/api/batch`, `/api/transact`, sync push, GDPR purge). The
 /// self-service `/api/auth/account` DELETE handler runs the same
 /// sequence — keeping the two in sync prevents the bug shape
 /// where an operator-driven delete (Studio, admin script) leaves
@@ -2510,6 +2555,14 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> Cleaned
     let revoked_keys = 0usize;
     #[cfg(not(target_arch = "wasm32"))]
     logged("passkeys", ctx.passkeys.delete_for_user(user_id));
+    logged(
+        "verification tokens",
+        ctx.verification.revoke_for_user(user_id),
+    );
+    logged(
+        "connections",
+        delete_user_connections(ctx.store, user_id).map_err(|e| e.message),
+    );
     let revoked_accounts = logged("accounts", ctx.account_store.delete_for_user(user_id));
     let revoked_trust = logged(
         "trusted devices",
@@ -2780,16 +2833,17 @@ const USER_REF_FIELDS: &[&str] = &[
 /// exports across time to see what's changed.
 pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     let manifest = ctx.store.manifest();
+    let user_entity = &manifest.auth.user.entity;
     let mut entities = serde_json::Map::new();
 
     // The User row itself (if the schema has a User entity).
-    if let Ok(Some(user_row)) = ctx.store.get_by_id("User", user_id) {
-        entities.insert("User".to_string(), serde_json::json!([user_row]));
+    if let Ok(Some(user_row)) = ctx.store.get_by_id(user_entity, user_id) {
+        entities.insert(user_entity.clone(), serde_json::json!([user_row]));
     }
 
     // Every entity that has a user-ref field: list all rows matching.
     for ent in &manifest.entities {
-        if ent.name == "User" {
+        if &ent.name == user_entity {
             continue; // Already captured above.
         }
         let user_field = ent
@@ -2823,6 +2877,7 @@ pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
 /// the sweep — partial success is better than leaving half the footprint.
 pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     let manifest = ctx.store.manifest();
+    let user_entity = &manifest.auth.user.entity;
     let mut deleted: u64 = 0;
     let mut errors: Vec<String> = Vec::new();
 
@@ -2838,15 +2893,15 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     // read policies on subscribers degrade to entity-level only,
     // which is acceptable for purge — clients see "this user is
     // gone," not the row payload.
-    match purge_row(ctx, "User", user_id) {
+    match purge_row(ctx, user_entity, user_id) {
         Ok(true) => deleted += 1,
         Ok(false) => {}
-        Err(e) => errors.push(format!("delete User/{user_id}: {}", e.message)),
+        Err(e) => errors.push(format!("delete {user_entity}/{user_id}: {}", e.message)),
     }
 
     // Referencing rows.
     for ent in &manifest.entities {
-        if ent.name == "User" {
+        if &ent.name == user_entity {
             continue;
         }
         let Some(field) = ent
@@ -3523,8 +3578,27 @@ fn is_privileged_user_field(
     CREDENTIAL_USER_FIELDS.contains(&field_name)
         || matches!(
             field_name,
-            "emailVerified" | "email_verified" | "totpVerified" | "totp_verified"
+            "emailVerified"
+                | "email_verified"
+                | "totpVerified"
+                | "totp_verified"
+                | "phoneVerified"
+                | "phone_verified"
+                // Signs its holder in (SIWE).
+                | "walletAddress"
+                // Set by the directory (SCIM).
+                | "scimActive"
+                | "scimId"
+                | "scimExternalId"
+                // Refuse a sign-in.
+                | "disabledAt"
+                | "bannedAt"
+                | "lockedAt"
         )
+        // Phone sign-in needs `phoneVerified`. Without it, `phone` is contact
+        // data.
+        || (field_name == "phone"
+            && entity_def.is_some_and(|def| def.fields.iter().any(|f| f.name == "phoneVerified")))
         || manifest
             .auth
             .user
@@ -3551,7 +3625,12 @@ fn is_privileged_user_field(
 ///    `email` is refused on updates only: a changed address must go through the
 ///    email change flow, or `emailVerified` would vouch for an address that
 ///    nobody proved.
-/// 2. On updates (`is_update == true`), rejects any `.readonly()` field via
+/// 2. On every other entity, rejects any `.serverOnly()` field on inserts and
+///    updates unless the caller is an unscoped global admin
+///    (`FORBIDDEN_FIELD`, 403). Server functions set those fields.
+/// 3. Rejects a value of another JSON type than the field declares, unless
+///    the caller is an admin (`INVALID_FIELD_TYPE`, 400).
+/// 4. On updates (`is_update == true`), rejects any `.readonly()` field via
 ///    [`reject_readonly_payload`] (`READONLY_FIELD`, 400).
 pub fn reject_client_forbidden_fields(
     manifest: &pylon_kernel::AppManifest,
@@ -3563,8 +3642,23 @@ pub fn reject_client_forbidden_fields(
     let serde_json::Value::Object(obj) = payload else {
         return Ok(());
     };
+    let entity_def = manifest.entities.iter().find(|e| e.name == entity);
+    if entity != manifest.auth.user.entity && !auth.is_unscoped_admin() {
+        let server_only = entity_def
+            .into_iter()
+            .flat_map(|def| &def.fields)
+            .find(|f| f.server_only && obj.contains_key(&f.name));
+        if let Some(field) = server_only {
+            return Err((
+                "FORBIDDEN_FIELD",
+                format!(
+                    "Field \"{}\" on \"{entity}\" is server-only. Set it in a server function.",
+                    field.name
+                ),
+            ));
+        }
+    }
     if entity == manifest.auth.user.entity && !auth.is_unscoped_admin() {
-        let entity_def = manifest.entities.iter().find(|e| e.name == entity);
         for k in obj.keys() {
             if is_update && k == "email" {
                 return Err((
@@ -3584,10 +3678,42 @@ pub fn reject_client_forbidden_fields(
             }
         }
     }
+    if !auth.is_admin {
+        let mismatch = entity_def
+            .into_iter()
+            .flat_map(|def| &def.fields)
+            .find(|f| {
+                obj.get(&f.name)
+                    .is_some_and(|v| !value_fits_type(v, &f.field_type))
+            });
+        if let Some(field) = mismatch {
+            return Err((
+                "INVALID_FIELD_TYPE",
+                format!(
+                    "Field \"{}\" on \"{entity}\" must be of type {}.",
+                    field.name, field.field_type
+                ),
+            ));
+        }
+    }
     if is_update {
         reject_readonly_payload(manifest, entity, payload, auth)?;
     }
     Ok(())
+}
+
+/// Whether a client may send `value` for a field of `field_type`. SQLite
+/// converts a value on write (`1` becomes `true`), and a policy reads the
+/// value as sent, so both must see the same one.
+fn value_fits_type(value: &serde_json::Value, field_type: &str) -> bool {
+    match field_type {
+        _ if value.is_null() => true,
+        "bool" => value.is_boolean(),
+        "int" | "float" => value.is_number(),
+        "string" | "richtext" => value.is_string(),
+        t if t.starts_with("id(") => value.is_string(),
+        _ => true,
+    }
 }
 
 /// Whether a declared field can appear in a public entity response.
@@ -3782,13 +3908,40 @@ pub(crate) fn require_gdpr_tenant_scope(
 /// On miss, returns 403 EMAIL_NOT_VERIFIED with a hint pointing at
 /// /api/auth/email/send-verification. Adds one extra DB read per
 /// gated request — the user lookup. Acceptable: this is opt-in.
-fn email_verification_gate(
-    ctx: &RouterContext,
+pub fn email_verification_gate(
+    store: &dyn DataStore,
+    auth: &AuthContext,
     method: HttpMethod,
     url: &str,
 ) -> Option<(u16, String)> {
-    let required = std::env::var("PYLON_REQUIRE_EMAIL_VERIFICATION").as_deref() == Ok("1");
-    email_verification_gate_inner(ctx, method, url, required)
+    email_verification_gate_inner(store, auth, method, url, email_verification_required())
+}
+
+/// Whether the app keeps users out until they prove their email address.
+fn email_verification_required() -> bool {
+    std::env::var("PYLON_REQUIRE_EMAIL_VERIFICATION").as_deref() == Ok("1")
+}
+
+/// Whether `auth` is a user who must still prove their email address. Live
+/// connections and page data treat such a user as signed out; requests get
+/// [`email_verification_gate`]'s 403.
+pub fn must_verify_email(store: &dyn DataStore, auth: &AuthContext) -> bool {
+    must_verify_email_inner(store, auth, email_verification_required())
+}
+
+fn must_verify_email_inner(store: &dyn DataStore, auth: &AuthContext, required: bool) -> bool {
+    if !required || auth.is_admin {
+        return false;
+    }
+    let Some(user_id) = auth.user_id.as_deref() else {
+        return false;
+    };
+    // A row that is missing or cannot be read counts as unverified.
+    let entity = &store.manifest().auth.user.entity;
+    match store.get_by_id(entity, user_id) {
+        Ok(Some(row)) => is_email_unverified(&row),
+        _ => true,
+    }
 }
 
 /// Whether this app publishes its OpenAPI spec and manifest to anonymous
@@ -3845,19 +3998,12 @@ pub fn is_email_unverified(row: &serde_json::Value) -> bool {
 /// authenticated-unverified caller would spuriously 403), making the
 /// whole suite flaky. Production reads the env once, here.
 fn email_verification_gate_inner(
-    ctx: &RouterContext,
+    store: &dyn DataStore,
+    auth: &AuthContext,
     method: HttpMethod,
     url: &str,
     required: bool,
 ) -> Option<(u16, String)> {
-    if !required {
-        return None;
-    }
-    // Anonymous + admin contexts: nothing to verify.
-    let user_id = ctx.auth_ctx.user_id.as_deref()?;
-    if ctx.auth_ctx.is_admin {
-        return None;
-    }
     // Auth surfaces stay open so the user can verify, log out, manage
     // sessions, request a new code. A new API key is not one of them: it is
     // a credential that outlives the sign-up. /api/manifest has its own rule.
@@ -3866,15 +4012,7 @@ fn email_verification_gate_inner(
     if path == "/api/manifest" || (path.starts_with("/api/auth/") && !creates_api_key) {
         return None;
     }
-    // Resolve emailVerified for this user. If we can't find the row
-    // (race with deletion, etc.), fail closed — the request would
-    // bounce on the underlying entity policy anyway.
-    let entity = &ctx.store.manifest().auth.user.entity;
-    let verified = match ctx.store.get_by_id(entity, user_id) {
-        Ok(Some(row)) => !is_email_unverified(&row),
-        _ => false,
-    };
-    if verified {
+    if !must_verify_email_inner(store, auth, required) {
         return None;
     }
     Some((
@@ -4395,7 +4533,7 @@ mod auth_gate_tests {
             _entity: &str,
             _filter: &serde_json::Value,
         ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
-            Ok(Vec::new())
+            Ok(self.user_row.iter().cloned().collect())
         }
         fn query_graph(
             &self,
@@ -4408,6 +4546,19 @@ mod auth_gate_tests {
             _ops: &[serde_json::Value],
         ) -> Result<(bool, Vec<serde_json::Value>), pylon_http::DataError> {
             Ok((true, Vec::new()))
+        }
+        fn write_atomically(
+            &self,
+            f: &mut dyn FnMut(&dyn pylon_http::DataStore) -> Result<(), pylon_http::DataError>,
+        ) -> Result<(), pylon_http::DataError> {
+            f(self)
+        }
+        fn lock_row(
+            &self,
+            _entity: &str,
+            id: &str,
+        ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            Ok(Some(serde_json::json!({ "id": id })))
         }
     }
 
@@ -4433,6 +4584,7 @@ mod auth_gate_tests {
             _room: &str,
             _user_id: &str,
             _data: Option<serde_json::Value>,
+            _max_rooms: Option<usize>,
         ) -> Result<(serde_json::Value, serde_json::Value), pylon_http::DataError> {
             Ok((serde_json::json!({}), serde_json::json!({})))
         }
@@ -4737,6 +4889,7 @@ mod auth_gate_tests {
             _room: &str,
             _user_id: &str,
             _data: Option<serde_json::Value>,
+            _max_rooms: Option<usize>,
         ) -> Result<(serde_json::Value, serde_json::Value), pylon_http::DataError> {
             Ok((serde_json::json!({}), serde_json::json!({})))
         }
@@ -4943,7 +5096,10 @@ mod auth_gate_tests {
             sync: true,
             ..Default::default()
         }];
-        let store = StubDataStore::empty(manifest.clone());
+        let store = StubDataStore::with_user(
+            manifest.clone(),
+            serde_json::json!({"id":"row", "oldSecret":"private"}),
+        );
         with_ctx_store(
             false,
             &AuthContext::admin(),
@@ -5943,14 +6099,25 @@ mod auth_gate_tests {
 
         // not required: gate never fires
         with_ctx(true, &user, |ctx| {
-            assert!(
-                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", false).is_none()
-            );
+            assert!(email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Post,
+                "/api/fn",
+                false
+            )
+            .is_none());
         });
 
         // required, unverified user, non-auth route: blocked
         with_ctx(true, &user, |ctx| {
-            let r = email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true);
+            let r = email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Post,
+                "/api/fn",
+                true,
+            );
             assert!(r.is_some(), "gate must trigger for unverified user");
             let (status, body) = r.unwrap();
             assert_eq!(status, 403);
@@ -5960,12 +6127,20 @@ mod auth_gate_tests {
         // required, unverified user, /api/auth/me: bypassed
         with_ctx(true, &user, |ctx| {
             assert!(
-                email_verification_gate_inner(ctx, HttpMethod::Get, "/api/auth/me", true).is_none(),
+                email_verification_gate_inner(
+                    ctx.store,
+                    ctx.auth_ctx,
+                    HttpMethod::Get,
+                    "/api/auth/me",
+                    true
+                )
+                .is_none(),
                 "/api/auth/me must bypass"
             );
             assert!(
                 email_verification_gate_inner(
-                    ctx,
+                    ctx.store,
+                    ctx.auth_ctx,
                     HttpMethod::Post,
                     "/api/auth/email/send-verification",
                     true
@@ -5974,31 +6149,60 @@ mod auth_gate_tests {
                 "/api/auth/email/send-verification must bypass"
             );
             assert!(
-                email_verification_gate_inner(ctx, HttpMethod::Get, "/api/manifest", true)
-                    .is_none(),
+                email_verification_gate_inner(
+                    ctx.store,
+                    ctx.auth_ctx,
+                    HttpMethod::Get,
+                    "/api/manifest",
+                    true
+                )
+                .is_none(),
                 "/api/manifest must bypass"
             );
             // Keys can be listed and revoked, not created.
             let keys = "/api/auth/api-keys";
-            assert!(email_verification_gate_inner(ctx, HttpMethod::Get, keys, true).is_none());
-            let (status, body) =
-                email_verification_gate_inner(ctx, HttpMethod::Post, keys, true).unwrap();
+            assert!(email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Get,
+                keys,
+                true
+            )
+            .is_none());
+            let (status, body) = email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Post,
+                keys,
+                true,
+            )
+            .unwrap();
             assert_eq!(status, 403);
             assert!(body.contains("EMAIL_NOT_VERIFIED"));
         });
 
         // required, admin: bypassed
         with_ctx(true, &admin, |ctx| {
-            assert!(
-                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true).is_none()
-            );
+            assert!(email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Post,
+                "/api/fn",
+                true
+            )
+            .is_none());
         });
 
         // required, anonymous: bypassed (nothing to verify)
         with_ctx(true, &anon, |ctx| {
-            assert!(
-                email_verification_gate_inner(ctx, HttpMethod::Post, "/api/fn", true).is_none()
-            );
+            assert!(email_verification_gate_inner(
+                ctx.store,
+                ctx.auth_ctx,
+                HttpMethod::Post,
+                "/api/fn",
+                true
+            )
+            .is_none());
         });
     }
 
@@ -6183,6 +6387,12 @@ mod auth_gate_tests {
     where
         F: FnOnce(&RouterContext, &UserStubStore, &CaptureEmail, &MagicCodeStore),
     {
+        // The auth rate limiter is one per process: each context is another client.
+        static CLIENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        let [hi, lo] = CLIENT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_be_bytes();
+        let peer_ip = format!("10.77.{hi}.{lo}");
         let mut manifest = empty_manifest();
         manifest.entities.push(ManifestEntity {
             name: "User".into(),
@@ -6282,7 +6492,7 @@ mod auth_gate_tests {
             auth_ctx: auth,
             is_dev,
             request_headers: &[],
-            peer_ip: "127.0.0.1",
+            peer_ip: &peer_ip,
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),
         };
@@ -6364,6 +6574,229 @@ mod auth_gate_tests {
             });
         }
         std::env::remove_var("PYLON_EMAIL_BRAND_ROUTERTEST_APP_NAME");
+    }
+
+    fn post(
+        ctx: &RouterContext,
+        path: &str,
+        body: serde_json::Value,
+        token: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let (status, reply, _) = route(ctx, HttpMethod::Post, path, &body.to_string(), token);
+        (status, serde_json::from_str(&reply).unwrap())
+    }
+
+    /// The link proves the new inbox. It changes nothing without a session of
+    /// the account that asked, and a visit from another account does not use
+    /// it up.
+    #[test]
+    fn an_email_change_needs_the_session_that_asked_for_it() {
+        const CONFIRM: &str = "/api/auth/email/change/confirm";
+        let alice = AuthContext::authenticated("u-1".into());
+        with_user_ctx(true, &alice, |ctx, store, email, _| {
+            let session = ctx.session_store.create("u-1".into());
+            let (status, reply) = post(
+                ctx,
+                "/api/auth/email/change/request",
+                serde_json::json!({ "newEmail": "new@example.com" }),
+                Some(&session.token),
+            );
+            assert_eq!(status, 200, "{reply}");
+            let mail = email.sent.lock().unwrap()[0].clone();
+            assert_eq!(mail.to, "new@example.com");
+            // The reader sees whose account this is.
+            assert!(mail.text.contains("alice@example.com"), "{}", mail.text);
+            let token = mail.text.split("token=").nth(1).unwrap();
+            let body = serde_json::json!({
+                "token": token.split_whitespace().next().unwrap(),
+            });
+
+            let anon = AuthContext::anonymous();
+            let visitor = RouterContext {
+                auth_ctx: &anon,
+                response_headers: RefCell::new(Vec::new()),
+                ..*ctx
+            };
+            let (status, reply) = post(&visitor, CONFIRM, body.clone(), None);
+            assert_eq!(status, 401, "{reply}");
+            let bob = AuthContext::authenticated("u-2".into());
+            let other = RouterContext {
+                auth_ctx: &bob,
+                response_headers: RefCell::new(Vec::new()),
+                ..*ctx
+            };
+            let theirs = ctx.session_store.create("u-2".into());
+            let (status, reply) = post(&other, CONFIRM, body.clone(), Some(&theirs.token));
+            assert_eq!(status, 403, "{reply}");
+            assert_eq!(reply["error"]["code"], "WRONG_ACCOUNT");
+            assert!(store.last_update.lock().unwrap().is_none());
+
+            let (status, reply) = post(ctx, CONFIRM, body.clone(), Some(&session.token));
+            assert_eq!(status, 200, "{reply}");
+            let (_, id, change) = store.last_update.lock().unwrap().take().unwrap();
+            assert_eq!(id, "u-1");
+            assert_eq!(change["email"], "new@example.com");
+            assert!(ctx.session_store.get(&session.token).is_none());
+            let fresh = reply["token"].as_str().unwrap();
+            assert_eq!(post(ctx, CONFIRM, body, Some(fresh)).0, 401);
+        });
+    }
+
+    /// Removing a user's credentials can run between the session check of a
+    /// passkey registration and its write.
+    #[test]
+    fn a_passkey_saved_after_its_session_ended_is_removed() {
+        use pylon_auth::webauthn::{
+            ChallengeKind, InMemoryPasskeyBackend, Passkey, PasskeyBackend, PasskeyChallenge,
+            PasskeyStore,
+        };
+        use sha2::{Digest, Sha256};
+        struct EndsSessions {
+            keys: InMemoryPasskeyBackend,
+            sessions: std::sync::Arc<SessionStore>,
+            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl PasskeyBackend for EndsSessions {
+            fn put(&self, passkey: &Passkey) -> Result<(), String> {
+                if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.sessions.revoke_all_for_user(&passkey.user_id);
+                    self.keys.delete_for_user(&passkey.user_id)?;
+                }
+                self.keys.put(passkey)
+            }
+            fn get(&self, id: &str) -> Result<Option<Passkey>, String> {
+                self.keys.get(id)
+            }
+            fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
+                self.keys.list_for_user(user_id)
+            }
+            fn delete(&self, id: &str) -> bool {
+                self.keys.delete(id)
+            }
+            fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+                self.keys.delete_for_user(user_id)
+            }
+            fn update_counter(&self, id: &str, count: u32, now: u64) -> Result<bool, String> {
+                self.keys.update_counter(id, count, now)
+            }
+            fn put_challenge(&self, c: &PasskeyChallenge, now: u64) -> Result<(), String> {
+                self.keys.put_challenge(c, now)
+            }
+            fn take_challenge(
+                &self,
+                challenge: &str,
+                kind: ChallengeKind,
+                now: u64,
+            ) -> Result<Option<PasskeyChallenge>, String> {
+                self.keys.take_challenge(challenge, kind, now)
+            }
+        }
+        std::env::set_var("PYLON_WEBAUTHN_RP_ID", "localhost");
+        std::env::set_var("PYLON_WEBAUTHN_ORIGIN", "https://localhost");
+        let sessions = std::sync::Arc::new(SessionStore::new());
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passkeys = PasskeyStore::with_backend(Box::new(EndsSessions {
+            keys: InMemoryPasskeyBackend::default(),
+            sessions: std::sync::Arc::clone(&sessions),
+            armed: std::sync::Arc::clone(&armed),
+        }));
+        // An ES256 credential, attested with "none".
+        let mut data = Sha256::digest(b"localhost").to_vec();
+        data.push(0x41);
+        data.extend_from_slice(&[0; 4 + 16]);
+        data.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
+        data.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+        data.extend_from_slice(&[7; 32]);
+        data.extend_from_slice(&[0x22, 0x58, 0x20]);
+        data.extend_from_slice(&[9; 32]);
+        let mut attestation = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
+        attestation.push(data.len() as u8);
+        attestation.extend_from_slice(&data);
+        let alice = AuthContext::authenticated("u-1".into());
+        with_user_ctx(true, &alice, |base, _, _, _| {
+            let ctx = RouterContext {
+                session_store: &sessions,
+                passkeys: &passkeys,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            for ended in [false, true] {
+                let session = sessions.create("u-1".into());
+                let (status, begin) = post(
+                    &ctx,
+                    "/api/auth/passkey/register/begin",
+                    serde_json::json!({}),
+                    Some(&session.token),
+                );
+                assert_eq!(status, 200, "{begin}");
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                let client_data = serde_json::json!({
+                    "type": "webauthn.create",
+                    "challenge": begin["challenge"],
+                    "origin": "https://localhost",
+                });
+                armed.store(ended, std::sync::atomic::Ordering::SeqCst);
+                let (status, reply) = post(
+                    &ctx,
+                    "/api/auth/passkey/register/finish",
+                    serde_json::json!({
+                        "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.to_string()),
+                        "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                    }),
+                    Some(&session.token),
+                );
+                assert_eq!(status, if ended { 401 } else { 200 }, "{reply}");
+                assert_eq!(passkeys.list_for_user("u-1").len(), usize::from(!ended));
+            }
+        });
+        std::env::remove_var("PYLON_WEBAUTHN_RP_ID");
+        std::env::remove_var("PYLON_WEBAUTHN_ORIGIN");
+    }
+
+    /// Each of these sends a message or checks a secret, so one client cannot
+    /// repeat it without end.
+    #[test]
+    fn sign_up_phone_and_password_routes_are_rate_limited() {
+        std::env::set_var("PYLON_DISABLE_HIBP", "1");
+        let anon = AuthContext::anonymous();
+        let alice = AuthContext::authenticated("u-1".into());
+        type Body = fn(u32) -> serde_json::Value;
+        let routes: [(&str, &AuthContext, u32, Body); 4] = [
+            ("/api/auth/password/register", &anon, 20, |n| {
+                serde_json::json!({
+                    "email": format!("new-{n}@example.com"), "password": "an-unusual-phrase-12",
+                })
+            }),
+            (
+                "/api/auth/phone/send-code",
+                &anon,
+                3,
+                |n| serde_json::json!({ "phone": format!("+1555010{n:04}") }),
+            ),
+            (
+                "/api/auth/phone/verify",
+                &anon,
+                30,
+                |n| serde_json::json!({ "phone": format!("+1555010{n:04}"), "code": "000000" }),
+            ),
+            (
+                "/api/auth/password/change",
+                &alice,
+                5,
+                |_| serde_json::json!({ "currentPassword": "guess", "newPassword": "an-unusual-1" }),
+            ),
+        ];
+        for (path, auth, allowed, body) in routes {
+            with_user_ctx(true, auth, |ctx, _, _, _| {
+                for n in 0..allowed {
+                    let (status, reply) = post(ctx, path, body(n), None);
+                    assert_ne!(status, 429, "{path} {n}: {reply}");
+                }
+                let (status, reply) = post(ctx, path, body(allowed), None);
+                assert_eq!(status, 429, "{path}: {reply}");
+                assert_eq!(reply["error"]["code"], "RATE_LIMITED");
+            });
+        }
     }
 
     #[test]
@@ -6550,6 +6983,9 @@ mod auth_gate_tests {
                 Err("connection closed".into())
             }
             fn list_all(&self) -> Vec<pylon_auth::Account> {
+                vec![]
+            }
+            fn list_for_provider(&self, _: &str) -> Vec<pylon_auth::Account> {
                 vec![]
             }
         }
@@ -6927,6 +7363,9 @@ mod auth_gate_tests {
             }
             fn list_all(&self) -> Vec<Account> {
                 self.links.list_all()
+            }
+            fn list_for_provider(&self, provider_id: &str) -> Vec<Account> {
+                self.links.list_for_provider(provider_id)
             }
         }
         let anon = AuthContext::anonymous();
@@ -7415,6 +7854,23 @@ mod auth_gate_tests {
             "{}",
             req.url
         );
+    }
+
+    #[test]
+    fn a_webhook_get_runs_signed_out() {
+        // Another site can make a browser send this request with the cookie.
+        let user = AuthContext::authenticated("u1".into());
+        let fns = webhook_fns();
+        with_ctx_functions(&user, empty_manifest(), Some(&fns), |ctx| {
+            let call = |method, name: &str| {
+                route(ctx, method, &format!("/api/webhooks/{name}"), "", None).0
+            };
+            assert_eq!(call(HttpMethod::Get, "chargeCard"), 401);
+            assert_eq!(call(HttpMethod::Get, "guestThing"), 401);
+            assert!(fns.last_request.lock().unwrap().is_none());
+            assert_eq!(call(HttpMethod::Post, "chargeCard"), 200);
+            assert_eq!(call(HttpMethod::Get, "stripeWebhook"), 200);
+        });
     }
 
     #[test]
@@ -10465,6 +10921,8 @@ mod consolidation_tests {
     /// exercise the success arms of the pipeline.
     struct ExistingRowStore {
         manifest: pylon_kernel::AppManifest,
+        /// What a filtered query returns.
+        rows: Vec<serde_json::Value>,
     }
     impl pylon_http::DataStore for ExistingRowStore {
         fn manifest(&self) -> &pylon_kernel::AppManifest {
@@ -10519,7 +10977,7 @@ mod consolidation_tests {
             _entity: &str,
             _filter: &serde_json::Value,
         ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
-            Ok(Vec::new())
+            Ok(self.rows.clone())
         }
         fn query_graph(
             &self,
@@ -10563,6 +11021,7 @@ mod consolidation_tests {
         let admin = AuthContext::admin();
         let store = ExistingRowStore {
             manifest: empty_manifest(),
+            rows: Vec::new(),
         };
         let policy_engine = PolicyEngine::from_manifest(store.manifest());
         let change_log = ChangeLog::new();
@@ -10575,6 +11034,7 @@ mod consolidation_tests {
             plugin_hooks: hooks,
             auth: &admin,
             bypass_policy: false,
+            router: None,
         };
         f(&mctx, &admin);
     }
@@ -10671,6 +11131,7 @@ mod consolidation_tests {
         let admin = AuthContext::admin();
         let store = ExistingRowStore {
             manifest: empty_manifest(),
+            rows: Vec::new(),
         };
         let policy_engine = PolicyEngine::from_manifest(store.manifest());
         let change_log = ChangeLog::new();
@@ -10685,6 +11146,7 @@ mod consolidation_tests {
             plugin_hooks: &hooks,
             auth: &admin,
             bypass_policy: false,
+            router: None,
         };
         apply_mutation(
             &mctx,
@@ -10764,6 +11226,7 @@ mod consolidation_tests {
             plugin_hooks: &hooks,
             auth: &admin,
             bypass_policy: false,
+            router: None,
         };
         let err = apply_mutation(
             &mctx,
@@ -10902,7 +11365,10 @@ mod consolidation_tests {
     fn pull_synthesizes_delete_for_visibility_revoked_update() {
         let manifest = pylon_kernel::AppManifest {
             entities: vec![serde_json::from_value(serde_json::json!({
-                "name": "Doc", "fields": [{"name": "ownerId", "type": "string", "optional": false, "unique": false}], "indexes": []
+                "name": "Doc", "fields": [
+                    {"name": "ownerId", "type": "string", "optional": false, "unique": false},
+                    {"name": "title", "type": "string", "optional": true, "unique": false}
+                ], "indexes": []
             }))
             .unwrap()],
             policies: vec![pylon_kernel::ManifestPolicy {
@@ -10914,7 +11380,10 @@ mod consolidation_tests {
             ..Default::default()
         };
         let policy = pylon_policy::PolicyEngine::from_manifest(&manifest);
-        let store = ExistingRowStore { manifest };
+        let store = ExistingRowStore {
+            manifest,
+            rows: vec![serde_json::json!({"id": "d1", "ownerId": "u_new", "title": "now"})],
+        };
         for (user, expected_kind) in [
             ("u_old", Some("delete")),
             ("u_new", Some("update")),
@@ -10964,14 +11433,13 @@ mod consolidation_tests {
                     assert_eq!(change["row_id"], "d1");
                     assert!(change.get("prev_data").is_none());
                     if kind == "delete" {
-                        assert_eq!(
-                            change["data"],
-                            serde_json::json!({"id":"d1", "ownerId":"u_old"})
-                        );
+                        // The client needs the id only.
+                        assert!(change.get("data").is_none(), "{body}");
                     } else {
+                        // The stored row, not the logged one.
                         assert_eq!(
                             change["data"],
-                            serde_json::json!({"id":"d1", "ownerId":"u_new"})
+                            serde_json::json!({"id":"d1", "ownerId":"u_new", "title":"now"})
                         );
                     }
                 } else {
@@ -11055,6 +11523,47 @@ mod privileged_user_write_tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    /// What a sign-in, the directory or a ban reads is not the user's to
+    /// write. `phone` is contact data until the app signs people in with it.
+    #[test]
+    fn a_user_cannot_write_what_decides_who_they_are() {
+        let field = |name: &str| -> ManifestField {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "type": "string", "optional": true, "unique": false,
+            }))
+            .unwrap()
+        };
+        let user = |fields: &[&str]| ManifestEntity {
+            name: "User".into(),
+            fields: fields.iter().map(|name| field(name)).collect(),
+            ..Default::default()
+        };
+        let manifest = AppManifest::default();
+        let entity = user(&["phone", "phoneVerified", "walletAddress"]);
+        let privileged = |name: &str| is_privileged_user_field(&manifest, Some(&entity), name);
+        for name in [
+            "phone",
+            "phoneVerified",
+            "phone_verified",
+            "walletAddress",
+            "scimActive",
+            "scimId",
+            "scimExternalId",
+            "disabledAt",
+            "bannedAt",
+            "lockedAt",
+        ] {
+            assert!(privileged(name), "{name}");
+        }
+        assert!(!privileged("displayName"));
+        let contact = user(&["phone"]);
+        assert!(!is_privileged_user_field(
+            &manifest,
+            Some(&contact),
+            "phone"
+        ));
+    }
 
     struct MemRowStore {
         manifest: AppManifest,
@@ -11580,7 +12089,7 @@ mod privileged_user_write_tests {
     }
 
     #[test]
-    fn non_user_encrypted_and_server_only_insert_remains_allowed_while_readonly_update_stays_400() {
+    fn a_client_cannot_set_a_server_only_field_or_a_value_of_another_type() {
         let manifest = user_and_note_manifest();
         let store = MemRowStore::new(manifest.clone());
         let policy = PolicyEngine::from_manifest(&manifest);
@@ -11601,7 +12110,27 @@ mod privileged_user_write_tests {
                 r#"{"id":"note_1","name":"n","secret":"s3cret"}"#,
                 None,
             );
-            assert_eq!(status, 201, "POST Note with encrypted/serverOnly: {resp}");
+            assert_eq!(status, 403, "POST Note with a serverOnly field: {resp}");
+            assert!(resp.contains("FORBIDDEN_FIELD"), "{resp}");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/entities/Note",
+                r#"{"id":"note_1","name":true}"#,
+                None,
+            );
+            assert_eq!(status, 400, "{resp}");
+            assert!(resp.contains("INVALID_FIELD_TYPE"), "{resp}");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/entities/Note",
+                r#"{"id":"note_1","name":"n"}"#,
+                None,
+            );
+            assert_eq!(status, 201, "{resp}");
 
             let (status, resp, _) = route(
                 &ctx,
@@ -11610,9 +12139,9 @@ mod privileged_user_write_tests {
                 r#"{"secret":"tampered"}"#,
                 None,
             );
-            assert_eq!(status, 400, "PATCH Note readonly secret: {resp}");
+            assert_eq!(status, 403, "PATCH Note serverOnly field: {resp}");
             let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-            assert_eq!(parsed["error"]["code"], "READONLY_FIELD");
+            assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD");
 
             let (status, resp, _) = route(
                 &ctx,
@@ -12232,7 +12761,7 @@ mod privileged_user_write_tests {
                     "entity": "Note",
                     "row_id": "n1",
                     "kind": "insert",
-                    "data": { "id": "n1", "title": "v1", "secretNote": "classified" }
+                    "data": { "id": "n1", "title": "v1" }
                 }]
             })
             .to_string();
@@ -12241,6 +12770,14 @@ mod privileged_user_write_tests {
             assert_eq!(status, 200, "{resp}");
             let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
             let seq1 = v["results"][0]["seq"].as_u64().expect("seq1");
+            // Server code sets the server-only field.
+            store
+                .update(
+                    "Note",
+                    "n1",
+                    &serde_json::json!({ "secretNote": "classified" }),
+                )
+                .unwrap();
 
             // 2. Concurrent update lands -> seq 2
             let update_body = serde_json::json!({

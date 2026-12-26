@@ -330,7 +330,12 @@ pub(super) fn try_handle(
                 return None;
             }
         };
-        let caller = auth_ctx.user_id.as_deref().filter(|_| !auth_ctx.is_guest);
+        // Connecting an account replaces the one the user has, so it needs
+        // their session. An API key does not stand for it.
+        let caller = auth_ctx
+            .user_id
+            .as_deref()
+            .filter(|_| !auth_ctx.is_guest && !auth_ctx.is_api_key_auth());
         // The callback finishes only in this browser, or in one signed in
         // as this user.
         let cookie = connect_cookie(ctx, &request);
@@ -340,6 +345,9 @@ pub(super) fn try_handle(
         let result = mgr
             .owner_for(name, caller, auth_ctx.is_admin, true)
             .and_then(|owner| {
+                let account = caller
+                    .map(|user| crate::datastore::account_state(&runtime, user))
+                    .transpose()?;
                 let started_by = crate::connections::Initiator {
                     user_id: caller.map(str::to_string),
                     session_id: authed
@@ -349,6 +357,7 @@ pub(super) fn try_handle(
                         .map(|session| session.id),
                     binding: Some(binding_hash),
                     as_admin: owner == crate::connections::APP_OWNER,
+                    account,
                 };
                 mgr.build_auth_url(name, &owner, started_by, post_redirect.as_deref())
             });
@@ -473,14 +482,34 @@ pub(super) fn try_handle(
                     "callback path does not match the state".into(),
                 ));
             }
-            flow.may_finish(&browser, |user_id, session_id| {
+            let started_session = |user_id: &str, session_id: &str| {
                 let session = ctx.ws_auth.sessions.get_by_id(user_id, session_id)?;
                 ctx.ws_auth
                     .current_identity(&session.token, authed.surface)
                     .ok()
                     .filter(|now| now.user_id.as_deref() == Some(user_id))
                     .map(|now| now.is_admin)
-            })?;
+            };
+            flow.may_finish(&browser, started_session)?;
+            // The session that started the flow is still live, or the
+            // account has not changed hands since.
+            let started = &flow.started_by;
+            let still_held = || -> Result<(), crate::connections::ConnectionError> {
+                let (Some(user), Some(began)) = (started.user_id.as_deref(), started.account)
+                else {
+                    return Ok(());
+                };
+                let live = started
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| started_session(user, id).is_some());
+                if live || began.allows(crate::datastore::account_state(&runtime, user)?) {
+                    Ok(())
+                } else {
+                    Err(crate::connections::ConnectionError::OtherBrowser)
+                }
+            };
+            still_held()?;
             mgr.complete_flow(&flow, &code, &params, move |row| {
                 crate::datastore::save_connection_row(
                     &runtime_for_store,
@@ -489,6 +518,15 @@ pub(super) fn try_handle(
                     row,
                 )
             })?;
+            if let Err(e) = still_held() {
+                crate::datastore::delete_connection_row(
+                    &mgr,
+                    &runtime,
+                    &flow.owner_id,
+                    &flow.connection,
+                )?;
+                return Err(e);
+            }
             Ok(flow.post_redirect)
         });
         let (status, location, body): (u16, Option<String>, String) = match outcome {

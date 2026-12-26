@@ -72,6 +72,9 @@ const MAX_WASM_STACK: usize = 128 << 10;
 /// Longest guest log line kept, in bytes.
 const MAX_LOG_LINE: usize = 2048;
 
+/// Bytes of one client input or shard message.
+const MAX_INPUT: usize = 64 * 1024;
+
 const STATUS_OK: i32 = 0;
 const STATUS_ERR: i32 = 1;
 const STATUS_SAME_AS_BROADCAST: i32 = 2;
@@ -1339,6 +1342,18 @@ fn auth_json(auth: &ShardAuth) -> Vec<u8> {
     .unwrap_or_else(|_| b"{}".to_vec())
 }
 
+/// Refuse an input that is too large to copy into the module: a module that
+/// runs out of memory stops its shard.
+fn check_input_size(input: &RawInput) -> Result<(), String> {
+    let len = input.bytes().len();
+    if len > MAX_INPUT {
+        return Err(format!(
+            "the input has {len} bytes; the limit is {MAX_INPUT}"
+        ));
+    }
+    Ok(())
+}
+
 impl SimState for WasmSim {
     type Input = RawInput;
     type Snapshot = RawSnapshot;
@@ -1350,6 +1365,7 @@ impl SimState for WasmSim {
         input: RawInput,
         _now: Instant,
     ) -> Result<(), String> {
+        check_input_size(&input)?;
         let inner = self.inner.get_mut();
         inner.enter_tick();
         inner.broadcast = None;
@@ -1472,6 +1488,7 @@ impl SimState for WasmSim {
         auth: &ShardAuth,
         input: &RawInput,
     ) -> Result<(), String> {
+        check_input_size(input)?;
         let mut inner = self.inner.borrow_mut();
         inner.begin_op();
         let f = inner.exports.authorize_input.clone();
@@ -1709,6 +1726,7 @@ impl SimState for WasmSim {
         now: Instant,
         rewind: Option<&Rewind>,
     ) -> Result<(), String> {
+        check_input_size(&input)?;
         let inner = self.inner.get_mut();
         let (Some(rewind), Some(lag)) = (rewind, inner.exports.lag.clone()) else {
             return self.apply_input(subscriber_id, input, now);

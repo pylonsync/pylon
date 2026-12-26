@@ -477,10 +477,11 @@ impl PylonSync {
             .unwrap_or_default();
         let body = req.text().await.unwrap_or_default();
         let now = now_secs();
-        if secrets.iter().any(|secret| {
+        let signed = secrets.iter().any(|secret| {
             pylon_auth::trusted_mint::verify_signature(secret, ts, body.as_bytes(), &sig, now)
                 .is_ok()
-        }) {
+        });
+        if signed && !pylon_auth::relay_blob::is_client_claims(body.as_bytes()) {
             Ok(body)
         } else {
             Err(Response::error("relay auth failed", 401)
@@ -513,9 +514,10 @@ impl PylonSync {
             .flatten()
             .unwrap_or_default();
         let now = now_secs();
-        if secrets.iter().any(|secret| {
+        let signed = secrets.iter().any(|secret| {
             pylon_auth::trusted_mint::verify_signature(secret, ts, payload, &sig, now).is_ok()
-        }) {
+        });
+        if signed && !pylon_auth::relay_blob::is_client_claims(payload) {
             Ok(())
         } else {
             Err(Response::error("relay auth failed", 401)

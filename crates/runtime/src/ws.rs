@@ -17,6 +17,10 @@ use tungstenite::protocol::Role;
 use tungstenite::{accept_hdr_with_config, protocol::WebSocketConfig, Message, WebSocket};
 
 use crate::ip_limit::IpConnCounter;
+use crate::ws_limits::{
+    outbound_queue, ControlRates, OutboundReceiver, OutboundSender, RelayRate,
+    MAX_CRDT_ROWS_PER_CLIENT, SNAPSHOT_QUEUE_BYTES, SNAPSHOT_QUEUE_WAIT, WAIT_KEEPALIVE,
+};
 
 /// Marker trait that lets the WS hub hold sockets from multiple
 /// origins behind the same handle: native TCP connections from the
@@ -79,15 +83,25 @@ impl CrdtSubscriptions {
 
     /// Register a client's interest in a row. Idempotent — re-subscribing
     /// the same client to the same row is a no-op (HashSet semantics).
-    pub fn subscribe(&self, client_id: u64, entity: &str, row_id: &str) {
+    /// Returns false, and registers nothing, when the client already holds
+    /// [`MAX_CRDT_ROWS_PER_CLIENT`] other rows.
+    pub fn subscribe(&self, client_id: u64, entity: &str, row_id: &str) -> bool {
         let key = (entity.to_string(), row_id.to_string());
         let mut state = self.state.lock().unwrap();
+        if state
+            .by_client
+            .get(&client_id)
+            .is_some_and(|rows| rows.len() >= MAX_CRDT_ROWS_PER_CLIENT && !rows.contains(&key))
+        {
+            return false;
+        }
         state
             .by_row
             .entry(key.clone())
             .or_default()
             .insert(client_id);
         state.by_client.entry(client_id).or_default().insert(key);
+        true
     }
 
     /// Drop one subscription. Cleans up empty maps so the working set
@@ -360,6 +374,23 @@ enum PresenceTarget {
     Drop,
 }
 
+/// The frame other clients receive for a client's `presence` or `topic`
+/// frame. Only the fields of that protocol are copied: `room`, `event`,
+/// `topic` and `data`. The sync protocol's own fields (`seq`, `entity`,
+/// `row_id`, `kind`) share this socket, so a client's copy of them must
+/// never reach another client. `from` is always the authenticated sender.
+fn relayed_peer_frame(kind: &str, frame: &serde_json::Value, from: &str) -> serde_json::Value {
+    let mut relayed = serde_json::Map::new();
+    relayed.insert("type".into(), kind.into());
+    relayed.insert("from".into(), from.into());
+    for field in ["room", "event", "topic", "data"] {
+        if let Some(value) = frame.get(field) {
+            relayed.insert(field.into(), value.clone());
+        }
+    }
+    serde_json::Value::Object(relayed)
+}
+
 /// Routing decision for a `presence`/`topic` frame. Secure by default:
 /// a frame with a `room` relays ONLY if the sender is a member; a roomless
 /// frame is dropped unless the operator opted into the global firehose. This
@@ -439,6 +470,14 @@ pub enum OutboundMessage {
 }
 
 impl OutboundMessage {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Control(message) => message.len(),
+        }
+    }
+
     fn into_message(self) -> Message {
         match self {
             Self::Text(text) => Message::Text(text.to_string()),
@@ -460,13 +499,15 @@ pub struct WsClient {
     /// `ws.read()` with no client traffic) can't starve broadcasts the
     /// way it did pre-refactor. The reader drains this queue between
     /// reads under the same lock it already holds.
-    pub outbound_tx: mpsc::SyncSender<OutboundMessage>,
+    ///
+    /// Bounded by frames and by payload bytes (see [`crate::ws_limits`]).
+    pub outbound_tx: OutboundSender,
     /// Receiver half of the outbound queue, parked here so the reader
     /// thread can take ownership during `run_authenticated_session`.
-    /// `mpsc::Receiver` is `!Sync`, so we hand it out once via `take()`
+    /// The receiver is `!Sync`, so we hand it out once via `take()`
     /// rather than try to share it. After the reader takes the Receiver
     /// this slot is `None`; broadcasters only use `outbound_tx`.
-    pub outbound_rx: Mutex<Option<mpsc::Receiver<OutboundMessage>>>,
+    pub outbound_rx: Mutex<Option<OutboundReceiver>>,
     pub auth: RwLock<AuthContext>,
     /// The bearer token the connection authenticated with. Re-resolved
     /// when a session of this user ends (see [`WsHub::revalidate_user`]).
@@ -518,6 +559,14 @@ impl WsClient {
         self.ended.get().is_some()
     }
 
+    /// The identity the connection has now (see [`WsHub::refresh_identity`]).
+    fn current_auth(&self) -> AuthContext {
+        self.auth
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// End the connection. The first reason wins. The close goes through
     /// the outbound queue when it has room; when the queue is full, the
     /// writer sends it after the queued frames (see `drain_outbound`).
@@ -526,7 +575,7 @@ impl WsClient {
         if self.ended.set(reason).is_ok() {
             let _ = self
                 .outbound_tx
-                .try_send(OutboundMessage::Control(reason.close_message()));
+                .try_send_close(OutboundMessage::Control(reason.close_message()));
         }
     }
 }
@@ -543,7 +592,7 @@ fn send_outbound(ws: &mut WebSocket<Box<dyn WsStream>>, msg: OutboundMessage) ->
 /// client was dropped; the close follows the frames still queued).
 fn write_until_finished(
     ws: &mut WebSocket<Box<dyn WsStream>>,
-    rx: &mpsc::Receiver<OutboundMessage>,
+    rx: &OutboundReceiver,
     ended: &std::sync::OnceLock<EndReason>,
 ) {
     loop {
@@ -578,7 +627,7 @@ fn send_end_close(ws: &mut WebSocket<Box<dyn WsStream>>, ended: &std::sync::Once
 /// the close went out. Used by both writer modes.
 fn drain_outbound(
     ws: &mut WebSocket<Box<dyn WsStream>>,
-    rx: &mpsc::Receiver<OutboundMessage>,
+    rx: &OutboundReceiver,
     ended: &std::sync::OnceLock<EndReason>,
 ) -> bool {
     loop {
@@ -636,7 +685,7 @@ impl Shard {
         base_roles: Vec<String>,
     ) -> ClientSocket {
         // One slot more than the change budget, for the ready frame.
-        let (outbound_tx, outbound_rx) = mpsc::sync_channel(PER_CLIENT_OUTBOUND_DEPTH + 1);
+        let (outbound_tx, outbound_rx) = outbound_queue(PER_CLIENT_OUTBOUND_DEPTH + 1);
         // First frame, queued before the client joins the fan-out map, so
         // it precedes every change this socket gets. A client starts its
         // catch-up pull when it arrives: an event committed before then
@@ -708,12 +757,12 @@ impl Shard {
         for (id, handle) in handles {
             match handle
                 .outbound_tx
-                .try_send(OutboundMessage::Text(Arc::clone(msg)))
+                .try_send_peer(OutboundMessage::Text(Arc::clone(msg)))
             {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Disconnected(_)) => dead.push(id),
                 Err(mpsc::TrySendError::Full(_)) => {
-                    tracing::error!(
+                    tracing::debug!(
                         client_id = id,
                         "[ws] per-client outbound queue full — dropping presence/topic message"
                     );
@@ -912,7 +961,7 @@ impl Shard {
         &self,
         ids: &[u64],
         entity: &str,
-        row: Option<&serde_json::Value>,
+        row: &serde_json::Value,
         policy: &PolicyEngine,
     ) -> (Vec<u64>, Vec<u64>) {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
@@ -935,7 +984,7 @@ impl Shard {
                 allowed.push(id);
                 continue;
             }
-            match policy.check_entity_read(entity, &auth, row) {
+            match policy.check_entity_read(entity, &auth, Some(row)) {
                 PolicyResult::Allowed => allowed.push(id),
                 PolicyResult::Denied { .. } => denied.push(id),
             }
@@ -959,10 +1008,15 @@ impl Shard {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Disconnected(_)) => dead.push(id),
                 Err(mpsc::TrySendError::Full(_)) => {
-                    tracing::error!(
+                    // A document that misses an update cannot apply the
+                    // later ones. End the client; it reconnects and gets
+                    // fresh snapshots.
+                    tracing::warn!(
                         client_id = id,
-                        "[ws] per-client outbound full — dropping targeted binary frame"
+                        "[ws] client outbound queue full; closed it with 4410"
                     );
+                    handle.end(EndReason::RESYNC_REQUIRED);
+                    dead.push(id);
                 }
             }
         }
@@ -1019,12 +1073,12 @@ impl Shard {
         for (id, handle) in handles {
             match handle
                 .outbound_tx
-                .try_send(OutboundMessage::Text(Arc::clone(text)))
+                .try_send_peer(OutboundMessage::Text(Arc::clone(text)))
             {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Disconnected(_)) => dead.push((id, handle)),
                 Err(mpsc::TrySendError::Full(_)) => {
-                    tracing::error!(
+                    tracing::debug!(
                         client_id = id,
                         "[ws] per-client outbound full — dropping room frame"
                     );
@@ -1302,6 +1356,8 @@ pub struct WsHub {
     /// `/api/rooms/<room>` — new clients subscribe over WS and the
     /// server pushes membership deltas as they happen.
     room_subscriptions: Arc<RoomSubscriptions>,
+    /// How fast one identity may subscribe and relay.
+    control_rates: ControlRates,
 }
 
 impl WsHub {
@@ -1390,6 +1446,7 @@ impl WsHub {
             auth_resolver: Mutex::new(None),
             subscriptions: CrdtSubscriptions::new(),
             room_subscriptions: RoomSubscriptions::new(),
+            control_rates: ControlRates::default(),
         })
     }
 
@@ -1547,16 +1604,21 @@ impl WsHub {
 
     /// Push a `room-snapshot` envelope to a single client. Used at
     /// subscribe time so the new subscriber has the current member list
-    /// without waiting for the next mutation.
-    pub fn push_room_snapshot(&self, client_id: u64, room: &str, members: &serde_json::Value) {
+    /// without waiting for the next mutation. Returns the frame's bytes.
+    pub fn push_room_snapshot(
+        &self,
+        client_id: u64,
+        room: &str,
+        members: &serde_json::Value,
+    ) -> usize {
         let frame = serde_json::json!({
             "type": "room-snapshot",
             "room": room,
             "members": members,
         });
-        if let Ok(text) = serde_json::to_string(&frame) {
-            self.send_text_to(client_id, &text);
-        }
+        let text = frame.to_string();
+        self.send_text_to(client_id, &text);
+        text.len()
     }
 
     /// Push a `room-update` envelope to every subscriber of `room`. The
@@ -1854,8 +1916,7 @@ impl WsHub {
     /// immediately — instead of only on disconnect.
     ///
     /// For every subscriber, re-evaluates `check_entity_read` against
-    /// the client's current `AuthContext` and the post-write row data
-    /// (when supplied; row-level rules degrade open without it). On
+    /// the client's current `AuthContext` and the post-write row data. On
     /// deny, the subscription is removed from the row's registry so
     /// the next broadcast skips the auth work entirely. Admins
     /// bypass (matches the JSON broadcast filter behavior).
@@ -1870,7 +1931,7 @@ impl WsHub {
         bytes: Vec<u8>,
         entity: &str,
         row_id: &str,
-        row: Option<&serde_json::Value>,
+        row: &serde_json::Value,
         seq: u64,
         policy: &PolicyEngine,
     ) {
@@ -1915,11 +1976,6 @@ impl WsHub {
                 .ok()
                 .map(|s| Arc::from(s.into_boxed_str()))
         };
-        // `row` is unused now — revocation doesn't ship row data
-        // (the client already had whatever they had locally; we
-        // just signal "drop it"). Suppress the unused-variable
-        // warning explicitly.
-        let _ = row;
         let _exists_memo = pylon_policy::ExistsMemo::scope();
         for (idx, ids) in by_shard.iter().enumerate() {
             if ids.is_empty() {
@@ -1950,6 +2006,27 @@ impl WsHub {
                 }
             }
         }
+    }
+
+    /// The identity the connection has now, or `None` when the client is
+    /// gone.
+    pub(crate) fn identity_of(&self, client_id: u64) -> Option<AuthContext> {
+        let shard = &self.shards[(client_id as usize) % NUM_SHARDS];
+        let client = shard.clients.lock().unwrap().get(&client_id).cloned();
+        client.map(|c| c.current_auth())
+    }
+
+    /// A client whose frames nobody reads.
+    #[cfg(test)]
+    pub(crate) fn add_test_client(&self, client_id: u64, auth: AuthContext) -> ClientSocket {
+        let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+        self.shards[(client_id as usize) % NUM_SHARDS].add(
+            client_id,
+            WebSocket::from_raw_socket(stream, Role::Server, None),
+            auth,
+            None,
+            Vec::new(),
+        )
     }
 
     /// Send a binary frame to a single client by id. Used by the
@@ -2544,10 +2621,13 @@ fn handshake_client_ip(
     crate::server::client_ip_from(
         socket_ip,
         |name| {
-            req.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
+            crate::server::join_header_lines(
+                name,
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+            )
         },
         client_ip_headers,
         trust_proxy_hops,
@@ -2679,6 +2759,9 @@ fn run_authenticated_session(
             .and_then(|mut slot| slot.take())
     };
 
+    let mut relay_rate = RelayRate::new(std::time::Instant::now());
+    // When a wait last told the client that the connection is alive.
+    let mut keepalive_at = std::time::Instant::now();
     loop {
         // The hub ended this connection (its session ended). It is already
         // out of the hub and every registry; drop what the reader still
@@ -2755,13 +2838,28 @@ fn run_authenticated_session(
                 // (crdt-subscribe, reactive-subscribe) would keep
                 // running against the auth captured at handshake
                 // time and miss the new tenant's rows.
-                let auth_ctx = {
-                    let guard = match socket_handle.auth.read() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.clone()
-                };
+                let mut auth_ctx = socket_handle.current_auth();
+                // Rate-limit key: the user, else the address.
+                let rate_identity = reactive_rate_identity(
+                    auth_ctx.user_id.as_deref(),
+                    client_ip.as_deref(),
+                    client_id,
+                );
+                if matches!(kind, "crdt-subscribe" | "room-subscribe") {
+                    // With one thread for both directions, nothing would
+                    // empty the queue during the wait.
+                    let writer_runs = outbound_rx_for_reader.is_none();
+                    if !wait_for_subscribe_turn(
+                        &hub,
+                        &socket_handle,
+                        &rate_identity,
+                        writer_runs,
+                        &mut keepalive_at,
+                    ) {
+                        continue;
+                    }
+                    auth_ctx = socket_handle.current_auth();
+                }
                 match kind {
                     "ping" => {
                         // Reply directly through this client's outbound queue
@@ -2774,21 +2872,37 @@ fn run_authenticated_session(
                             .try_send(OutboundMessage::Text(Arc::from(r#"{"type":"pong"}"#)));
                     }
                     "presence" | "topic" => {
-                        // Stamp the authenticated sender server-side,
-                        // overriding any client-provided `from`. Without
-                        // this, any client could spoof presence/topic
-                        // events as another user — every connected
-                        // client would see a forged "alice typed…"
-                        // message attributed to alice.
-                        let mut stamped = parsed.clone();
-                        if let Some(obj) = stamped.as_object_mut() {
-                            let from = auth_ctx
-                                .user_id
-                                .clone()
-                                .unwrap_or_else(|| "admin".to_string());
-                            obj.insert("from".into(), serde_json::Value::String(from));
+                        let from = auth_ctx.user_id.as_deref().unwrap_or("admin");
+                        let text = relayed_peer_frame(kind, &parsed, from).to_string();
+                        let now = std::time::Instant::now();
+                        let refused = if text.len() > pylon_router::MAX_ROOM_MESSAGE_BYTES {
+                            Some(("ROOM_DATA_TOO_LARGE", "The message is larger than 64 KB."))
+                        } else if !auth_ctx.is_unscoped_admin()
+                            && !hub.control_rates.relay(
+                                &mut relay_rate,
+                                &rate_identity,
+                                text.len(),
+                                now,
+                            )
+                        {
+                            Some((
+                                "RATE_LIMITED",
+                                "You send presence or topic messages too fast. The server dropped some.",
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((code, message)) = refused {
+                            if relay_rate.tell(code, now) {
+                                let frame = serde_json::json!({
+                                    "type": "error",
+                                    "code": code,
+                                    "message": message,
+                                });
+                                hub.send_text_to(client_id, &frame.to_string());
+                            }
+                            continue;
                         }
-                        let text = stamped.to_string();
 
                         // SECURITY: `broadcast_presence` fans a frame to EVERY
                         // connected client with no tenant/room scoping (and the
@@ -2830,31 +2944,38 @@ fn run_authenticated_session(
                             PresenceTarget::Drop => {}
                         }
                     }
-                    "crdt-subscribe" | "crdt-unsubscribe" => handle_crdt_control(
-                        &hub,
-                        client_id,
-                        &auth_ctx,
-                        kind,
-                        &parsed,
-                        snapshot_fetcher.as_ref(),
-                    ),
-                    "room-subscribe" | "room-unsubscribe" => handle_room_control(
-                        &hub,
-                        client_id,
-                        &auth_ctx,
-                        kind,
-                        &parsed,
-                        rooms.as_ref(),
-                    ),
+                    "crdt-subscribe" | "crdt-unsubscribe" => {
+                        let sent = handle_crdt_control(
+                            &hub,
+                            client_id,
+                            &auth_ctx,
+                            kind,
+                            &parsed,
+                            snapshot_fetcher.as_ref(),
+                        );
+                        hub.control_rates.charge_snapshot(
+                            &rate_identity,
+                            sent,
+                            std::time::Instant::now(),
+                        );
+                    }
+                    "room-subscribe" | "room-unsubscribe" => {
+                        let sent = handle_room_control(
+                            &hub,
+                            client_id,
+                            &auth_ctx,
+                            kind,
+                            &parsed,
+                            rooms.as_ref(),
+                        );
+                        hub.control_rates.charge_snapshot(
+                            &rate_identity,
+                            sent,
+                            std::time::Instant::now(),
+                        );
+                    }
                     "reactive-subscribe" | "reactive-unsubscribe" => {
                         if let Some(reg) = reactive.as_ref() {
-                            // Rate-limit key: the user, else the address,
-                            // matching `POST /api/fn/<name>`.
-                            let rate_identity = reactive_rate_identity(
-                                auth_ctx.user_id.as_deref(),
-                                client_ip.as_deref(),
-                                client_id,
-                            );
                             handle_reactive_control(
                                 reg,
                                 &hub,
@@ -2927,6 +3048,57 @@ fn run_authenticated_session(
     }
 }
 
+/// Hold a `crdt-subscribe` or `room-subscribe` until the identity's rate
+/// allows it and the client has read most of what is queued. Only this
+/// connection waits. Returns false when the connection ended, or when the
+/// client did not read for [`SNAPSHOT_QUEUE_WAIT`]: it is ended then.
+/// `writer_runs`: whether another thread empties the queue.
+///
+/// No ping is answered during the wait, and clients drop a connection that
+/// sends nothing for 10 seconds after a ping. So a wait sends a pong every
+/// [`WAIT_KEEPALIVE`]; `keepalive_at` is the last one, across waits.
+fn wait_for_subscribe_turn(
+    hub: &WsHub,
+    client: &WsClient,
+    identity: &str,
+    writer_runs: bool,
+    keepalive_at: &mut std::time::Instant,
+) -> bool {
+    let mut keepalive = |now: std::time::Instant| {
+        if now.saturating_duration_since(*keepalive_at) >= WAIT_KEEPALIVE {
+            *keepalive_at = now;
+            let _ = client
+                .outbound_tx
+                .try_send(OutboundMessage::Text(Arc::from(r#"{"type":"pong"}"#)));
+        }
+    };
+    let start = std::time::Instant::now();
+    let turn = start + hub.control_rates.subscribe(identity, start);
+    loop {
+        if client.is_ended() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= turn {
+            break;
+        }
+        keepalive(now);
+        thread::sleep((turn - now).min(Duration::from_millis(100)));
+    }
+    let deadline = std::time::Instant::now() + SNAPSHOT_QUEUE_WAIT;
+    while writer_runs && client.outbound_tx.queued_bytes() > SNAPSHOT_QUEUE_BYTES {
+        if client.is_ended() {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            client.end(EndReason::RESYNC_REQUIRED);
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 /// Clean up after a WS connection ends, for every way the reader loop
 /// exits.
 ///
@@ -2971,6 +3143,10 @@ fn end_session(
 /// ACK protocol, so a typo in the payload would just look like a
 /// row that never receives updates. Logging would invite a noise
 /// channel for misbehaving clients.
+///
+/// A repeated subscribe sends the snapshot again: a tab that shares the
+/// connection uses it to get the full history. Returns the snapshot bytes
+/// sent, which the caller charges to the identity's rate.
 fn handle_crdt_control(
     hub: &Arc<WsHub>,
     client_id: u64,
@@ -2978,10 +3154,10 @@ fn handle_crdt_control(
     kind: &str,
     parsed: &serde_json::Value,
     snapshot_fetcher: Option<&SnapshotFetcher>,
-) {
+) -> usize {
     let entity = match parsed.get("entity").and_then(|v| v.as_str()) {
         Some(e) if !e.is_empty() => e,
-        _ => return,
+        _ => return 0,
     };
     let row_id = match parsed
         .get("rowId")
@@ -2989,13 +3165,13 @@ fn handle_crdt_control(
         .and_then(|v| v.as_str())
     {
         Some(r) if !r.is_empty() => r,
-        _ => return,
+        _ => return 0,
     };
 
     match kind {
         "crdt-subscribe" => {
             if !hub.supports_crdt_replication(entity) {
-                return;
+                return 0;
             }
             // Authz check happens INSIDE the fetcher (it has access to
             // the policy engine + DataStore). When a fetcher is wired
@@ -3030,7 +3206,20 @@ fn handle_crdt_control(
                 None => true,
             };
             if allow_subscribe {
-                hub.subscriptions.subscribe(client_id, entity, row_id);
+                if !hub.subscriptions.subscribe(client_id, entity, row_id) {
+                    let refused = serde_json::json!({
+                        "type": "error",
+                        "code": "CRDT_SUBSCRIBE_LIMIT",
+                        "entity": entity,
+                        "row_id": row_id,
+                        "message": format!(
+                            "This connection has {MAX_CRDT_ROWS_PER_CLIENT} open documents. \
+                             Close a document before you open one."
+                        ),
+                    });
+                    hub.send_text_to(client_id, &refused.to_string());
+                    return 0;
+                }
                 // Refetch AFTER subscribing so any concurrent update
                 // is observable by the client either via the broadcast
                 // (because it ran after subscribe) or via the snapshot
@@ -3039,10 +3228,12 @@ fn handle_crdt_control(
                 let snapshot = snapshot_fetcher.and_then(|f| f(auth_ctx, entity, row_id));
                 if !hub.supports_crdt_replication(entity) {
                     hub.subscriptions.unsubscribe(client_id, entity, row_id);
-                    return;
+                    return 0;
                 }
                 if let Some(bytes) = snapshot {
+                    let sent = bytes.len();
                     hub.send_binary_to_one(client_id, bytes);
+                    return sent;
                 }
             }
         }
@@ -3051,6 +3242,7 @@ fn handle_crdt_control(
         }
         _ => {}
     }
+    0
 }
 
 /// Apply a parsed `room-subscribe` / `room-unsubscribe` control message.
@@ -3088,6 +3280,8 @@ fn handle_crdt_control(
 /// can't validate membership or fetch the snapshot, so a sub would
 /// register but never receive anything useful. Silently refusing keeps
 /// the registry clean.
+///
+/// Returns the snapshot bytes sent, as [`handle_crdt_control`] does.
 fn handle_room_control(
     hub: &Arc<WsHub>,
     client_id: u64,
@@ -3095,14 +3289,14 @@ fn handle_room_control(
     kind: &str,
     parsed: &serde_json::Value,
     rooms: Option<&Arc<dyn RoomBridge>>,
-) {
+) -> usize {
     let room = match parsed.get("room").and_then(|v| v.as_str()) {
         Some(r) if !r.is_empty() => r,
-        _ => return,
+        _ => return 0,
     };
     let Some(bridge) = rooms else {
         // No bridge → silently refuse. See doc comment above.
-        return;
+        return 0;
     };
     match kind {
         "room-subscribe" => {
@@ -3134,7 +3328,7 @@ fn handle_room_control(
                 if let Ok(text) = serde_json::to_string(&err) {
                     hub.send_text_to(client_id, &text);
                 }
-                return;
+                return 0;
             }
             // A room tied to a row: the row's read policy, checked again
             // here in case access was lost after joining.
@@ -3147,7 +3341,7 @@ fn handle_room_control(
                 if let Ok(text) = serde_json::to_string(&err) {
                     hub.send_text_to(client_id, &text);
                 }
-                return;
+                return 0;
             }
             // Register FIRST, then snapshot. Same ordering as
             // `crdt-subscribe` (codex P1 fix) — any update racing
@@ -3160,13 +3354,14 @@ fn handle_room_control(
                 .subscribe(client_id, room, auth_ctx.user_id.as_deref());
             let members = bridge.members(room);
             let members_json = serde_json::Value::Array(members);
-            hub.push_room_snapshot(client_id, room, &members_json);
+            return hub.push_room_snapshot(client_id, room, &members_json);
         }
         "room-unsubscribe" => {
             hub.room_subscriptions.unsubscribe(client_id, room);
         }
         _ => {}
     }
+    0
 }
 
 /// Auto-leave on WS close. For each room in `released.last_rooms` (rooms
@@ -3670,7 +3865,7 @@ mod tests {
     }
 
     /// The change numbers in the queued frames.
-    fn queued_seqs(rx: &mpsc::Receiver<OutboundMessage>) -> Vec<u64> {
+    fn queued_seqs(rx: &OutboundReceiver) -> Vec<u64> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|msg| match msg {
                 OutboundMessage::Text(text) => serde_json::from_str::<serde_json::Value>(&text)
@@ -4014,6 +4209,8 @@ mod tests {
         let rx = client.outbound_rx.lock().unwrap().take().unwrap();
         let bus = Arc::new(Bus(Mutex::new(None)));
         let dyn_bus: Arc<dyn pylon_cluster::ClusterBus> = bus.clone();
+        let policy_engine = policy.clone();
+        let store = Arc::new(crate::Runtime::in_memory((*manifest).clone()).unwrap());
         let sse = crate::sse::SseHub::new(policy, manifest.clone(), manifest.auth.user.clone());
         crate::datastore::install_cluster_bus_subscriber(
             &dyn_bus,
@@ -4023,35 +4220,44 @@ mod tests {
             manifest.auth.user.clone(),
             manifest,
             None,
-            None,
+            policy_engine,
+            Arc::downgrade(&store),
             None,
         );
         let handler = bus.0.lock().unwrap().clone().unwrap();
+        let row = "a".repeat(40);
+        for (entity, data) in [
+            ("Restricted", serde_json::json!({"id": row, "secret": "s"})),
+            ("FormerlyPrivate", serde_json::json!({"id": row})),
+            ("Public", serde_json::json!({"id": row})),
+        ] {
+            pylon_http::DataStore::insert(&*store, entity, &data).unwrap();
+        }
         for entity in ["Restricted", "FormerlyPrivate", "User", "Unknown"] {
             handle_crdt_control(
                 &hub,
                 0,
                 &AuthContext::admin(),
                 "crdt-subscribe",
-                &serde_json::json!({"entity":entity,"rowId":"row"}),
+                &serde_json::json!({"entity":entity,"rowId":row}),
                 None,
             );
-            assert!(hub.subscriptions.subscribers(entity, "row").is_empty());
+            assert!(hub.subscriptions.subscribers(entity, &row).is_empty());
             // Simulate a subscription registered before the restriction.
-            hub.subscriptions.subscribe(0, entity, "row");
+            hub.subscriptions.subscribe(0, entity, &row);
             handler(pylon_cluster::Envelope::crdt(
                 "peer",
                 entity,
-                "row",
+                &row,
                 b"private-history",
             ));
             assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
-        hub.subscriptions.subscribe(0, "Public", "row");
+        hub.subscriptions.subscribe(0, "Public", &row);
         handler(pylon_cluster::Envelope::crdt(
             "peer",
             "Public",
-            "row",
+            &row,
             b"public-history",
         ));
         assert!(
@@ -4060,23 +4266,212 @@ mod tests {
         );
     }
 
+    /// A CRDT frame from a peer machine reaches a subscriber only when the
+    /// read rule allows the row as it is now.
+    #[test]
+    fn a_peer_crdt_frame_follows_the_row_read_rule() {
+        type Handler = Arc<dyn Fn(pylon_cluster::Envelope) + Send + Sync>;
+        struct Bus(Mutex<Option<Handler>>);
+        impl pylon_cluster::ClusterBus for Bus {
+            fn publish(&self, _: &pylon_cluster::Envelope) {}
+            fn subscribe(&self, handler: Handler) {
+                *self.0.lock().unwrap() = Some(handler);
+            }
+            fn instance_id(&self) -> &str {
+                "local"
+            }
+            fn is_active(&self) -> bool {
+                true
+            }
+        }
+        let manifest = Arc::new(pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                crdt: true,
+                sync: true,
+                fields: vec![pylon_kernel::ManifestField {
+                    name: "private".into(),
+                    field_type: "bool".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "public docs".into(),
+                entity: Some("Doc".into()),
+                allow_read: Some("data.private != true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let policy = Arc::new(PolicyEngine::from_manifest(&manifest));
+        let hub = WsHub::new(policy.clone(), manifest.clone(), manifest.auth.user.clone());
+        let client = queued_client_as(&hub.shards[0], 0, AuthContext::authenticated("u1".into()));
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let store = Arc::new(crate::Runtime::in_memory((*manifest).clone()).unwrap());
+        let doc = |private: bool| {
+            pylon_http::DataStore::insert(
+                &*store,
+                "Doc",
+                &serde_json::json!({ "private": private }),
+            )
+            .unwrap()
+        };
+        let (open, closed) = (doc(false), doc(true));
+        let bus = Arc::new(Bus(Mutex::new(None)));
+        let dyn_bus: Arc<dyn pylon_cluster::ClusterBus> = bus.clone();
+        crate::datastore::install_cluster_bus_subscriber(
+            &dyn_bus,
+            hub.clone(),
+            crate::sse::SseHub::new(policy.clone(), manifest.clone(), manifest.auth.user.clone()),
+            Arc::new(pylon_sync::ChangeLog::new()),
+            manifest.auth.user.clone(),
+            manifest,
+            None,
+            policy,
+            Arc::downgrade(&store),
+            None,
+        );
+        let handler = bus.0.lock().unwrap().clone().unwrap();
+        let frame_for = |row: &str| {
+            hub.subscriptions.subscribe(0, "Doc", row);
+            handler(pylon_cluster::Envelope::crdt("peer", "Doc", row, b"doc"));
+            rx.try_recv()
+        };
+        assert!(matches!(frame_for(&open), Ok(OutboundMessage::Binary(_))));
+        match frame_for(&closed) {
+            Ok(OutboundMessage::Text(t)) => assert!(t.contains("row-revoked"), "{t}"),
+            other => panic!("expected the revocation, got {other:?}"),
+        }
+        assert!(hub.subscriptions.subscribers("Doc", &closed).is_empty());
+        // No row: nothing to check, nothing sent.
+        assert!(matches!(
+            frame_for("missing"),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    /// Frames other clients cause leave room for the client's own changes. A
+    /// document frame that does not fit ends the client, which then
+    /// reconnects and gets the whole document.
+    #[test]
+    fn peer_frames_do_not_end_a_client_and_a_lost_document_frame_does() {
+        let shard = Shard::new();
+        let policy = open_doc_policy();
+        let client = queued_client(&shard, 1);
+        let text: Arc<str> = Arc::from("presence");
+        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH * 2 {
+            shard.broadcast(&text);
+        }
+        shard.broadcast_change(&doc_event(10), &change_payload(10), None, None, &policy);
+        assert!(!client.is_ended());
+        let frame: Arc<[u8]> = Arc::from(vec![1u8; 8]);
+        let mut dead = Vec::new();
+        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH {
+            dead.extend(shard.send_binary_to(&[1], &frame));
+        }
+        assert_eq!(dead, vec![1]);
+        assert_eq!(
+            client.ended.get().map(|r| r.code),
+            Some(RESYNC_REQUIRED_CLOSE)
+        );
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        assert_eq!(queued_seqs(&rx), vec![10]);
+    }
+
+    #[test]
+    fn a_crdt_subscribe_over_the_connection_limit_gets_an_error() {
+        let policy = Arc::new(open_doc_policy());
+        let manifest = Arc::new(pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                crdt: true,
+                sync: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let hub = WsHub::new(policy, manifest.clone(), manifest.auth.user.clone());
+        let client = queued_client(&hub.shards[0], 0);
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        for i in 0..MAX_CRDT_ROWS_PER_CLIENT {
+            assert!(hub.subscriptions.subscribe(0, "Doc", &format!("d{i}")));
+        }
+        let subscribe = |row: &str| {
+            handle_crdt_control(
+                &hub,
+                0,
+                &AuthContext::admin(),
+                "crdt-subscribe",
+                &serde_json::json!({ "entity": "Doc", "rowId": row }),
+                None,
+            )
+        };
+        subscribe("one-more");
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(t)) => assert!(t.contains("CRDT_SUBSCRIBE_LIMIT"), "{t}"),
+            other => panic!("expected the error, got {other:?}"),
+        }
+        assert!(hub.subscriptions.subscribers("Doc", "one-more").is_empty());
+        // A document the connection already holds is not another one.
+        subscribe("d0");
+        hub.subscriptions.unsubscribe(0, "Doc", "d1");
+        subscribe("one-more");
+        assert_eq!(hub.subscriptions.subscribers("Doc", "one-more"), vec![0]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A subscribe over the rate waits, and the client hears from the server
+    /// during the wait.
+    #[test]
+    fn a_subscribe_over_the_rate_waits_and_keeps_the_connection_alive() {
+        let manifest = Arc::new(pylon_kernel::AppManifest::default());
+        let hub = WsHub::new(
+            Arc::new(open_doc_policy()),
+            manifest.clone(),
+            manifest.auth.user.clone(),
+        );
+        let client = queued_client(&hub.shards[0], 0);
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let start = std::time::Instant::now();
+        let mut keepalive_at = start.checked_sub(WAIT_KEEPALIVE).unwrap();
+        let mut turn = || wait_for_subscribe_turn(&hub, &client, "u1", true, &mut keepalive_at);
+        assert!(turn());
+        assert!(rx.try_recv().is_err(), "no wait, no pong");
+        // 80 MB of snapshots: over the burst by 280 units, 5.6 seconds.
+        hub.control_rates
+            .charge_snapshot("u1", 80 * 1024 * 1024, start);
+        let end = std::time::Instant::now() + Duration::from_millis(300);
+        let waiting = Arc::clone(&client);
+        let stopper = thread::spawn(move || {
+            thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+            waiting.end(EndReason::RESYNC_REQUIRED);
+        });
+        assert!(!turn(), "the connection ended during the wait");
+        stopper.join().unwrap();
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(t)) => assert!(t.contains("pong"), "{t}"),
+            other => panic!("expected a pong, got {other:?}"),
+        }
+    }
+
     #[test]
     fn slow_clients_share_queued_payload_allocations() {
         let shard = Shard::new();
         let clients: Vec<_> = (0..16).map(|id| queued_client(&shard, id)).collect();
         let text: Arc<str> = Arc::from("x".repeat(32 * 1024));
         let binary: Arc<[u8]> = Arc::from(vec![42; 32 * 1024]);
-        // Leave every receiver idle until all queues reach their limit.
-        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH / 2 {
+        // Leave every receiver idle until relayed frames fill their half of every queue.
+        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH / 4 {
             shard.broadcast(&text);
             shard.broadcast_binary(&binary);
         }
-        let copies = clients.len() * (PER_CLIENT_OUTBOUND_DEPTH / 2);
+        let copies = clients.len() * (PER_CLIENT_OUTBOUND_DEPTH / 4);
         assert_eq!(Arc::strong_count(&text), copies + 1);
         assert_eq!(Arc::strong_count(&binary), copies + 1);
         for client in clients {
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
-            for _ in 0..PER_CLIENT_OUTBOUND_DEPTH / 2 {
+            for _ in 0..PER_CLIENT_OUTBOUND_DEPTH / 4 {
                 match rx.try_recv().unwrap() {
                     OutboundMessage::Text(queued) => assert!(Arc::ptr_eq(&text, &queued)),
                     other => panic!("expected text, got {other:?}"),
@@ -4210,6 +4605,22 @@ mod tests {
     fn shard_count_starts_at_zero() {
         let shard = Shard::new();
         assert_eq!(shard.count(), 0);
+    }
+
+    #[test]
+    fn a_relayed_peer_frame_carries_no_sync_fields() {
+        let sent = serde_json::json!({
+            "type": "presence", "room": "r1", "event": "update", "topic": "t",
+            "data": { "x": 1 }, "from": "someone-else",
+            "seq": 9, "entity": "Note", "row_id": "n1", "kind": "delete", "sub_id": "s",
+        });
+        assert_eq!(
+            relayed_peer_frame("presence", &sent, "u1"),
+            serde_json::json!({
+                "type": "presence", "room": "r1", "event": "update", "topic": "t",
+                "data": { "x": 1 }, "from": "u1",
+            })
+        );
     }
 
     // presence/topic must NOT global-firehose across tenants by default.
@@ -5489,7 +5900,7 @@ mod tests {
         );
 
         let (allowed, denied) =
-            shard.filter_binary_recipients(&[1, 2, 3, 4, 5], "Doc", Some(&row), &policy);
+            shard.filter_binary_recipients(&[1, 2, 3, 4, 5], "Doc", &row, &policy);
         assert_eq!(allowed, vec![1, 2, 3, 4, 5]);
         assert!(denied.is_empty());
         assert_eq!(

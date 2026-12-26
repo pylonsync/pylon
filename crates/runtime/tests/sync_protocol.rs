@@ -333,6 +333,66 @@ fn insert_then_pull_returns_change() {
     assert_eq!(resp2["changes"].as_array().unwrap().len(), 0);
 }
 
+/// A pull from an old cursor carries rows as they are stored now. The log
+/// still holds the older versions and the deleted row; none of that data
+/// goes out.
+#[test]
+fn a_delta_pull_sends_current_rows_and_ids_of_deleted_ones() {
+    let rt = Arc::new(Runtime::in_memory(test_manifest()).unwrap());
+    let port = start_server(rt);
+    let token = mint_guest(port);
+
+    insert_note(port, &token, "cursor");
+    let (_, first) = pull(port, &token, 0);
+    let since = first["cursor"]["last_seq"].as_u64().unwrap();
+
+    let edited = insert_note(port, &token, "old-edited-title");
+    let removed = insert_note(port, &token, "removed-title");
+    let (status, body) = http(
+        port,
+        "PATCH",
+        &format!("/api/entities/Note/{edited}"),
+        Some(&token),
+        Some(r#"{"title":"new-title"}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = http(
+        port,
+        "DELETE",
+        &format!("/api/entities/Note/{removed}"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let (status, resp) = pull(port, &token, since);
+    assert_eq!(status, 200, "{resp}");
+    let text = resp.to_string();
+    assert!(!text.contains("old-edited-title"), "{text}");
+    assert!(!text.contains("removed-title"), "{text}");
+    assert_eq!(resp["cursor"]["last_seq"].as_u64().unwrap(), since + 4);
+
+    let changes = resp["changes"].as_array().unwrap();
+    let of = |id: &str| -> Vec<&Value> { changes.iter().filter(|c| c["row_id"] == id).collect() };
+    let edited_changes = of(&edited);
+    assert_eq!(
+        edited_changes.len(),
+        1,
+        "one event per row and page: {text}"
+    );
+    assert_eq!(edited_changes[0]["kind"], "update");
+    assert_eq!(edited_changes[0]["seq"].as_u64().unwrap(), since + 3);
+    assert_eq!(edited_changes[0]["data"]["title"], "new-title");
+    for change in of(&removed) {
+        assert_eq!(change["kind"], "delete", "{text}");
+        assert!(change.get("data").is_none(), "{text}");
+    }
+    assert!(
+        !of(&removed).is_empty(),
+        "the client must drop the row: {text}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. Server restart with persisted DB: fresh client sees old rows
 //    (validates the "seed change log from SQLite on startup" fix)

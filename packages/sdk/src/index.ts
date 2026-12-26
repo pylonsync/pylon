@@ -79,6 +79,9 @@ export interface FieldDefinition {
    * - `GET /api/auth/session` (User row projection)
    * - Sync push deltas
    *
+   * A client write that contains the field is refused
+   * (`403 FORBIDDEN_FIELD`).
+   *
    * Still readable from inside server functions via `ctx.db.*` —
    * the framework trusts your handler logic to decide what to
    * return. If you pass the row through unmodified to the client,
@@ -196,7 +199,8 @@ interface FieldBuilder {
    */
   crdt(annotation: CrdtAnnotation): FieldBuilder;
   /**
-   * Mark the field as never-returned in HTTP responses. See
+   * Mark the field as private to the server: clients can neither read
+   * nor write it. See
    * [`FieldDefinition.serverOnly`] for the full semantics.
    *
    * Example: `stripeCustomerId: field.string().serverOnly()` keeps
@@ -2516,7 +2520,9 @@ export type AuthConfig = {
      *
      * Memberships refresh from the IdP on sign-in, and at most every 5
      * minutes while the user is signed in (triggered by
-     * `GET /api/auth/me`). `POST /api/auth/orgs/refresh` refreshes them
+     * `GET /api/auth/me` and by requests in an org). With `removeMissing`,
+     * a mirrored membership the IdP has not confirmed for 7 days does not
+     * count until it does. `POST /api/auth/orgs/refresh` refreshes them
      * at once, at most every 10 seconds per user.
      */
     federation?: {

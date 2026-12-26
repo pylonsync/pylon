@@ -380,9 +380,11 @@ namespace Pylon
             {
                 return;
             }
-            // A change event: seq, entity, and kind.
+            // A change event: seq, entity, and kind, with no `type` or `type`
+            // "change". Presence and topic frames hold another client's data.
+            var type = msg["type"].AsStringOr(null);
             var seq = msg["seq"];
-            if (seq.IsNumber && seq.AsDouble() > 0 && msg["entity"].Kind == PylonValueKind.String &&
+            if ((type == null || type == "change") && seq.IsNumber && seq.AsDouble() > 0 && msg["entity"].Kind == PylonValueKind.String &&
                 msg["kind"].Kind == PylonValueKind.String)
             {
                 var touched = new HashSet<string>(StringComparer.Ordinal);

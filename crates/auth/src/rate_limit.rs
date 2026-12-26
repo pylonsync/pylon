@@ -23,13 +23,16 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBucket {
     /// `/api/auth/password/login`, `/api/auth/totp/verify` — credential
-    /// guesses. Strictest cap.
+    /// guesses — and `/api/auth/password/change`. Strictest cap.
     Login,
-    /// `/api/auth/password/register`, `/api/auth/magic-link/send`,
-    /// `/api/auth/magic/send`, `/api/auth/password/reset/request`,
-    /// `/api/auth/phone/send-code` — sends an email/SMS or creates a
-    /// user. Caps email-bombing + signup spam.
+    /// `/api/auth/magic-link/send`, `/api/auth/magic/send`,
+    /// `/api/auth/password/reset/request`, `/api/auth/phone/send-code` —
+    /// sends an email/SMS. Caps email-bombing.
     Send,
+    /// `/api/auth/password/register` — creates a user and sends one email.
+    /// The account key is the address. Looser than `Send` per IP: people
+    /// behind one office or event network sign up at the same time.
+    SignUp,
     /// `/api/auth/passkey/login/finish`, `/api/auth/siwe/verify` —
     /// public verify endpoints with cryptographic gates. Caps the
     /// signature-fuzzing class.
@@ -52,6 +55,10 @@ pub enum AuthBucket {
     /// challenge in the in-process `PasskeyStore` for five minutes.
     /// Per-IP only: login begin has no account yet.
     ChallengeIssue,
+    /// `POST /api/auth/orgs/:id/invites` — a signed-in user sends mail to an
+    /// address they choose. The account key is the sender. Looser than
+    /// `Send`: a team is invited in one sitting.
+    Invite,
 }
 
 impl AuthBucket {
@@ -81,10 +88,24 @@ impl AuthBucket {
                 3,
                 10,
             ),
+            // 20 sign-ups/min/IP, 10/hr/email.
+            Self::SignUp => (
+                "PYLON_AUTH_SIGN_UP_IP_PER_MIN",
+                "PYLON_AUTH_SIGN_UP_ACCOUNT_PER_HOUR",
+                20,
+                10,
+            ),
             // 30/min/IP — generous because legitimate flows can retry.
             Self::Verify => (
                 "PYLON_AUTH_VERIFY_IP_PER_MIN",
                 "PYLON_AUTH_VERIFY_ACCOUNT_PER_HOUR",
+                30,
+                100,
+            ),
+            // 30 invites/min/IP, 100/hr per sender.
+            Self::Invite => (
+                "PYLON_AUTH_INVITE_IP_PER_MIN",
+                "PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR",
                 30,
                 100,
             ),
@@ -214,7 +235,7 @@ impl AuthRateLimiter {
         if let Some(key) = account_key {
             if let Some(retry) = bump(
                 &self.per_account,
-                (bucket, key.to_ascii_lowercase()),
+                (bucket, account_key_digest(key)),
                 ACCOUNT_WINDOW_SECS,
                 acct_cap,
                 now,
@@ -257,6 +278,13 @@ impl AuthRateLimiter {
             self.per_account.lock().unwrap().len(),
         )
     }
+}
+
+/// The per-account bucket key: a digest, because the caller chooses the
+/// account name and its length.
+fn account_key_digest(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(key.to_ascii_lowercase()))
 }
 
 /// The per-IP bucket key for `ip`. An IPv6 address is keyed by its /64:

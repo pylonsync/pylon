@@ -12,7 +12,7 @@ Phone sign-in follows the magic-code flow with SMS as the delivery channel. The 
 | `/api/auth/phone/send-code` | POST | none | Send a code via SMS |
 | `/api/auth/phone/verify` | POST | none | Verify the code; mints session, creates user on first sign-in |
 
-The user entity needs a `phone` field and optionally `phoneVerified`:
+The user entity needs a `phone` field and a `phoneVerified` field (phone sign-in answers `501 PHONE_SIGN_IN_NOT_SET_UP` without it):
 
 ```typescript
 import { entity, field } from "@pylonsync/sdk";
@@ -58,11 +58,11 @@ Errors:
 | --- | --- | --- |
 | 400 | `INVALID_PHONE` | Phone is not valid E.164 (`+` + 10-15 digits) |
 | 400 | `CAPTCHA_FAILED` | CAPTCHA gate (when configured) rejected the request |
-| 429 | `RATE_LIMITED` | Throttled — wait `retry_after_secs` |
+| 429 | `RATE_LIMITED` | Too many codes for this number or from this IP address |
 | 429 | `CODE_LOCKED` | The number reached its daily [wrong-guess limit](/auth/magic-codes#wrong-guess-limit) |
 | 503 | `SMS_NOT_SENT` | The SMS provider is not configured or rejected the send |
 
-The code is 6 digits by default, expires in 10 minutes, and is rate-limited per number to prevent SMS spam.
+The code is 6 digits by default, expires in 10 minutes, and is rate-limited per number and per IP address to prevent SMS spam. The defaults are 3 sends a minute from one IP address (`PYLON_AUTH_SEND_IP_PER_MIN`) and 10 an hour to one number (`PYLON_AUTH_SEND_ACCOUNT_PER_HOUR`). The email sign-in codes and links count toward the same limits.
 
 ## SMS text
 
@@ -115,8 +115,12 @@ Errors:
 | 400 | `INVALID_CODE` | Phone not valid E.164 |
 | 429 | `INVALID_CODE` | Too many wrong attempts — the code is burned |
 | 429 | `CODE_LOCKED` | The number reached its daily wrong-guess limit. Even the correct code is refused until the lock lifts |
+| 429 | `RATE_LIMITED` | More than 30 attempts in a minute from one IP address (`PYLON_AUTH_VERIFY_IP_PER_MIN`) |
+| 501 | `PHONE_SIGN_IN_NOT_SET_UP` | The User entity has no `phoneVerified` field |
 
 On first successful verify Pylon stamps `phoneVerified` to the current ISO 8601 timestamp.
+
+A code signs in to an existing account only when that account's number is verified. If your app adds a number to an account itself, check the number first and set `phoneVerified` in a server function. A number without the stamp is taken off an account that has an email or a wallet, and the caller gets an account of their own. Clients cannot write `phone` or `phoneVerified` on an entity that declares both.
 
 ## Twilio transport (built-in)
 

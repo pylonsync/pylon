@@ -247,6 +247,12 @@ impl App {
         )
     }
 
+    /// Insert as a server function does: a client may not set a server-only
+    /// field.
+    fn insert_as_server(&self, entity: &str, row: Value) -> String {
+        self.runtime.insert(entity, &row).unwrap()
+    }
+
     fn insert(&self, entity: &str, org: &str) -> String {
         let (s, body) = self.call(
             "POST",
@@ -471,13 +477,10 @@ fn insert_with_a_taken_id_leaves_the_other_rows_doc_alone() {
 #[test]
 fn encrypted_columns_require_json_updates() {
     let app = start();
-    let (s, body) = app.call(
-        "POST",
-        "/api/entities/Note",
+    let id = app.insert_as_server(
+        "Note",
         json!({"orgId": ORG_A, "name": "n", "secret": "s3cret"}),
     );
-    assert_eq!(s, 201, "{body}");
-    let id = body["id"].as_str().unwrap().to_string();
     assert_eq!(app.stored("Note", &id)["secret"], "s3cret");
 
     let (s, body) = app.crdt_push("Note", &id, &[("name", "renamed")]);
@@ -508,12 +511,10 @@ fn client_queries_cannot_probe_private_fields() {
         .unwrap()
         .allow_read = Some("true".into());
     let app = start_manifest(schema);
-    let (status, body) = app.call(
-        "POST",
-        "/api/entities/Note",
+    app.insert_as_server(
+        "Note",
         json!({"orgId": ORG_A, "name": "public", "secret": "hidden"}),
     );
-    assert_eq!(status, 201, "{body}");
     for spec in [
         json!({"min":["secret"]}),
         json!({"max":["secret"]}),

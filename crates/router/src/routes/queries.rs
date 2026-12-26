@@ -38,6 +38,11 @@ pub(crate) fn handle(
                     // `after_*` plugin hook of every write, as the entity
                     // API and sync push do. An update that left its row as
                     // it was has no event but still runs its hook.
+                    for write in &done.writes {
+                        if matches!(write.kind, ChangeKind::Delete) {
+                            ctx.user_row_deleted(&write.entity, &write.id);
+                        }
+                    }
                     crate::broadcast_events(ctx.notifier, ctx.store, &done.events);
                     for write in &done.writes {
                         match (&write.kind, &write.row) {

@@ -702,6 +702,8 @@ pub trait DataStore: Send + Sync {
     /// - `NOT_SUPPORTED` — entity is `crdt: false` (LWW opt-out) or
     ///   the backend doesn't implement CRDT mode.
     /// - `CRDT_DECODE_FAILED` — bytes weren't a valid Loro update.
+    /// - `CRDT_MISSING_EDITS` — the update builds on edits that the stored
+    ///   document does not hold. Nothing of it is kept.
     /// - Storage failures from the underlying SQLite write.
     ///
     /// `authorize` receives the projected columns of the merged doc before

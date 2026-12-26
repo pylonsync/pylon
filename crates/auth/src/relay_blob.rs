@@ -102,6 +102,13 @@ pub struct RelayAuthClaims {
     pub exp: u64,
 }
 
+/// Whether `payload` is a client's claims. A blob and a machine's request
+/// carry the same kind of signature, and a client can read the claims and
+/// signature of its own blob, so a machine endpoint refuses this payload.
+pub fn is_client_claims(payload: &[u8]) -> bool {
+    serde_json::from_slice::<RelayAuthClaims>(payload).is_ok()
+}
+
 impl RelayAuthClaims {
     pub fn from_auth(app: &str, auth: &AuthContext, exp: u64) -> Self {
         Self {

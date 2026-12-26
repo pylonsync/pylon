@@ -16,11 +16,6 @@
 //!
 //! A streamed AI draft that commits many times a second runs the hook once
 //! per window.
-//!
-//! The same outbox finds deleted rows of an entity that a service with
-//! `per` names. A write to such a row (a delete too) notes it, and when the
-//! row is gone at dispatch, the instance with the row's id as its key is
-//! queued for deletion in the same step (see `service_rows.rs`).
 
 use std::sync::Arc;
 
@@ -193,13 +188,6 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
                     if let Some(job) = due_job(jobs, manifest, &entity, &row_id, due_at, gen) {
                         crate::pg_job_store::insert_job(&mut tx, &job).map_err(pg_err)?;
                     }
-                    let services =
-                        crate::service_rows::services_of_deleted_row(manifest, &entity, &row_id);
-                    if !services.is_empty() {
-                        crate::service_rows::queue_if_deleted_pg(
-                            &mut tx, &entity, &row_id, &services, now,
-                        )?;
-                    }
                     tx.execute(
                         "DELETE FROM _pylon_after_edit \
                          WHERE entity = $1 AND row_id = $2 AND due_at = $3",
@@ -219,9 +207,6 @@ pub fn dispatch_due(runtime: &crate::Runtime, jobs: &JobQueue) -> Result<usize, 
         if let Some(job) = due_job(jobs, manifest, entity, row_id, *due_at, *gen) {
             jobs.try_enqueue_once(job)?;
         }
-        // Queued before the outbox row goes, like the job. Queueing twice
-        // is one row.
-        crate::service_rows::queue_if_deleted(runtime, entity, row_id, now)?;
         delete_row(runtime, entity, row_id, *due_at)?;
     }
     Ok(due.len())

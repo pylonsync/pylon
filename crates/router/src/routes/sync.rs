@@ -10,13 +10,14 @@
 //!   - GDPR export/purge      — admin-gated data-subject endpoints
 //!   - `handle_push`          — client write path through the
 //!                              shared mutation pipeline
-//! Plus `project_change_for_caller` — the read-policy + projection
-//! filter shared by both pull paths.
+//! Plus `project_changes_for_caller` — the read-policy filter of the
+//! delta path, which sends current rows and never logged ones.
 
 use crate::mutate::{apply_mutation, MutationCtx, MutationError, MutationOp};
 use crate::{gdpr_export, gdpr_purge, json_error, json_error_safe, require_admin, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::{ChangeEvent, ChangeKind, SyncCursor};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Minimal URL percent-decoder for the snapshot cursor query param.
 /// Avoids dragging in a `urlencoding` crate for one usage site.
@@ -1106,19 +1107,44 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
                 break;
             }
         };
-        scanned += page.changes.len();
+        let raw_events = page.changes.len();
+        let visible = match project_changes_for_caller(
+            ctx,
+            page.changes
+                .into_iter()
+                .filter(|ev| crate::is_replicated_entity(manifest, &ev.entity))
+                .collect(),
+        ) {
+            Ok(visible) => visible,
+            Err(e) => {
+                tracing::error!(
+                    error = ?e,
+                    "delta pull could not read the changed rows; the client retries"
+                );
+                if changes.is_empty() && cursor_seq == since {
+                    // The cursor does not move; the client retries it.
+                    return (
+                        503,
+                        json_error(
+                            "DELTA_PAGE_FAILED",
+                            "The changed rows could not be read. Retry.",
+                        ),
+                    );
+                }
+                // Serve the pages before this one. The next request starts
+                // at this page.
+                has_more = true;
+                break;
+            }
+        };
+        scanned += raw_events;
         let advanced = page.cursor.last_seq > cursor_seq;
         cursor_seq = page.cursor.last_seq;
         // No forward progress (store-error no-progress page, or any
         // future path that returns an empty page with has_more): break
         // rather than spin the refill loop against the same cursor.
         has_more = page.has_more && advanced;
-        for ev in page
-            .changes
-            .into_iter()
-            .filter(|ev| crate::is_replicated_entity(manifest, &ev.entity))
-            .filter_map(|ev| project_change_for_caller(ctx, ev))
-        {
+        for ev in visible {
             page_budget.add(&ev);
             changes.push(ev);
         }
@@ -1127,19 +1153,13 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
         }
     }
 
-    // Wire-level projection on every kept event (data +
-    // prev_data) so server-only fields don't leak via the
-    // visibility-flip path either.
+    // Wire-level projection on every kept event, so server-only fields
+    // stay out of the response.
     let auth_user = &manifest.auth.user;
     for ev in changes.iter_mut() {
         if let Some(data) = ev.data.take() {
             ev.data = Some(crate::project_row_for_replication(
                 manifest, auth_user, &ev.entity, data,
-            ));
-        }
-        if let Some(prev) = ev.prev_data.take() {
-            ev.prev_data = Some(crate::project_row_for_replication(
-                manifest, auth_user, &ev.entity, prev,
             ));
         }
     }
@@ -1157,58 +1177,103 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
     )
 }
 
-/// Apply the read-policy fence to a single change event. Returns the
-/// event the caller should see (post-projection — but projection
-/// itself is applied by the caller) or `None` to drop it. Behavior:
+/// Ids per query when a delta page reads its current rows.
+const CURRENT_ROW_CHUNK: usize = 500;
+
+/// Apply the read-policy fence to one page of change events. The log
+/// decides which changes concern the caller; the database decides what
+/// they receive. A logged row can be an old version, or a row that was
+/// deleted later, so its data never goes out:
 ///
-///   - post allowed → keep as-is (with prev_data stripped)
-///   - post denied AND Update AND prev allowed → synthesize a Delete
-///     at the same seq so the caller drops the now-invisible row
-///   - post denied otherwise → drop silently (callers can't tell a
-///     row was filtered from a row that never existed)
-fn project_change_for_caller(ctx: &RouterContext, ev: ChangeEvent) -> Option<ChangeEvent> {
+///   - an insert or update of a row the caller may read now → the event
+///     with the row as it is stored now
+///   - an insert or update of a row that is gone, or that the caller may
+///     no longer read → a Delete with the row id only
+///   - a delete → the Delete with the row id only
+///   - an event whose logged rows the caller may not read → dropped
+///     (callers can't tell a row was filtered from one that never existed)
+///
+/// Each row goes out once per page, on its last insert or update event: the
+/// earlier ones would repeat the same row.
+///
+/// A client that applies the page therefore holds rows at least as new as
+/// its cursor. The current rows are read in one query per entity (and per
+/// [`CURRENT_ROW_CHUNK`] rows), only for the events that concern the caller.
+/// The caller applies the wire projection.
+fn project_changes_for_caller(
+    ctx: &RouterContext,
+    events: Vec<ChangeEvent>,
+) -> Result<Vec<ChangeEvent>, pylon_http::DataError> {
     // "Visible" on the replication path means readable AND inside the
-    // caller's sync scope. Folding the scope in here rather than filtering
-    // afterwards is what makes a row LEAVING scope behave correctly: the
-    // update/delete flip below already converts "was visible, now isn't"
-    // into a Delete, so a client evicts the row instead of holding a copy
-    // that will never be updated again.
-    let visible = |row: Option<&serde_json::Value>| {
+    // caller's sync scope, so a row that leaves the scope becomes a Delete
+    // and the client evicts it.
+    let visible = |entity: &str, row: Option<&serde_json::Value>| {
         matches!(
             ctx.policy_engine
-                .check_entity_read(&ev.entity, ctx.auth_ctx, row),
+                .check_entity_read(entity, ctx.auth_ctx, row),
             pylon_policy::PolicyResult::Allowed
         ) && matches!(
             ctx.policy_engine
-                .check_sync_scope(&ev.entity, ctx.auth_ctx, row),
+                .check_sync_scope(entity, ctx.auth_ctx, row),
             pylon_policy::PolicyResult::Allowed
         )
     };
-    let post_allowed = visible(ev.data.as_ref());
-    if post_allowed {
-        // Strip `prev_data` before shipping — it's a server-internal
-        // field used only for the dual-check; leaving it on the wire
-        // leaks the pre-update row to every recipient.
-        return Some(ChangeEvent {
-            prev_data: None,
-            ..ev
-        });
-    }
-    if matches!(ev.kind, ChangeKind::Update) && ev.prev_data.is_some() {
-        let pre_allowed = visible(ev.prev_data.as_ref());
-        if pre_allowed {
-            return Some(ChangeEvent {
-                seq: ev.seq,
-                entity: ev.entity.clone(),
-                row_id: ev.row_id.clone(),
-                kind: ChangeKind::Delete,
-                data: ev.prev_data.clone(),
-                prev_data: None,
-                timestamp: ev.timestamp.clone(),
-            });
+    let concerned: Vec<ChangeEvent> = events
+        .into_iter()
+        .filter(|ev| {
+            visible(&ev.entity, ev.data.as_ref())
+                || (matches!(ev.kind, ChangeKind::Update)
+                    && ev.prev_data.is_some()
+                    && visible(&ev.entity, ev.prev_data.as_ref()))
+        })
+        .collect();
+
+    let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for ev in &concerned {
+        if !matches!(ev.kind, ChangeKind::Delete) {
+            wanted.entry(&ev.entity).or_default().insert(&ev.row_id);
         }
     }
-    None
+    // The rows the caller may read now, by entity and id.
+    let mut current: HashMap<(String, String), serde_json::Value> = HashMap::new();
+    for (entity, ids) in wanted {
+        let ids: Vec<&str> = ids.into_iter().collect();
+        for chunk in ids.chunks(CURRENT_ROW_CHUNK) {
+            let rows = ctx
+                .store
+                .query_filtered(entity, &serde_json::json!({ "id": { "$in": chunk } }))?;
+            for row in rows {
+                let Some(id) = row.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                    continue;
+                };
+                if visible(entity, Some(&row)) {
+                    current.insert((entity.to_string(), id), row);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ChangeEvent> = Vec::with_capacity(concerned.len());
+    // Newest first, so a row goes to its last insert or update event.
+    let mut sent: HashSet<(String, String)> = HashSet::new();
+    for mut ev in concerned.into_iter().rev() {
+        ev.prev_data = None;
+        ev.data = None;
+        if !matches!(ev.kind, ChangeKind::Delete) {
+            let key = (ev.entity.clone(), ev.row_id.clone());
+            if sent.contains(&key) {
+                continue;
+            }
+            match current.remove(&key) {
+                Some(row) => ev.data = Some(row),
+                None => ev.kind = ChangeKind::Delete,
+            }
+            sent.insert(key);
+        }
+        out.push(ev);
+    }
+    out.reverse();
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

@@ -54,6 +54,7 @@ impl RoomOps for NoopAll {
         _room: &str,
         _user_id: &str,
         _data: Option<serde_json::Value>,
+        _max_rooms: Option<usize>,
     ) -> Result<(serde_json::Value, serde_json::Value), DataError> {
         // Pylon's rooms map to one Durable Object per room (sticky
         // routing + per-DO WebSocket fan-out). The DO class +
@@ -574,7 +575,7 @@ mod tests {
             .start("any", serde_json::json!({}), None)
             .unwrap_err();
         assert!(err.contains("WORKFLOWS_BINDING_REQUIRED"));
-        let join_err = adapter.join("r1", "u1", None).unwrap_err();
+        let join_err = adapter.join("r1", "u1", None, None).unwrap_err();
         assert_eq!(join_err.code, "DO_BINDING_REQUIRED");
     }
 }

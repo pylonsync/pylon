@@ -124,6 +124,8 @@ In a native app, open a web page of your app where the user is signed in, and st
 
 With `PYLON_COOKIE_SAME_SITE=strict`, or with bearer tokens instead of cookies, the callback carries no session cookie. Start the connection from the browser with `POST /api/connections/<name>/auth-url`, not with `ctx.connections.authorizeUrl` in a server function. `ConnectAccount` makes that request with the cookie; with a bearer token, send the request yourself with the `Authorization` header.
 
+Pylon removes the connections of a user when the user is deleted, and when somebody first [proves the email address](/auth/email-verification#accounts-registered-before-the-address-was-verified) of an account that was registered without proof. A connection that was started before either is not stored afterwards.
+
 Store keys with `ctx.connections.setCredentials(name, { ...fields })`. Remove a connection with `ctx.connections.disconnect(name)`.
 
 <Warning>

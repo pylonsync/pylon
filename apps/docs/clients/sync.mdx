@@ -149,6 +149,8 @@ The engine pulls from its saved cursor:
 - **Recent cursor.** The server sends the change log since the cursor.
 - **Far-behind cursor.** When the log since the cursor is longer than a snapshot, or the log no longer holds the cursor, the server sends a snapshot instead. The engine applies it over the rows it has, deletes the rows that the snapshot does not hold, and continues from the snapshot's position in the log. Rows stay on screen during the catch-up. Writes that are not on the server yet are kept.
 
+A pull after a cursor sends each changed row one time, as the row is now and only if the caller may read it now. For a row that was deleted, or that the caller can no longer read, it sends a delete with the id and no `data`. Older versions of a row are not sent.
+
 The session resolves as soon as `/api/auth/me` answers, before the replica has filled. After a sign-in, the old user's rows are removed first, then `useSession()` reports the new user while the new rows arrive. Read `useSyncProgress()` (`pulling`, `snapshot`, `rows`, `pages`, `synced`) to show progress. `useSyncStatus()` reports the connection.
 
 The automatic reconcile downloads every replicated row to catch rows that the change log does not carry. It runs on a connect or when the tab becomes visible, but only in these cases:

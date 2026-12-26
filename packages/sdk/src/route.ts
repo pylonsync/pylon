@@ -12,6 +12,7 @@ export interface RouteDefinition {
   path: string;
   mode: RouteMode;
   query?: string;
+  /** `"user"`: the server answers 401 to a visitor or a guest. Default: public. */
   auth?: AuthMode;
   /**
    * Project-relative module path (e.g. `app/hello/page`) for SSR

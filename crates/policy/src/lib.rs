@@ -1330,6 +1330,15 @@ impl ScopeFilter<'_> {
             _ => return unknown,
         };
         let value = self.env.value_of(value_ast);
+        // A caller without the `auth.*` value equals no row. Under a `!` the
+        // evaluator still denies the empty column, so nothing is known here.
+        if ord == Ordering::Equal && unset_auth_value(value_ast, &value, &Ast::Bool(true)) {
+            return if keep_more {
+                RowFilter::Nothing
+            } else {
+                RowFilter::IsNull(name.to_string())
+            };
+        }
         // The policy evaluator compares numbers as IEEE-754 `f64`, where
         // integers >= 2^53 lose exact precision (e.g. 2^53 + 1 rounds to
         // 2^53). SQLite/Postgres `int` columns store exact 64-bit integers,
@@ -2580,10 +2589,7 @@ impl<'a> EvalEnv<'a> {
         match ast {
             Ast::True => EvalResult::True,
             Ast::False => EvalResult::False("Expression is false".into()),
-            Ast::Not(inner) => match self.eval(inner) {
-                EvalResult::True => EvalResult::False("Negated expression was true".into()),
-                EvalResult::False(_) => EvalResult::True,
-            },
+            Ast::Not(inner) => self.eval_not(inner),
             Ast::And(l, r) => match self.eval(l) {
                 EvalResult::False(reason) => EvalResult::False(reason),
                 EvalResult::True => self.eval(r),
@@ -2597,24 +2603,8 @@ impl<'a> EvalEnv<'a> {
                     }
                 },
             },
-            Ast::Eq(l, r) => {
-                let lv = self.value_of(l);
-                let rv = self.value_of(r);
-                if values_eq(&lv, &rv) {
-                    EvalResult::True
-                } else {
-                    EvalResult::False(format!("{lv:?} != {rv:?}"))
-                }
-            }
-            Ast::Neq(l, r) => {
-                let lv = self.value_of(l);
-                let rv = self.value_of(r);
-                if values_eq(&lv, &rv) {
-                    EvalResult::False(format!("{lv:?} == {rv:?}"))
-                } else {
-                    EvalResult::True
-                }
-            }
+            Ast::Eq(l, r) => self.eval_eq(l, r),
+            Ast::Neq(l, r) => self.eval_neq(l, r),
             Ast::Lt(l, r) | Ast::Lte(l, r) | Ast::Gt(l, r) | Ast::Gte(l, r) => {
                 let lv = self.value_of(l);
                 let rv = self.value_of(r);
@@ -2726,6 +2716,51 @@ impl<'a> EvalEnv<'a> {
         }
     }
 
+    fn eval_eq(&self, l: &Ast, r: &Ast) -> EvalResult {
+        let lv = self.value_of(l);
+        let rv = self.value_of(r);
+        if unset_auth_value(l, &lv, r) || unset_auth_value(r, &rv, l) {
+            EvalResult::False("the caller has no value to compare".into())
+        } else if values_eq(&lv, &rv) {
+            EvalResult::True
+        } else {
+            EvalResult::False(format!("{lv:?} != {rv:?}"))
+        }
+    }
+
+    fn eval_neq(&self, l: &Ast, r: &Ast) -> EvalResult {
+        let lv = self.value_of(l);
+        let rv = self.value_of(r);
+        if values_eq(&lv, &rv) {
+            EvalResult::False(format!("{lv:?} == {rv:?}"))
+        } else {
+            EvalResult::True
+        }
+    }
+
+    /// `!ast`. The `!` moves inward to the comparisons, because `!(a == b)` is
+    /// `a != b`: an unset `auth.*` value satisfies neither (see
+    /// [`unset_auth_value`]).
+    fn eval_not(&self, ast: &Ast) -> EvalResult {
+        match ast {
+            Ast::Eq(l, r) => self.eval_neq(l, r),
+            Ast::Neq(l, r) => self.eval_eq(l, r),
+            Ast::Not(inner) => self.eval(inner),
+            Ast::And(l, r) => match self.eval_not(l) {
+                EvalResult::True => EvalResult::True,
+                EvalResult::False(_) => self.eval_not(r),
+            },
+            Ast::Or(l, r) => match self.eval_not(l) {
+                EvalResult::True => self.eval_not(r),
+                denied => denied,
+            },
+            other => match self.eval(other) {
+                EvalResult::True => EvalResult::False("Negated expression was true".into()),
+                EvalResult::False(_) => EvalResult::True,
+            },
+        }
+    }
+
     fn value_of(&self, ast: &Ast) -> Value {
         match ast {
             Ast::Null => Value::Null,
@@ -2832,6 +2867,16 @@ impl<'a> EvalEnv<'a> {
     }
 }
 
+/// Whether `side` is an `auth.*` value the caller does not have, compared to
+/// something other than the literal `null`. A caller with no user or no
+/// active org equals no row, not even a row whose owner or org is empty.
+/// `auth.userId == null` still asks whether the caller is signed out.
+fn unset_auth_value(side: &Ast, value: &Value, other: &Ast) -> bool {
+    matches!(value, Value::Null)
+        && matches!(side, Ast::Path(parts) if parts.first().is_some_and(|root| root == "auth"))
+        && !matches!(other, Ast::Null)
+}
+
 fn values_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
@@ -2903,44 +2948,40 @@ mod tests {
     }
 
     #[test]
-    fn null_equals_null_is_true_so_owner_policies_need_the_auth_guard() {
-        // values_eq(Null, Null) == true BY DESIGN, which makes a bare
-        // `data.userId == auth.userId` a footgun: an ANONYMOUS caller
-        // (auth.userId → Null) matches every row whose stored userId is
-        // null. Owner policies must carry the explicit
-        // `auth.userId != null &&` guard — as the framework-injected
-        // AgentRun/AgentMessage policies do. This test pins both halves
-        // so a future "fix" of either behavior is a conscious decision.
+    fn a_caller_without_a_user_or_org_matches_no_unowned_row() {
         let anon = AuthContext::anonymous();
-        let ownerless = serde_json::json!({ "userId": null });
+        let unowned = serde_json::json!({ "userId": null, "orgId": null });
+        let allowed = |expr: &str, auth: &AuthContext| {
+            matches!(
+                evaluate_allow(expr, auth, Some(&unowned), None),
+                PolicyResult::Allowed
+            )
+        };
+        let member = AuthContext::authenticated("u1".into());
+        for expr in [
+            "data.userId == auth.userId",
+            "auth.userId == data.userId",
+            "!(data.userId != auth.userId)",
+            "data.userId != auth.userId",
+            "!(data.userId == auth.userId)",
+            "!(data.userId == auth.userId || auth.isAdmin)",
+        ] {
+            assert!(!allowed(expr, &anon), "{expr}");
+        }
+        // Signed in, with no active org.
+        assert!(!allowed("data.orgId == auth.tenantId", &member));
+        // A comparison that does not involve the caller keeps its meaning,
+        // and so does the literal `null`.
+        assert!(allowed("data.userId == data.orgId", &anon));
+        assert!(allowed("data.userId == null", &anon));
+        assert!(allowed("auth.userId == null", &anon));
+        assert!(!allowed("auth.userId != null", &anon));
 
-        let bare = evaluate_allow("data.userId == auth.userId", &anon, Some(&ownerless), None);
-        assert!(
-            matches!(bare, PolicyResult::Allowed),
-            "documents the footgun: null == null evaluates Allowed"
-        );
-
-        let guarded = evaluate_allow(
-            "auth.userId != null && data.userId == auth.userId",
-            &anon,
-            Some(&ownerless),
-            None,
-        );
-        assert!(
-            matches!(guarded, PolicyResult::Denied { .. }),
-            "the guard closes the anonymous-reads-ownerless-rows hole"
-        );
-
-        // And the guarded form still admits the real owner.
-        let owner = AuthContext::authenticated("u1".into());
         let owned = serde_json::json!({ "userId": "u1" });
-        let ok = evaluate_allow(
-            "auth.userId != null && data.userId == auth.userId",
-            &owner,
-            Some(&owned),
-            None,
-        );
-        assert!(matches!(ok, PolicyResult::Allowed));
+        assert!(matches!(
+            evaluate_allow("data.userId == auth.userId", &member, Some(&owned), None),
+            PolicyResult::Allowed
+        ));
     }
 
     #[test]
@@ -5340,13 +5381,13 @@ mod sync_dependency_tests {
             assert!(!rendered.contains("secret"), "{rendered}");
             assert!(rendered.contains("Column(\"teamId\")"), "{rendered}");
 
-            // No user: `auth.userId` is null, so the team `exists` keeps
-            // nothing, and `data.ownerId == auth.userId` holds where the
-            // owner is null too (null equals null).
+            // No user: `auth.userId` is null, so the team `exists` and
+            // `data.ownerId == auth.userId` keep nothing, not even a row
+            // with no owner.
             let guest = AuthContext::anonymous();
             let filter = engine.sync_scope_filter("Lead", &guest).unwrap();
             let rendered = format!("{filter:?}");
-            assert!(rendered.contains("IsNull(\"ownerId\")"), "{rendered}");
+            assert!(!rendered.contains("ownerId"), "{rendered}");
             assert!(!rendered.contains("Exists"), "{rendered}");
 
             // No scope: no filter.

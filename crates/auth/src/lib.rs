@@ -950,7 +950,7 @@ impl OAuthConfig {
                     cid = url_encode(&self.client_id),
                     secret = url_encode(&self.client_secret),
                 );
-                http_post_form(&token_url, &body, true).map_err(sanitize_token_error)?
+                http_post_form(&token_url, &body, true).map_err(refresh_failure)?
             }
             provider::TokenExchangeShape::AppleJwt => {
                 // Apple's refresh flow signs a fresh client_secret JWT
@@ -965,7 +965,7 @@ impl OAuthConfig {
                     cid = url_encode(&self.client_id),
                     secret = url_encode(&signed_secret),
                 );
-                http_post_form(&token_url, &body, true).map_err(sanitize_token_error)?
+                http_post_form(&token_url, &body, true).map_err(refresh_failure)?
             }
             provider::TokenExchangeShape::BasicAuth => {
                 let body = format!(
@@ -973,7 +973,7 @@ impl OAuthConfig {
                     rt = url_encode(refresh_token),
                 );
                 http_post_form_basic(&token_url, &body, &self.client_id, &self.client_secret)
-                    .map_err(sanitize_token_error)?
+                    .map_err(refresh_failure)?
             }
             provider::TokenExchangeShape::JsonBody => {
                 let mut json = serde_json::Map::new();
@@ -982,7 +982,7 @@ impl OAuthConfig {
                 json.insert("client_id".into(), self.client_id.clone().into());
                 json.insert("client_secret".into(), self.client_secret.clone().into());
                 let body = serde_json::Value::Object(json).to_string();
-                http_post_json(&token_url, &body, None).map_err(sanitize_token_error)?
+                http_post_json(&token_url, &body, None).map_err(refresh_failure)?
             }
             provider::TokenExchangeShape::BasicAuthJsonBody => {
                 let mut json = serde_json::Map::new();
@@ -994,7 +994,7 @@ impl OAuthConfig {
                     &body,
                     Some((&self.client_id, &self.client_secret)),
                 )
-                .map_err(sanitize_token_error)?
+                .map_err(refresh_failure)?
             }
         };
         let mut tokens = parse_token_response(&out)?;
@@ -1306,6 +1306,23 @@ pub fn sanitize_token_error(err: String) -> String {
         out = redact_param_json(&out, key);
     }
     out
+}
+
+/// The error text of a refused refresh, without secrets. A Pylon provider
+/// answers `{"error":{"code","message"}}`; it is written in the RFC 6749 §5.2
+/// shape, so [`RefreshError::grant_ended`] reads one format and the code is
+/// not taken for an authorization code.
+fn refresh_failure(err: String) -> String {
+    let normalized = err.find('{').and_then(|start| {
+        let body: serde_json::Value = serde_json::from_str(err[start..].trim()).ok()?;
+        let code = body["error"]["code"].as_str()?;
+        let rfc = serde_json::json!({
+            "error": code,
+            "error_description": body["error"]["message"].as_str().unwrap_or_default(),
+        });
+        Some(format!("{}{rfc}", &err[..start]))
+    });
+    sanitize_token_error(normalized.unwrap_or(err))
 }
 
 /// Replace the value of `key=…` (form/query string) with `***`,
@@ -2066,12 +2083,18 @@ pub struct OAuthState {
     /// [`OAuthConfig::auth_url_with_pkce`]; replayed on token exchange
     /// in the callback. `None` for non-PKCE providers.
     pub pkce_verifier: Option<String>,
-    /// SHA-256 (hex) of a random value the start endpoint also set as a
-    /// host-only cookie on a platform (tenant) host, when the callback is on
-    /// that host. The session handoff that follows the callback only
-    /// redeems in the browser holding that cookie. `None` for ordinary
-    /// sign-ins. See pylon_auth::session_handoff.
+    /// SHA-256 (hex) of the random cookie the start endpoint set in the
+    /// browser it redirected to the provider. The callback signs in only a
+    /// browser holding that cookie. When the callback URL is on a platform
+    /// (tenant) host, the cookie is on that host and the session handoff
+    /// checks it instead. `None` when the start was answered as JSON
+    /// (see `client_binding`). See pylon_auth::session_handoff.
     pub handoff_binding: Option<String>,
+    /// For a start answered as JSON: SHA-256 (hex) of the `binding` value in
+    /// that answer, which is derived from the cookie set with it. The client
+    /// that asked may open the provider in a browser that has no cookie, so
+    /// the callback restarts the sign-in there instead of refusing it.
+    pub client_binding: Option<String>,
     /// The guest user id of the session that started the flow, when a
     /// guest started it. The callback merges a guest session into the
     /// signed-in account only when it is this one (see the router's
@@ -2187,12 +2210,15 @@ impl OAuthStateStore {
             pkce_verifier,
             None,
             None,
+            None,
         )
     }
 
-    /// [`Self::create_with_pkce`] plus the browser binding for a sign-in
-    /// that returns to a platform (tenant) host, and the guest user id of
-    /// the session that started it ([`OAuthState::guest_binding`]).
+    /// [`Self::create_with_pkce`] plus the hash that ties the sign-in to the
+    /// browser ([`OAuthState::handoff_binding`]) or JSON client
+    /// ([`OAuthState::client_binding`]) that started it, and the guest user
+    /// id of the session that started it ([`OAuthState::guest_binding`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn create_with_binding(
         &self,
         provider: &str,
@@ -2200,6 +2226,7 @@ impl OAuthStateStore {
         error_callback_url: &str,
         pkce_verifier: Option<String>,
         handoff_binding: Option<String>,
+        client_binding: Option<String>,
         guest_binding: Option<String>,
     ) -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -2214,6 +2241,7 @@ impl OAuthStateStore {
             error_callback_url: error_callback_url.to_string(),
             pkce_verifier,
             handoff_binding,
+            client_binding,
             guest_binding,
             expires_at: now + 600,
         };
@@ -3632,6 +3660,8 @@ pub trait AccountBackend: Send + Sync {
     /// (SQLite, Postgres) just `SELECT *`; the in-memory backend
     /// returns its full map.
     fn list_all(&self) -> Vec<Account>;
+    /// Every account link of one provider.
+    fn list_for_provider(&self, provider_id: &str) -> Vec<Account>;
 }
 
 /// In-memory account backend (default). Lost on restart — production
@@ -3716,6 +3746,15 @@ impl AccountBackend for InMemoryAccountBackend {
     fn list_all(&self) -> Vec<Account> {
         self.accounts.lock().unwrap().values().cloned().collect()
     }
+    fn list_for_provider(&self, provider_id: &str) -> Vec<Account> {
+        self.accounts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.provider_id == provider_id)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Account store. Wraps an `AccountBackend` and provides the methods the
@@ -3795,6 +3834,11 @@ impl AccountStore {
     /// can grow if we ever need this at scale.
     pub fn list_all_unfiltered(&self) -> Vec<Account> {
         self.backend.list_all()
+    }
+
+    /// Every account link of one provider.
+    pub fn list_for_provider(&self, provider_id: &str) -> Vec<Account> {
+        self.backend.list_for_provider(provider_id)
     }
 
     /// Wave-8 — auto-refresh helper. Looks up the account by
@@ -3963,6 +4007,24 @@ impl RefreshError {
                 .is_some_and(|code| (400..500).contains(&code)),
             Self::AccountNotFound | Self::ProviderNotConfigured => false,
         }
+    }
+
+    /// True when the provider answered that the grant has ended
+    /// (`invalid_grant`, RFC 6749 §5.2). Narrower than
+    /// [`needs_reauth`](Self::needs_reauth): a refused client secret is this
+    /// app's configuration, not the user's grant.
+    pub fn grant_ended(&self) -> bool {
+        let Self::RefreshFailed(e) = self else {
+            return false;
+        };
+        e.find('{')
+            .and_then(|start| {
+                serde_json::Deserializer::from_str(&e[start..])
+                    .into_iter::<serde_json::Value>()
+                    .next()
+            })
+            .and_then(Result::ok)
+            .is_some_and(|body| body["error"] == "invalid_grant")
     }
 
     pub fn message(&self) -> String {
@@ -5746,6 +5808,22 @@ mod tests {
                 .needs_reauth()
         );
         assert!(RefreshError::RefreshFailed("HTTP 401: nope".into()).needs_reauth());
+        assert!(
+            RefreshError::RefreshFailed(r#"HTTP 400: {"error":"invalid_grant"}"#.into())
+                .grant_ended()
+        );
+        // What a Pylon provider answers.
+        let pylon = refresh_failure(
+            r#"HTTP 400: {"error":{"code":"invalid_grant","message":"revoked"}}"#.into(),
+        );
+        assert!(RefreshError::RefreshFailed(pylon).grant_ended());
+        for other in [
+            RefreshError::NoRefreshToken,
+            RefreshError::RefreshFailed(r#"HTTP 401: {"error":"invalid_client"}"#.into()),
+            RefreshError::RefreshFailed("HTTP 502: <p>invalid_grant</p>".into()),
+        ] {
+            assert!(!other.grant_ended());
+        }
         assert!(!RefreshError::RefreshFailed("HTTP 503: down".into()).needs_reauth());
         assert!(!RefreshError::RefreshFailed("HTTP error: timed out".into()).needs_reauth());
         assert!(!RefreshError::ProviderNotConfigured.needs_reauth());

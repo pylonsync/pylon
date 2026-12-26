@@ -84,6 +84,10 @@ impl SqliteOrgSsoBackend {
         let _ = conn.execute_batch(&format!(
             "ALTER TABLE {SQLITE_STATE} ADD COLUMN guest_binding TEXT"
         ));
+        // The browser that started the flow (OrgSsoStateRecord::browser_binding).
+        let _ = conn.execute_batch(&format!(
+            "ALTER TABLE {SQLITE_STATE} ADD COLUMN browser_binding TEXT"
+        ));
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -234,8 +238,8 @@ impl OrgSsoStore for SqliteOrgSsoBackend {
             let _ = c.execute(
                 &format!(
                     "INSERT INTO {SQLITE_STATE}
-                       (state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                       (state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding, browser_binding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(state) DO NOTHING"
                 ),
                 rusqlite::params![
@@ -247,6 +251,7 @@ impl OrgSsoStore for SqliteOrgSsoBackend {
                     record.error_callback_url,
                     record.created_at as i64,
                     record.guest_binding,
+                    record.browser_binding,
                 ],
             );
         }
@@ -256,7 +261,7 @@ impl OrgSsoStore for SqliteOrgSsoBackend {
         let c = self.conn.lock().ok()?;
         let mut stmt = c
             .prepare(&format!(
-                "SELECT state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding
+                "SELECT state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding, browser_binding
                  FROM {SQLITE_STATE} WHERE state = ?1"
             ))
             .ok()?;
@@ -316,6 +321,7 @@ fn state_row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrgSsoStateR
         error_callback_url: row.get(5)?,
         created_at: row.get::<_, i64>(6)? as u64,
         guest_binding: row.get(7)?,
+        browser_binding: row.get(8)?,
     })
 }
 
@@ -366,7 +372,9 @@ mod pg {
                     ALTER TABLE {PG_STATE}
                         ADD COLUMN IF NOT EXISTS nonce TEXT NOT NULL DEFAULT '';
                     ALTER TABLE {PG_STATE}
-                        ADD COLUMN IF NOT EXISTS guest_binding TEXT;"
+                        ADD COLUMN IF NOT EXISTS guest_binding TEXT;
+                    ALTER TABLE {PG_STATE}
+                        ADD COLUMN IF NOT EXISTS browser_binding TEXT;"
                 ))
             })
             .map_err(|e| format!("PG init schema: {e}"))?;
@@ -530,8 +538,8 @@ mod pg {
                 c.execute(
                     &format!(
                         "INSERT INTO {PG_STATE}
-                           (state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding)
-                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                           (state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding, browser_binding)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
                          ON CONFLICT(state) DO NOTHING"
                     ),
                     &[
@@ -543,6 +551,7 @@ mod pg {
                         &record.error_callback_url,
                         &(record.created_at as i64),
                         &record.guest_binding,
+                        &record.browser_binding,
                     ],
                 )
             }) {
@@ -558,7 +567,7 @@ mod pg {
             match self.conn.with_client(|c| {
                 let Some(row) = c.query_opt(
                     &format!(
-                        "SELECT state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding
+                        "SELECT state, org_id, pkce_verifier, nonce, callback_url, error_callback_url, created_at, guest_binding, browser_binding
                          FROM {PG_STATE} WHERE state = $1"
                     ),
                     &[&state],
@@ -623,6 +632,7 @@ mod pg {
             error_callback_url: row.get(5),
             created_at: row.get::<_, i64>(6) as u64,
             guest_binding: row.get(7),
+            browser_binding: row.get(8),
         }
     }
 }
@@ -713,10 +723,12 @@ mod tests {
             error_callback_url: "https://app/err".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         };
         s.save_state(rec);
         let got = s.take_state("tok_1", "acme").unwrap();
         assert_eq!(got.pkce_verifier, "v");
+        assert_eq!(got.browser_binding.as_deref(), Some("b1"));
         // Single-use: second take returns None.
         assert!(s.take_state("tok_1", "acme").is_none());
     }
@@ -737,6 +749,7 @@ mod tests {
             error_callback_url: "u".into(),
             created_at: now,
             guest_binding: None,
+            browser_binding: Some("b1".into()),
         });
         assert!(s.take_state("tok_2", "evil").is_none());
         // Legit org can still consume.

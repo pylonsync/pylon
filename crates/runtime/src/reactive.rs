@@ -118,8 +118,8 @@ struct Subscription {
     /// push pending" from "value happens to hash to 0".
     last_hash: Option<u64>,
     /// Monotonic version bumped on every `register_pending` for this
-    /// (client_id, sub_id) pair. The runner snapshots this with the
-    /// sub before invoking the handler and re-checks before pushing /
+    /// (client_id, sub_id) pair and when its identity changes. The runner
+    /// snapshots this with the sub before invoking the handler and re-checks before pushing /
     /// updating state — if the sub was unsubscribed and re-registered
     /// during the run, the old run's result MUST NOT push to the new
     /// logical sub (it would carry stale deps + stale args + a result
@@ -260,6 +260,9 @@ impl ReactiveRegistry {
             for key in keys {
                 if let Some(sub) = inner.subs.get_mut(&key) {
                     sub.auth = auth_info(auth);
+                    // A run under way used the old identity: its result is
+                    // not sent.
+                    sub.version = sub.version.wrapping_add(1);
                     updated_keys.push(key);
                 }
             }
@@ -504,6 +507,9 @@ impl ReactiveRegistry {
         }
     }
 
+    /// Add a subscription and queue its first run. It runs as the identity
+    /// the connection has now; `auth` is used only when the hub does not
+    /// hold the client.
     pub fn register_pending(
         &self,
         sub_id: String,
@@ -514,6 +520,13 @@ impl ReactiveRegistry {
     ) -> RegisterOutcome {
         let key: SubKey = (client_id, sub_id.clone());
         let mut inner = self.inner.lock().unwrap();
+        // Read under the lock. An identity change sets the connection's
+        // identity first and calls `update_identity` after, so either this
+        // read finds the new one or that call finds this subscription.
+        let auth = self
+            .ws_hub
+            .identity_of(client_id)
+            .map_or(auth, |now| auth_info(&now));
         // Per-client cap: bounded by PER_CLIENT_SUB_CAP. Replacing an
         // existing sub doesn't count toward the cap (idempotent
         // re-register). Genuine new subs above the cap get refused.
@@ -2097,6 +2110,39 @@ mod tests {
             inner.rerun_on_finish.contains(&(7, "s1".to_string())),
             "running sub must be marked for rerun by any change event"
         );
+    }
+
+    /// A subscribe that read the identity before an org switch and is added
+    /// after it runs as the new identity. A run that started before the
+    /// switch does not send its result.
+    #[test]
+    fn a_subscription_added_during_an_org_switch_has_the_new_identity() {
+        let hub = make_hub();
+        let reg = ReactiveRegistry::new(Arc::clone(&hub));
+        let auth =
+            |org: &str| pylon_auth::AuthContext::authenticated("u1".into()).with_tenant(org.into());
+        let client = hub.add_test_client(7, auth("org-old"));
+        let read_before = auth_info(&auth("org-old"));
+
+        *client.auth.write().unwrap() = auth("org-new");
+        reg.update_identity(&[(7, auth("org-new"))]);
+        let _ = reg.register_pending(
+            "s1".into(),
+            "f".into(),
+            serde_json::json!({}),
+            read_before,
+            7,
+        );
+        let key = (7, "s1".to_string());
+        let version = {
+            let inner = reg.inner.lock().unwrap();
+            let sub = inner.subs.get(&key).unwrap();
+            assert_eq!(sub.auth.tenant_id.as_deref(), Some("org-new"));
+            sub.version
+        };
+        reg.update_identity(&[(7, auth("org-third"))]);
+        let inner = reg.inner.lock().unwrap();
+        assert_ne!(inner.subs.get(&key).unwrap().version, version);
     }
 
     /// Codex P1.2: a sub re-registered with a fresh version while

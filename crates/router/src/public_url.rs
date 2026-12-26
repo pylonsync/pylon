@@ -300,7 +300,7 @@ pub fn request_public_url(
 /// A host header value safe to paste into a URL: non-empty, and only the
 /// characters a `host[:port]` or `[ipv6]:port` authority can hold. Rejects
 /// values carrying `/`, `@`, `?`, `#`, spaces, or control characters.
-fn is_valid_authority(h: &str) -> bool {
+pub(crate) fn is_valid_authority(h: &str) -> bool {
     !h.is_empty()
         && h.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_')

@@ -1819,6 +1819,22 @@ function agentInvocationRefusal(
   return null;
 }
 
+const reportedArgs = new Set<string>();
+
+/** Log each undeclared argument once per function, for the developer. */
+function reportUndeclaredArgs(fnName: string, fields: string[]): void {
+  for (const field of fields.slice(0, 20)) {
+    // Array positions and caller-chosen names must not grow the set.
+    const key = `${fnName}: ${field.replace(/\[\d+\]/g, "[]").slice(0, 100)}`;
+    if (reportedArgs.has(key) || reportedArgs.size >= 500) continue;
+    reportedArgs.add(key);
+    console.warn(
+      `[functions] ${key} is not in the function's args, so the handler does not get it. ` +
+        "Add it to args to use it.",
+    );
+  }
+}
+
 async function handleCall(msg: CallMessage): Promise<void> {
   const limit = rpcTimeoutForFunction(registry.get(msg.fn_name)?.timeout);
   if (limit !== RPC_TIMEOUT_MS) callRpcTimeouts.set(msg.call_id, limit);
@@ -1869,17 +1885,25 @@ async function runCall(msg: CallMessage): Promise<void> {
     }
   }
 
+  let args = msg.args;
   if (def.args) {
-    const { valid, errors } = validateArgs(msg.args, def.args);
-    if (!valid) {
+    const checked = validateArgs(msg.args, def.args);
+    if (!checked.valid) {
       send({
         type: "error",
         call_id: msg.call_id,
         code: "INVALID_ARGS",
-        message: errors.join("; "),
+        message: checked.errors.join("; "),
       });
       return;
     }
+    args = checked.args;
+    // The host passes the body of a webhook as `rawBody`, declared or not.
+    const { rawBody } = msg.args as { rawBody?: unknown };
+    if ((msg as { request?: unknown }).request && typeof rawBody === "string") {
+      args.rawBody = rawBody;
+    }
+    reportUndeclaredArgs(msg.fn_name, checked.undeclared.filter((f) => f !== "rawBody"));
   }
 
   // Cooperative cancellation. The host's `cancel` frame aborts this
@@ -2050,7 +2074,7 @@ async function runCall(msg: CallMessage): Promise<void> {
   }
 
   try {
-    const result = await def.handler(ctx, msg.args);
+    const result = await def.handler(ctx, args);
     if (cancelledCalls.has(msg.call_id)) return;
     // `return ctx.error(...)` instead of `throw ctx.error(...)` is a
     // common slip. An Error has no JSON shape, so a returned one can

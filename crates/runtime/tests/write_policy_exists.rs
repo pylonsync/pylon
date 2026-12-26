@@ -79,6 +79,7 @@ fn an_exists_write_rule_does_not_deadlock_on_in_memory_sqlite() {
                 plugin_hooks: &pylon_router::NoopPluginHooks,
                 auth: &auth,
                 bypass_policy: false,
+                router: None,
             };
             let data = serde_json::json!({ "title": "t" });
             apply_mutation(
@@ -248,6 +249,7 @@ fn exists_write_rule_supports_not_equal_and_multiple_conditions() {
             plugin_hooks: &pylon_router::NoopPluginHooks,
             auth: &auth,
             bypass_policy: false,
+            router: None,
         };
         let data = serde_json::json!({ "userId": user_id, "name": "Acme" });
         apply_mutation(
@@ -334,6 +336,7 @@ fn exists_write_rule_combines_eq_and_ne_on_same_field() {
         plugin_hooks: &pylon_router::NoopPluginHooks,
         auth: &auth,
         bypass_policy: false,
+        router: None,
     };
     let data = serde_json::json!({ "title": "t" });
 

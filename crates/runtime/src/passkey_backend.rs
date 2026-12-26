@@ -104,18 +104,18 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on put");
             format!("sqlite mutex poisoned: {e}")
         })?;
-        guard
+        let stored = guard
             .execute(
                 "INSERT INTO _pylon_passkeys
                    (id, user_id, public_key, sign_count, name, created_at, last_used_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
-                   user_id = excluded.user_id,
                    public_key = excluded.public_key,
                    sign_count = excluded.sign_count,
                    name = excluded.name,
                    created_at = excluded.created_at,
-                   last_used_at = excluded.last_used_at",
+                   last_used_at = excluded.last_used_at
+                 WHERE _pylon_passkeys.user_id = excluded.user_id",
                 rusqlite::params![
                     passkey.id,
                     passkey.user_id,
@@ -130,6 +130,9 @@ impl PasskeyBackend for SqlitePasskeyBackend {
                 tracing::error!(error = %e, "[passkey] SQLite put failed");
                 format!("sqlite put failed: {e}")
             })?;
+        if stored == 0 {
+            return Err(pylon_auth::webauthn::CREDENTIAL_TAKEN.into());
+        }
         Ok(())
     }
 
@@ -407,19 +410,20 @@ mod pg {
 
     impl PasskeyBackend for PostgresPasskeyBackend {
         fn put(&self, passkey: &Passkey) -> Result<(), String> {
-            self.conn
+            let stored = self
+                .conn
                 .with_client(|c| {
                     c.execute(
                         "INSERT INTO _pylon_passkeys
                            (id, user_id, public_key, sign_count, name, created_at, last_used_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7)
                          ON CONFLICT (id) DO UPDATE SET
-                           user_id = EXCLUDED.user_id,
                            public_key = EXCLUDED.public_key,
                            sign_count = EXCLUDED.sign_count,
                            name = EXCLUDED.name,
                            created_at = EXCLUDED.created_at,
-                           last_used_at = EXCLUDED.last_used_at",
+                           last_used_at = EXCLUDED.last_used_at
+                         WHERE _pylon_passkeys.user_id = EXCLUDED.user_id",
                         &[
                             &passkey.id,
                             &passkey.user_id,
@@ -435,6 +439,9 @@ mod pg {
                     tracing::error!(error = %e, "[passkey] PG put failed");
                     format!("pg put failed: {e}")
                 })?;
+            if stored == 0 {
+                return Err(pylon_auth::webauthn::CREDENTIAL_TAKEN.into());
+            }
             Ok(())
         }
 
@@ -680,6 +687,39 @@ mod tests {
         assert_eq!(b.delete_for_user("u-1").unwrap(), 1);
         assert!(b.list_for_user("u-1").is_empty());
         assert_eq!(b.list_for_user("u-2").len(), 1);
+    }
+
+    #[test]
+    fn a_credential_id_stays_with_the_user_who_registered_it() {
+        let passkey = |user: &str, name: &str| Passkey {
+            id: "cred-taken".into(),
+            user_id: user.into(),
+            public_key: vec![1, 2, 3],
+            sign_count: 0,
+            name: name.into(),
+            created_at: 1,
+            last_used_at: None,
+        };
+        let check = |b: &dyn PasskeyBackend| {
+            b.put(&passkey("alice", "laptop")).unwrap();
+            let refused = b.put(&passkey("mallory", "stolen")).unwrap_err();
+            assert_eq!(refused, pylon_auth::webauthn::CREDENTIAL_TAKEN);
+            assert_eq!(b.get("cred-taken").unwrap().unwrap().user_id, "alice");
+            b.put(&passkey("alice", "phone")).unwrap();
+            assert_eq!(b.get("cred-taken").unwrap().unwrap().name, "phone");
+            b.delete("cred-taken");
+        };
+        check(&SqlitePasskeyBackend::in_memory().unwrap());
+        check(&pylon_auth::webauthn::InMemoryPasskeyBackend::default());
+        if let Ok(url) = std::env::var("PYLON_TEST_PG_URL") {
+            let pool = pylon_storage::pg_datastore::PgPool::connect(
+                &url,
+                2,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            check(&PostgresPasskeyBackend::with_pool(pool).unwrap());
+        }
     }
 
     #[test]

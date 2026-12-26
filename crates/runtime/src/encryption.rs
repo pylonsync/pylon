@@ -431,9 +431,10 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, EncryptionError> {
 
 /// Encrypt every field in `row` named in `encrypted_fields`. Strings
 /// and JSON values get encrypted in place; null/missing fields are
-/// skipped. Already-encrypted values (with an `enc:` prefix) are
-/// passed through — avoids double-wrapping when a row is re-written
-/// without changing the encrypted field.
+/// skipped. A value this key already encrypted for the same cell passes
+/// through, so a row written again is not wrapped twice. A string that
+/// only looks encrypted is a value like any other and is encrypted: stored
+/// as is, it could never be decrypted.
 ///
 /// AAD binds (entity, field_name) per cell — see `EncryptionKey::encrypt`.
 pub fn encrypt_row_fields(
@@ -455,7 +456,7 @@ pub fn encrypt_row_fields(
         match obj.get(*field) {
             None | Some(serde_json::Value::Null) => continue,
             Some(serde_json::Value::String(s)) => {
-                if looks_encrypted(s) {
+                if looks_encrypted(s) && key.decrypt(s, entity, field, row_id.as_deref()).is_ok() {
                     continue;
                 }
                 let ct = key.encrypt(s, entity, field, row_id.as_deref())?;
@@ -660,9 +661,22 @@ mod tests {
     fn encrypt_row_skips_already_encrypted() {
         let key = test_key();
         let original_ct = key.encrypt("9999", "C", "pin", Some("r")).unwrap();
-        let mut row = serde_json::json!({ "pin": original_ct.clone() });
+        let mut row = serde_json::json!({ "id": "r", "pin": original_ct.clone() });
         encrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
         assert_eq!(row["pin"], original_ct);
+    }
+
+    #[test]
+    fn encrypt_row_encrypts_text_that_only_looks_encrypted() {
+        let key = test_key();
+        let other_row = key.encrypt("9999", "C", "pin", Some("other")).unwrap();
+        for text in ["enc:v1:abc", "enc:v2:junk", other_row.as_str()] {
+            let mut row = serde_json::json!({ "id": "r", "pin": text });
+            encrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
+            assert_ne!(row["pin"], text);
+            decrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
+            assert_eq!(row["pin"], text);
+        }
     }
 
     #[test]

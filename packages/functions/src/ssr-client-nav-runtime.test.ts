@@ -98,6 +98,14 @@ describe("instant client navigation", () => {
   });
 });
 
+test("navigate opens web, mail and phone links, and refuses a URL that runs as the page", () => {
+  expect(report.leaving.fullLoads).toEqual([
+    "https://pay.example/checkout",
+    "mailto:a@example.com",
+  ]);
+  expect(report.leaving.refused).toBe(4);
+});
+
 describe("a deploy while the page is open", () => {
   const early = (url: string) => ({ url, skipIfPendingWrites: true });
   const recheck = (url: string) => ({ url, recheck: true });

@@ -13,8 +13,9 @@
 //! 5. post-write reread, for the response and the `after_*` hook
 //! 6. COMMIT, with the change events the transaction store recorded
 //!    (see [`crate::ChangeRecorder`])
-//! 7. JSON + CRDT broadcast
-//! 8. plugin `after_*` hook
+//! 7. removal of a deleted user's credentials
+//! 8. JSON + CRDT broadcast
+//! 9. plugin `after_*` hook
 //!
 //! Callers receive a [`MutationOutcome`] carrying the assigned seq
 //! (0 when the write logged nothing, such as an update that left the
@@ -165,6 +166,9 @@ pub struct MutationCtx<'a> {
     /// via `require_admin`. Plugin hooks + reread + broadcast still
     /// run unchanged — only the `check_entity_*` step is skipped.
     pub bypass_policy: bool,
+    /// The request, for the credentials of a user whose row it deletes.
+    /// `None` outside a request.
+    pub router: Option<&'a RouterContext<'a>>,
 }
 
 impl<'a> MutationCtx<'a> {
@@ -177,6 +181,7 @@ impl<'a> MutationCtx<'a> {
             plugin_hooks: ctx.plugin_hooks,
             auth: ctx.auth_ctx,
             bypass_policy: false,
+            router: Some(ctx),
         }
     }
 
@@ -210,6 +215,10 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
         after_fallback,
         ..
     } = written;
+
+    if let (ChangeKind::Delete, Some(router)) = (&kind, ctx.router) {
+        router.user_row_deleted(&entity, &row_id);
+    }
 
     // after_* hook: prefer the post-write row, fall back to the hook_data
     // (post-`before_*`-hook caller payload) so plugins still observe
@@ -359,7 +368,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                     true,
                 ) {
                     return Err(MutationError::Hook {
-                        status: if code == "READONLY_FIELD" { 400 } else { 403 },
+                        status: if code == "FORBIDDEN_FIELD" { 403 } else { 400 },
                         code: code.to_string(),
                         message,
                     });

@@ -1985,25 +1985,24 @@ public actor SyncEngine {
     func handleTextFrame(_ text: String) async {
         guard let data = text.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(WSEnvelope.self, from: data) else {
-            // A typed message whose fields have other shapes is skipped, as
-            // before. Anything else may be a change.
+            // A typed message whose fields have other shapes is skipped.
+            // Anything else may be a change.
             let object = text.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }
-            let typed = (object as? [String: Any])?["type"] is String
-            if !typed || looksLikeChange(object) { onMalformedFrame() }
+            let type = (object as? [String: Any])?["type"] as? String
+            if type == nil || type == "change" { onMalformedFrame() }
             return
         }
         if parsed.type == "sync-ready" {
             onSyncReady(ordered: parsed.ordered == 1)
             return
         }
-        // Change-shaped, but not a whole change; or neither a change nor a
-        // typed message.
-        if parsed.toChangeEvent() == nil,
-           (parsed.seq != nil && parsed.entity != nil && parsed.kind != nil) || parsed.type == nil {
-            onMalformedFrame()
-            return
-        }
-        if let change = parsed.toChangeEvent() {
+        // A frame with another `type` is a message, whatever other fields it
+        // carries: presence and topic frames hold another client's data.
+        if parsed.type == nil || parsed.type == "change" {
+            guard let change = parsed.toChangeEvent() else {
+                onMalformedFrame()
+                return
+            }
             // Reset fence (see `resetDepth`).
             if resetDepth > 0 { return }
             // Connection fence (see `connectionHold`).
@@ -2554,12 +2553,6 @@ public actor SyncEngine {
 
 /// Internal type used to peek at WebSocket frames before deciding whether
 /// they're sync `ChangeEvent`s or control messages.
-/// A JSON object with a numeric `seq` and string `entity` and `kind`.
-private func looksLikeChange(_ object: Any?) -> Bool {
-    guard let dict = object as? [String: Any] else { return false }
-    return dict["seq"] is NSNumber && dict["entity"] is String && dict["kind"] is String
-}
-
 /// A pull stopped paging before the server's last page.
 private struct PullStoppedEarly: Error {}
 
