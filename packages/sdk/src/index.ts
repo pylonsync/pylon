@@ -2668,7 +2668,7 @@ export type ManifestLlmProvider = {
  * `provider` selects the provider: a sign-in provider from pylon-auth's
  * built-in list (`google`, `github`, `slack`, `microsoft`, etc.) or a
  * business integration (`square`, `stripe`, `clover`, `calendly`,
- * `mailchimp`). `name` is the app-facing key — different connections
+ * `mailchimp`, `quickbooks`). `name` is the app-facing key — different connections
  * can target the same provider with different scopes
  * (e.g. `google-calendar` vs `google-drive`).
  *
