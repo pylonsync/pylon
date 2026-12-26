@@ -16,10 +16,62 @@ use crate::metrics::Metrics;
 // limiter caps total in-flight workers + per-IP fairness. Over the cap →
 // respond 503 with `Retry-After: 1` and DON'T spawn.
 //
-// Defaults: global cap = max(32, min(256, available_parallelism * 16))
-//           per-IP cap = 64 (matches IpConnCounter's streaming default)
-// Both env-overridable for ops.
+// `HttpCaps` holds the defaults and the env overrides.
 // ---------------------------------------------------------------------------
+
+/// Default request slots, on every machine size. The slots hold threads that
+/// mostly wait on I/O. A browser sends the scripts and the first sync of one
+/// page as 30 to 40 requests at once over HTTP/2, and the per-IP cap is a
+/// quarter of the slots, so fewer slots refuse an ordinary page load.
+const DEFAULT_DISPATCH_CAP: usize = 256;
+const DEFAULT_DISPATCH_PER_IP_CAP: u32 = 64;
+const DEFAULT_STREAM_PER_IP_CAP: u32 = 16;
+
+/// The concurrency caps of one server.
+pub(super) struct HttpCaps {
+    /// `PYLON_HTTP_INFLIGHT_MAX`
+    pub(super) dispatch: usize,
+    /// `PYLON_HTTP_PER_IP_MAX`, at most a quarter of `dispatch`
+    pub(super) dispatch_per_ip: u32,
+    /// `PYLON_STREAM_INFLIGHT_MAX`
+    pub(super) stream: usize,
+    /// `PYLON_STREAM_PER_IP_MAX`
+    pub(super) stream_per_ip: u32,
+}
+
+impl HttpCaps {
+    pub(super) fn from_env() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self::resolve(cores, |name| std::env::var(name).ok())
+    }
+
+    fn resolve(cores: usize, var: impl Fn(&str) -> Option<String>) -> Self {
+        let configured_dispatch: Option<usize> = parsed(var("PYLON_HTTP_INFLIGHT_MAX"));
+        let dispatch = configured_dispatch.unwrap_or(DEFAULT_DISPATCH_CAP);
+        let dispatch_per_ip = parsed(var("PYLON_HTTP_PER_IP_MAX"))
+            .unwrap_or(DEFAULT_DISPATCH_PER_IP_CAP)
+            // One client never holds more than a quarter of the slots.
+            .min((dispatch / 4).max(1) as u32);
+        // A stream holds its thread until the client leaves, so the default
+        // follows the machine size.
+        let default_stream = 4 * configured_dispatch.unwrap_or((cores * 16).clamp(32, 256));
+        let stream = parsed(var("PYLON_STREAM_INFLIGHT_MAX")).unwrap_or(default_stream);
+        let stream_per_ip =
+            parsed(var("PYLON_STREAM_PER_IP_MAX")).unwrap_or(DEFAULT_STREAM_PER_IP_CAP);
+        Self {
+            dispatch,
+            dispatch_per_ip,
+            stream,
+            stream_per_ip,
+        }
+    }
+}
+
+fn parsed<T: std::str::FromStr>(value: Option<String>) -> Option<T> {
+    value?.parse().ok()
+}
 
 pub(super) struct DispatchLimiter {
     /// Total in-flight worker threads across all clients.
@@ -31,26 +83,11 @@ pub(super) struct DispatchLimiter {
 }
 
 impl DispatchLimiter {
-    pub(super) fn new() -> Arc<Self> {
-        let global_cap = std::env::var("PYLON_HTTP_INFLIGHT_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| {
-                let par = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4);
-                (par * 16).clamp(32, 256)
-            });
-        let per_ip_cap = std::env::var("PYLON_HTTP_PER_IP_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(64u32)
-            // One client never holds more than a quarter of the slots.
-            .min((global_cap / 4).max(1) as u32);
+    pub(super) fn new(caps: &HttpCaps) -> Arc<Self> {
         Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
-            global_cap,
-            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(per_ip_cap)),
+            global_cap: caps.dispatch,
+            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(caps.dispatch_per_ip)),
         })
     }
 
@@ -114,8 +151,8 @@ impl Drop for GlobalSlot {
 // requests would let a flood of streams starve short-lived traffic — 256
 // concurrent streams = full dispatch pool, /health gets 503.
 //
-// This limiter has its own counters: global = 4× DispatchLimiter, per-IP =
-// 16 (a single client typically opens 1–3 streams per tab). The helper
+// This limiter has its own counters and caps (see `HttpCaps`). A single
+// client typically opens 1–3 streams per tab. The helper
 // `spawn_streaming_response` below moves request + response onto a fresh
 // thread holding the stream slot, then the worker returns and frees its
 // dispatch slot for the next short request.
@@ -128,19 +165,11 @@ pub(super) struct StreamLimiter {
 }
 
 impl StreamLimiter {
-    pub(super) fn new(dispatch_global_cap: usize) -> Arc<Self> {
-        let global_cap = std::env::var("PYLON_STREAM_INFLIGHT_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(dispatch_global_cap * 4);
-        let per_ip_cap = std::env::var("PYLON_STREAM_PER_IP_MAX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(16u32);
+    pub(super) fn new(caps: &HttpCaps) -> Arc<Self> {
         Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
-            global_cap,
-            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(per_ip_cap)),
+            global_cap: caps.stream,
+            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(caps.stream_per_ip)),
         })
     }
 
@@ -632,5 +661,53 @@ mod bounded_stream_tests {
         let mut rest = Vec::new();
         body.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"second");
+    }
+}
+
+#[cfg(test)]
+mod http_caps_tests {
+    use super::{DispatchLimiter, HttpCaps};
+
+    /// Requests a browser sends at once for one dashboard page.
+    const PAGE_LOAD_BURST: usize = 40;
+
+    fn caps(cores: usize, vars: &[(&str, &str)]) -> HttpCaps {
+        HttpCaps::resolve(cores, |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn a_one_core_machine_serves_a_page_load_from_one_address() {
+        let limiter = DispatchLimiter::new(&caps(1, &[]));
+        let ip = "203.0.113.7".parse().unwrap();
+        let held: Vec<_> = (0..PAGE_LOAD_BURST).map(|_| limiter.acquire(ip)).collect();
+        assert!(held.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn one_address_holds_at_most_a_quarter_of_the_slots() {
+        for cores in [1, 4, 64] {
+            let caps = caps(cores, &[]);
+            assert!(caps.dispatch_per_ip as usize <= caps.dispatch / 4);
+        }
+        let raised = caps(
+            1,
+            &[
+                ("PYLON_HTTP_INFLIGHT_MAX", "100"),
+                ("PYLON_HTTP_PER_IP_MAX", "90"),
+            ],
+        );
+        assert_eq!((raised.dispatch, raised.dispatch_per_ip), (100, 25));
+    }
+
+    #[test]
+    fn stream_slots_follow_the_machine_size_unless_configured() {
+        assert_eq!(caps(1, &[]).stream, 128);
+        assert_eq!(caps(8, &[]).stream, 512);
+        assert_eq!(caps(1, &[("PYLON_HTTP_INFLIGHT_MAX", "100")]).stream, 400);
+        assert_eq!(caps(1, &[("PYLON_STREAM_INFLIGHT_MAX", "7")]).stream, 7);
     }
 }
