@@ -1,6 +1,6 @@
 //! Providers for `ctx.connections` that are not sign-in providers.
 //!
-//! Square, Stripe, Clover, Calendly, and Mailchimp let an app act on a
+//! Square, Stripe, Clover, Calendly, Mailchimp, and QuickBooks let an app act on a
 //! business's account. None of them is a way to sign in, and each one
 //! departs from the plain OAuth 2 shape that [`crate::provider`] covers:
 //!
@@ -14,7 +14,7 @@
 //!   data center comes from a separate metadata call.
 //! - The account id is a token field (Square `merchant_id`, Stripe
 //!   `stripe_user_id`, Calendly `owner`), a callback query parameter
-//!   (Clover `merchant_id`, confirmed with a call that uses the new token),
+//!   (Clover `merchant_id`, QuickBooks `realmId`, confirmed with a call that uses the new token),
 //!   or a metadata field (Mailchimp `user_id`).
 //!
 //! Keeping them out of the sign-in table means `/api/auth/login/square`
@@ -78,10 +78,11 @@ pub enum AccountId {
 /// answers it only for an account that the credential belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountCheck {
-    /// The account id is appended to this.
-    pub url_prefix: &'static str,
-    /// The response field that repeats the account id.
-    pub id_field: &'static str,
+    /// The account id replaces each `{id}`.
+    pub url: &'static str,
+    /// The response field that repeats the account id. `None` when the
+    /// answer has no such field and its success is the confirmation.
+    pub id_field: Option<&'static str>,
 }
 
 /// A GET made with the new access token right after the code exchange,
@@ -184,8 +185,8 @@ pub static CLOVER: IntegrationSpec = IntegrationSpec {
         param: "merchant_id",
         // Needs the Merchant read permission on the Clover app.
         check: AccountCheck {
-            url_prefix: "https://api.clover.com/v3/merchants/",
-            id_field: "id",
+            url: "https://api.clover.com/v3/merchants/{id}",
+            id_field: Some("id"),
         },
     }),
     metadata: None,
@@ -242,7 +243,58 @@ pub static MAILCHIMP: IntegrationSpec = IntegrationSpec {
     }),
 };
 
-static ALL: [&IntegrationSpec; 5] = [&SQUARE, &STRIPE, &CLOVER, &CALENDLY, &MAILCHIMP];
+/// The callback names the company in `realmId`. Each connection holds one
+/// company, so an app with two companies declares two connections.
+pub static QUICKBOOKS: IntegrationSpec = IntegrationSpec {
+    id: "quickbooks",
+    display_name: "QuickBooks",
+    auth_url: "https://appcenter.intuit.com/connect/oauth2",
+    token_url: "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+    refresh_url: "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+    default_scopes: "com.intuit.quickbooks.accounting",
+    auth_sends_redirect_uri: true,
+    auth_extra: &[],
+    pkce: false,
+    body: Body::Form,
+    code_fields: &[GrantType, Code, RedirectUri, ClientId, ClientSecret],
+    refresh_fields: &[GrantType, RefreshToken, ClientId, ClientSecret],
+    refreshes: true,
+    expiry: Expiry::ExpiresIn,
+    account_id: Some(AccountId::CallbackParam {
+        param: "realmId",
+        // `CompanyInfo.Id` is not the company's realm id.
+        check: AccountCheck {
+            url: "https://quickbooks.api.intuit.com/v3/company/{id}/companyinfo/{id}",
+            id_field: None,
+        },
+    }),
+    metadata: None,
+};
+
+/// Intuit's test companies. They need the app's development keys, and their
+/// data is on another host.
+pub static QUICKBOOKS_SANDBOX: IntegrationSpec = IntegrationSpec {
+    id: "quickbooks_sandbox",
+    display_name: "QuickBooks sandbox",
+    account_id: Some(AccountId::CallbackParam {
+        param: "realmId",
+        check: AccountCheck {
+            url: "https://sandbox-quickbooks.api.intuit.com/v3/company/{id}/companyinfo/{id}",
+            id_field: None,
+        },
+    }),
+    ..QUICKBOOKS
+};
+
+static ALL: [&IntegrationSpec; 7] = [
+    &SQUARE,
+    &STRIPE,
+    &CLOVER,
+    &CALENDLY,
+    &MAILCHIMP,
+    &QUICKBOOKS,
+    &QUICKBOOKS_SANDBOX,
+];
 
 pub fn all() -> &'static [&'static IntegrationSpec] {
     &ALL
@@ -566,12 +618,13 @@ fn read_response(result: Result<ureq::Response, ureq::Error>) -> Result<String, 
 
 /// Ask the provider for the account `claimed` with the new credential.
 /// Returns the id the provider reports, and fails when the provider refuses
-/// the request or reports another account.
+/// the request or reports another account. Without an `id_field` a successful
+/// answer confirms the id.
 #[cfg(not(target_arch = "wasm32"))]
 fn confirm_account(
     display_name: &str,
-    url_prefix: &str,
-    id_field: &str,
+    url: &str,
+    id_field: Option<&str>,
     claimed: &str,
     access_token: &str,
     headers: &[(&str, &str)],
@@ -586,7 +639,7 @@ fn confirm_account(
         return Err(format!("{display_name} did not send a valid account id"));
     }
     let mut request = super::ureq_agent()
-        .get(&format!("{url_prefix}{claimed}"))
+        .get(&url.replace("{id}", claimed))
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Accept", "application/json");
     for (name, value) in headers {
@@ -608,6 +661,9 @@ fn confirm_account(
     };
     let json: serde_json::Value = serde_json::from_str(&body)
         .map_err(|_| format!("{display_name} returned an account that is not JSON"))?;
+    let Some(id_field) = id_field else {
+        return Ok(claimed.to_string());
+    };
     match json.get(id_field).and_then(|v| v.as_str()) {
         Some(id) if id.eq_ignore_ascii_case(claimed) => Ok(id.to_string()),
         _ => Err(format!(
@@ -635,7 +691,7 @@ pub fn exchange_code(
         let claimed = callback.get(param).map(String::as_str).unwrap_or("");
         tokens.account_id = Some(confirm_account(
             spec.display_name,
-            check.url_prefix,
+            check.url,
             check.id_field,
             claimed,
             &tokens.access_token,
@@ -873,8 +929,8 @@ fn check_toast(base: &str, creds: &HashMap<String, String>) -> Result<String, St
     let guid = field("restaurantGuid");
     confirm_account(
         TOAST_KEY.display_name,
-        &format!("{base}/restaurants/v1/restaurants/"),
-        "guid",
+        &format!("{base}/restaurants/v1/restaurants/{{id}}"),
+        Some("guid"),
         guid,
         token,
         &[("Toast-Restaurant-External-ID", guid)],
@@ -1105,8 +1161,8 @@ mod tests {
             account_id: Some(AccountId::CallbackParam {
                 param: "merchant_id",
                 check: AccountCheck {
-                    url_prefix: leak(format!("{base}/v3/merchants/")),
-                    id_field: "id",
+                    url: leak(format!("{base}/v3/merchants/{{id}}")),
+                    id_field: Some("id"),
                 },
             }),
             ..CLOVER.clone()
@@ -1133,6 +1189,60 @@ mod tests {
         ] {
             assert!(connect(merchant).is_err(), "{merchant:?}");
         }
+    }
+
+    #[test]
+    fn quickbooks_company_must_belong_to_the_new_token() {
+        let (base, seen) = provider(vec![
+            (
+                "POST /token ",
+                200,
+                r#"{"access_token":"tok","refresh_token":"rt","expires_in":3600}"#,
+            ),
+            (
+                "GET /v3/company/123/companyinfo/123 ",
+                200,
+                r#"{"CompanyInfo":{"Id":"1","CompanyName":"Elm Street Events"}}"#,
+            ),
+        ]);
+        let spec = IntegrationSpec {
+            token_url: leak(format!("{base}/token")),
+            account_id: Some(AccountId::CallbackParam {
+                param: "realmId",
+                check: AccountCheck {
+                    url: leak(format!("{base}/v3/company/{{id}}/companyinfo/{{id}}")),
+                    id_field: None,
+                },
+            }),
+            ..QUICKBOOKS.clone()
+        };
+        let connect = |company: &str| {
+            let callback = HashMap::from([("realmId".to_string(), company.to_string())]);
+            exchange_code(&spec, &client(), "code", None, &callback)
+        };
+        let tokens = connect("123").unwrap();
+        assert_eq!(tokens.account_id.as_deref(), Some("123"));
+        assert_eq!(tokens.refresh_token.as_deref(), Some("rt"));
+        assert!(seen.lock().unwrap()[1].contains("Authorization: Bearer tok"));
+        for company in ["456", "123/../456", ""] {
+            assert!(connect(company).is_err(), "{company:?}");
+        }
+    }
+
+    #[test]
+    fn quickbooks_sends_its_scope_and_the_secret_in_the_form() {
+        let q = query(&authorize_url(&QUICKBOOKS, &client(), "", "st", None));
+        assert_eq!(q["scope"], "com.intuit.quickbooks.accounting");
+        assert_eq!(q["redirect_uri"], "https://hub.example/cb");
+        let req = refresh_request(&QUICKBOOKS_SANDBOX, &client(), "rt").unwrap();
+        assert_eq!(
+            req.url,
+            "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
+        );
+        assert_eq!(
+            req.payload,
+            "grant_type=refresh_token&refresh_token=rt&client_id=cid&client_secret=secret%20value"
+        );
     }
 
     #[test]
