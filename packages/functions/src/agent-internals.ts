@@ -81,14 +81,45 @@ async function writeGeneration(
   }
 }
 
-/** Whether `auth` has every right the generation has. */
-function hasRightsOf(auth: AuthInfo, generation: GenerationRow): boolean {
+/** Whether a caller has every right the generation has. */
+function hasRightsOf(
+  auth: Pick<AuthInfo, "userId" | "tenantId" | "roles" | "isAdmin">,
+  generation: Omit<GenerationRow, "id" | "streamId">,
+): boolean {
   if (auth.isAdmin) return true;
   if (generation.isAdmin || generation.userId !== auth.userId) return false;
   const tenant = generation.callerTenant ?? null;
   if (tenant !== null && tenant !== auth.tenantId) return false;
   const roles = Array.isArray(generation.roles) ? generation.roles : [];
   return roles.every((role) => auth.roles.includes(role));
+}
+
+/** Whether text queued on `run` for the generation `previous` may steer one
+ *  that `auth` starts: the earlier generation had every right of the new one.
+ *  Rights that are not known, or not those of the run's latest generation,
+ *  do not count. */
+function queueMayCarryOver(
+  run: Record<string, unknown>,
+  previous: GenerationRow | null,
+  auth: AuthInfo,
+): boolean {
+  if (!previous || (previous.streamId ?? null) !== (run.streamId ?? null)) {
+    return false;
+  }
+  return hasRightsOf(
+    {
+      userId: previous.userId ?? null,
+      tenantId: previous.callerTenant ?? null,
+      isAdmin: previous.isAdmin,
+      roles: Array.isArray(previous.roles) ? previous.roles : [],
+    },
+    {
+      userId: auth.userId ?? null,
+      callerTenant: auth.tenantId ?? null,
+      isAdmin: auth.isAdmin === true,
+      roles: auth.roles ?? [],
+    },
+  );
 }
 
 function runBusy(message: string): Error {
@@ -272,22 +303,18 @@ export function registerAgentInternals(
           let generation: string | null = null;
           if (status === "running") {
             const previous = await readGeneration(ctx, runId);
-            // Text left in the queue by a generation that failed was typed
-            // for that generation's rights. It must not steer one that has
-            // more.
             if (
               pendingInputOf(run).length > 0 &&
-              ctx.auth.isAdmin &&
-              previous?.isAdmin !== true
+              !queueMayCarryOver(run, previous, ctx.auth)
             ) {
               patch.pendingInput = [];
             }
             const streamId =
               typeof args.streamId === "string" ? args.streamId : null;
             generation = await writeGeneration(ctx, runId, streamId, previous);
-          } else if (status !== "failed") {
-            // A failed run can still hold queued text, and the next claim
-            // needs to know whose rights it was typed for.
+          } else if (status !== "failed" && pendingInputOf(run).length === 0) {
+            // While text is queued, the next claim needs to know whose
+            // rights it was typed for.
             const previous = await readGeneration(ctx, runId);
             if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
           }

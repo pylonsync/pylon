@@ -4,7 +4,8 @@
 //! Pylon's own routes, which the app's pages and policies do not cover. So a
 //! user who enabled TOTP gets tokens for a client app only from a session
 //! that proved a second factor ([`pylon_auth::Session::second_factor_at`])
-//! or from a trusted device. Users without TOTP are not affected.
+//! or from a trusted device. Users without TOTP are not affected. Adding a
+//! passkey has the same rule, because a sign-in with one counts as both factors.
 
 use crate::{url_encode, RouterContext};
 use pylon_auth::trusted_device::TRUST_COOKIE_NAME;
@@ -16,7 +17,7 @@ use pylon_http::DataError;
 /// would loop.
 const RETURNED: &str = "pylon_step";
 
-/// Whether `session` may get tokens for a client app.
+/// Whether `session` may get tokens for a client app, or add a passkey.
 pub(super) fn passed(
     ctx: &RouterContext,
     session: &pylon_auth::Session,

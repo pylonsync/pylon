@@ -710,3 +710,161 @@ fn postgres_account_backend_writes_links_conditionally() {
     };
     conditional_link_writes(&PostgresAccountBackend::with_pool(pool(&url)).expect("with_pool"));
 }
+
+/// Run `one` and `two` at the same time.
+fn together<A: Send, B: Send>(
+    one: impl FnOnce() -> A + Send,
+    two: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            start.wait();
+            one()
+        });
+        start.wait();
+        let second = two();
+        (first.join().unwrap(), second)
+    })
+}
+
+/// A session that is ended by its id is gone, also when a refresh gives it a
+/// new token at the same time, and no other session goes with it.
+fn a_session_ends_during_its_refresh(store: &pylon_auth::SessionStore, rounds: usize) {
+    for _ in 0..rounds {
+        let user = format!("u-{:x}", rand::random::<u64>());
+        let session = store.create(user.clone());
+        let kept = store.create(user.clone());
+        let (refreshed, ended) = together(
+            || store.refresh(&session.token).unwrap(),
+            || store.try_revoke_by_id(&user, &session.id).unwrap(),
+        );
+        assert!(ended);
+        let left = store.list_for_user(&user);
+        assert_eq!(left, vec![kept]);
+        assert_eq!(store.get(&session.token), None);
+        if let Some(refreshed) = refreshed {
+            assert_eq!(store.get(&refreshed.token), None);
+        }
+        assert_eq!(store.try_revoke_by_id(&user, &session.id), Ok(false));
+        assert_eq!(store.try_revoke_by_id("somebody", &left[0].id), Ok(false));
+    }
+}
+
+/// Of two requests that remove the last two links, one is refused.
+fn the_last_link_stays(accounts: &dyn AccountBackend, rounds: usize) {
+    use pylon_auth::Unlink;
+    for _ in 0..rounds {
+        let user = format!("u-{:x}", rand::random::<u64>());
+        let link = |provider: &str| {
+            let account = Account {
+                id: format!("{provider}-{user}"),
+                user_id: user.clone(),
+                provider_id: provider.into(),
+                account_id: user.clone(),
+                access_token: None,
+                refresh_token: None,
+                id_token: None,
+                access_token_expires_at: None,
+                refresh_token_expires_at: None,
+                scope: None,
+                password: None,
+                avatar_url: None,
+                external_orgs: None,
+                created_at: 1,
+                updated_at: 1,
+            };
+            assert_eq!(accounts.insert_new(&account), Ok(true));
+            account.id
+        };
+        let (google, github) = (link("google"), link("github"));
+        let unlink = |id: &str, other| accounts.unlink_unless_last(&user, id, other).unwrap();
+        let (a, b) = together(|| unlink(&google, false), || unlink(&github, false));
+        assert!(
+            matches!(
+                (a, b),
+                (Unlink::Removed, Unlink::LastWay) | (Unlink::LastWay, Unlink::Removed)
+            ),
+            "{a:?} {b:?}"
+        );
+        let left = accounts.find_for_user(&user);
+        assert_eq!(left.len(), 1);
+        let id = &left[0].id;
+        assert_eq!(
+            accounts.unlink_unless_last("somebody", id, true),
+            Ok(Unlink::NotFound)
+        );
+        assert_eq!(unlink(id, true), Unlink::Removed);
+        assert_eq!(unlink(id, true), Unlink::NotFound);
+    }
+}
+
+/// Requests at the same time leave one token that works.
+fn one_email_change_is_left(tokens: &pylon_auth::verification::VerificationStore, rounds: usize) {
+    use pylon_auth::verification::TokenKind::{EmailChange, TotpEnroll};
+    for _ in 0..rounds {
+        let user = format!("u-{:x}", rand::random::<u64>());
+        tokens.store_pending_totp(&user, "sealed").unwrap();
+        let ask = || {
+            tokens
+                .mint_only(EmailChange, "new@corp.test", &user, None)
+                .unwrap()
+                .plaintext
+        };
+        let (a, b) = together(ask, ask);
+        let works = |t: &str| tokens.check(t, EmailChange).is_ok();
+        assert!(works(&a) != works(&b));
+        let live = if works(&a) { &a } else { &b };
+        assert!(tokens.check(live, TotpEnroll).is_err());
+        assert!(tokens.consume(live, EmailChange).is_ok());
+        assert!(tokens.check(live, EmailChange).is_err());
+        assert!(tokens.pending_totp(&user).unwrap().is_some());
+    }
+}
+
+#[test]
+fn in_process_stores_decide_and_write_in_one_step() {
+    use pylon_auth::verification::VerificationStore;
+    use pylon_runtime::{
+        account_backend::SqliteAccountBackend, session_backend::SqliteSessionBackend,
+        verification_backend::SqliteVerificationBackend,
+    };
+    a_session_ends_during_its_refresh(&pylon_auth::SessionStore::new(), 500);
+    a_session_ends_during_its_refresh(
+        &pylon_auth::SessionStore::with_backend(Box::new(
+            SqliteSessionBackend::in_memory().unwrap(),
+        )),
+        500,
+    );
+    the_last_link_stays(&pylon_auth::InMemoryAccountBackend::new(), 200);
+    the_last_link_stays(&SqliteAccountBackend::in_memory().unwrap(), 200);
+    one_email_change_is_left(&VerificationStore::new(), 200);
+    one_email_change_is_left(
+        &VerificationStore::with_backend(Box::new(SqliteVerificationBackend::in_memory().unwrap())),
+        200,
+    );
+}
+
+#[test]
+fn postgres_stores_decide_and_write_in_one_step() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let pool = pool(&url);
+    a_session_ends_during_its_refresh(
+        &pylon_auth::SessionStore::with_backend(Box::new(
+            PostgresSessionBackend::with_pool(pool.clone()).unwrap(),
+        )),
+        200,
+    );
+    the_last_link_stays(
+        &PostgresAccountBackend::with_pool(pool.clone()).unwrap(),
+        100,
+    );
+    one_email_change_is_left(
+        &pylon_auth::verification::VerificationStore::with_backend(Box::new(
+            PostgresVerificationBackend::with_pool(pool).unwrap(),
+        )),
+        100,
+    );
+}

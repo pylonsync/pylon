@@ -80,33 +80,53 @@ impl SqliteVerificationBackend {
     }
 }
 
+fn insert_token(conn: &Connection, t: &VerificationToken) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {SQLITE_TABLE}
+               (id, kind, email, user_id, payload, token_hash, token_prefix,
+                created_at, expires_at, consumed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               consumed_at = excluded.consumed_at"
+        ),
+        rusqlite::params![
+            t.id,
+            kind_to_str(t.kind),
+            t.email,
+            t.user_id,
+            t.payload,
+            t.token_hash,
+            t.token_prefix,
+            t.created_at as i64,
+            t.expires_at as i64,
+            t.consumed_at.map(|v| v as i64),
+        ],
+    )
+    .map(|_| ())
+}
+
 impl VerificationBackend for SqliteVerificationBackend {
     fn put(&self, t: &VerificationToken) -> Result<(), String> {
-        self.locked()?
-            .execute(
-                &format!(
-                    "INSERT INTO {SQLITE_TABLE}
-                       (id, kind, email, user_id, payload, token_hash, token_prefix,
-                        created_at, expires_at, consumed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(id) DO UPDATE SET
-                       consumed_at = excluded.consumed_at"
-                ),
-                rusqlite::params![
-                    t.id,
-                    kind_to_str(t.kind),
-                    t.email,
-                    t.user_id,
-                    t.payload,
-                    t.token_hash,
-                    t.token_prefix,
-                    t.created_at as i64,
-                    t.expires_at as i64,
-                    t.consumed_at.map(|v| v as i64),
-                ],
-            )
-            .map(|_| ())
+        insert_token(&*self.locked()?, t)
             .map_err(|e| format!("sqlite verification put failed: {e}"))
+    }
+
+    fn put_only(&self, t: &VerificationToken, now: u64) -> Result<(), String> {
+        let mut conn = self.locked()?;
+        let mut replace = || -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET consumed_at = ?3
+                     WHERE user_id = ?1 AND kind = ?2 AND consumed_at IS NULL"
+                ),
+                rusqlite::params![t.user_id, kind_to_str(t.kind), now as i64],
+            )?;
+            insert_token(&tx, t)?;
+            tx.commit()
+        };
+        replace().map_err(|e| format!("sqlite verification put_only failed: {e}"))
     }
 
     fn get(&self, id: &str) -> Option<VerificationToken> {
@@ -267,34 +287,64 @@ mod pg {
         }
     }
 
+    fn insert_token(
+        c: &mut impl postgres::GenericClient,
+        t: &VerificationToken,
+    ) -> Result<(), postgres::Error> {
+        c.execute(
+            &format!(
+                "INSERT INTO {PG_TABLE}
+                   (id, kind, email, user_id, payload, token_hash, token_prefix,
+                    created_at, expires_at, consumed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT (id) DO UPDATE SET consumed_at = EXCLUDED.consumed_at"
+            ),
+            &[
+                &t.id,
+                &kind_to_str(t.kind),
+                &t.email,
+                &t.user_id,
+                &t.payload,
+                &t.token_hash,
+                &t.token_prefix,
+                &(t.created_at as i64),
+                &(t.expires_at as i64),
+                &t.consumed_at.map(|v| v as i64),
+            ],
+        )
+        .map(|_| ())
+    }
+
     impl VerificationBackend for PostgresVerificationBackend {
         fn put(&self, t: &VerificationToken) -> Result<(), String> {
-            let stored = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "INSERT INTO {PG_TABLE}
-                           (id, kind, email, user_id, payload, token_hash, token_prefix,
-                            created_at, expires_at, consumed_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                         ON CONFLICT (id) DO UPDATE SET consumed_at = EXCLUDED.consumed_at"
-                    ),
-                    &[
-                        &t.id,
-                        &kind_to_str(t.kind),
-                        &t.email,
-                        &t.user_id,
-                        &t.payload,
-                        &t.token_hash,
-                        &t.token_prefix,
-                        &(t.created_at as i64),
-                        &(t.expires_at as i64),
-                        &t.consumed_at.map(|v| v as i64),
-                    ],
-                )
-            });
-            stored
-                .map(|_| ())
+            self.conn
+                .with_client(|c| insert_token(c, t))
                 .map_err(|e| format!("pg verification put failed: {e}"))
+        }
+
+        fn put_only(&self, t: &VerificationToken, now: u64) -> Result<(), String> {
+            let kind = kind_to_str(t.kind);
+            self.conn
+                .with_client(|c| {
+                    let mut tx = c.transaction()?;
+                    // Two calls for one user take turns. Without the lock the
+                    // second does not see the token the first one stores.
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(
+                             'pylon:verification:' || $1::text || ':' || $2::text, 0))",
+                        &[&kind, &t.user_id],
+                    )?;
+                    tx.execute(
+                        &format!(
+                            "UPDATE {PG_TABLE} SET consumed_at = $3
+                             WHERE user_id = $1 AND kind = $2 AND consumed_at IS NULL"
+                        ),
+                        &[&t.user_id, &kind, &(now as i64)],
+                    )?;
+                    insert_token(&mut tx, t)?;
+                    tx.commit()
+                })
+                .map_err(|e| format!("pg verification put_only failed: {e}"))
         }
 
         fn get(&self, id: &str) -> Option<VerificationToken> {

@@ -939,14 +939,15 @@ impl<S: SimState> Shard<S> {
             .collect()
     }
 
-    /// The auth that holds subscriber `id`, from its connections or, when it
-    /// has none now, from the last one (see [`crate::holder`]).
+    /// The auth that holds subscriber `id`, among its connections and the
+    /// remembered holder of the ones that ended (see [`crate::holder`]). The
+    /// player keeps the id while its connection is down, also when another
+    /// caller is connected under it. Between equal claims a connection wins.
     pub fn subscriber_auth(&self, id: &SubscriberId) -> Option<ShardAuth> {
+        // Connections first: one that ends in between is then in `departed`.
         let connected = self.connected_auths(id);
-        if let Some(auth) = holder_among(id, connected.iter()) {
-            return Some(auth.clone());
-        }
-        self.departed.lock().unwrap().get(id).cloned()
+        let departed = self.departed.lock().unwrap().get(id).cloned();
+        holder_among(id, departed.iter().chain(connected.iter())).cloned()
     }
 
     /// Start moving subscriber `id` to another shard: its queued inputs are
@@ -2225,6 +2226,61 @@ mod tests {
             .unwrap();
         shard.remove_queued_subscriber(&q);
         assert!(shard.subscriber_auth(&p1).is_some_and(|a| a.is_admin));
+    }
+
+    /// A spectator that stays connected under the id does not take it over
+    /// from a player whose connection is down.
+    #[test]
+    fn a_connected_spectator_does_not_hold_the_id_of_a_departed_player() {
+        let p1 = SubscriberId::new("p1");
+        let session = ShardAuth {
+            user_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let ticket = ShardAuth {
+            ticket: Some(crate::ShardTicket {
+                shard: "west".into(),
+                sid: "p1".into(),
+                user_id: Some("alice".into()),
+                exp: u64::MAX,
+                iat: 0,
+                claims: serde_json::Value::Null,
+            }),
+            ..Default::default()
+        };
+        let spectator = ShardAuth {
+            user_id: Some("mallory".into()),
+            is_admin: true,
+            ..Default::default()
+        };
+        for (player, user) in [(&session, "p1"), (&ticket, "alice")] {
+            for player_first in [true, false] {
+                let shard = Shard::new("west", Roster::default(), ShardConfig::default());
+                let join = |auth: &ShardAuth| {
+                    shard
+                        .add_queued_subscriber_authorized(p1.clone(), auth)
+                        .unwrap()
+                };
+                let (own, foreign) = if player_first {
+                    let own = join(player);
+                    (own, join(&spectator))
+                } else {
+                    let foreign = join(&spectator);
+                    (join(player), foreign)
+                };
+                shard.remove_queued_subscriber(&own);
+                let holder = shard.subscriber_auth(&p1).map(|a| Holder::of(&a));
+                assert_eq!(holder.as_ref().unwrap().user_id.as_deref(), Some(user));
+                let notice = crate::wire::TransferNotice {
+                    shard: "east".into(),
+                    ticket: "for-p1".into(),
+                };
+                shard.hand_off(&p1, holder.as_ref(), &notice, Duration::from_secs(60));
+                assert!(foreign.pop().is_none(), "the spectator got the ticket");
+                // The player reconnects and gets the notice.
+                assert!(join(player).is_closed());
+            }
+        }
     }
 
     /// Records what reached it, in order.

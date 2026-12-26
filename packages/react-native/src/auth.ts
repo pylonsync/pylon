@@ -18,13 +18,13 @@ export interface Session {
   guest?: boolean;
 }
 
-/** How the current user proves that they own the account, see {@link requestEmailChange}. */
+/** How the current user proves that they own the account, see {@link requestEmailChange} and {@link enrollTotp}. */
 export type ProofMethod = "totp" | "password" | "email_code" | "recent_sign_in";
 
 export class AuthError extends Error {
   readonly code: string;
   readonly status: number;
-  /** The proof the server asks for, on errors from the email change routes. */
+  /** The proof the server asks for, on errors from the email change and TOTP routes. */
   readonly method?: ProofMethod;
   constructor(code: string, message: string, status: number, method?: ProofMethod) {
     super(message);
@@ -197,8 +197,8 @@ export async function signOut(): Promise<void> {
   clearSession();
 }
 
-/** One proof for {@link requestEmailChange}. Omit it when the method is `recent_sign_in`. */
-export type EmailChangeProof =
+/** One proof that the user owns the account. Omit it when the method is `recent_sign_in`. */
+export type AccountProof =
   | { code: string }
   | { currentPassword: string }
   | { emailCode: string };
@@ -220,7 +220,7 @@ export function sendEmailChangeCode(): Promise<CodeSent & { email: string }> {
  */
 export function requestEmailChange(
   newEmail: string,
-  proof?: EmailChangeProof,
+  proof?: AccountProof,
 ): Promise<{ sent: boolean }> {
   return request("POST", "/api/auth/email/change/request", { newEmail, ...proof });
 }
@@ -237,6 +237,35 @@ export async function confirmEmailChange(token: string): Promise<Session & { ema
   );
   persistSession(session);
   return session;
+}
+
+export interface TotpEnrollment {
+  /** Base32, for manual entry in the authenticator app. */
+  secret: string;
+  /** `otpauth://` URL. Opening it on the device starts the authenticator app. */
+  url: string;
+  issuer: string;
+  account: string;
+}
+
+/** Email a code for {@link enrollTotp} to the current address of the user. */
+export function sendTotpEnrollCode(): Promise<CodeSent & { email: string }> {
+  return request("POST", "/api/auth/totp/enroll/send-code", {});
+}
+
+/**
+ * Get a secret for an authenticator app. It counts after {@link verifyTotp}
+ * accepted a code from it. Call it without a proof to learn which one the
+ * account needs, as with {@link requestEmailChange}. When TOTP is already on,
+ * the proof is a current `code`.
+ */
+export function enrollTotp(proof?: AccountProof): Promise<TotpEnrollment> {
+  return request("POST", "/api/auth/totp/enroll", proof ?? {});
+}
+
+/** Check a TOTP code or a backup code. The first code of a new secret turns it on. */
+export function verifyTotp(code: string): Promise<{ verified: boolean; enrolled: boolean }> {
+  return request("POST", "/api/auth/totp/verify", { code });
 }
 
 export interface LinkedAccount {

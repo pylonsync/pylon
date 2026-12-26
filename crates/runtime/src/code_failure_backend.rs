@@ -93,11 +93,11 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
                 0
             })
     }
-    fn oldest_since(&self, key: &str, since: u64) -> Option<u64> {
+    fn newest_since(&self, key: &str, since: u64) -> Option<u64> {
         let guard = self.conn.lock().ok()?;
         guard
             .query_row(
-                &format!("SELECT MIN(at) FROM {TABLE} WHERE key = ?1 AND at >= ?2"),
+                &format!("SELECT MAX(at) FROM {TABLE} WHERE key = ?1 AND at >= ?2"),
                 rusqlite::params![key, since as i64],
                 |row| row.get::<_, Option<i64>>(0),
             )
@@ -177,16 +177,16 @@ mod pg {
                 }
             }
         }
-        fn oldest_since(&self, key: &str, since: u64) -> Option<u64> {
+        fn newest_since(&self, key: &str, since: u64) -> Option<u64> {
             match self.conn.with_client(|c| {
                 c.query_one(
-                    &format!("SELECT MIN(at) FROM {TABLE} WHERE key = $1 AND at >= $2"),
+                    &format!("SELECT MAX(at) FROM {TABLE} WHERE key = $1 AND at >= $2"),
                     &[&key, &(since as i64)],
                 )
             }) {
                 Ok(row) => row.get::<_, Option<i64>>(0).map(|t| t as u64),
                 Err(e) => {
-                    tracing::warn!("[pg] code-failure oldest failed: {e}");
+                    tracing::warn!("[pg] code-failure newest failed: {e}");
                     None
                 }
             }
@@ -225,8 +225,8 @@ mod tests {
         l.record("phone:+15551234567", 150);
         assert_eq!(l.count_since("email:a@b.com", 0), 2);
         assert_eq!(l.count_since("email:a@b.com", 150), 1);
-        assert_eq!(l.oldest_since("email:a@b.com", 0), Some(100));
-        assert_eq!(l.oldest_since("email:none@b.com", 0), None);
+        assert_eq!(l.newest_since("email:a@b.com", 0), Some(200));
+        assert_eq!(l.newest_since("email:none@b.com", 0), None);
         l.prune(160);
         assert_eq!(l.count_since("email:a@b.com", 0), 1);
         assert_eq!(l.count_since("phone:+15551234567", 0), 0);

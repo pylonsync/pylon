@@ -16,8 +16,14 @@ mock.module("@pylonsync/react", () => ({
   storageKey: (k: string) => `pylon:test:${k}`,
 }));
 
-const { AuthError, confirmEmailChange, guestSession, requestEmailChange, unlinkAccount } =
-  await import("./auth");
+const {
+  AuthError,
+  confirmEmailChange,
+  enrollTotp,
+  guestSession,
+  requestEmailChange,
+  unlinkAccount,
+} = await import("./auth");
 
 const realFetch = globalThis.fetch;
 let guestRequests = 0;
@@ -82,6 +88,15 @@ describe("account changes", () => {
     answer(200, { sent: true });
     await requestEmailChange("new@example.com", { code: "123456" });
     expect(calls[0]?.body).toEqual({ newEmail: "new@example.com", code: "123456" });
+  });
+
+  test("TOTP enrollment sends the proof", async () => {
+    answer(200, { secret: "s", url: "otpauth://x", issuer: "i", account: "a" });
+    await enrollTotp({ currentPassword: "pw" });
+    expect(calls[0]).toMatchObject({
+      url: "http://test.invalid/api/auth/totp/enroll",
+      body: { currentPassword: "pw" },
+    });
   });
 
   test("a finished email change stores the new session", async () => {

@@ -80,7 +80,8 @@ All under `/api/auth/`:
 | `/api-keys` | GET | List the current user's API keys (no plaintext) |
 | `/api-keys/:id` | DELETE | Revoke a single API key by id |
 | `/account` | DELETE | Wipe user — sessions, API keys, OAuth links, user row |
-| `/totp/enroll` | POST | Mint a TOTP secret + provisioning URL (re-enroll requires current code) |
+| `/totp/enroll` | POST | Mint a TOTP secret + provisioning URL (requires the password or an emailed code; re-enroll requires current code) |
+| `/totp/enroll/send-code` | POST | Email a code to the current address, as proof for `/totp/enroll` |
 | `/totp/verify` | POST | Confirm a TOTP code; finalizes enrollment on first success |
 | `/totp/disable` | POST | Remove TOTP (requires a current code) |
 | `/jwt` | POST | Exchange the current session for a JWT-shaped token (requires `PYLON_JWT_SECRET`) |
@@ -98,7 +99,7 @@ All under `/api/auth/`:
 | `/phone/verify` | POST | Verify the code; mints session, creates user if new |
 | `/siwe/nonce` | GET | Mint a SIWE nonce for `?address=0x…` (EIP-4361 step 1) |
 | `/siwe/verify` | POST | Verify EIP-191 signature; mints session keyed on wallet address |
-| `/passkey/register/begin` | POST | Issue a registration challenge (auth required) |
+| `/passkey/register/begin` | POST | Issue a registration challenge (auth required, and the second factor when TOTP is on) |
 | `/passkey/register/finish` | POST | Persist a new credential after the authenticator signs |
 | `/passkey/login/begin` | POST | Issue an assertion challenge (no auth needed) |
 | `/passkey/login/finish` | POST | Verify assertion → mint session |

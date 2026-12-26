@@ -59,6 +59,8 @@ const RESERVED_HEADERS = new Set([
   "referrer-policy",
   "x-content-type-options",
   "x-frame-options",
+  // Marks the navigation response of a page. Only the page renderer sends it.
+  "x-pylon-nav",
   "x-xss-protection",
 ]);
 const RESERVED_HEADER_PREFIXES = ["access-control-"];

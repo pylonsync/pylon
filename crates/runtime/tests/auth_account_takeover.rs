@@ -244,7 +244,9 @@ fn start() -> (u16, Arc<Runtime>) {
     let rt = Arc::new(Runtime::in_memory(manifest()).unwrap());
     let server_rt = Arc::clone(&rt);
     std::thread::spawn(move || {
-        let _ = pylon_runtime::server::start(server_rt, port);
+        if let Err(e) = pylon_runtime::server::start(server_rt, port) {
+            panic!("server did not start: {e:?}");
+        }
     });
     for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -1172,7 +1174,7 @@ fn enroll_totp(port: u16, session: &str, code: Option<&str>) -> Vec<u8> {
         port,
         "/api/auth/totp/enroll",
         Some(session),
-        serde_json::json!({ "code": code }),
+        serde_json::json!({ "code": code, "currentPassword": PASSWORD }),
     );
     assert_eq!(status, 200, "{reply}");
     pylon_auth::totp::base32_decode(reply["secret"].as_str().unwrap()).unwrap()
@@ -1622,6 +1624,155 @@ fn a_session_alone_cannot_change_the_email_address() {
     let (status, reply) = post(port, "/api/auth/refresh", Some(&session), nothing());
     assert_eq!(status, 200, "{reply}");
     assert_eq!(ask(&token_of(&reply)).0, 401);
+}
+
+#[test]
+fn a_session_alone_cannot_add_an_authenticator_app() {
+    let (port, rt) = start();
+    let ask = |session: &str, path: &str, body: serde_json::Value| {
+        post(
+            port,
+            &format!("/api/auth/totp/enroll{path}"),
+            Some(session),
+            body,
+        )
+    };
+    let nothing = || serde_json::json!({});
+    let no_secret = |id: &str| rt.get_by_id("User", id).unwrap().unwrap()["totpSecret"].is_null();
+
+    let (session, id) = verified_account(port, "enrolls@corp.test");
+    let (status, reply) = ask(&session, "", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "password"))
+    );
+    let wrong = serde_json::json!({ "currentPassword": "wrong" });
+    let (status, reply) = ask(&session, "", wrong);
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("WRONG_PASSWORD", "password"))
+    );
+    let (status, reply) = ask(&session, "/send-code", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (400, ("EMAIL_CODE_NOT_ACCEPTED", "password"))
+    );
+    assert!(no_secret(&id));
+    let secret = enroll_totp(port, &session, None);
+    // A secret that is not confirmed is replaced only with the proof.
+    assert_eq!(ask(&session, "", nothing()).0, 401);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, false).0, 200);
+
+    // A code works for the action it was sent for.
+    let email = "enrolls-by-mail@corp.test";
+    let (_, reply) = apple_sign_in(port, "sub-enrolls", email);
+    let session = token_of(&reply);
+    let id = user_of(port, &session).unwrap();
+    let (status, reply) = ask(&session, "", nothing());
+    assert_eq!(
+        (status, refusal(&reply)),
+        (401, ("PROOF_REQUIRED", "email_code"))
+    );
+    let (status, sent) = post(
+        port,
+        "/api/auth/email/change/send-code",
+        Some(&session),
+        nothing(),
+    );
+    assert_eq!(status, 200, "{sent}");
+    let change_code = sent["dev_code"].clone();
+    let (status, sent) = ask(&session, "/send-code", nothing());
+    assert_eq!(status, 200, "{sent}");
+    let enroll_code = sent["dev_code"].clone();
+    assert!(mail(email, "add an authenticator app")
+        .expect("a mail to the current address")
+        .contains(enroll_code.as_str().unwrap()));
+    if change_code != enroll_code {
+        let (status, reply) = ask(
+            &session,
+            "",
+            serde_json::json!({ "emailCode": change_code }),
+        );
+        assert_eq!(
+            (status, refusal(&reply)),
+            (401, ("INVALID_CODE", "email_code"))
+        );
+        let (status, reply) = ask_for_email_change(
+            port,
+            &session,
+            "elsewhere@corp.test",
+            serde_json::json!({ "emailCode": enroll_code }),
+        );
+        assert_eq!(status, 401, "{reply}");
+    }
+    assert!(no_secret(&id));
+    let proof = serde_json::json!({ "emailCode": enroll_code });
+    let (status, reply) = ask(&session, "", proof);
+    assert_eq!(status, 200, "{reply}");
+    assert!(!no_secret(&id));
+}
+
+/// A session that did not enter the code cannot make a passkey, which would
+/// sign in without it.
+#[test]
+fn a_passkey_needs_the_second_factor_of_the_account() {
+    let (port, _rt) = start();
+    let email = "two-factors@corp.test";
+    let (session, _) = verified_account(port, email);
+    let secret = enroll_totp(port, &session, None);
+    let code = || pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code(), false).0, 200);
+    let (status, reply) = Passkey::new().register(port, &session);
+    assert_eq!(status, 200, "{reply}");
+
+    let (_, reply) = password_sign_in(port, email, PASSWORD);
+    let one_factor = token_of(&reply);
+    for step in ["begin", "finish"] {
+        let (status, reply) = post(
+            port,
+            &format!("/api/auth/passkey/register/{step}"),
+            Some(&one_factor),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            (status, refusal(&reply).0),
+            (401, "SECOND_FACTOR_REQUIRED"),
+            "{step}"
+        );
+    }
+    assert_eq!(verify_totp(port, &one_factor, &code(), false).0, 200);
+    let (status, reply) = Passkey::new().register(port, &one_factor);
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// A made-up reset token costs less than a password hash.
+#[test]
+fn a_bad_reset_token_is_refused_before_the_password_is_hashed() {
+    let (port, _rt) = start();
+    let fastest = |run: &dyn Fn()| {
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let hash = fastest(&|| {
+        pylon_auth::password::hash_password(NEW_PASSWORD);
+    });
+    let refused = fastest(&|| {
+        let (status, reply) = post(
+            port,
+            "/api/auth/password/reset/complete",
+            None,
+            serde_json::json!({ "token": "made-up-token", "newPassword": NEW_PASSWORD }),
+        );
+        assert_eq!((status, refusal(&reply).0), (401, "INVALID_TOKEN"));
+    });
+    assert!(refused < hash / 2, "refused {refused:?}, hash {hash:?}");
 }
 
 #[test]

@@ -90,6 +90,8 @@ Queued text lives on `run.pendingInput` until it is drained. Render it as pendin
 
 A generation keeps the rights of the caller who started it: their user, active organization, roles, and admin rights. A caller can steer it only if they have all of those rights now. Otherwise the call fails with `RUN_BUSY`, and the caller can continue the run when it is no longer generating. For example, the owner cannot steer a run that a webhook started with `as: { userId, admin: true }`. An admin can steer any run.
 
+If a generation fails, its queued text stays for the next one. The next generation uses the text only if the failed one had at least the same rights. Otherwise the text is dropped.
+
 ## Stopping a run
 
 ```tsx

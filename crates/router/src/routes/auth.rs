@@ -1818,6 +1818,25 @@ pub(super) fn require_current_session(
     }
 }
 
+/// Refuse to store a passkey for a session that did not pass the second factor
+/// of a user who has one. A sign-in with the passkey counts as both factors.
+fn refuse_one_factor(
+    ctx: &RouterContext,
+    session: &pylon_auth::Session,
+) -> Result<(), (u16, String)> {
+    match super::oidc_second_factor::passed(ctx, session) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            401,
+            json_error(
+                "SECOND_FACTOR_REQUIRED",
+                "Enter a code from your authenticator app before you add a passkey",
+            ),
+        )),
+        Err(e) => Err(store_failure(&e)),
+    }
+}
+
 /// End one sign-in of the caller, named by its [`pylon_auth::Session::id`].
 fn end_one_session(ctx: &RouterContext, auth_token: Option<&str>, id: &str) -> (u16, String) {
     let caller =
@@ -1831,15 +1850,12 @@ fn end_one_session(ctx: &RouterContext, auth_token: Option<&str>, id: &str) -> (
             json_error("SESSION_NOT_FOUND", "The session has ended"),
         )
     };
-    let Some(session) = ctx.session_store.get_by_id(&caller.user_id, id) else {
-        return not_found();
-    };
-    match ctx.session_store.try_revoke(&session.token) {
+    match ctx.session_store.try_revoke_by_id(&caller.user_id, id) {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e) => return session_store_failure(&e),
     }
-    if session.id == caller.id {
+    if id == caller.id {
         ctx.add_response_header("Set-Cookie", ctx.response_cookie_config().clear_value());
     }
     ctx.notifier.notify_session_changed(&caller.user_id, None);
@@ -1993,9 +2009,13 @@ pub(crate) fn handle(
             Some(id) => id.to_string(),
             None => return Some((400, json_error("MISSING_USER_ID", "user_id is required"))),
         };
-        let session = ctx
-            .session_store
-            .create_on(ctx.request_host(), user_id, None);
+        // The caller is a trusted server, and can hand the token to a client on
+        // another host. Only a known tenant host limits it.
+        let host = ctx.request_host().filter(|host| {
+            let tenant = ctx.session_store.tenant_host(Some(host));
+            tenant.is_some_and(|t| t.listed)
+        });
+        let session = ctx.session_store.create_on(host, user_id, None);
         return Some((
             201,
             serde_json::json!({"token": session.token, "user_id": session.user_id}).to_string(),
@@ -6277,7 +6297,11 @@ pub(crate) fn handle(
             ));
         }
         if !siwe_domain_fits_host(&parsed.domain, ctx.request_host(), |host| {
-            ctx.session_store.tenant_host(Some(host)).is_some()
+            // On a host that is not listed, a message for an own host is
+            // accepted: it can be another address of the app's API.
+            ctx.session_store
+                .tenant_host(Some(host))
+                .is_some_and(|t| t.listed)
         }) {
             return Some((
                 401,
@@ -6368,12 +6392,12 @@ pub(crate) fn handle(
     }
 
     if url == "/api/auth/passkey/register/begin" && method == HttpMethod::Post {
-        if let Some(refused) = refuse_delegated(ctx, "Passkey management requires a session") {
-            return Some(refused);
-        }
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
+        let session =
+            require_current_session(ctx, auth_token, "Passkey management requires a session")
+                .and_then(|session| refuse_one_factor(ctx, &session).map(|()| session));
+        let user_id = match session {
+            Ok(session) => session.user_id,
+            Err(refused) => return Some(refused),
         };
         let row = ctx
             .store
@@ -6415,14 +6439,12 @@ pub(crate) fn handle(
         ));
     }
     if url == "/api/auth/passkey/register/finish" && method == HttpMethod::Post {
-        if let Err(refused) =
+        let session =
             require_current_session(ctx, auth_token, "Passkey management requires a session")
-        {
-            return Some(refused);
-        }
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
+                .and_then(|session| refuse_one_factor(ctx, &session).map(|()| session));
+        let user_id = match session {
+            Ok(session) => session.user_id,
+            Err(refused) => return Some(refused),
         };
         let data: serde_json::Value = match serde_json::from_str(body) {
             Ok(v) => v,

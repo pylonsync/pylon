@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::{HostBinding, Session, SessionBackend};
+use pylon_auth::{HostBinding, HostChange, Session, SessionBackend};
 use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_sessions";
@@ -124,6 +124,20 @@ impl SqliteSessionBackend {
     }
 }
 
+/// Selects one session of user `$1` by its id `$2`. `$3` is its token when the
+/// row has no stored id; a refresh stores the id with the new token.
+const BY_ID: &str =
+    "WHERE user_id = $1 AND (session_id = $2 OR (session_id IS NULL AND token = $3))";
+
+/// The token of the session `id`, when the id is the one that is derived from
+/// the token.
+fn token_without_id(sessions: Vec<Session>, id: &str) -> Option<String> {
+    sessions
+        .into_iter()
+        .find(|s| s.id == id && Session::id_for_token(&s.token) == id)
+        .map(|s| s.token)
+}
+
 fn host_binding(host: Option<String>, attachment: Option<String>) -> Option<HostBinding> {
     host.map(|host| HostBinding { host, attachment })
 }
@@ -212,7 +226,7 @@ impl SessionBackend for SqliteSessionBackend {
         .map(|n| n > 0)
     }
 
-    fn remove_detached(
+    fn apply_attached(
         &self,
         attached: &[HostBinding],
         created_before: u64,
@@ -233,8 +247,21 @@ impl SessionBackend for SqliteSessionBackend {
                 .collect::<rusqlite::Result<_>>()?;
             let mut removed = Vec::new();
             for binding in bound {
-                if attached.iter().any(|a| a.is_same(&binding)) {
-                    continue;
+                match binding.change(attached) {
+                    HostChange::Keep => continue,
+                    HostChange::Attach(attachment) => {
+                        conn.prepare_cached(&format!(
+                            "UPDATE {TABLE} SET bound_attachment = ?3
+                             WHERE bound_host = ?1 AND bound_attachment IS ?2"
+                        ))?
+                        .execute(rusqlite::params![
+                            binding.host,
+                            binding.attachment,
+                            attachment
+                        ])?;
+                        continue;
+                    }
+                    HostChange::End => {}
                 }
                 let mut delete = conn.prepare_cached(&format!(
                     "DELETE FROM {TABLE}
@@ -251,7 +278,7 @@ impl SessionBackend for SqliteSessionBackend {
             }
             Ok(removed)
         };
-        remove().map_err(|e| format!("sqlite session remove_detached failed: {e}"))
+        remove().map_err(|e| format!("sqlite session apply_attached failed: {e}"))
     }
 
     fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
@@ -275,6 +302,18 @@ impl SessionBackend for SqliteSessionBackend {
     fn remove(&self, token: &str) -> Result<bool, String> {
         self.execute(&format!("DELETE FROM {TABLE} WHERE token = ?1"), [token])
             .map(|n| n > 0)
+    }
+
+    fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String> {
+        let legacy = token_without_id(self.load_for_user(user_id)?, id);
+        let conn = self.conn()?;
+        let remove = || -> rusqlite::Result<Option<String>> {
+            conn.prepare_cached(&format!("DELETE FROM {TABLE} {BY_ID} RETURNING token"))?
+                .query_map(rusqlite::params![user_id, id, legacy], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map(|mut tokens| tokens.pop())
+        };
+        remove().map_err(|e| format!("sqlite session remove_by_id failed: {e}"))
     }
 
     fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
@@ -472,7 +511,7 @@ mod pg {
             Ok(bound > 0)
         }
 
-        fn remove_detached(
+        fn apply_attached(
             &self,
             attached: &[HostBinding],
             created_before: u64,
@@ -492,8 +531,20 @@ mod pg {
                             host: row.get(0),
                             attachment: row.get(1),
                         };
-                        if attached.iter().any(|a| a.is_same(&binding)) {
-                            continue;
+                        match binding.change(attached) {
+                            HostChange::Keep => continue,
+                            HostChange::Attach(attachment) => {
+                                c.execute(
+                                    &format!(
+                                        "UPDATE {PG_TABLE} SET bound_attachment = $3
+                                         WHERE bound_host = $1
+                                           AND bound_attachment IS NOT DISTINCT FROM $2"
+                                    ),
+                                    &[&binding.host, &binding.attachment, &attachment],
+                                )?;
+                                continue;
+                            }
+                            HostChange::End => {}
                         }
                         let rows = c.query(
                             &format!(
@@ -509,7 +560,7 @@ mod pg {
                     }
                     Ok(removed)
                 })
-                .map_err(|e| format!("pg session remove_detached failed: {e}"))
+                .map_err(|e| format!("pg session apply_attached failed: {e}"))
         }
 
         fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
@@ -538,6 +589,19 @@ mod pg {
                 &[&token],
             )
             .map(|n| n > 0)
+        }
+
+        fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String> {
+            let legacy = token_without_id(self.load_for_user(user_id)?, id);
+            self.conn
+                .with_client(|c| {
+                    c.query(
+                        &format!("DELETE FROM {PG_TABLE} {BY_ID} RETURNING token"),
+                        &[&user_id, &id, &legacy],
+                    )
+                })
+                .map(|rows| rows.first().map(|row| row.get(0)))
+                .map_err(|e| format!("pg session remove_by_id failed: {e}"))
         }
 
         fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
@@ -627,6 +691,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_removed_by_its_id_after_a_rotation() {
+        let backend = SqliteSessionBackend::in_memory().unwrap();
+        let old = Session::new("u".to_string());
+        let kept = Session::new("u".to_string());
+        backend.insert(&old).unwrap();
+        backend.insert(&kept).unwrap();
+        let new = Session {
+            id: old.id.clone(),
+            ..Session::new("u".to_string())
+        };
+        assert_eq!(backend.rotate(&old.token, &new), Ok(true));
+        assert_eq!(backend.remove_by_id("other", &old.id), Ok(None));
+        assert_eq!(
+            backend.remove_by_id("u", &old.id),
+            Ok(Some(new.token.clone()))
+        );
+        assert_eq!(backend.remove_by_id("u", &old.id), Ok(None));
+        assert_eq!(backend.rotate(&new.token, &old), Ok(false));
+        // A row from before sessions had a stored id.
+        backend
+            .execute("UPDATE _pylon_sessions SET session_id = NULL", [])
+            .unwrap();
+        let id = Session::id_for_token(&kept.token);
+        assert_eq!(backend.remove_by_id("u", &id), Ok(Some(kept.token)));
+        assert!(backend.load_all().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_rotated_session_replaces_its_row() {
         let backend = SqliteSessionBackend::in_memory().unwrap();
         let old = Session::new("u".to_string());
@@ -664,9 +756,10 @@ mod tests {
         let again = HostBinding::new("a.test", Some("2".into()));
         let unknown = HostBinding::new("a.test", None);
         let other = HostBinding::new("b.test", None);
+        let unlisted = HostBinding::unlisted("c.test");
         let own = Session::new("own".to_string());
         backend.insert(&own).unwrap();
-        for binding in [&attached, &again, &unknown, &other] {
+        for binding in [&attached, &again, &unknown, &other, &unlisted] {
             let session = Session::new("u".to_string());
             backend.insert(&session).unwrap();
             assert_eq!(backend.bind_host(&session.token, binding), Ok(true));
@@ -690,15 +783,22 @@ mod tests {
             left
         };
         // Sessions younger than the list stay.
-        assert_eq!(backend.remove_detached(&[], own.created_at), Ok(Vec::new()));
-        assert_eq!(bound().len(), 5);
+        assert_eq!(backend.apply_attached(&[], own.created_at), Ok(Vec::new()));
+        assert_eq!(bound().len(), 6);
         let later = own.created_at + 60;
         let removed = backend
-            .remove_detached(std::slice::from_ref(&again), later)
+            .apply_attached(std::slice::from_ref(&again), later)
             .unwrap();
         assert_eq!(removed.len(), 2);
-        assert_eq!(bound(), vec![None, Some(unknown), Some(again)]);
-        assert_eq!(backend.remove_detached(&[], later).unwrap().len(), 2);
+        // The binding without a name got the one on the list.
+        let kept = vec![None, Some(again.clone()), Some(again), Some(unlisted)];
+        assert_eq!(bound(), kept);
+        // An unlisted host stays until it was on a list.
+        assert_eq!(backend.apply_attached(&[], later).unwrap().len(), 2);
+        let now = [HostBinding::new("c.test", Some("3".into()))];
+        assert_eq!(backend.apply_attached(&now, later), Ok(Vec::new()));
+        assert_eq!(bound(), vec![None, Some(now[0].clone())]);
+        assert_eq!(backend.apply_attached(&[], later).unwrap().len(), 1);
         assert_eq!(backend.load_all().unwrap(), vec![own]);
     }
 }

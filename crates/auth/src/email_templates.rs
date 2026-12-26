@@ -48,6 +48,9 @@ pub enum EmailTemplate {
     /// Code sent to the CURRENT address before an email change
     /// (`/api/auth/email/change/send-code`). Vars: `{{code}}`.
     EmailChangeCode,
+    /// Code sent to the user's address before TOTP is turned on
+    /// (`/api/auth/totp/enroll/send-code`). Vars: `{{code}}`.
+    TotpEnrollCode,
     /// Notice to the OLD address after an email change. Vars:
     /// `{{new_email}}` (the new address with most of the local part hidden).
     EmailChanged,
@@ -67,6 +70,7 @@ impl EmailTemplate {
             Self::PasswordReset => "PASSWORD_RESET",
             Self::EmailChangeConfirm => "EMAIL_CHANGE",
             Self::EmailChangeCode => "EMAIL_CHANGE_CODE",
+            Self::TotpEnrollCode => "TOTP_ENROLL_CODE",
             Self::EmailChanged => "EMAIL_CHANGED",
             Self::OrgInvite => "ORG_INVITE",
             Self::EmailVerify => "EMAIL_VERIFY",
@@ -82,6 +86,7 @@ impl EmailTemplate {
             Self::PasswordReset => "Reset your password",
             Self::EmailChangeConfirm => "Confirm your email change",
             Self::EmailChangeCode => "Your code to change your email address",
+            Self::TotpEnrollCode => "Your code to add an authenticator app",
             Self::EmailChanged => "Your email address changed",
             Self::OrgInvite => "You've been invited to {{org_name}}",
             Self::EmailVerify => "Verify your email address",
@@ -117,6 +122,12 @@ impl EmailTemplate {
                  will expire in 10 minutes. If you didn't request it, do not share the \
                  code. End your other sessions and change your password."
             }
+            Self::TotpEnrollCode => {
+                "Someone who is signed in to your account asked to add an authenticator \
+                 app to it. To allow this, enter this code: {{code}}\n\nThis code will \
+                 expire in 10 minutes. If you didn't request it, do not share the code. \
+                 End your other sessions."
+            }
             Self::EmailChanged => {
                 "The email address of your account changed to {{new_email}}. This \
                  address can no longer sign in to the account.\n\nIf you didn't make \
@@ -138,7 +149,9 @@ impl EmailTemplate {
     /// to end users on misconfigured templates).
     pub fn allowed_vars(&self) -> &'static [&'static str] {
         match self {
-            Self::MagicCode | Self::EmailVerify | Self::EmailChangeCode => &["code", "app_name"],
+            Self::MagicCode | Self::EmailVerify | Self::EmailChangeCode | Self::TotpEnrollCode => {
+                &["code", "app_name"]
+            }
             Self::EmailChanged => &["new_email", "app_name"],
             Self::MagicLink | Self::PasswordReset => &["url", "app_name"],
             Self::EmailChangeConfirm => &["account", "url", "app_name"],
@@ -503,6 +516,7 @@ mod tests {
             EmailTemplate::PasswordReset,
             EmailTemplate::EmailChangeConfirm,
             EmailTemplate::EmailChangeCode,
+            EmailTemplate::TotpEnrollCode,
             EmailTemplate::EmailChanged,
             EmailTemplate::OrgInvite,
             EmailTemplate::EmailVerify,

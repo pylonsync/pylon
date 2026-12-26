@@ -10,6 +10,11 @@
 //!   - A session created on a tenant host is bound to it. So is a token that
 //!     a refresh issues there, and a session cookie that arrives there
 //!     without a recorded host: a cookie on a tenant host was set there.
+//!   - A session created on a host the runtime does not know is bound to it
+//!     too: a new tenant domain can get requests before the runtime learns of
+//!     it. When the host turns out to be a tenant host, the binding gets its
+//!     attachment, and the session ends with it. Until then it does not end
+//!     because the host is not on the list.
 //!   - A session made on the app's own hosts has no binding and works on
 //!     every host.
 //!   - A second session or a JWT that comes from a bound session has the same
@@ -33,7 +38,9 @@ pub struct HostBinding {
     /// Lowercase, without a port.
     pub host: String,
     /// Names one attachment of the host to the app. A host that is detached
-    /// and attached again has another one. `None` when it is not known.
+    /// and attached again has another one. `None` when the host is attached
+    /// and the name is not known. [`HostBinding::UNLISTED`] when the host is
+    /// not known to be a tenant host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<String>,
 }
@@ -46,20 +53,62 @@ impl HostBinding {
         }
     }
 
-    /// Whether both name the same attachment of the same host. An unknown
+    /// The attachment of a host that is not known to be a tenant host.
+    pub const UNLISTED: &'static str = "unlisted";
+
+    /// A binding to a host that is not known to be a tenant host.
+    pub fn unlisted(host: &str) -> Self {
+        Self::new(host, Some(Self::UNLISTED.into()))
+    }
+
+    /// The attachment, when it is known.
+    fn named(&self) -> Option<&str> {
+        self.attachment.as_deref().filter(|a| *a != Self::UNLISTED)
+    }
+
+    /// Whether both can be the same attachment of the same host. An unknown
     /// attachment matches every one.
-    pub fn is_same(&self, other: &HostBinding) -> bool {
-        let differs = matches!((&self.attachment, &other.attachment), (Some(a), Some(b)) if a != b);
+    fn matches(&self, other: &HostBinding) -> bool {
+        let differs = matches!((self.named(), other.named()), (Some(a), Some(b)) if a != b);
         self.host == other.host && !differs
     }
+
+    /// What a new list of hosts means for a session with this binding.
+    /// `attached` has every host on the list; an own host of the app is
+    /// [`HostBinding::unlisted`] in it.
+    pub fn change(&self, attached: &[HostBinding]) -> HostChange {
+        let Some(now) = attached.iter().find(|a| a.host == self.host) else {
+            return match self.attachment.as_deref() {
+                Some(Self::UNLISTED) => HostChange::Keep,
+                _ => HostChange::End,
+            };
+        };
+        match self.named() {
+            _ if now.attachment == self.attachment => HostChange::Keep,
+            None => HostChange::Attach(now.attachment.clone()),
+            // The list names no attachments.
+            Some(_) if now.attachment.is_none() => HostChange::Keep,
+            Some(_) => HostChange::End,
+        }
+    }
+}
+
+/// See [`HostBinding::change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostChange {
+    Keep,
+    /// The binding gets this attachment.
+    Attach(Option<String>),
+    /// The host was detached: the session ends.
+    End,
 }
 
 /// What the runtime knows about a tenant host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantHost {
     pub binding: HostBinding,
-    /// The host is on the current list of tenant hosts. `false` while no list
-    /// has loaded yet and the host is not one of the app's own.
+    /// The host is on the current list of tenant hosts. `false` for a host
+    /// that is neither on the list nor one of the app's own.
     pub listed: bool,
 }
 
@@ -137,7 +186,7 @@ impl SessionStore {
         normalize_host(host) == bound.host
             && self
                 .tenant_host(Some(host))
-                .is_none_or(|now| now.binding.is_same(bound))
+                .is_none_or(|now| now.binding.matches(bound))
     }
 
     /// [`SessionStore::get`] for a token that a request presented.
@@ -226,8 +275,8 @@ impl SessionStore {
         })
     }
 
-    /// End the sessions bound to a host that is not one of `attached`, on
-    /// every server. Only sessions created before `created_before` (Unix
+    /// Apply a new list of hosts to the bound sessions ([`HostBinding::change`]):
+    /// end those whose host was detached, on every server. Only sessions created before `created_before` (Unix
     /// seconds) end: `attached` may be older than a later one. Returns how
     /// many ended. `Err` when the backend keeps them; safe to call again.
     pub fn end_detached(
@@ -235,26 +284,26 @@ impl SessionStore {
         attached: &[HostBinding],
         created_before: u64,
     ) -> Result<usize, String> {
-        let is_detached = |s: &Session| {
-            s.created_at < created_before
-                && s.bound_host
-                    .as_ref()
-                    .is_some_and(|bound| !attached.iter().any(|a| a.is_same(bound)))
-        };
         let mut ended: Vec<(String, String)> = match &self.backend {
-            Some(backend) => backend.remove_detached(attached, created_before)?,
+            Some(backend) => backend.apply_attached(attached, created_before)?,
             None => Vec::new(),
         };
         {
             let mut cache = self.sessions.lock().unwrap();
-            let cached: Vec<(String, String)> = cache
-                .by_token
-                .values()
-                .map(|c| &c.session)
-                .filter(|s| is_detached(s))
-                .map(|s| (s.token.clone(), s.user_id.clone()))
-                .collect();
-            ended.extend(cached);
+            for cached in cache.by_token.values_mut() {
+                let session = &mut cached.session;
+                let Some(bound) = &mut session.bound_host else {
+                    continue;
+                };
+                match bound.change(attached) {
+                    HostChange::Keep => {}
+                    HostChange::Attach(attachment) => bound.attachment = attachment,
+                    HostChange::End if session.created_at < created_before => {
+                        ended.push((session.token.clone(), session.user_id.clone()));
+                    }
+                    HostChange::End => {}
+                }
+            }
             ended.sort();
             ended.dedup();
             for (token, _) in &ended {
@@ -379,6 +428,31 @@ mod tests {
         assert_eq!(store.end_detached(&attached, later), Ok(0));
         assert!(store.get(&bound.token).is_none());
         assert!(store.get(&own.token).is_some());
+    }
+
+    #[test]
+    fn a_binding_to_an_unknown_host_ends_only_after_the_host_was_attached() {
+        let on = |id: Option<&str>| HostBinding::new(TENANT, id.map(str::to_string));
+        let unlisted = HostBinding::unlisted(TENANT);
+        let (keep, end) = (HostChange::Keep, HostChange::End);
+        let attach = |id: Option<&str>| HostChange::Attach(id.map(str::to_string));
+        for (bound, list, change) in [
+            (&unlisted, vec![], keep.clone()),
+            (&unlisted, vec![unlisted.clone()], keep.clone()),
+            (&unlisted, vec![on(Some("1"))], attach(Some("1"))),
+            (&unlisted, vec![on(None)], attach(None)),
+            (&on(None), vec![], end.clone()),
+            (&on(None), vec![on(None)], keep.clone()),
+            (&on(None), vec![on(Some("1"))], attach(Some("1"))),
+            (&on(Some("1")), vec![], end.clone()),
+            (&on(Some("1")), vec![on(Some("1"))], keep.clone()),
+            (&on(Some("1")), vec![on(None)], keep),
+            (&on(Some("1")), vec![on(Some("2"))], end.clone()),
+            // The host is now the app's own.
+            (&on(Some("1")), vec![unlisted.clone()], end),
+        ] {
+            assert_eq!(bound.change(&list), change, "{bound:?} with {list:?}");
+        }
     }
 
     #[test]

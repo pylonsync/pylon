@@ -23,7 +23,8 @@
 //! The server computes framing and connection headers, CORS headers, and its
 //! security headers itself, so an action may not set them. `Set-Cookie` is
 //! refused too: a webhook caller is a server, and a public webhook endpoint
-//! must not be able to write cookies on the app's domain.
+//! must not be able to write cookies on the app's domain. So is `X-Pylon-Nav`:
+//! the client router takes page data from a response with that header.
 //!
 //! The TypeScript helper applies the same rules so the error surfaces where
 //! the handler builds the response. This module is the enforcement point,
@@ -59,6 +60,8 @@ const RESERVED_HEADERS: &[&str] = &[
     "x-content-type-options",
     "x-frame-options",
     "x-xss-protection",
+    // Marks the navigation response of a page. Only the page renderer sends it.
+    "x-pylon-nav",
 ];
 
 /// Header name prefixes the server owns (CORS).
@@ -343,6 +346,7 @@ mod tests {
             "Set-Cookie",
             "Access-Control-Allow-Origin",
             "X-Frame-Options",
+            "X-Pylon-Nav",
         ] {
             let err =
                 parse(&json!({ "__pylonResponse": 1, "headers": { name: "v" } })).unwrap_err();

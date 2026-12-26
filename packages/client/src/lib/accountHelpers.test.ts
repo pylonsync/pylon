@@ -6,7 +6,8 @@ mock.module("@pylonsync/react", () => ({
 	storageKey: (k: string) => `pylon:test:${k}`,
 }));
 
-const { ApiError, listLinkedAccounts, requestEmailChange, unlinkAccount } = await import("./api");
+const { ApiError, enrollTotp, listLinkedAccounts, requestEmailChange, unlinkAccount } =
+	await import("./api");
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -36,6 +37,17 @@ test("the proof goes in the body next to the new address", async () => {
 		newEmail: "new@example.com",
 		emailCode: "123456",
 	});
+});
+
+test("TOTP enrollment names and sends the proof", async () => {
+	answer(401, { error: { code: "PROOF_REQUIRED", message: "Prove it.", method: "email_code" } });
+	const err = await enrollTotp().catch((e) => e);
+	expect([err.code, err.method]).toEqual(["PROOF_REQUIRED", "email_code"]);
+
+	const calls = answer(200, { secret: "s", url: "otpauth://x", issuer: "i", account: "a" });
+	await enrollTotp({ emailCode: "123456" });
+	expect(calls[0]?.url).toBe("http://test.invalid/api/auth/totp/enroll");
+	expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ emailCode: "123456" });
 });
 
 test("linked accounts are listed and removed by id", async () => {

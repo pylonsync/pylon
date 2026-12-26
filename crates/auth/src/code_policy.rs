@@ -152,10 +152,22 @@ pub fn email_key(email: &str) -> String {
     format!("email:{email}")
 }
 
-/// Ledger key for the codes that confirm an email change of `user_id`, sent to
+/// What a signed-in user confirms with a code sent to their own address. A
+/// code works for one purpose, and none of them signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodePurpose {
+    EmailChange,
+    TotpEnroll,
+}
+
+/// Ledger key for the codes that confirm `purpose` for `user_id`, sent to
 /// their current address `email`.
-pub fn email_change_key(user_id: &str, email: &str) -> String {
-    format!("email-change:{user_id}:{email}")
+pub fn purpose_key(purpose: CodePurpose, user_id: &str, email: &str) -> String {
+    let purpose = match purpose {
+        CodePurpose::EmailChange => "email-change",
+        CodePurpose::TotpEnroll => "totp-enroll",
+    };
+    format!("{purpose}:{user_id}:{email}")
 }
 
 /// Ledger key for a phone identifier (E.164).
@@ -175,8 +187,8 @@ pub trait CodeFailureLedger: Send + Sync {
     fn record(&self, key: &str, at: u64);
     /// Events for `key` at or after `since`.
     fn count_since(&self, key: &str, since: u64) -> u32;
-    /// The earliest event for `key` at or after `since`, if any.
-    fn oldest_since(&self, key: &str, since: u64) -> Option<u64>;
+    /// The latest event for `key` at or after `since`, if any.
+    fn newest_since(&self, key: &str, since: u64) -> Option<u64>;
     /// Forget every event for `key`.
     fn clear(&self, key: &str);
     /// Drop records older than `before`. Called opportunistically.
@@ -211,7 +223,7 @@ impl CodeFailureLedger for InMemoryCodeFailureLedger {
             })
             .unwrap_or(0)
     }
-    fn oldest_since(&self, key: &str, since: u64) -> Option<u64> {
+    fn newest_since(&self, key: &str, since: u64) -> Option<u64> {
         self.failures
             .lock()
             .ok()?
@@ -219,7 +231,7 @@ impl CodeFailureLedger for InMemoryCodeFailureLedger {
             .iter()
             .copied()
             .filter(|t| *t >= since)
-            .min()
+            .max()
     }
     fn clear(&self, key: &str) {
         if let Ok(mut m) = self.failures.lock() {
@@ -343,7 +355,7 @@ impl CodeGuard {
         };
         // An event `spacing` seconds old no longer blocks.
         let blocking_since = (now + 1).saturating_sub(spacing);
-        if let Some(last) = self.ledger.oldest_since(&sends, blocking_since) {
+        if let Some(last) = self.ledger.newest_since(&sends, blocking_since) {
             return SendPlan::Wait((last + spacing).saturating_sub(now).max(1));
         }
 
@@ -628,12 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_counts_from_the_last_send() {
+        let guard = CodeGuard::default();
+        let t0 = 1_000_000;
+        for n in 0..FAST_SENDS_PER_HOUR as u64 {
+            issued(guard.plan_send(KEY, None, None, SPACING, t0 + n * SPACING));
+        }
+        let last = t0 + (FAST_SENDS_PER_HOUR as u64 - 1) * SPACING;
+        let SendPlan::Wait(wait) = guard.plan_send(KEY, None, None, SPACING, last + 10) else {
+            panic!("sent too early");
+        };
+        assert_eq!(wait, SLOW_SEND_SECS - 10);
+        issued(guard.plan_send(KEY, None, None, SPACING, last + 10 + wait));
+    }
+
+    #[test]
     fn prune_drops_old_records() {
         let ledger = InMemoryCodeFailureLedger::new();
         ledger.record("k", 10);
         ledger.record("k", 20);
+        ledger.record("k", 30);
         ledger.prune(15);
-        assert_eq!(ledger.count_since("k", 0), 1);
-        assert_eq!(ledger.oldest_since("k", 0), Some(20));
+        assert_eq!(ledger.count_since("k", 0), 2);
+        assert_eq!(ledger.newest_since("k", 0), Some(30));
     }
 }

@@ -388,6 +388,20 @@ enum RelayEnd {
     ClientGone,
 }
 
+/// Whether a header of the machine's response goes to the client. This server
+/// frames the body itself, and only its page renderer sends the page mark.
+fn is_relayed_header(name: &str) -> bool {
+    ![
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "x-pylon-nav",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}
+
 /// Relay the machine's response (its head already read) through `hyper`'s
 /// unbuffered streaming response.
 ///
@@ -417,15 +431,7 @@ fn relay_stream_to_request<R: std::io::BufRead>(
     };
     let mut out_headers = Vec::new();
     for (k, v) in headers {
-        let framing = [
-            "transfer-encoding",
-            "content-length",
-            "connection",
-            "keep-alive",
-        ]
-        .iter()
-        .any(|f| k.eq_ignore_ascii_case(f));
-        if !framing {
+        if is_relayed_header(k) {
             if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
                 out_headers.push(h);
             }
@@ -504,15 +510,7 @@ fn relay_stream<R: std::io::BufRead, W: Write>(
     };
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status));
     for (k, v) in headers {
-        let framing = [
-            "transfer-encoding",
-            "content-length",
-            "connection",
-            "keep-alive",
-        ]
-        .iter()
-        .any(|f| k.eq_ignore_ascii_case(f));
-        if !framing {
+        if is_relayed_header(k) {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
     }
@@ -777,6 +775,14 @@ mod tests {
             out.ends_with("\r\n\r\n9\r\ndata: a\n\n\r\n0\r\n\r\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_relayed_response_never_has_the_page_mark() {
+        let headers = [("X-Pylon-Nav", "1"), ("X-Other", "a")];
+        let out = relayed(200, &[SSE, &headers].concat(), b"0\r\n\r\n", true);
+        assert!(out.contains("X-Other: a\r\n"), "{out}");
+        assert!(!out.to_ascii_lowercase().contains("x-pylon-nav"), "{out}");
     }
 
     /// A stream that broke off upstream (the machine died, a network cut)

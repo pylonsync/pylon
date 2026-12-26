@@ -196,6 +196,28 @@ fn a_session_of_a_tenant_host_is_bound_on_every_server() {
             assert!(a.get(&session.token).is_none());
             assert!(b.get(&session.token).is_none());
         }
+
+        // A host that no list has named yet: its sessions stay, and get the
+        // attachment when a list names one.
+        let new_host = format!("{user}.new");
+        let known = new_host.clone();
+        a.set_tenant_host_lookup(Arc::new(move |h: &str| {
+            (h == known).then(|| TenantHost {
+                binding: HostBinding::unlisted(h),
+                listed: false,
+            })
+        }));
+        let early = a.create_on(Some(&new_host), user.into(), None);
+        assert!(b.get_for(&early.token, elsewhere).is_none());
+        assert_eq!(b.end_detached(&[], later), Ok(0));
+        let named = HostBinding::new(&new_host, Some("7".into()));
+        assert_eq!(b.end_detached(std::slice::from_ref(&named), later), Ok(0));
+        for store in [&b, &server()] {
+            let stored = store.get_current(&early.token).unwrap();
+            assert_eq!(stored.bound_host, Some(named.clone()));
+        }
+        assert_eq!(b.end_detached(&[], later), Ok(1));
+        assert!(server().get(&early.token).is_none());
     });
 }
 

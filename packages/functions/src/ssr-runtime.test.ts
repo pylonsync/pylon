@@ -206,6 +206,16 @@ describe("reserved x-pylon-* header namespace (cache-proof forgery fence)", () =
     expect(out2["x-pylon-cacheable"]).toBeUndefined();
   });
 
+  test("finalizeHeaders: a page or a route handler cannot set the page mark", () => {
+    const out = finalizeHeaders(
+      { status: 200, headers: { "x-pylon-nav": "1" }, cookies: [] },
+      { "X-Pylon-Nav": "1", "x-ok": "1" },
+    );
+    const names = Object.keys(out).map((k) => k.toLowerCase());
+    expect(names).toContain("x-ok");
+    expect(names).not.toContain("x-pylon-nav");
+  });
+
   test("finalizeHeaders: 3xx open-redirect guard on setHeader('location') / returned headers", () => {
     const st = (status: number, location: string) => ({
       status,

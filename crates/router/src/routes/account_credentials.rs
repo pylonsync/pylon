@@ -16,11 +16,12 @@ use super::auth::{
 };
 use crate::{is_email_unverified, json_error, json_error_safe, redact_email, RouterContext};
 use pylon_auth::audit::AuditAction;
+use pylon_auth::code_policy::CodePurpose;
 use pylon_auth::email_templates::{self, EmailTemplate};
 use pylon_auth::rate_limit::AuthBucket;
 use pylon_auth::trusted_device::{TrustedDevice, DEFAULT_TRUST_LIFETIME_SECS, TRUST_COOKIE_NAME};
 use pylon_auth::verification::{TokenKind, VerificationError};
-use pylon_auth::Session;
+use pylon_auth::{Session, Unlink};
 use pylon_http::HttpMethod;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -45,7 +46,7 @@ pub(super) fn handle(
         (HttpMethod::Post, "/api/auth/password/change") => change_password(ctx, body, auth_token),
         (HttpMethod::Post, "/api/auth/password/reset/complete") => complete_reset(ctx, body),
         (HttpMethod::Post, "/api/auth/email/change/send-code") => {
-            send_email_change_code(ctx, body, auth_token)
+            send_proof_code(ctx, body, auth_token, CodePurpose::EmailChange)
         }
         (HttpMethod::Post, "/api/auth/email/change/request") => {
             request_email_change(ctx, body, auth_token)
@@ -53,7 +54,10 @@ pub(super) fn handle(
         (HttpMethod::Post, "/api/auth/email/change/confirm") => {
             confirm_email_change(ctx, body, auth_token)
         }
-        (HttpMethod::Post, "/api/auth/totp/enroll") => enroll_totp(ctx, body),
+        (HttpMethod::Post, "/api/auth/totp/enroll") => enroll_totp(ctx, body, auth_token),
+        (HttpMethod::Post, "/api/auth/totp/enroll/send-code") => {
+            send_proof_code(ctx, body, auth_token, CodePurpose::TotpEnroll)
+        }
         (HttpMethod::Post, "/api/auth/totp/verify") => verify_totp(ctx, body, auth_token),
         (HttpMethod::Post, "/api/auth/totp/disable") => disable_totp(ctx, body),
         (HttpMethod::Get, "/api/auth/accounts") => list_accounts(ctx, auth_token),
@@ -329,12 +333,17 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
     if let Err(e) = pylon_auth::password::validate_length(new_password) {
         return Err((400, json_error("WEAK_PASSWORD", &e.to_string())));
     }
+    let invalid = |e: VerificationError| (401, json_error("INVALID_TOKEN", &e.to_string()));
+    // Anyone can send a made-up token. It must not cost a password hash.
+    ctx.verification
+        .check(token, TokenKind::PasswordReset)
+        .map_err(invalid)?;
     refuse(pwned_password_error(new_password))?;
     let new_hash = json!(pylon_auth::password::hash_password(new_password));
     let consumed = ctx
         .verification
         .consume(token, TokenKind::PasswordReset)
-        .map_err(|e| (401, json_error("INVALID_TOKEN", &e.to_string())))?;
+        .map_err(invalid)?;
     let gone = || {
         (
             404,
@@ -429,18 +438,19 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
     ))
 }
 
-// ─── Email change ───────────────────────────────────────────────────────
+// ─── Fresh proof ────────────────────────────────────────────────────────
 
-/// What a user must show, next to the session, to change the email address.
+/// What a user must show, next to the session, to change the email address or
+/// to turn TOTP on. A stolen session alone must not do either.
 #[derive(Clone, Copy, PartialEq)]
-enum EmailChangeProof {
+enum FreshProof {
     Totp,
     Password,
     EmailCode,
     RecentSignIn,
 }
 
-impl EmailChangeProof {
+impl FreshProof {
     /// The strongest proof the account can give.
     fn of(ctx: &RouterContext, row: &Value) -> Self {
         if totp_enabled(row) {
@@ -473,16 +483,18 @@ impl EmailChangeProof {
         }
     }
 
-    fn required(self) -> Response {
-        let message = match self {
-            Self::Totp => "Enter a code from your authenticator app to change the email address.",
-            Self::Password => "Enter your current password to change the email address.",
-            Self::EmailCode => {
-                "Enter the code sent to your current email address to change the email address."
-            }
-            Self::RecentSignIn => "Sign in again to change the email address.",
+    fn required(self, purpose: CodePurpose) -> Response {
+        let step = match self {
+            Self::Totp => "Enter a code from your authenticator app",
+            Self::Password => "Enter your current password",
+            Self::EmailCode => "Enter the code sent to your current email address",
+            Self::RecentSignIn => "Sign in again",
         };
-        self.refused(401, "PROOF_REQUIRED", message)
+        let action = match purpose {
+            CodePurpose::EmailChange => "change the email address",
+            CodePurpose::TotpEnroll => "add an authenticator app",
+        };
+        self.refused(401, "PROOF_REQUIRED", &format!("{step} to {action}."))
     }
 
     fn refused(self, status: u16, code: &str, message: &str) -> Response {
@@ -514,24 +526,25 @@ fn inbox_is_proven(ctx: &RouterContext, row: &Value) -> bool {
 }
 
 /// Check the proof in `data`. A single-use proof is used up.
-fn check_email_change_proof(
+fn check_proof(
     ctx: &RouterContext,
+    purpose: CodePurpose,
     session: &Session,
     row: &Value,
     data: &Value,
 ) -> Result<(), Response> {
-    let method = EmailChangeProof::of(ctx, row);
+    let method = FreshProof::of(ctx, row);
     let Some(field) = method.field() else {
         let age = crate::org_resync::now_secs().saturating_sub(session.created_at);
         return if age <= RECENT_SIGN_IN_SECS {
             Ok(())
         } else {
-            Err(method.required())
+            Err(method.required(purpose))
         };
     };
     let given = text(data, field).trim();
     if given.is_empty() {
-        return Err(method.required());
+        return Err(method.required(purpose));
     }
     let user_id = session.user_id.as_str();
     refuse(rate_limited(
@@ -542,68 +555,68 @@ fn check_email_change_proof(
     ))
     .map_err(|refused| method.with_method(refused))?;
     match method {
-        EmailChangeProof::Totp => {
+        FreshProof::Totp => {
             let accepted = pylon_auth::totp::verify_now(&totp_secret(row)?, given)
                 || use_backup_code(ctx, user_id, row, given)?;
             if !accepted {
                 return Err(method.refused(401, "INVALID_TOTP_CODE", "Wrong code"));
             }
         }
-        EmailChangeProof::Password => {
+        FreshProof::Password => {
             // Not trimmed: a password may start or end with a space.
             let password = text(data, field);
             if !pylon_auth::password::verify_password(password, text(row, "passwordHash")) {
                 return Err(method.refused(401, "WRONG_PASSWORD", "Current password is incorrect"));
             }
         }
-        EmailChangeProof::EmailCode => ctx
+        FreshProof::EmailCode => ctx
             .magic_codes
-            .try_verify_email_change(user_id, text(row, "email"), given, ctx.peer_ip)
+            .try_verify_for(purpose, user_id, text(row, "email"), given, ctx.peer_ip)
             .map_err(|e| method.with_method(code_refused(e)))?,
-        EmailChangeProof::RecentSignIn => {}
+        FreshProof::RecentSignIn => {}
     }
     Ok(())
 }
 
-/// `POST /api/auth/email/change/send-code` `{emailBrand?}`
+/// `POST /api/auth/email/change/send-code` and
+/// `POST /api/auth/totp/enroll/send-code` `{emailBrand?}`
 ///
-/// Sends the `emailCode` of an email change to the CURRENT address.
-fn send_email_change_code(
+/// Sends the `emailCode` for `purpose` to the CURRENT address.
+fn send_proof_code(
     ctx: &RouterContext,
     body: &str,
     auth_token: Option<&str>,
+    purpose: CodePurpose,
 ) -> Result<Response, Response> {
-    let session = require_current_session(ctx, auth_token, "Email change requires a session")?;
+    let session = require_current_session(ctx, auth_token, "This code requires a session")?;
     let row = user_row(ctx, &session.user_id)?;
-    let method = EmailChangeProof::of(ctx, &row);
-    if method != EmailChangeProof::EmailCode {
+    let method = FreshProof::of(ctx, &row);
+    if method != FreshProof::EmailCode {
         return Err(method.refused(
             400,
             "EMAIL_CODE_NOT_ACCEPTED",
-            "This account changes its email address with another proof.",
+            "This account confirms the change in another way.",
         ));
     }
     refuse(rate_limited(
         ctx,
         AuthBucket::Send,
         Some(&session.user_id),
-        "Too many email-change requests",
+        "Too many code requests",
     ))?;
     let email = text(&row, "email");
     let code = ctx
         .magic_codes
-        .try_create_for_email_change(&session.user_id, email, ctx.peer_ip)
+        .try_create_for(purpose, &session.user_id, email, ctx.peer_ip)
         .map_err(|e| code_send_refused(ctx, e, "A code was requested too recently."))?;
     let brand = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|data| email_templates::brand_from_body(&data));
-    let sent = send_mail(
-        ctx,
-        email,
-        EmailTemplate::EmailChangeCode,
-        &[("code", &code)],
-        brand,
-    );
+    let template = match purpose {
+        CodePurpose::EmailChange => EmailTemplate::EmailChangeCode,
+        CodePurpose::TotpEnroll => EmailTemplate::TotpEnrollCode,
+    };
+    let sent = send_mail(ctx, email, template, &[("code", &code)], brand);
     if !sent && !ctx.is_dev {
         return Err((
             500,
@@ -617,12 +630,14 @@ fn send_email_change_code(
     Ok((200, answer.to_string()))
 }
 
+// ─── Email change ───────────────────────────────────────────────────────
+
 /// `POST /api/auth/email/change/request`
 /// `{newEmail, code? | currentPassword? | emailCode?}`
 ///
 /// Sends a link to the new address. Nothing changes until the user opens it
 /// while signed in. Without the proof the account needs
-/// ([`EmailChangeProof`]) the answer is 401 `PROOF_REQUIRED`.
+/// ([`FreshProof`]) the answer is 401 `PROOF_REQUIRED`.
 fn request_email_change(
     ctx: &RouterContext,
     body: &str,
@@ -637,7 +652,7 @@ fn request_email_change(
         return Err((400, json_error("INVALID_EMAIL", "valid newEmail required")));
     }
     let row = user_row(ctx, user_id)?;
-    check_email_change_proof(ctx, &session, &row, &data)?;
+    check_proof(ctx, CodePurpose::EmailChange, &session, &row, &data)?;
     refuse(rate_limited(
         ctx,
         AuthBucket::Send,
@@ -666,15 +681,15 @@ fn request_email_change(
         )
     };
     // Only the last request counts.
-    ctx.verification
-        .discard_email_changes(user_id)
+    let minted = ctx
+        .verification
+        .mint_only(
+            TokenKind::EmailChange,
+            &new_email,
+            user_id,
+            Some(new_email.clone()),
+        )
         .map_err(storage)?;
-    let minted = ctx.verification.mint(
-        TokenKind::EmailChange,
-        &new_email,
-        Some(user_id.to_string()),
-        Some(new_email.clone()),
-    );
     // Whatever ended the session also voided the pending changes, maybe before
     // this one was stored.
     if let Err(refused) = require_current_session(ctx, auth_token, SESSION) {
@@ -912,18 +927,45 @@ fn use_backup_code(
     }
 }
 
-/// `POST /api/auth/totp/enroll` `{code?}`
+/// Turn TOTP off again when the session that turned it on, or stored its first
+/// secret, ended in the meantime. Whoever ended it did not see that write.
+fn undo_first_enrollment(
+    ctx: &RouterContext,
+    user_id: &str,
+    secret: &Value,
+    verified: bool,
+) -> Result<(), Response> {
+    ctx.store
+        .update_if_matches(
+            user_entity(ctx),
+            user_id,
+            &json!({ "totpSecret": secret, "totpVerified": verified }),
+            &json!({ "totpSecret": null, "totpVerified": false }),
+        )
+        .map(|_| ())
+        .map_err(|e| store_failure(&e))
+}
+
+const ENROLLMENT: &str = "TOTP enrollment requires a session";
+
+/// `POST /api/auth/totp/enroll` `{currentPassword? | emailCode? | code?}`
 ///
 /// Returns a new secret. It counts once `/totp/verify` accepted a code from
-/// it. When TOTP is already on, `code` must be a current code, and the old
-/// secret keeps working until then.
-fn enroll_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
-    let user_id = session_user(ctx, "TOTP enrollment requires a session")?;
+/// it. The first enrollment needs the account's [`FreshProof`], or the answer
+/// is 401 `PROOF_REQUIRED`. When TOTP is already on, `code` must be a current
+/// code, and the old secret keeps working until then.
+fn enroll_totp(
+    ctx: &RouterContext,
+    body: &str,
+    auth_token: Option<&str>,
+) -> Result<Response, Response> {
+    let session = require_current_session(ctx, auth_token, ENROLLMENT)?;
+    let user_id = session.user_id.clone();
     let row = user_row(ctx, &user_id)?;
     let enabled = totp_enabled(&row);
+    let data: Value = serde_json::from_str(body).unwrap_or_default();
     if enabled {
         refuse(totp_rate_limited(ctx, &user_id))?;
-        let data: Value = serde_json::from_str(body).unwrap_or_default();
         if !pylon_auth::totp::verify_now(&totp_secret(&row)?, text(&data, "code").trim()) {
             return Err((
                 401,
@@ -946,6 +988,10 @@ fn enroll_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
     // store a secret without the key.
     let sealed = pylon_auth::totp::seal_secret_checked(&secret_b32, !ctx.is_dev)
         .map_err(|msg| (503, json_error("TOTP_ENCRYPTION_KEY_REQUIRED", &msg)))?;
+    if !enabled {
+        // Last, because it can use up an emailed code.
+        check_proof(ctx, CodePurpose::TotpEnroll, &session, &row, &data)?;
+    }
     if enabled {
         ctx.verification
             .store_pending_totp(&user_id, &sealed)
@@ -975,6 +1021,10 @@ fn enroll_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
             .map_err(|e| store_failure(&e))?;
         if !stored {
             return Err(totp_race("TOTP changed at the same time. Try again."));
+        }
+        if let Err(refused) = require_current_session(ctx, auth_token, ENROLLMENT) {
+            undo_first_enrollment(ctx, &user_id, &json!(sealed), false)?;
+            return Err(refused);
         }
     }
     Ok((
@@ -1064,6 +1114,10 @@ fn verify_totp(
                 .map_err(|e| store_failure(&e))?;
             if !stamped {
                 return Err(totp_race("TOTP changed at the same time. Try again."));
+            }
+            if let Err(refused) = require_current_session(ctx, auth_token, SESSION) {
+                undo_first_enrollment(ctx, &user_id, &row["totpSecret"], true)?;
+                return Err(refused);
             }
             enrolled = true;
         }
@@ -1193,44 +1247,55 @@ fn unlink_account(
 ) -> Result<Response, Response> {
     let session = require_current_session(ctx, auth_token, LINKED_ACCOUNTS)?;
     let user_id = session.user_id.as_str();
-    // Two requests at once must not remove the last two links.
-    let _one_at_a_time = lock_email_claim(user_id);
     let not_found = || {
         (
             404,
             json_error("ACCOUNT_NOT_FOUND", "The account is not linked"),
         )
     };
-    let (removed, others): (Vec<_>, Vec<_>) = linked_accounts(ctx, user_id)
+    let account = linked_accounts(ctx, user_id)
         .into_iter()
-        .partition(|a| a.id == id);
-    let account = removed.first().ok_or_else(not_found)?;
+        .find(|a| a.id == id)
+        .ok_or_else(not_found)?;
     let row = user_row(ctx, user_id)?;
     let has_phone = !text(&row, "phone").is_empty()
         && !matches!(
             row.get("phoneVerified"),
             None | Some(Value::Null | Value::Bool(false))
         );
-    let can_still_sign_in = !others.is_empty()
-        || !text(&row, "passwordHash").is_empty()
+    // The store counts the other links itself, in one step with the delete.
+    // What is read here is not removed on condition that a link is left, so a
+    // removal at the same time ends as if it came after this request.
+    let has_other_way = !text(&row, "passwordHash").is_empty()
         || inbox_is_proven(ctx, &row)
         || has_phone
         || !text(&row, "walletAddress").is_empty()
         || !ctx.passkeys.list_for_user(user_id).is_empty();
-    if !can_still_sign_in {
-        return Err((
-            409,
-            json_error(
-                "LAST_SIGN_IN_METHOD",
-                "This is the only way to sign in to the account. Add another one first.",
-            ),
-        ));
-    }
-    if !ctx
+    match ctx
         .account_store
-        .unlink(&account.provider_id, &account.account_id)
+        .unlink_unless_last(user_id, id, has_other_way)
     {
-        return Err(not_found());
+        Ok(Unlink::Removed) => {}
+        Ok(Unlink::NotFound) => return Err(not_found()),
+        Ok(Unlink::LastWay) => {
+            return Err((
+                409,
+                json_error(
+                    "LAST_SIGN_IN_METHOD",
+                    "This is the only way to sign in to the account. Add another one first.",
+                ),
+            ))
+        }
+        Err(e) => {
+            tracing::error!("[auth] removing a linked account of user {user_id} failed: {e}");
+            return Err((
+                503,
+                json_error(
+                    "CREDENTIAL_STORE_FAILED",
+                    "Could not remove the linked account. Try again.",
+                ),
+            ));
+        }
     }
     ctx.audit.log(
         audit(ctx, AuditAction::OauthUnlink)

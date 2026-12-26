@@ -434,7 +434,8 @@ Return the object that `ctx.response` gives you. A copy of it, or the
 result of another action that called `ctx.response`, is sent as JSON.
 `status` must be 200-599. The server sets `Content-Length`,
 `Connection`, `Transfer-Encoding`, CORS, and its security headers, so an
-action cannot set those, and it cannot set `Set-Cookie`. Header values
+action cannot set those, and it cannot set `Set-Cookie` or `X-Pylon-Nav`. If you forward the
+headers of another response, leave these out. Header values
 with CR, LF, or non-ASCII characters are rejected.
 
 This Twilio receiver verifies `X-Twilio-Signature`, hands the message

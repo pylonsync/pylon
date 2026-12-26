@@ -139,6 +139,9 @@ The handoff errors are:
 | 403 | `HANDOFF_OTHER_BROWSER` | The browser does not have the binding cookie. |
 | 403 | `HANDOFF_HOST_NOT_TRUSTED` | The domain was detached after the sign-in started. |
 
+The handoff codes are stored with the other auth state (SQLite or Postgres), so
+a sign-in that starts on one machine can finish on another.
+
 ### A session works on one domain
 
 A session made on a customer's domain works only on that domain. This holds for
@@ -158,15 +161,19 @@ session. On another host, also on your own, the request has no user.
 
 Your own hosts are the hosts of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`,
 `PYLON_TRUSTED_HOSTS` and `auth.trustedOrigins` (or `PYLON_TRUSTED_ORIGINS`),
-and the hosts that share your session cookie through `PYLON_COOKIE_DOMAIN`. If
-your project has a second domain of its own, add it to `PYLON_TRUSTED_HOSTS`, so
-that a session made there works on your other hosts too.
+and the hosts that share your session cookie through `PYLON_COOKIE_DOMAIN`.
+On Pylon Cloud, your project's own domains count too when they are ready. If
+a session made on another host of yours must work on all your hosts, add that
+host to `PYLON_TRUSTED_HOSTS`.
+
+A new domain can get requests before the next refresh. A session made on a host
+that Pylon does not know yet works on that host only. If the host becomes a
+customer's domain, the session ends when you detach it. If it does not (your
+app's `<app>.fly.dev` address, for example), the session stays, but works on that
+host only.
 
 ### Requests from a customer's domain to another host
 
 A page on a customer's domain can use the session cookie only with that same
 domain, over https. The CORS, CSRF, WebSocket and SSE checks use this one rule.
 Call the API with relative URLs (`/api/...`) from these pages.
-
-The handoff codes are stored with the other auth state (SQLite or Postgres), so
-a sign-in that starts on one machine can finish on another.

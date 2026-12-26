@@ -21,6 +21,12 @@
 //! again. Without `tenants`, a listed host that the app's configuration does
 //! not name (see [`OwnHosts`]) counts as a tenant host.
 //!
+//! A host that is neither on the list nor one of the app's own can be a tenant
+//! domain that the next refresh lists. A session made there is bound to it, and
+//! gets the attachment when a list names one. If no list ever does (the app's
+//! `<app>.fly.dev` address, an own domain that is not ready yet), the session
+//! stays, and works on that host only.
+//!
 //! With no list (self-host, or `PYLON_CLOUD_URL` / `PYLON_DOMAINS_TOKEN`
 //! unset), no host is trusted here. A failed refresh keeps the last list and
 //! ends no session. Hosts match exactly (no wildcards).
@@ -136,13 +142,17 @@ impl HostList {
         Ok(Self { hosts, tenants })
     }
 
-    /// Every host on the list, with its attachment where one is known.
-    fn attached(&self) -> Vec<HostBinding> {
+    /// Every host on the list, as [`HostBinding::change`] takes them.
+    fn attached(&self, own: &OwnHosts) -> Vec<HostBinding> {
         self.hosts
             .iter()
-            .map(|host| {
-                let id = self.tenants.as_ref().and_then(|t| t.get(host));
-                HostBinding::new(host, id.cloned())
+            .map(|host| match &self.tenants {
+                Some(tenants) => match tenants.get(host) {
+                    Some(id) => HostBinding::new(host, Some(id.clone())),
+                    None => HostBinding::unlisted(host),
+                },
+                None if own.has(host) => HostBinding::unlisted(host),
+                None => HostBinding::new(host, None),
             })
             .collect()
     }
@@ -169,33 +179,32 @@ impl Known {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The tenant host that `host` (lowercase, no port) is. Until a list has
-    /// loaded, that is every host the configuration does not name.
+    /// The tenant host that `host` (lowercase, no port) is, or can be: a host
+    /// that is neither on the list nor an own host is an unlisted one. `None`
+    /// for an own host.
     fn tenant_host(&self, host: &str) -> Option<TenantHost> {
         let list = self.list();
-        let attachment = match list.as_ref() {
-            None if self.own.has(host) => return None,
-            None => None,
-            Some(HostList {
-                tenants: Some(tenants),
-                ..
-            }) => {
-                let id = tenants.get(host)?;
-                if self.own.shares_cookies(host, Some(tenants)) {
-                    return None;
-                }
-                Some(id.clone())
-            }
-            Some(list) => {
-                if !list.hosts.contains(host) || self.own.has(host) {
-                    return None;
-                }
-                None
-            }
-        };
+        let tenants = list.as_ref().and_then(|l| l.tenants.as_ref());
+        if let Some(id) = tenants.and_then(|t| t.get(host)) {
+            return (!self.own.shares_cookies(host, tenants)).then(|| TenantHost {
+                binding: HostBinding::new(host, Some(id.clone())),
+                listed: true,
+            });
+        }
+        if self.own.has(host) || !can_be_a_domain(host) {
+            return None;
+        }
+        let on_list = list.as_ref().is_some_and(|l| l.hosts.contains(host));
+        if on_list && tenants.is_some() {
+            return None;
+        }
         Some(TenantHost {
-            binding: HostBinding::new(host, attachment),
-            listed: list.is_some(),
+            binding: if on_list {
+                HostBinding::new(host, None)
+            } else {
+                HostBinding::unlisted(host)
+            },
+            listed: on_list,
         })
     }
 
@@ -217,6 +226,18 @@ impl Known {
         let tenant = named && self.tenant_host(&host).is_some();
         (own_page || tenant).then_some(own_page)
     }
+}
+
+/// Whether `host` can be a public domain. An IP address and a private name
+/// cannot, so a customer cannot attach one.
+fn can_be_a_domain(host: &str) -> bool {
+    let is_private = [".internal", ".flycast", ".local"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix));
+    host.contains('.')
+        && !host.starts_with('[')
+        && !is_private
+        && host.parse::<std::net::IpAddr>().is_err()
 }
 
 struct TenantHosts {
@@ -295,7 +316,7 @@ impl TenantHosts {
                 return false;
             }
         };
-        let attached = list.attached();
+        let attached = list.attached(&self.known.own);
         *self
             .known
             .list
@@ -500,10 +521,16 @@ pub(crate) mod tests {
             "app.example.com",
             "docs.example.com",
             "localhost",
-            "not.listed.com",
+            "10.0.0.7",
+            "[fdaa::3]",
+            "web",
+            "myapp.internal",
         ] {
             assert_eq!(list.tenant_host(host), None, "{host}");
         }
+        let unknown = list.tenant_host("not.listed.com").unwrap();
+        assert!(!unknown.listed);
+        assert_eq!(unknown.binding, HostBinding::unlisted("not.listed.com"));
         // The cookie domain does not reach the app's own host.
         assert!(list.tenant_host("help.shared.test").is_some());
         let shared = known(body, own(&[], Some(".example.com")));
@@ -618,6 +645,57 @@ pub(crate) mod tests {
         assert!(live(&other) && live(&app));
         assert!(th.refresh(later));
         assert!(!live(&tenant));
+    }
+
+    /// A sign-in on a new domain before the list has it: the session is bound
+    /// at once, and ends with the domain. A host that never gets on the list
+    /// keeps its sessions.
+    #[test]
+    fn a_sign_in_before_the_list_names_the_host_is_bound_to_it() {
+        const LISTED: &str = r#"{"hosts":["own.test","t.test"],"tenants":{"t.test":"1"}}"#;
+        const EMPTY: &str = r#"{"hosts":["own.test"],"tenants":{}}"#;
+        let url = control_plane(vec![
+            (200, r#"{"hosts":[],"tenants":{}}"#),
+            (200, LISTED),
+            (200, EMPTY),
+            (200, LISTED),
+            (200, r#"{"hosts":[],"tenants":{}}"#),
+        ]);
+        let th: &'static TenantHosts =
+            Box::leak(Box::new(TenantHosts::new(&url, "t".into(), own(&[], None))));
+        let store = Arc::new(SessionStore::new());
+        th.watch(&store);
+        let sign_in = |host: &str| store.create_on(Some(host), "a".into(), None);
+        let works = |s: &pylon_auth::Session, host: &str| {
+            let used = pylon_auth::SessionUse::Token { host: Some(host) };
+            store.get_for(&s.token, used).is_some()
+        };
+        let later = now_secs() + 3600;
+        let before_any_list = sign_in("t.test");
+        assert!(th.refresh(later));
+        let tenant = sign_in("t.test");
+        let owner = sign_in("own.test");
+        let never = sign_in("myapp.fly.dev");
+        let all = [
+            (&before_any_list, "t.test"),
+            (&tenant, "t.test"),
+            (&owner, "own.test"),
+            (&never, "myapp.fly.dev"),
+        ];
+        for (session, host) in all {
+            assert!(works(session, host) && !works(session, "app.example.com"));
+        }
+        assert!(th.refresh(later));
+        for (session, host) in all {
+            assert!(works(session, host) && !works(session, "app.example.com"));
+        }
+        // The app's own domain is known now.
+        assert_eq!(sign_in("own.test").bound_host, None);
+        for _ in 0..3 {
+            assert!(th.refresh(later));
+            assert!(!works(&tenant, "t.test") && !works(&before_any_list, "t.test"));
+            assert!(works(&owner, "own.test") && works(&never, "myapp.fly.dev"));
+        }
     }
 
     /// The control plane names a new attachment: the old sessions end, even

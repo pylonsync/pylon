@@ -67,7 +67,7 @@ pub mod totp;
 pub mod webauthn;
 
 pub use cookie::{extract_token as extract_session_cookie, CookieConfig, SameSite};
-pub use session_host::{HostBinding, SessionUse, TenantHost, TenantHostLookup};
+pub use session_host::{HostBinding, HostChange, SessionUse, TenantHost, TenantHostLookup};
 
 use serde::{Deserialize, Serialize};
 
@@ -2664,15 +2664,16 @@ impl MagicCodeStore {
         )
     }
 
-    /// The code that confirms an email change of `user_id`, for their current
-    /// address `email`. It does not sign in.
-    pub fn try_create_for_email_change(
+    /// The code that confirms `purpose` for `user_id`, for their current
+    /// address `email`. It does nothing else.
+    pub fn try_create_for(
         &self,
+        purpose: code_policy::CodePurpose,
         user_id: &str,
         email: &str,
         peer_ip: &str,
     ) -> Result<String, MagicCodeError> {
-        let key = code_policy::email_change_key(user_id, email);
+        let key = code_policy::purpose_key(purpose, user_id, email);
         self.create_at(&key, &key, email, peer_ip, now_secs())
     }
 
@@ -2757,15 +2758,16 @@ impl MagicCodeStore {
         )
     }
 
-    /// Verify a code from [`Self::try_create_for_email_change`].
-    pub fn try_verify_email_change(
+    /// Verify a code from [`Self::try_create_for`].
+    pub fn try_verify_for(
         &self,
+        purpose: code_policy::CodePurpose,
         user_id: &str,
         email: &str,
         code: &str,
         peer_ip: &str,
     ) -> Result<(), MagicCodeError> {
-        let key = code_policy::email_change_key(user_id, email);
+        let key = code_policy::purpose_key(purpose, user_id, email);
         self.verify_at(&key, &key, code, peer_ip, now_secs())
     }
 
@@ -2864,10 +2866,11 @@ pub trait SessionBackend: Send + Sync {
     /// Bind the stored session to a host. `false` when the row is gone or
     /// has a host. No other write changes the host of a row.
     fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String>;
-    /// Remove the sessions bound to a host that is not one of `attached` and
-    /// created before `created_before`. Returns the token and the user id of
-    /// each.
-    fn remove_detached(
+    /// Apply [`HostBinding::change`] for `attached` to every bound session:
+    /// store the attachments it names, and remove the sessions it ends that
+    /// were created before `created_before`. Returns the token and the user id
+    /// of each removed one.
+    fn apply_attached(
         &self,
         attached: &[HostBinding],
         created_before: u64,
@@ -2879,6 +2882,11 @@ pub trait SessionBackend: Send + Sync {
     fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String>;
     /// Remove a session. `true` when this call removed the row.
     fn remove(&self, token: &str) -> Result<bool, String>;
+    /// Remove the session of `user_id` whose [`Session::id`] is `id`, whatever
+    /// its token is by now, and return its token. One step: a
+    /// [`rotate`](Self::rotate) at the same time either finds no row, or its
+    /// new row is removed here.
+    fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String>;
     /// Remove several sessions. Backends override it with one statement;
     /// the default removes them one at a time.
     fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
@@ -3388,22 +3396,37 @@ impl SessionStore {
         // Only the caller that replaces the old row keeps the new session.
         // When another request or server did it first, the old session was
         // revoked or refreshed there.
+        let removals = self.sessions.lock().unwrap().removals;
         let removed = match &self.backend {
             Some(b) => b.rotate(old_token, &new)?,
             None => true,
         };
-        let removed = {
+        let (removed, others_ended) = {
             let mut cache = self.sessions.lock().unwrap();
+            let others_ended = cache.removals != removals;
             let cached = cache.remove(old_token).is_some();
-            // With no backend, the map decides who removed it.
-            let removed = removed && (cached || self.backend.is_some());
+            // With no backend, the map decides who removed it. A revocation by
+            // id may already have removed the new token.
+            let removed =
+                removed && (cached || self.backend.is_some()) && !cache.absent.contains(&new.token);
             if removed {
                 cache.insert(new.clone());
+                if let (true, Some(cached)) = (others_ended, cache.by_token.get_mut(&new.token)) {
+                    cached.checked_at = 0;
+                }
             }
-            removed
+            (removed, others_ended)
         };
         self.sessions_ended([old.user_id.as_str()], SessionEnd::Revoked);
-        Ok(removed.then_some(new))
+        if !removed {
+            return Ok(None);
+        }
+        // A revocation that overlapped the rotation may have removed the new
+        // row before the new session was in memory.
+        if others_ended && self.backend.is_some() {
+            return Ok(self.get_stored(&new.token));
+        }
+        Ok(Some(new))
     }
 
     /// Every session in the store, including expired ones, with no
@@ -3580,6 +3603,40 @@ impl SessionStore {
         })
     }
 
+    /// End the session of `user_id` named by its [`Session::id`], also while a
+    /// refresh gives it another token. `Ok(false)` when there was none. `Err`
+    /// when the backend keeps the session. Safe to call again.
+    pub fn try_revoke_by_id(&self, user_id: &str, id: &str) -> Result<bool, String> {
+        let stored = match &self.backend {
+            Some(b) => b.remove_by_id(user_id, id)?,
+            None => None,
+        };
+        let ended = {
+            let mut cache = self.sessions.lock().unwrap();
+            // A refresh that is under way reads its new row again.
+            cache.removals += 1;
+            let mut ended = stored.is_some();
+            if let Some(token) = &stored {
+                cache.remove(token);
+            }
+            let cached = cache.token_by_id.get(id).cloned().filter(|token| {
+                cache
+                    .by_token
+                    .get(token)
+                    .is_some_and(|c| c.session.user_id == user_id)
+            });
+            if let Some(token) = cached {
+                cache.remove(&token);
+                ended = true;
+            }
+            ended
+        };
+        if ended {
+            self.sessions_ended([user_id], SessionEnd::Revoked);
+        }
+        Ok(ended)
+    }
+
     /// Remove a session, including one that only another server has in
     /// memory. `Ok(false)` when there was none. `Err` when the backend keeps
     /// the session: it still works. Safe to call again.
@@ -3725,6 +3782,16 @@ impl Account {
     }
 }
 
+/// The result of [`AccountBackend::unlink_unless_last`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlink {
+    Removed,
+    /// The user has no link with this id.
+    NotFound,
+    /// It is the only way the user can sign in. Kept.
+    LastWay,
+}
+
 /// Pluggable storage for account links. In-memory default ships with
 /// the crate; SQLite + Postgres impls live in `pylon-runtime`.
 pub trait AccountBackend: Send + Sync {
@@ -3750,6 +3817,15 @@ pub trait AccountBackend: Send + Sync {
     fn find_for_user(&self, user_id: &str) -> Vec<Account>;
     /// Remove a single provider link. Returns `true` if a row was removed.
     fn unlink(&self, provider_id: &str, account_id: &str) -> bool;
+    /// Remove the link `id` of `user_id`, unless it is their only link and
+    /// `has_other_way` is false. The check and the delete are one step: of two
+    /// calls that remove the last two links, one gets [`Unlink::LastWay`].
+    fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String>;
     /// Remove every account link for a user and return how many there
     /// were. Used during account deletion to ensure no OAuth references
     /// survive past a user row delete. MUST report failure: a link that
@@ -3837,6 +3913,25 @@ impl AccountBackend for InMemoryAccountBackend {
             .remove(&(provider_id.to_string(), account_id.to_string()))
             .is_some()
     }
+    fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let links = accounts.values().filter(|a| a.user_id == user_id);
+        let (this, others): (Vec<_>, Vec<_>) = links.partition(|a| a.id == id);
+        let Some(this) = this.first() else {
+            return Ok(Unlink::NotFound);
+        };
+        if others.is_empty() && !has_other_way {
+            return Ok(Unlink::LastWay);
+        }
+        let key = (this.provider_id.clone(), this.account_id.clone());
+        accounts.remove(&key);
+        Ok(Unlink::Removed)
+    }
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         let mut accounts = self.accounts.lock().unwrap();
         let before = accounts.len();
@@ -3917,6 +4012,16 @@ impl AccountStore {
 
     pub fn unlink(&self, provider_id: &str, account_id: &str) -> bool {
         self.backend.unlink(provider_id, account_id)
+    }
+
+    /// See [`AccountBackend::unlink_unless_last`].
+    pub fn unlink_unless_last(
+        &self,
+        user_id: &str,
+        id: &str,
+        has_other_way: bool,
+    ) -> Result<Unlink, String> {
+        self.backend.unlink_unless_last(user_id, id, has_other_way)
     }
 
     /// Every account in the store. Powers the Studio "Auth tables"
@@ -4639,20 +4744,25 @@ mod tests {
     }
 
     #[test]
-    fn magic_code_for_an_email_change_does_not_sign_in() {
+    fn a_code_for_one_purpose_does_nothing_else() {
+        use code_policy::CodePurpose::{EmailChange, TotpEnroll};
         let store = MagicCodeStore::new();
         let email = "a@example.com";
-        let code = store.try_create_for_email_change("u-1", email, "").unwrap();
+        let code = store.try_create_for(EmailChange, "u-1", email, "").unwrap();
         assert_eq!(
             store.try_verify(email, &code),
             Err(MagicCodeError::NotFound)
         );
         assert_eq!(
-            store.try_verify_email_change("u-2", email, &code, ""),
+            store.try_verify_for(EmailChange, "u-2", email, &code, ""),
             Err(MagicCodeError::NotFound)
         );
         assert_eq!(
-            store.try_verify_email_change("u-1", email, &code, ""),
+            store.try_verify_for(TotpEnroll, "u-1", email, &code, ""),
+            Err(MagicCodeError::NotFound)
+        );
+        assert_eq!(
+            store.try_verify_for(EmailChange, "u-1", email, &code, ""),
             Ok(())
         );
     }
@@ -5291,7 +5401,7 @@ mod tests {
             fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
                 Err("disk full".into())
             }
-            fn remove_detached(
+            fn apply_attached(
                 &self,
                 _: &[HostBinding],
                 _: u64,
@@ -5302,6 +5412,9 @@ mod tests {
                 Err("disk full".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
+                Err("disk full".into())
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
                 Err("disk full".into())
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
@@ -5379,22 +5492,26 @@ mod tests {
                 row.bound_host = Some(binding.clone());
                 Ok(true)
             }
-            fn remove_detached(
+            fn apply_attached(
                 &self,
                 attached: &[HostBinding],
                 created_before: u64,
             ) -> Result<Vec<(String, String)>, String> {
                 let mut rows = self.0.rows()?;
-                let ended: Vec<(String, String)> = rows
-                    .values()
-                    .filter(|s| s.created_at < created_before)
-                    .filter(|s| {
-                        s.bound_host
-                            .as_ref()
-                            .is_some_and(|b| !attached.iter().any(|a| a.is_same(b)))
-                    })
-                    .map(|s| (s.token.clone(), s.user_id.clone()))
-                    .collect();
+                let mut ended = Vec::new();
+                for s in rows.values_mut() {
+                    let Some(bound) = &mut s.bound_host else {
+                        continue;
+                    };
+                    match bound.change(attached) {
+                        HostChange::Keep => {}
+                        HostChange::Attach(id) => bound.attachment = id,
+                        HostChange::End if s.created_at < created_before => {
+                            ended.push((s.token.clone(), s.user_id.clone()));
+                        }
+                        HostChange::End => {}
+                    }
+                }
                 for (token, _) in &ended {
                     rows.remove(token);
                 }
@@ -5410,6 +5527,14 @@ mod tests {
             }
             fn remove(&self, token: &str) -> Result<bool, String> {
                 Ok(self.0.rows()?.remove(token).is_some())
+            }
+            fn remove_by_id(&self, user: &str, id: &str) -> Result<Option<String>, String> {
+                let mut rows = self.0.rows()?;
+                let token = rows
+                    .values()
+                    .find(|s| s.user_id == user && s.id == id)
+                    .map(|s| s.token.clone());
+                Ok(token.and_then(|t| rows.remove(&t)).map(|s| s.token))
             }
             fn remove_for_user(&self, user: &str) -> Result<usize, String> {
                 let mut rows = self.0.rows()?;
@@ -5472,7 +5597,7 @@ mod tests {
             fn bind_host(&self, _: &str, _: &HostBinding) -> Result<bool, String> {
                 Err("disk full".into())
             }
-            fn remove_detached(
+            fn apply_attached(
                 &self,
                 _: &[HostBinding],
                 _: u64,
@@ -5485,6 +5610,9 @@ mod tests {
             fn remove(&self, _: &str) -> Result<bool, String> {
                 self.0.batches.lock().unwrap().push((1, false));
                 Ok(true)
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
                 Ok(0)

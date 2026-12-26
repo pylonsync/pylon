@@ -182,32 +182,68 @@ describe("steering", () => {
     expect(result.text).toBe("done");
   });
 
-  test("text queued for a failed run does not reach a later admin generation", async () => {
+  /** The transcript after `next` continues a run of `first` that failed with
+   *  "left over" in its queue. */
+  async function continuedAfterFailure(
+    first: Caller,
+    next: Caller,
+    change?: (s: ReturnType<typeof store>) => void,
+  ) {
     const s = store();
     await expect(
-      call(s, {}, { userId: "u1" }, { input: "go" }, {
+      call(s, {}, first, { input: "go" }, {
         model: async () => {
-          await call(
-            s,
-            {},
-            { userId: "u1" },
-            { input: "left over", runId: s.rows("AgentRun")[0].id },
-          );
+          const runId = s.rows("AgentRun")[0].id;
+          await call(s, {}, first, { input: "left over", runId });
           throw new Error("provider down");
         },
       }),
     ).rejects.toThrow("provider down");
     const run = s.rows("AgentRun")[0];
     expect(run.pendingInput).toEqual(["left over"]);
+    change?.(s);
+    await call(s, {}, next, { input: "next turn", runId: run.id });
+    expect(run.pendingInput).toEqual([]);
+    return s.rows("AgentMessage").map((m) => m.content);
+  }
 
-    await call(
-      s,
-      {},
-      { userId: "u1", isAdmin: true },
-      { input: "server turn", runId: run.id },
-      { server: { context: null } },
-    );
-    expect(s.rows("AgentMessage").map((m) => m.content)).not.toContain("left over");
+  const member = { userId: "u1", tenantId: "t1", roles: ["member"] };
+
+  test("text left in the queue reaches a generation with the same or fewer rights", async () => {
+    for (const next of [member, { ...member, roles: [] }, { userId: "u1" }]) {
+      expect(await continuedAfterFailure(member, next)).toContain("left over");
+    }
+    const admin = { ...member, isAdmin: true };
+    expect(await continuedAfterFailure(admin, member)).toContain("left over");
+  });
+
+  test("text left in the queue does not reach a generation with other rights", async () => {
+    for (const [first, next] of [
+      [member, { ...member, isAdmin: true }],
+      [member, { ...member, roles: ["member", "owner"] }],
+      [member, { ...member, tenantId: "t2" }],
+      [{ userId: "u1" }, { userId: "u1", tenantId: "t1" }],
+    ] as [Caller, Caller][]) {
+      const texts = await continuedAfterFailure(first, next);
+      expect(texts).toContain("next turn");
+      expect(texts).not.toContain("left over");
+    }
+    // The run now belongs to somebody else.
+    const moved = await continuedAfterFailure(member, { ...member, userId: "u2" }, (s) => {
+      s.rows("AgentRun")[0].userId = "u2";
+    });
+    expect(moved).not.toContain("left over");
+  });
+
+  test("text left in the queue is dropped when its rights are not known", async () => {
+    const lost = await continuedAfterFailure(member, member, (s) => {
+      s.rows("_AgentGeneration").length = 0;
+    });
+    expect(lost).not.toContain("left over");
+    const older = await continuedAfterFailure(member, member, (s) => {
+      s.rows("_AgentGeneration")[0].streamId = "another";
+    });
+    expect(older).not.toContain("left over");
   });
 });
 

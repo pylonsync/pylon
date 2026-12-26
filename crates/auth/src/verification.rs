@@ -102,6 +102,10 @@ impl std::fmt::Display for VerificationError {
 
 pub trait VerificationBackend: Send + Sync {
     fn put(&self, token: &VerificationToken) -> Result<(), String>;
+    /// Store `token`, which has a user, and mark the unconsumed tokens of the
+    /// same kind and user as consumed at `now`. One step: after several calls
+    /// at the same time, one token is left.
+    fn put_only(&self, token: &VerificationToken, now: u64) -> Result<(), String>;
     fn get(&self, id: &str) -> Option<VerificationToken>;
     /// Lookup by `token_prefix` — backends index this column so
     /// `consume_by_plaintext` is one fast SQL hit per attempt.
@@ -139,6 +143,16 @@ impl VerificationBackend for InMemoryVerificationBackend {
             .lock()
             .unwrap()
             .insert(token.id.clone(), token.clone());
+        Ok(())
+    }
+    fn put_only(&self, token: &VerificationToken, now: u64) -> Result<(), String> {
+        let mut map = self.tokens.lock().unwrap();
+        for t in map.values_mut() {
+            if t.user_id == token.user_id && t.kind == token.kind && t.consumed_at.is_none() {
+                t.consumed_at = Some(now);
+            }
+        }
+        map.insert(token.id.clone(), token.clone());
         Ok(())
     }
     fn get(&self, id: &str) -> Option<VerificationToken> {
@@ -254,6 +268,19 @@ impl VerificationStore {
         minted
     }
 
+    /// Mint a token for `user_id` that replaces their earlier ones of `kind`.
+    pub fn mint_only(
+        &self,
+        kind: TokenKind,
+        email: &str,
+        user_id: &str,
+        payload: Option<String>,
+    ) -> Result<MintedToken, String> {
+        let minted = Self::new_token(kind, email, Some(user_id.to_string()), payload);
+        self.backend.put_only(&minted.token, now_secs())?;
+        Ok(minted)
+    }
+
     fn new_token(
         kind: TokenKind,
         email: &str,
@@ -298,6 +325,17 @@ impl VerificationStore {
         self.consume_checked(plaintext, expected_kind, None)
     }
 
+    /// Whether [`consume`](Self::consume) would accept the token now. Another
+    /// request can still use it first. For work to skip on a bad token.
+    pub fn check(
+        &self,
+        plaintext: &str,
+        expected_kind: TokenKind,
+    ) -> Result<(), VerificationError> {
+        self.find_live(plaintext, expected_kind, now_secs())
+            .map(|_| ())
+    }
+
     /// [`consume`](Self::consume) a token that must belong to `user_id`.
     pub fn consume_for_user(
         &self,
@@ -314,13 +352,32 @@ impl VerificationStore {
         expected_kind: TokenKind,
         user_id: Option<&str>,
     ) -> Result<VerificationToken, VerificationError> {
+        let now = now_secs();
+        let token = self.find_live(plaintext, expected_kind, now)?;
+        if user_id.is_some() && token.user_id.as_deref() != user_id {
+            return Err(VerificationError::WrongUser);
+        }
+        // Atomic mark-consumed; loses the race if another
+        // concurrent verify already did it.
+        if !self.backend.mark_consumed(&token.id, now) {
+            return Err(VerificationError::AlreadyConsumed);
+        }
+        Ok(token)
+    }
+
+    /// The stored token of `plaintext`, if it can be used at `now`.
+    fn find_live(
+        &self,
+        plaintext: &str,
+        expected_kind: TokenKind,
+        now: u64,
+    ) -> Result<VerificationToken, VerificationError> {
         let prefix: String = plaintext.chars().take(8).collect();
         // Constant-set HMAC prevents timing distinction from the
         // narrow prefix lookup. Per-row hash compare is also
         // constant-time via constant_time_eq.
         let expected_hash = hash_token(plaintext);
         let candidates = self.backend.by_prefix(&prefix);
-        let now = now_secs();
         for t in candidates {
             if !crate::constant_time_eq(t.token_hash.as_bytes(), expected_hash.as_bytes()) {
                 continue;
@@ -335,14 +392,6 @@ impl VerificationStore {
             if t.expires_at <= now {
                 return Err(VerificationError::Expired);
             }
-            if user_id.is_some() && t.user_id.as_deref() != user_id {
-                return Err(VerificationError::WrongUser);
-            }
-            // Atomic mark-consumed; loses the race if another
-            // concurrent verify already did it.
-            if !self.backend.mark_consumed(&t.id, now) {
-                return Err(VerificationError::AlreadyConsumed);
-            }
             return Ok(t);
         }
         Err(VerificationError::NotFound)
@@ -351,14 +400,9 @@ impl VerificationStore {
     /// Keep `sealed_secret` as the pending TOTP secret of `user_id`, in place
     /// of an earlier one.
     pub fn store_pending_totp(&self, user_id: &str, sealed_secret: &str) -> Result<(), String> {
-        self.discard_pending_totp(user_id)?;
-        let minted = Self::new_token(
-            TokenKind::TotpEnroll,
-            "",
-            Some(user_id.to_string()),
-            Some(sealed_secret.to_string()),
-        );
-        self.backend.put(&minted.token)
+        let sealed_secret = Some(sealed_secret.to_string());
+        self.mint_only(TokenKind::TotpEnroll, "", user_id, sealed_secret)
+            .map(|_| ())
     }
 
     /// The pending TOTP secret of `user_id`, sealed, with the id that

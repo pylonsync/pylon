@@ -5939,7 +5939,7 @@ mod auth_gate_tests {
             fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
                 Ok(false)
             }
-            fn remove_detached(
+            fn apply_attached(
                 &self,
                 _: &[pylon_auth::HostBinding],
                 _: u64,
@@ -5951,6 +5951,9 @@ mod auth_gate_tests {
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
                 Ok(true)
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
                 Ok(0)
@@ -7135,6 +7138,14 @@ mod auth_gate_tests {
             fn unlink(&self, _: &str, _: &str) -> bool {
                 false
             }
+            fn unlink_unless_last(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<pylon_auth::Unlink, String> {
+                Err("connection closed".into())
+            }
             fn delete_for_user(&self, _: &str) -> Result<usize, String> {
                 Err("connection closed".into())
             }
@@ -7182,7 +7193,7 @@ mod auth_gate_tests {
             fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
                 Err("connection closed".into())
             }
-            fn remove_detached(
+            fn apply_attached(
                 &self,
                 _: &[pylon_auth::HostBinding],
                 _: u64,
@@ -7193,6 +7204,9 @@ mod auth_gate_tests {
                 Err("unavailable".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn remove_by_id(&self, _: &str, _: &str) -> Result<Option<String>, String> {
                 Err("connection closed".into())
             }
             fn remove_for_user(&self, _: &str) -> Result<usize, String> {
@@ -7525,6 +7539,14 @@ mod auth_gate_tests {
             }
             fn unlink(&self, provider: &str, id: &str) -> bool {
                 self.links.unlink(provider, id)
+            }
+            fn unlink_unless_last(
+                &self,
+                user_id: &str,
+                id: &str,
+                has_other_way: bool,
+            ) -> Result<pylon_auth::Unlink, String> {
+                self.links.unlink_unless_last(user_id, id, has_other_way)
             }
             fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
                 self.links.delete_for_user(user_id)

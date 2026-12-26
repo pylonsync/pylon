@@ -43,7 +43,7 @@ describe("ctx.response", () => {
   });
 
   test("rejects headers the server owns, in any case", () => {
-    for (const name of ["Content-Length", "set-cookie", "Access-Control-Allow-Origin", "Connection"]) {
+    for (const name of ["Content-Length", "set-cookie", "Access-Control-Allow-Origin", "Connection", "X-Pylon-Nav"]) {
       expect(() => response({ headers: { [name]: "v" } })).toThrow("set by the server");
     }
   });

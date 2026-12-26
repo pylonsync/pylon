@@ -17,7 +17,8 @@ All endpoints are under `/api/auth/`. Enrollment and management require a real s
 
 | Endpoint | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `/totp/enroll` | POST | session | Mint a fresh TOTP secret + provisioning URL |
+| `/totp/enroll` | POST | session | Mint a fresh TOTP secret + provisioning URL (requires a fresh proof) |
+| `/totp/enroll/send-code` | POST | session | Email a code to the current address, as proof for `/totp/enroll` |
 | `/totp/verify` | POST | session | Confirm a TOTP code; finalize enrollment on first success |
 | `/totp/disable` | POST | session | Remove TOTP (requires a current code) |
 | `/totp/backup-codes/regenerate` | POST | session | Replace backup codes after verified enrollment (requires a current TOTP code) |
@@ -37,9 +38,43 @@ export const User = entity("User", {
 
 ## Enrolling
 
+A session is not enough to add an authenticator app. The user also gives one fresh proof. The account decides which one:
+
+| The account has | `method` | Field in the request |
+| --- | --- | --- |
+| A password | `password` | `currentPassword` |
+| A verified email, no password | `email_code` | `emailCode`: a code from `POST /totp/enroll/send-code` |
+| None of these (phone or wallet) | `recent_sign_in` | None. The user must have signed in during the last 10 minutes. A session refresh does not count as a sign-in |
+
 ```bash
 curl -X POST https://your-app/api/auth/totp/enroll \
-  -H 'Authorization: Bearer pylon_token'
+  -H 'Authorization: Bearer pylon_token' \
+  -H 'Content-Type: application/json' \
+  -d '{"currentPassword": "the-password"}'
+```
+
+Without the proof, the answer is `401` and names the method:
+
+```json
+{ "error": { "code": "PROOF_REQUIRED", "message": "Enter your current password to add an authenticator app.", "method": "password" } }
+```
+
+`/totp/enroll/send-code` answers `{ "sent": true, "email": "...", "codeLength": 6 }`. A code for an [email change](/auth/email-verification#changing-the-address) does not work here, and this code does not work there. To change the email, set `PYLON_EMAIL_TEMPLATE_TOTP_ENROLL_CODE_SUBJECT` and `_BODY` (`{{code}}`, `{{app_name}}`).
+
+From the SDK (`@pylonsync/react-native` has the same functions, with `AuthError`):
+
+```ts
+import { ApiError, enrollTotp, sendTotpEnrollCode, verifyTotp } from "@pylonsync/client";
+
+try {
+  showQrCode(await enrollTotp()); // a recent sign-in was enough
+} catch (err) {
+  if (!(err instanceof ApiError) || err.code !== "PROOF_REQUIRED") throw err;
+  if (err.method === "email_code") await sendTotpEnrollCode();
+  showProofInput(err.method); // your UI, which calls enrollTotp({ currentPassword }) or enrollTotp({ emailCode })
+}
+
+await verifyTotp(code); // the first code from the app
 ```
 
 Response:
@@ -55,7 +90,7 @@ Response:
 
 The client renders `url` as a QR code (or shows `secret` for manual entry). The user scans, opens their authenticator app, then calls `/totp/verify` with the current 6-digit code to finalize enrollment.
 
-Pylon persists the secret immediately, in `totpVerified=false` state. The secret stays "pending" until `/totp/verify` succeeds for the first time. Calling `/totp/enroll` again while pending rotates the secret freely.
+Pylon persists the secret immediately, in `totpVerified=false` state. The secret stays "pending" until `/totp/verify` succeeds for the first time. Calling `/totp/enroll` again while pending replaces the secret, and needs the proof again.
 
 Re-enrollment when already verified requires the current TOTP code in the body. This stops an attacker with only the session cookie from silently rotating the secret to one they control:
 
@@ -68,7 +103,16 @@ curl -X POST https://your-app/api/auth/totp/enroll \
 
 The working secret stays until the user confirms the new one. `/totp/verify` accepts codes of the old secret until then, so a user who closes the page keeps their 2FA. The first code of the new secret completes the change, and the old secret stops working. The new secret expires after 1 hour. Backup codes stay the same.
 
-A wrong code returns `401 INVALID_TOTP_CODE`. This matches `/password/change`, which also requires the current password.
+Errors:
+
+| Status | Code | Reason |
+| --- | --- | --- |
+| 401 | `PROOF_REQUIRED` | The request has no proof, or the sign-in is more than 10 minutes old |
+| 401 | `WRONG_PASSWORD`, `INVALID_CODE`, `INVALID_TOTP_CODE` | The proof is wrong |
+| 400 | `EMAIL_CODE_NOT_ACCEPTED` | `send-code` for an account that uses another method |
+| 409 | `TOTP_RACE` | TOTP changed at the same time. Try again |
+| 429 | `RATE_LIMITED` | Too many attempts |
+| 503 | `TOTP_ENCRYPTION_KEY_REQUIRED` | `PYLON_TOTP_ENCRYPTION_KEY` is not set in production |
 
 ## Verifying
 
