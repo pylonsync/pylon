@@ -547,10 +547,12 @@ mod tests {
             let backend = SqliteVerificationBackend::open(path.to_str().unwrap()).unwrap();
             VerificationStore::with_backend(Box::new(backend))
         };
-        open().store_pending_totp("u-1", "enc:v2:x").unwrap();
+        open().store_pending_totp("u-1", "enc:v2:x", "old").unwrap();
         let link = open().mint(TokenKind::MagicLink, "a@b.com", None, None);
         let store = open();
-        let (id, secret) = store.pending_totp("u-1").unwrap().unwrap();
+        let pending = store.pending_totp("u-1").unwrap().unwrap();
+        assert!(pending.replaces("old") && !pending.replaces("other"));
+        let (id, secret) = (pending.id.clone(), pending.sealed_secret());
         assert_eq!(secret, "enc:v2:x");
         assert_eq!(store.pending_totp("u-2"), Ok(None));
         assert_eq!(store.revoke_for_email("a@b.com"), Ok(1));

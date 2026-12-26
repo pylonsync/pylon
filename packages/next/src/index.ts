@@ -4,4 +4,4 @@
 // live at `@pylonsync/next/auth` for the same reason.
 
 export { ApiError } from "./errors";
-export type { OAuthProvider, Session } from "./auth";
+export type { OAuthProvider, RegisteredSession, Session } from "./auth";

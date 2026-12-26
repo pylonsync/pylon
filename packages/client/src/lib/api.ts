@@ -191,12 +191,21 @@ export async function verifyMagicLink(
 	return post("/api/auth/magic/verify", { email, code });
 }
 
+export interface RegisterResponse extends SessionResponse {
+	/**
+	 * Digits in the verification code that was emailed, see
+	 * {@link CodeSent.codeLength}. Missing when no code was made, and on older
+	 * servers.
+	 */
+	codeLength?: number;
+}
+
 export async function passwordRegister(input: {
 	email: string;
 	password: string;
 	displayName?: string;
 	captchaToken?: string;
-}): Promise<SessionResponse> {
+}): Promise<RegisterResponse> {
 	return post("/api/auth/password/register", input);
 }
 

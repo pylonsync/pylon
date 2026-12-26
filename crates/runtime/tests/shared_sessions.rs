@@ -4,7 +4,7 @@
 //! `PYLON_TEST_PG_URL` is set.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pylon_auth::{
     HostBinding, Session, SessionBackend, SessionEnd, SessionStore, SessionUse, TenantHost,
@@ -16,6 +16,13 @@ type OpenBackend = Box<dyn Fn() -> Box<dyn SessionBackend>>;
 
 /// Run `check` with a function that starts another server on one database.
 fn on_each_database(name: &str, check: impl Fn(&dyn Fn() -> SessionStore, &str)) {
+    on_each_backend(name, |open, user| {
+        check(&|| SessionStore::with_backend(open()), user)
+    });
+}
+
+/// Run `check` with a function that opens another connection to one database.
+fn on_each_backend(name: &str, check: impl Fn(&OpenBackend, &str)) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sessions.db");
     let path = path.to_str().unwrap().to_string();
@@ -30,7 +37,7 @@ fn on_each_database(name: &str, check: impl Fn(&dyn Fn() -> SessionStore, &str))
     }
     let user = format!("{name}-{:x}", rand::random::<u64>());
     for open in &databases {
-        check(&|| SessionStore::with_backend(open()), &user);
+        check(open, &user);
     }
 }
 
@@ -221,6 +228,244 @@ fn a_session_of_a_tenant_host_is_bound_on_every_server() {
     });
 }
 
+/// Opens a server whose tenant hosts are `hosts`.
+fn on_hosts(store: SessionStore, hosts: &[String]) -> SessionStore {
+    let hosts = hosts.to_vec();
+    store.set_tenant_host_lookup(Arc::new(move |h: &str| {
+        hosts.iter().any(|t| t == h).then(|| TenantHost {
+            binding: HostBinding::unlisted(h),
+            listed: true,
+        })
+    }));
+    store
+}
+
+/// One server has a session in memory without a host while another one binds
+/// it. The first server applies the stored host: a refresh elsewhere changes
+/// nothing, and the token keeps working on its host.
+#[test]
+fn a_binding_made_on_another_server_counts_for_a_refresh() {
+    on_each_database("bound-elsewhere", |server, user| {
+        let hosts = [format!("{user}.one"), format!("{user}.two")];
+        let (a, b) = (on_hosts(server(), &hosts), on_hosts(server(), &hosts));
+        let [one, two] = &hosts;
+        let cookie = SessionUse::Cookie { host: Some(one) };
+        let token = |host| SessionUse::Token { host: Some(host) };
+
+        let session = a.create(user.into());
+        // B has it in memory without a host.
+        assert_eq!(b.get(&session.token).unwrap().bound_host, None);
+        assert!(a.get_for(&session.token, cookie).is_some());
+        for elsewhere in [Some(two.as_str()), Some("app.test"), None] {
+            assert_eq!(b.refresh_on(&session.token, elsewhere), Ok(None));
+        }
+        assert_eq!(b.get_current_for(&session.token, token(two)), None);
+        let second = b.create_from(&session.token).unwrap();
+        assert!(b.get_for(&second.token, token(one)).is_some());
+        assert!(b.get_for(&second.token, token(two)).is_none());
+        // The token still works on its own host, on both servers.
+        assert!(a.get_for(&session.token, token(one)).is_some());
+        let refreshed = b.refresh_on(&session.token, Some(one)).unwrap().unwrap();
+        for store in [&a, &server()] {
+            let stored = store.get_current(&refreshed.token).unwrap();
+            assert_eq!(stored.bound_host.unwrap().host, *one);
+        }
+        assert!(a.get_current(&session.token).is_none());
+    });
+}
+
+/// The rotation itself checks the host: a bind that lands between the read
+/// and the write leaves the row as it is.
+#[test]
+fn a_rotation_checks_the_stored_host() {
+    on_each_backend("rotate", |open, user| {
+        let backend = open();
+        let one = HostBinding::unlisted("one.rotate.test");
+        let two = HostBinding::unlisted("two.rotate.test");
+        let old = Session::new(user.into());
+        backend.insert(&old).unwrap();
+        // Read without a host, then bound by another server.
+        assert_eq!(backend.bind_host(&old.token, &one), Ok(true));
+        let on = |host: &HostBinding| Session {
+            bound_host: Some(host.clone()),
+            ..Session::new(user.into())
+        };
+        let new = on(&two);
+        for read in [None, Some("two.rotate.test")] {
+            assert_eq!(backend.rotate(&old.token, read, &new), Ok(false));
+        }
+        assert_eq!(backend.load(&new.token), Ok(None));
+        let stored = backend.load(&old.token).unwrap().unwrap();
+        assert_eq!(stored.bound_host, Some(one.clone()));
+        // With the stored host, the row moves and keeps its host.
+        let read = Some("one.rotate.test");
+        assert_eq!(backend.rotate(&old.token, read, &new), Ok(true));
+        let stored = backend.load(&new.token).unwrap().unwrap();
+        assert_eq!(stored.bound_host, Some(one));
+        backend.remove(&new.token).unwrap();
+
+        // A row without a host gets the one of the new session.
+        let old = Session::new(user.into());
+        backend.insert(&old).unwrap();
+        let new = on(&two);
+        assert_eq!(backend.rotate(&old.token, None, &new), Ok(true));
+        let stored = backend.load(&new.token).unwrap().unwrap();
+        assert_eq!(stored.bound_host, Some(two));
+    });
+}
+
+/// A backend on which another server binds a session at the worst time: just
+/// before the next insert or rotation.
+struct BindsFirst {
+    inner: Box<dyn SessionBackend>,
+    next: Arc<Mutex<Option<(String, HostBinding)>>>,
+}
+
+impl BindsFirst {
+    fn other_server(&self) {
+        if let Some((token, host)) = self.next.lock().unwrap().take() {
+            assert_eq!(self.inner.bind_host(&token, &host), Ok(true));
+        }
+    }
+}
+
+impl SessionBackend for BindsFirst {
+    fn load_all(&self) -> Result<Vec<Session>, String> {
+        self.inner.load_all()
+    }
+    fn load(&self, token: &str) -> Result<Option<Session>, String> {
+        self.inner.load(token)
+    }
+    fn load_for_user(&self, user_id: &str) -> Result<Vec<Session>, String> {
+        self.inner.load_for_user(user_id)
+    }
+    fn insert(&self, session: &Session) -> Result<(), String> {
+        self.other_server();
+        self.inner.insert(session)
+    }
+    fn update(&self, session: &Session) -> Result<bool, String> {
+        self.inner.update(session)
+    }
+    fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
+        self.inner.bind_host(token, binding)
+    }
+    fn apply_attached(
+        &self,
+        attached: &[HostBinding],
+        created_before: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.inner.apply_attached(attached, created_before)
+    }
+    fn rotate(
+        &self,
+        old_token: &str,
+        old_host: Option<&str>,
+        new: &Session,
+    ) -> Result<bool, String> {
+        self.other_server();
+        self.inner.rotate(old_token, old_host, new)
+    }
+    fn remove(&self, token: &str) -> Result<bool, String> {
+        self.inner.remove(token)
+    }
+    fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String> {
+        self.inner.remove_by_id(user_id, id)
+    }
+    fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.inner.remove_for_user(user_id)
+    }
+}
+
+/// Another server binds the session after this one read it: a refresh and a
+/// second session still follow the stored host.
+#[test]
+fn a_bind_during_a_refresh_or_a_second_session_counts() {
+    on_each_backend("bind-first", |open, user| {
+        let next = Arc::new(Mutex::new(None));
+        let hosts = [format!("{user}.one"), format!("{user}.two")];
+        let [one, two] = &hosts;
+        let server = || {
+            let backend = BindsFirst {
+                inner: open(),
+                next: Arc::clone(&next),
+            };
+            on_hosts(SessionStore::with_backend(Box::new(backend)), &hosts)
+        };
+        let store = server();
+        let on = |host| SessionUse::Token { host: Some(host) };
+        let bind_next = |session: &Session| {
+            let bind = (session.token.clone(), HostBinding::unlisted(one));
+            *next.lock().unwrap() = Some(bind);
+        };
+
+        // On another host: refused, and the token still works on its own.
+        for elsewhere in [two.as_str(), "app.test"] {
+            let session = store.create(user.into());
+            bind_next(&session);
+            assert_eq!(store.refresh_on(&session.token, Some(elsewhere)), Ok(None));
+            for s in [&store, &server()] {
+                assert!(s.get_for(&session.token, on(one)).is_some());
+                assert!(s.get_for(&session.token, on(two)).is_none());
+            }
+        }
+        // On the same host: the refresh works.
+        let session = store.create(user.into());
+        bind_next(&session);
+        let new = store
+            .refresh_on(&session.token, Some(one))
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.bound_host.unwrap().host, *one);
+        assert!(server().get(&session.token).is_none());
+
+        let session = store.create(user.into());
+        bind_next(&session);
+        let second = store.create_from(&session.token).unwrap();
+        assert_eq!(second.bound_host.as_ref().unwrap().host, *one);
+        for s in [&store, &server()] {
+            assert!(s.get_for(&second.token, on(one)).is_some());
+            assert!(s.get_for(&second.token, on("app.test")).is_none());
+        }
+    });
+}
+
+/// Refreshes and cookies race on two servers. Whoever wins, the session has
+/// one host, and nobody gets a token for another one.
+#[test]
+fn racing_binds_and_refreshes_agree_on_one_host() {
+    on_each_database("bind-race", |server, user| {
+        let hosts = [format!("{user}.one"), format!("{user}.two")];
+        let servers = [on_hosts(server(), &hosts), on_hosts(server(), &hosts)];
+        for _ in 0..20 {
+            let session = servers[0].create(user.into());
+            assert!(servers[1].get(&session.token).is_some());
+            let refreshed: Vec<Option<Session>> = std::thread::scope(|scope| {
+                let running: Vec<_> = (0..2)
+                    .map(|i| {
+                        let (server, host, token) = (&servers[i], &hosts[i], &session.token);
+                        scope.spawn(move || {
+                            let used = SessionUse::Cookie { host: Some(host) };
+                            let _ = server.get_for(token, used);
+                            server.refresh_on(token, Some(host)).unwrap()
+                        })
+                    })
+                    .collect();
+                running.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            let won: Vec<(usize, &Session)> = refreshed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+                .collect();
+            assert_eq!(won.len(), 1, "one refresh gets the session");
+            let (i, new) = won[0];
+            let stored = server().get(&new.token).unwrap();
+            assert_eq!(stored.bound_host.unwrap().host, hosts[i]);
+            assert!(server().get(&session.token).is_none());
+        }
+    });
+}
+
 #[test]
 fn only_one_of_many_refreshes_gets_a_session() {
     on_each_database("refresh", |server, user| {
@@ -250,7 +495,7 @@ fn only_one_of_many_refreshes_gets_a_session() {
 fn a_session_made_from_another_ends_with_it() {
     on_each_database("parent", |server, user| {
         let servers = [server(), server()];
-        for _ in 0..50 {
+        for _ in 0..500 {
             let parent = servers[0].create(user.into());
             std::thread::scope(|scope| {
                 scope.spawn(|| servers[0].create_from(&parent.token));

@@ -138,11 +138,20 @@ export async function passwordLogin(email: string, password: string): Promise<Se
   return session;
 }
 
+export interface RegisteredSession extends Session {
+  /**
+   * Digits in the verification code that was emailed, see
+   * {@link CodeSent.codeLength}. Missing when no code was made, and on older
+   * servers.
+   */
+  codeLength?: number;
+}
+
 export async function passwordRegister(
   email: string,
   password: string,
-): Promise<Session> {
-  const session = await request<Session>("POST", "/api/auth/password/register", {
+): Promise<RegisteredSession> {
+  const session = await request<RegisteredSession>("POST", "/api/auth/password/register", {
     email,
     password,
   });

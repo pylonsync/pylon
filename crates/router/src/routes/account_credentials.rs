@@ -510,9 +510,11 @@ impl FreshProof {
 }
 
 /// Whether the address on the row has been proven. An app without an
-/// `emailVerified` field cannot tell, and its address counts.
+/// `emailVerified` field cannot tell, and its address counts. A placeholder
+/// address never does.
 fn inbox_is_proven(ctx: &RouterContext, row: &Value) -> bool {
-    if text(row, "email").is_empty() {
+    let email = text(row, "email");
+    if email.is_empty() || pylon_auth::is_placeholder_email(email) {
         return false;
     }
     let tracks_proof = ctx
@@ -704,7 +706,9 @@ fn request_email_change(
         minted.plaintext
     );
     let account = match text(&row, "email") {
-        "" => "without an email address",
+        email if email.is_empty() || pylon_auth::is_placeholder_email(email) => {
+            "without an email address"
+        }
         email => email,
     };
     send_mail(
@@ -830,7 +834,10 @@ fn confirm_email_change(
     accept_invites_for_verified_email(ctx, user_id, &new_email);
     ctx.maybe_set_session_cookie(&session.token);
     clear_trust_cookie(ctx);
-    if !old_address.is_empty() && old_address != new_email {
+    if !old_address.is_empty()
+        && !pylon_auth::is_placeholder_email(old_address)
+        && old_address != new_email
+    {
         send_mail(
             ctx,
             old_address,
@@ -927,6 +934,19 @@ fn use_backup_code(
     }
 }
 
+/// The TOTP fields of a user with `secret` (null for none), not confirmed yet.
+/// Backup codes belong to one enrollment, so they go with the old secret.
+fn totp_fields(ctx: &RouterContext, secret: Value) -> Value {
+    let mut fields = json!({ "totpSecret": secret, "totpVerified": false });
+    let has_codes = ctx.store.manifest().entities.iter().any(|e| {
+        e.name == user_entity(ctx) && e.fields.iter().any(|f| f.name == "totpBackupCodes")
+    });
+    if has_codes {
+        fields["totpBackupCodes"] = Value::Null;
+    }
+    fields
+}
+
 /// Turn TOTP off again when the session that turned it on, or stored its first
 /// secret, ended in the meantime. Whoever ended it did not see that write.
 fn undo_first_enrollment(
@@ -940,7 +960,7 @@ fn undo_first_enrollment(
             user_entity(ctx),
             user_id,
             &json!({ "totpSecret": secret, "totpVerified": verified }),
-            &json!({ "totpSecret": null, "totpVerified": false }),
+            &totp_fields(ctx, Value::Null),
         )
         .map(|_| ())
         .map_err(|e| store_failure(&e))
@@ -994,7 +1014,7 @@ fn enroll_totp(
     }
     if enabled {
         ctx.verification
-            .store_pending_totp(&user_id, &sealed)
+            .store_pending_totp(&user_id, &sealed, text(&row, "totpSecret"))
             .map_err(|e| {
                 tracing::error!("[auth] storing a pending TOTP secret failed: {e}");
                 (
@@ -1016,7 +1036,7 @@ fn enroll_totp(
                     "totpSecret": before("totpSecret"),
                     "totpVerified": before("totpVerified"),
                 }),
-                &json!({ "totpSecret": sealed, "totpVerified": false }),
+                &totp_fields(ctx, json!(sealed)),
             )
             .map_err(|e| store_failure(&e))?;
         if !stored {
@@ -1054,14 +1074,19 @@ fn finish_re_enrollment(
             json_error("TOTP_VERIFY_FAILED", "Could not check the code. Try again."),
         )
     })?;
-    let Some((id, sealed)) = pending else {
+    let Some(pending) = pending else {
         return Ok(false);
     };
-    if !pylon_auth::totp::verify_now(&unsealed_secret(&sealed)?, code) {
+    let sealed = pending.sealed_secret();
+    if !pylon_auth::totp::verify_now(&unsealed_secret(sealed)?, code) {
         return Ok(false);
     }
-    let race = || totp_race("TOTP changed at the same time. Start the enrollment again.");
-    if !ctx.verification.consume_pending_totp(&id) {
+    let race = || totp_race("TOTP changed since this enrollment started. Start it again.");
+    // The write below requires the same secret to be still there.
+    if !pending.replaces(text(row, "totpSecret")) {
+        return Err(race());
+    }
+    if !ctx.verification.consume_pending_totp(&pending.id) {
         return Err(race());
     }
     match ctx.store.update_if_matches(
@@ -1098,6 +1123,8 @@ fn verify_totp(
     }
     let secret = totp_secret(&row)?;
     refuse(totp_rate_limited(ctx, &user_id))?;
+    // Before a backup code or a pending secret is used up.
+    require_current_session(ctx, auth_token, SESSION)?;
 
     let enabled = totp_enabled(&row);
     let mut enrolled = false;
@@ -1133,9 +1160,12 @@ fn verify_totp(
                 .build(),
         );
     }
-    auth_token
-        .map_or(Ok(true), |t| ctx.session_store.mark_second_factor(t))
+    let marked = auth_token
+        .map_or(Ok(false), |t| ctx.session_store.mark_second_factor(t))
         .map_err(|e| session_store_failure(&e))?;
+    if !marked {
+        return Err((401, json_error("AUTH_REQUIRED", SESSION)));
+    }
 
     // `trust_device: true` stores a trusted device for this browser and sets
     // its cookie. An app reads `ctx.auth.isTrustedDevice` to skip its TOTP
@@ -1190,14 +1220,14 @@ fn disable_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
             user_entity(ctx),
             &user_id,
             &json!({ "totpSecret": row.get("totpSecret").cloned().unwrap_or(Value::Null) }),
-            &json!({ "totpSecret": null, "totpVerified": false }),
+            &totp_fields(ctx, Value::Null),
         )
         .map_err(|e| (400, json_error(&e.code, &e.message)))?;
     if !disabled {
         return Err(totp_race("TOTP changed at the same time. Try again."));
     }
-    // Without the old secret a pending one cannot be confirmed: it replaces
-    // the secret it was started with. Failing to void it changes nothing.
+    // A pending secret counts only while the secret it replaces is there. So
+    // one that stays here, or is stored right after, never works.
     if let Err(e) = ctx.verification.discard_pending_totp(&user_id) {
         tracing::warn!("[auth] voiding a pending TOTP secret failed: {e}");
     }

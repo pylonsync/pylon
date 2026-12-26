@@ -135,7 +135,7 @@ While generating, the SSE stream carries:
 - plain data frames — the assistant's text deltas,
 - `event: tool` frames — `{ name, input, isError }` as each tool executes, so a UI can render "searching docs…" without waiting for the message row,
 - `event: queued` frames — `{ runId, queued }` when the call steered a generation already in flight instead of starting a turn,
-- the terminal `event: result` — `{ runId, text, steps, usage }`, plus `cancelled: true` when the run was stopped.
+- the terminal `event: result` — `{ runId, text, steps, usage }`, plus `cancelled: true` when the run was stopped or a newer turn took it over.
 
 ## Tools
 
@@ -202,6 +202,6 @@ Options: `model` (subject to the server's allowlist), `maxSteps` (default 64; re
 
 ## Failure semantics
 
-A provider error, a `maxSteps` overrun, or a crash marks the run `failed` with the error message on the row, visible to the UI through the same sync channel as every other change. Completed and failed runs are permanent history; start a new turn on the same `runId` to continue after a failure. If a crash interrupted a tool call in progress, the next turn repairs the transcript with an `is_error` tool result ("tool execution was interrupted") so the model's history stays replayable. The repair rides in the same user message as that turn's input, because two user messages in a row are rejected by the Messages API just as a dangling `tool_use` is. Tool results are capped at 64KB per result; anything longer persists with a `[truncated]` suffix.
+A provider error, a `maxSteps` overrun, or a crash marks the run `failed` with the error message on the row, visible to the UI through the same sync channel as every other change. Completed and failed runs are permanent history; start a new turn on the same `runId` to continue after a failure. A run that is `running` but has not changed for longer than the agent's `timeout` (600 seconds by default) counts as dead, and a new turn takes it over. If the old loop is still alive, it stops: it cannot write messages, status, or steps to the run any more, and it returns `cancelled: true`. If a crash interrupted a tool call in progress, the next turn repairs the transcript with an `is_error` tool result ("tool execution was interrupted") so the model's history stays replayable. The repair rides in the same user message as that turn's input, because two user messages in a row are rejected by the Messages API just as a dangling `tool_use` is. Tool results are capped at 64KB per result; anything longer persists with a `[truncated]` suffix.
 
 For work that must survive a server restart in progress, wrap the agent call in a [workflow](/concepts/workflows). Runs are durable state, but a generation in progress lives with the process, exactly like any action.

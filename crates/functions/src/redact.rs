@@ -162,8 +162,9 @@ fn redact_text_at(text: &str, nesting: usize) -> String {
             };
         }
     }
+    let text = redact_fields(text);
     let text = replace_pieces(
-        text,
+        &text,
         |c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
         |piece| is_signed_token(piece).then(|| REDACTED.into()),
     );
@@ -172,6 +173,157 @@ fn redact_text_at(text: &str, nesting: usize) -> String {
         |c| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'),
         |piece| redact_url(piece, nesting),
     )
+}
+
+/// `text` without the values of its secret fields. For text that no JSON
+/// parser accepts: JSON inside a sentence, JSON that was cut off, a JSON
+/// string inside another one, or the printed form of an object
+/// (`{ token: 'abc' }`). A value without an end goes up to the end of the
+/// text. A name without quotes counts only before a quoted value or a list,
+/// so `Invalid token: expired` stays.
+fn redact_fields(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(colon) = text[at..].find(':').map(|found| at + found) {
+        at = colon + 1;
+        let Some((name, quoted)) = field_name(&text[copied..colon]) else {
+            continue;
+        };
+        if !is_secret_name(name) {
+            continue;
+        }
+        let start = at + blank_len(&text[at..]);
+        if let Some((from, len)) = secret_value(&text[start..], name, quoted) {
+            out.push_str(&text[copied..start + from]);
+            out.push_str(REDACTED);
+            copied = start + from + len;
+            at = copied;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The field name that `before` ends with, and whether it is in quotes.
+fn field_name(before: &str) -> Option<(&str, bool)> {
+    let before = before.trim_end();
+    let bare = before.trim_end_matches(QUOTES);
+    let quoted = bare.len() < before.len();
+    let bare = if quoted {
+        bare.trim_end_matches('\\')
+    } else {
+        bare
+    };
+    let start = bare
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$')))
+        .map_or(0, |at| {
+            at + bare[at..].chars().next().map_or(1, char::len_utf8)
+        });
+    let name = &bare[start..];
+    (!name.is_empty()).then_some((name, quoted))
+}
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// The length of the white space `text` starts with. An escaped line break
+/// (`\n` in a JSON string that holds JSON) counts.
+fn blank_len(text: &str) -> usize {
+    let mut rest = text;
+    loop {
+        let next = rest.trim_start();
+        let after = next.trim_start_matches('\\');
+        if after.len() < next.len() && after.starts_with(['n', 'r', 't']) {
+            rest = &after[1..];
+        } else {
+            return text.len() - next.len();
+        }
+    }
+}
+
+/// Where the value that `text` starts with begins and how long it is, when it
+/// can hold the credential of field `name`. Quotes are not part of it.
+fn secret_value(text: &str, name: &str, quoted_name: bool) -> Option<(usize, usize)> {
+    let escapes = text.len() - text.trim_start_matches('\\').len();
+    if let Some(quote) = text[escapes..]
+        .chars()
+        .next()
+        .filter(|c| QUOTES.contains(c))
+    {
+        let from = escapes + 1;
+        let len = string_len(&text[from..], quote, escapes);
+        return (len > 0).then_some((from, len));
+    }
+    if text.starts_with(['{', '[']) {
+        return Some((0, group_len(text)));
+    }
+    if !quoted_name {
+        return None;
+    }
+    let len = text
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '"' | '\\'))
+        .unwrap_or(text.len());
+    let value = &text[..len];
+    let count = normalized(name).ends_with("token") && value.parse::<f64>().is_ok();
+    let plain = value.is_empty() || count || matches!(value, "null" | "true" | "false");
+    (!plain).then_some((0, len))
+}
+
+/// The length of the string `text` starts with, up to its closing `quote`.
+/// The opening quote has `escapes` backslashes before it: none in plain JSON,
+/// 1 in JSON inside a JSON string, 3 one level deeper. A quote with fewer
+/// closes an outer string and ends this one too.
+fn string_len(text: &str, quote: char, escapes: usize) -> usize {
+    let mut backslashes = 0usize;
+    for (at, c) in text.char_indices() {
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            if c == quote && closes(backslashes, escapes) {
+                return at - backslashes.min(escapes);
+            }
+            backslashes = 0;
+        }
+    }
+    text.len()
+}
+
+/// Whether a quote after `backslashes` closes a string whose opening quote
+/// has `escapes` of them.
+fn closes(backslashes: usize, escapes: usize) -> bool {
+    if backslashes & 1 == 0 {
+        // Escaped backslashes, then a bare quote.
+        return true;
+    }
+    escapes > 0 && closes(backslashes / 2, escapes / 2)
+}
+
+/// The length of the list or object `text` starts with, up to the bracket
+/// that closes it. Brackets in strings do not count.
+fn group_len(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut at = 0;
+    let mut escapes = 0;
+    while let Some(c) = text[at..].chars().next() {
+        at += c.len_utf8();
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ if QUOTES.contains(&c) => {
+                at += string_len(&text[at..], c, escapes);
+                at += text[at..].len() - text[at..].trim_start_matches('\\').len();
+                at = text.len().min(at + 1);
+            }
+            _ => {}
+        }
+        escapes = if c == '\\' { escapes + 1 } else { 0 };
+    }
+    text.len()
 }
 
 /// Split `text` at the separators and replace the pieces for which `replace`
@@ -365,6 +517,46 @@ mod tests {
     }
 
     #[test]
+    fn secret_fields_are_removed_from_text_that_is_not_json() {
+        let whole = json!({
+            "id": 7,
+            "apiKey": "abc123\" \\",
+            "nested": { "tokens": ["abc123", { "a]": "abc123" }], "max_tokens": 5 },
+            "pin": 4321,
+            "end": "kept",
+        });
+        let compact = whole.to_string();
+        let pretty = serde_json::to_string_pretty(&whole).unwrap();
+        let twice = json!({ "body": compact }).to_string();
+        let thrice = json!({ "body": twice }).to_string();
+        for text in [&compact, &pretty, &twice, &thrice] {
+            let stored = redact_text(&format!("Request failed: {text} (400)"));
+            assert!(!stored.contains("abc123"), "{stored}");
+            assert!(!stored.contains("4321"), "{stored}");
+            assert!(
+                stored.contains("kept") && stored.ends_with("(400)"),
+                "{stored}"
+            );
+            // Cut anywhere, also inside a name, an escape or a value.
+            for end in (0..text.len()).filter(|end| text.is_char_boundary(*end)) {
+                let stored = redact_text(&text[..end]);
+                assert!(!stored.contains("abc"), "{} -> {stored}", &text[..end]);
+                assert!(!stored.contains("43"), "{} -> {stored}", &text[..end]);
+            }
+        }
+        for (text, want) in [
+            (
+                "bad config { token: 'abc123', port: 80 }",
+                "bad config { token: '[redacted]', port: 80 }",
+            ),
+            ("password: \"abc123\"", "password: \"[redacted]\""),
+            ("secrets: [ 'abc123' ] end", "secrets: [redacted] end"),
+        ] {
+            assert_eq!(redact_text(text), want);
+        }
+    }
+
+    #[test]
     fn ordinary_values_stay() {
         let value = json!({
             "id": "abc",
@@ -380,6 +572,14 @@ mod tests {
             "json": "{ \"a\": 1 }",
         });
         assert_eq!(redact_value(value.clone()), value);
+        for text in [
+            "Invalid token: expired",
+            "It can't: the \"id\": \"7\" is taken",
+            "{\"max_tokens\": 100, \"token\": null, \"id\"",
+            "Unexpected token '}': see line 3",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
     }
 
     #[test]

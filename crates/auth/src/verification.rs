@@ -32,8 +32,9 @@ pub enum TokenKind {
     /// up the user.
     MagicLink,
     /// `/api/auth/totp/enroll` → `/verify`, for a user who already has a
-    /// working second factor. `user_id` is the user and `payload` the sealed
-    /// new secret. Nobody holds the plaintext token; the row is found by user.
+    /// working second factor. `user_id` is the user, and `payload` has the
+    /// sealed new secret and a hash of the one it replaces. Nobody holds the
+    /// plaintext token; the row is found by user.
     TotpEnroll,
 }
 
@@ -232,6 +233,42 @@ pub struct MintedToken {
     pub plaintext: String,
 }
 
+/// What a [`TokenKind::TotpEnroll`] row carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingTotpPayload {
+    /// The new secret, sealed.
+    secret: String,
+    /// [`stored_secret_hash`] of the secret it replaces.
+    replaces: String,
+}
+
+/// A TOTP secret that waits for its first code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTotp {
+    /// For [`VerificationStore::consume_pending_totp`].
+    pub id: String,
+    payload: PendingTotpPayload,
+}
+
+impl PendingTotp {
+    pub fn sealed_secret(&self) -> &str {
+        &self.payload.secret
+    }
+
+    /// Whether `active`, the stored secret of the user, is the one whose code
+    /// allowed this enrollment. Otherwise it was replaced or removed since,
+    /// and this one must not count.
+    pub fn replaces(&self, active: &str) -> bool {
+        self.payload.replaces == stored_secret_hash(active)
+    }
+}
+
+/// Names a stored TOTP secret without holding it.
+fn stored_secret_hash(stored: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(stored.as_bytes()))
+}
+
 impl VerificationStore {
     /// Default expiry windows. Password reset is short to limit
     /// blast radius if an inbox is compromised post-issue. Magic
@@ -398,16 +435,25 @@ impl VerificationStore {
     }
 
     /// Keep `sealed_secret` as the pending TOTP secret of `user_id`, in place
-    /// of an earlier one.
-    pub fn store_pending_totp(&self, user_id: &str, sealed_secret: &str) -> Result<(), String> {
-        let sealed_secret = Some(sealed_secret.to_string());
-        self.mint_only(TokenKind::TotpEnroll, "", user_id, sealed_secret)
+    /// of an earlier one. `active` is the stored secret whose code allowed it.
+    pub fn store_pending_totp(
+        &self,
+        user_id: &str,
+        sealed_secret: &str,
+        active: &str,
+    ) -> Result<(), String> {
+        let payload = PendingTotpPayload {
+            secret: sealed_secret.to_string(),
+            replaces: stored_secret_hash(active),
+        };
+        let payload = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        self.mint_only(TokenKind::TotpEnroll, "", user_id, Some(payload))
             .map(|_| ())
     }
 
-    /// The pending TOTP secret of `user_id`, sealed, with the id that
-    /// [`Self::consume_pending_totp`] takes.
-    pub fn pending_totp(&self, user_id: &str) -> Result<Option<(String, String)>, String> {
+    /// The pending TOTP secret of `user_id`. One that does not say which
+    /// secret it replaces does not count.
+    pub fn pending_totp(&self, user_id: &str) -> Result<Option<PendingTotp>, String> {
         let now = now_secs();
         Ok(self
             .backend
@@ -415,7 +461,10 @@ impl VerificationStore {
             .into_iter()
             .filter(|t| t.kind == TokenKind::TotpEnroll && t.expires_at > now)
             .max_by_key(|t| t.created_at)
-            .and_then(|t| Some((t.id, t.payload?))))
+            .and_then(|t| {
+                let payload = serde_json::from_str(&t.payload?).ok()?;
+                Some(PendingTotp { id: t.id, payload })
+            }))
     }
 
     /// `true` for the one caller that ends the pending enrollment `id`.
@@ -617,10 +666,14 @@ mod tests {
     #[test]
     fn a_new_pending_totp_secret_replaces_the_earlier_one() {
         let store = VerificationStore::new();
-        store.store_pending_totp("u-1", "first").unwrap();
-        store.store_pending_totp("u-1", "second").unwrap();
-        store.store_pending_totp("u-2", "other").unwrap();
-        let (id, secret) = store.pending_totp("u-1").unwrap().unwrap();
+        store.store_pending_totp("u-1", "first", "old").unwrap();
+        store.store_pending_totp("u-1", "second", "old").unwrap();
+        store.store_pending_totp("u-2", "other", "old").unwrap();
+        let pending = store.pending_totp("u-1").unwrap().unwrap();
+        assert!(pending.replaces("old"));
+        assert!(!pending.replaces("newer"));
+        assert!(!pending.payload.replaces.contains("old"));
+        let (id, secret) = (pending.id.clone(), pending.sealed_secret());
         assert_eq!(secret, "second");
         assert!(store.consume_pending_totp(&id));
         assert!(!store.consume_pending_totp(&id));

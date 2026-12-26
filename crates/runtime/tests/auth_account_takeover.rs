@@ -342,6 +342,7 @@ fn register_with_code(port: u16, email: &str) -> (String, String) {
     );
     assert_eq!(status, 200, "{reply}");
     let code = reply["dev_code"].as_str().expect("dev_code").to_string();
+    assert_eq!(reply["codeLength"], code.len());
     (token_of(&reply), code)
 }
 
@@ -1847,6 +1848,152 @@ fn totp_stays_on_while_its_secret_is_replaced() {
     );
     assert_eq!(status, 200, "{reply}");
     assert_eq!(verify_totp(port, &session, &now(&third), false).0, 400);
+}
+
+#[test]
+fn backup_codes_end_with_their_enrollment() {
+    let (port, rt) = start();
+    let (session, id) = verified_account(port, "backup-ends@corp.test");
+    let now = pylon_auth::totp::compute_now;
+    let codes = serde_json::json!(["a-hash"]);
+    let stored = || rt.get_by_id("User", &id).unwrap().unwrap()["totpBackupCodes"].clone();
+    let give_codes = || {
+        rt.update(
+            "User",
+            &id,
+            &serde_json::json!({ "totpBackupCodes": codes }),
+        )
+        .unwrap();
+    };
+
+    let first = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&first), false).0, 200);
+    give_codes();
+    // A new secret for the same enrollment keeps them.
+    let second = enroll_totp(port, &session, Some(&now(&first)));
+    assert_eq!(verify_totp(port, &session, &now(&second), false).0, 200);
+    assert_eq!(stored(), codes);
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/disable",
+        Some(&session),
+        serde_json::json!({ "code": now(&second) }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(stored().is_null());
+
+    // Codes that an earlier version left behind.
+    give_codes();
+    enroll_totp(port, &session, None);
+    assert!(stored().is_null());
+}
+
+/// A new secret replaces only the secret whose code allowed it.
+#[test]
+fn a_pending_totp_secret_works_only_for_the_secret_it_replaces() {
+    let (port, rt) = start();
+    let (session, id) = verified_account(port, "rotates-twice@corp.test");
+    let now = pylon_auth::totp::compute_now;
+    let first = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&first), false).0, 200);
+    let stored = || rt.get_by_id("User", &id).unwrap().unwrap()["totpSecret"].clone();
+    let refused = |secret: &[u8]| {
+        let before = stored();
+        let (status, reply) = verify_totp(port, &session, &now(secret), false);
+        assert_eq!((status, refusal(&reply).0), (409, "TOTP_RACE"), "{reply}");
+        assert_eq!(stored(), before);
+    };
+
+    // Another rotation finished on another server.
+    let late = enroll_totp(port, &session, Some(&now(&first)));
+    let second = pylon_auth::totp::generate_secret();
+    let sealed = pylon_auth::totp::base32_encode(&second);
+    rt.update("User", &id, &serde_json::json!({ "totpSecret": sealed }))
+        .unwrap();
+    refused(&late);
+    change_auth_store(&format!(
+        "DELETE FROM _pylon_verification_tokens WHERE user_id = '{id}'"
+    ));
+
+    // TOTP went off and on again.
+    let survivor = enroll_totp(port, &session, Some(&now(&second)));
+    let (status, reply) = post(
+        port,
+        "/api/auth/totp/disable",
+        Some(&session),
+        serde_json::json!({ "code": now(&second) }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let third = enroll_totp(port, &session, None);
+    assert_eq!(verify_totp(port, &session, &now(&third), false).0, 200);
+    // Turning TOTP off voided the pending secret. One stored right after that
+    // does not work either.
+    assert_eq!(verify_totp(port, &session, &now(&survivor), false).0, 401);
+    change_auth_store(&format!(
+        "UPDATE _pylon_verification_tokens SET consumed_at = NULL WHERE user_id = '{id}'"
+    ));
+    refused(&survivor);
+    assert_eq!(verify_totp(port, &session, &now(&third), false).0, 200);
+}
+
+/// A session that ended on another server passes nothing and costs nothing.
+#[test]
+fn a_backup_code_is_not_used_up_for_a_session_that_ended() {
+    let (port, rt) = start();
+    let email = "backup@corp.test";
+    let (session, id) = verified_account(port, email);
+    let secret = enroll_totp(port, &session, None);
+    let code = pylon_auth::totp::compute_now(&secret);
+    assert_eq!(verify_totp(port, &session, &code, false).0, 200);
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(b"ABCD-1234"));
+    let codes = serde_json::json!([hash]);
+    rt.update(
+        "User",
+        &id,
+        &serde_json::json!({ "totpBackupCodes": codes }),
+    )
+    .unwrap();
+    // This server just read the session and still has it in memory.
+    assert_eq!(user_of(port, &session).as_deref(), Some(id.as_str()));
+    change_auth_store(&format!(
+        "DELETE FROM _pylon_sessions WHERE user_id = '{id}'"
+    ));
+    let (status, reply) = verify_totp(port, &session, "ABCD-1234", false);
+    assert_eq!((status, refusal(&reply).0), (401, "AUTH_REQUIRED"));
+    let row = rt.get_by_id("User", &id).unwrap().unwrap();
+    assert_eq!(row["totpBackupCodes"], codes);
+
+    let (_, reply) = password_sign_in(port, email, PASSWORD);
+    let session = token_of(&reply);
+    assert_eq!(verify_totp(port, &session, "ABCD-1234", false).0, 200);
+    assert_eq!(verify_totp(port, &session, "ABCD-1234", false).0, 401);
+}
+
+/// Somebody who guessed codes for an address makes the next one long, also
+/// the one a new account gets.
+#[test]
+fn a_registration_tells_the_length_of_the_code() {
+    let (port, _rt) = start();
+    let email = "long-code@corp.test";
+    register(port, "makes-the-tables@corp.test");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let guesses = vec![format!("('email:{email}', {now})"); 50].join(", ");
+    change_auth_store(&format!(
+        "INSERT INTO _pylon_code_failures (key, at) VALUES {guesses}"
+    ));
+    let (session, code) = register_with_code(port, email);
+    assert_eq!(code.len(), 12);
+    let (status, reply) = post(
+        port,
+        "/api/auth/email/verify",
+        Some(&session),
+        serde_json::json!({ "code": code }),
+    );
+    assert_eq!(status, 200, "{reply}");
 }
 
 #[test]

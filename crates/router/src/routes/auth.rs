@@ -1807,9 +1807,12 @@ pub(super) fn require_current_session(
     if let Some(refused) = refuse_delegated(ctx, message) {
         return Err(refused);
     }
+    let used = pylon_auth::SessionUse::Token {
+        host: ctx.request_host(),
+    };
     let session = auth_token
         .filter(|_| ctx.auth_ctx.is_authenticated())
-        .and_then(|token| ctx.session_store.get_current(token))
+        .and_then(|token| ctx.session_store.get_current_for(token, used))
         .filter(|s| Some(&s.user_id) == ctx.auth_ctx.user_id.as_ref())
         .ok_or_else(|| (401, json_error("AUTH_REQUIRED", message)))?;
     match refuse_operator_session(ctx, &session.user_id) {
@@ -2809,8 +2812,10 @@ pub(crate) fn handle(
         // The dev_code echoes back in dev mode (PYLON_DEV_MODE=true) so
         // local testing doesn't require an email transport at all.
         let mut dev_code: Option<String> = None;
+        let mut code_length = None;
         match ctx.magic_codes.try_create_from(&email, ctx.peer_ip) {
             Ok(code) => {
+                code_length = Some(code.len());
                 let brand = pylon_auth::email_templates::brand_from_body(&data);
                 let mut vars = std::collections::HashMap::from([("code", code.as_str())]);
                 if let Some(name) = brand.as_deref() {
@@ -2851,6 +2856,9 @@ pub(crate) fn handle(
             "expires_at": session.expires_at,
             "verification_email_sent": true,
         });
+        if let Some(length) = code_length {
+            response["codeLength"] = length.into();
+        }
         if let Some(c) = dev_code {
             response["dev_code"] = serde_json::Value::String(c);
         }
@@ -7324,7 +7332,14 @@ pub(crate) fn handle(
         };
         // A sign-out everywhere ends the sessions first and the codes second.
         // When it missed this code, the session is gone by now.
-        if ctx.session_store.get_current(&session.token).is_none() {
+        let used = pylon_auth::SessionUse::Token {
+            host: ctx.request_host(),
+        };
+        if ctx
+            .session_store
+            .get_current_for(&session.token, used)
+            .is_none()
+        {
             if let Err(e) = provider.delete_code(&code) {
                 tracing::error!("[oidc] removing an authorization code failed: {e}");
             }
@@ -9104,11 +9119,7 @@ fn oidc_token_exchange(
     let used = pylon_auth::SessionUse::Token {
         host: ctx.request_host(),
     };
-    let Some(session) = ctx
-        .session_store
-        .get_current(subject)
-        .filter(|s| ctx.session_store.accepts(s, used))
-    else {
+    let Some(session) = ctx.session_store.get_current_for(subject, used) else {
         return ended();
     };
     let auth = session.to_auth_context();
@@ -9161,7 +9172,7 @@ fn oidc_token_exchange(
     let mut value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     // A sign-out everywhere ends the sessions first and the grants second.
     // When it missed this grant, the session is gone by now.
-    if ctx.session_store.get_current(subject).is_none() {
+    if ctx.session_store.get_current_for(subject, used).is_none() {
         let token = value["access_token"].as_str().unwrap_or_default();
         if let Err(e) = provider.revoke_token(&client.client_id, token) {
             tracing::error!("[oidc] revoking the grant of an ended session failed: {e}");

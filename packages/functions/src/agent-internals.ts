@@ -32,6 +32,15 @@ const MAX_PENDING_CHARS = 32 * 1024;
  *  run settles, so a live run without a matching row has unknown rights. */
 const GENERATION = "_AgentGeneration";
 
+/** Error code of a write from a loop that no longer owns its run. */
+export const RUN_SUPERSEDED = "RUN_SUPERSEDED";
+
+/** Identifies the loop that claimed a run. */
+export interface AgentLoopId {
+  generation: string | null;
+  streamId: string | null;
+}
+
 interface GenerationRow {
   id: string;
   streamId: string | null;
@@ -128,6 +137,32 @@ function runBusy(message: string): Error {
   return err;
 }
 
+/** Whether the loop that sent `args` still owns the run. `loop` holds what
+ *  its claim got: the generation (`null` on a server without the entity) and
+ *  the stream id. A later claim replaces both. */
+async function ownsRun(
+  ctx: QueryCtx | MutationCtx,
+  run: RunRow,
+  args: Record<string, unknown>,
+): Promise<boolean> {
+  const loop = args.loop as AgentLoopId | undefined;
+  if (!loop || (loop.streamId ?? null) !== (run.streamId ?? null)) return false;
+  const generation = await readGeneration(ctx, run.id);
+  return (generation?.id ?? null) === (loop.generation ?? null);
+}
+
+/** Refuse a write from a loop whose run was taken over. */
+async function requireOwningLoop(
+  ctx: MutationCtx,
+  run: RunRow,
+  args: Record<string, unknown>,
+): Promise<void> {
+  if (await ownsRun(ctx, run, args)) return;
+  const err = new Error("A newer turn took over this run");
+  (err as { code?: string }).code = RUN_SUPERSEDED;
+  throw err;
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -193,6 +228,7 @@ export function registerAgentInternals(
       return {
         status: run.status,
         cancelRequested: run.cancelRequested === true,
+        superseded: !(await ownsRun(ctx, run, args)),
         pending: pendingInputOf(run).length,
       };
     },
@@ -204,6 +240,11 @@ export function registerAgentInternals(
     auth: "user",
     handler: async (ctx: MutationCtx, args: Record<string, unknown>) => {
       const op = String(args.op ?? "");
+      // Each write below reads the run and decides from it. One at a time
+      // per run, so a claim cannot commit between the two.
+      if (op !== "createRun") {
+        await ctx.db.advisoryLock(`pylon_agent_run:${String(args.runId ?? "")}`);
+      }
       switch (op) {
         case "createRun": {
           // Owner-scoped or nothing: a null-owner row would be
@@ -246,9 +287,7 @@ export function registerAgentInternals(
             ctx,
             await ctx.db.get("AgentRun", runId),
           );
-          // Single-writer per run (the loop rejects concurrent turns),
-          // so a read-then-insert seq is race-free in practice; the
-          // mutation's transaction covers the rest.
+          await requireOwningLoop(ctx, run, args);
           const last = await ctx.db.query("AgentMessage", {
             runId,
             $order: { seq: "desc" },
@@ -286,6 +325,7 @@ export function registerAgentInternals(
             }
           }
           const status = String(args.status ?? "idle");
+          if (status !== "running") await requireOwningLoop(ctx, run, args);
           const patch: Record<string, unknown> = {
             status,
             updatedAt: nowIso(),
@@ -377,22 +417,7 @@ export function registerAgentInternals(
           // between the last turn and the completed write.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
-          // A loop that lost the run to a newer generation gets nothing: the
-          // queue was typed for the newer one.
-          const generation =
-            typeof args.generation === "string"
-              ? await readGeneration(ctx, runId)
-              : null;
-          if (
-            typeof args.generation === "string" &&
-            generation?.id !== args.generation
-          ) {
-            return {
-              input: [],
-              cancelRequested: false,
-              completed: args.completeIfEmpty === true,
-            };
-          }
+          await requireOwningLoop(ctx, run, args);
           const queue = pendingInputOf(run);
           const cancelRequested = run.cancelRequested === true;
           const patch: Record<string, unknown> = { updatedAt: nowIso() };
@@ -406,6 +431,7 @@ export function registerAgentInternals(
           ) {
             patch.status = "completed";
             completed = true;
+            const generation = await readGeneration(ctx, runId);
             if (generation) {
               await ctx.db.unsafe.delete(GENERATION, generation.id);
             }

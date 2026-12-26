@@ -101,7 +101,7 @@ impl std::fmt::Display for SteamError {
 /// The email address of a new User row for a Steam player, who has none:
 /// `steam-<steamid>-<random>@steam.invalid`.
 pub fn placeholder_email(steam_id: &str) -> String {
-    crate::placeholder_email(&format!("steam-{steam_id}"), "steam.invalid")
+    crate::placeholder_email(&format!("steam-{steam_id}"), "steam")
 }
 
 /// True for an even-length hex string within `MAX_TICKET_HEX_LEN`.

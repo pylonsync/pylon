@@ -185,6 +185,10 @@ pub fn phone_key(phone: &str) -> String {
 pub trait CodeFailureLedger: Send + Sync {
     /// Record one event for `key` at `at`.
     fn record(&self, key: &str, at: u64);
+    /// Record one event for `key` at `at`, unless it has one at or after
+    /// `since`. One step: of several servers that call it together, one gets
+    /// `true`. Also `true` when the backend failed.
+    fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool;
     /// Events for `key` at or after `since`.
     fn count_since(&self, key: &str, since: u64) -> u32;
     /// The latest event for `key` at or after `since`, if any.
@@ -212,6 +216,17 @@ impl CodeFailureLedger for InMemoryCodeFailureLedger {
         if let Ok(mut m) = self.failures.lock() {
             m.entry(key.to_string()).or_default().push(at);
         }
+    }
+    fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool {
+        let Ok(mut m) = self.failures.lock() else {
+            return true;
+        };
+        let events = m.entry(key.to_string()).or_default();
+        let free = events.iter().all(|t| *t < since);
+        if free {
+            events.push(at);
+        }
+        free
     }
     fn count_since(&self, key: &str, since: u64) -> u32 {
         self.failures
@@ -335,7 +350,8 @@ impl CodeGuard {
         })
     }
 
-    /// Decide what a request for a code does, and record the send. `live` is
+    /// Decide what a request for a code does, and record the send. Of several
+    /// servers that share the ledger, one sends and the others wait. `live` is
     /// the stored code, if it has not expired; `spacing` is the shortest time
     /// between two sends.
     pub fn plan_send(
@@ -355,8 +371,9 @@ impl CodeGuard {
         };
         // An event `spacing` seconds old no longer blocks.
         let blocking_since = (now + 1).saturating_sub(spacing);
+        let wait_after = |last: u64| SendPlan::Wait((last + spacing).saturating_sub(now).max(1));
         if let Some(last) = self.ledger.newest_since(&sends, blocking_since) {
-            return SendPlan::Wait((last + spacing).saturating_sub(now).max(1));
+            return wait_after(last);
         }
 
         let over_daily = self.over_daily_limit(key, now);
@@ -380,7 +397,11 @@ impl CodeGuard {
                 self.policy.length
             })),
         };
-        self.ledger.record(&sends, now);
+        // Another server may have sent a code since the check above.
+        if !self.ledger.record_unless_since(&sends, now, blocking_since) {
+            let last = self.ledger.newest_since(&sends, blocking_since);
+            return wait_after(last.unwrap_or(now));
+        }
         self.ledger.prune(now.saturating_sub(FAILURE_WINDOW_SECS));
         plan
     }

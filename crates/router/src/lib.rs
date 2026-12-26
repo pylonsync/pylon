@@ -1211,7 +1211,7 @@ pub(crate) fn complete_login_from_userinfo(
     userinfo: &pylon_auth::UserInfo,
     tokens: &pylon_auth::TokenSet,
 ) -> Result<(String, pylon_auth::Session), OAuthError> {
-    let email_link = if userinfo.email.ends_with(".invalid") {
+    let email_link = if pylon_auth::is_placeholder_email(&userinfo.email) {
         EmailLink::Never
     } else if userinfo.email_verified {
         EmailLink::ByEmail
@@ -2909,7 +2909,7 @@ pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
 }
 
 /// The framework entity that holds third-party tokens and keys.
-const CONNECTION_ENTITY: &str = "_Connection";
+pub(crate) const CONNECTION_ENTITY: &str = "_Connection";
 
 /// The columns of a stored third-party connection that are not secret.
 const CONNECTION_EXPORT_FIELDS: &[&str] = &[
@@ -2923,17 +2923,8 @@ const CONNECTION_EXPORT_FIELDS: &[&str] = &[
     "updatedAt",
 ];
 
-/// The rows of a bulk backup. A provider token or key works outside the app,
-/// so connections are listed without them.
-pub(crate) fn backup_rows(entity: &str, rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    if entity != CONNECTION_ENTITY {
-        return rows;
-    }
-    rows.into_iter().map(connection_without_secrets).collect()
-}
-
 /// A stored connection without its tokens and keys.
-fn connection_without_secrets(row: serde_json::Value) -> serde_json::Value {
+pub(crate) fn connection_without_secrets(row: serde_json::Value) -> serde_json::Value {
     match row {
         serde_json::Value::Object(mut obj) => {
             obj.retain(|name, _| CONNECTION_EXPORT_FIELDS.contains(&name.as_str()));
@@ -5946,7 +5937,12 @@ mod auth_gate_tests {
             ) -> Result<Vec<(String, String)>, String> {
                 Ok(Vec::new())
             }
-            fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
+            fn rotate(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &pylon_auth::Session,
+            ) -> Result<bool, String> {
                 Ok(false)
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
@@ -7042,12 +7038,13 @@ mod auth_gate_tests {
                 "totpBackupCodes": [format!("{:x}", Sha256::digest(b"TEST-CODE"))],
                 "writesFail": true,
             }));
+            let session = ctx.session_store.create("backup-storage-error".into());
             let (status, body, _) = route(
                 ctx,
                 HttpMethod::Post,
                 "/api/auth/totp/verify",
                 r#"{"code":"TEST-CODE","trust_device":true}"#,
-                None,
+                Some(&session.token),
             );
             assert_eq!(status, 500, "{body}");
             assert!(body.contains("TOTP_CONSUME_FAILED"));
@@ -7200,7 +7197,12 @@ mod auth_gate_tests {
             ) -> Result<Vec<(String, String)>, String> {
                 Err("connection closed".into())
             }
-            fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
+            fn rotate(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &pylon_auth::Session,
+            ) -> Result<bool, String> {
                 Err("unavailable".into())
             }
             fn remove(&self, _: &str) -> Result<bool, String> {
@@ -8552,8 +8554,13 @@ mod auth_gate_tests {
                 for secret in ["SECRET-at", "SECRET-rt", "SECRET-keys"] {
                     assert!(!body.contains(secret), "{url}: {body}");
                 }
-                assert!(body.contains("ITEMS_READ"), "{url}: {body}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert!(v["entities"].get("_Connection").is_none(), "{url}: {body}");
+                assert_eq!(v["connections_to_reconnect"][0]["scope"], "ITEMS_READ");
+                assert!(v["message"].is_string());
             }
+            let (_, body, _) = route(ctx, HttpMethod::Get, "/api/export/Note", "", None);
+            assert!(!body.contains("connections_to_reconnect"), "{body}");
         });
     }
 

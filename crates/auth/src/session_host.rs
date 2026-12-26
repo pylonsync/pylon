@@ -220,17 +220,21 @@ impl SessionStore {
     /// when the session is bound to another host. A token issued on a tenant
     /// host is bound to it.
     pub fn refresh_on(&self, token: &str, host: Option<&str>) -> Result<Option<Session>, String> {
-        let Some(session) = self.get(token) else {
-            return Ok(None);
-        };
-        if !self.accepts(&session, SessionUse::Token { host }) {
-            return Ok(None);
-        }
-        let tenant = self.tenant_host(host).filter(|t| t.listed);
-        if let (None, Some(tenant)) = (&session.bound_host, tenant) {
-            self.try_bind(token, &tenant.binding)?;
-        }
-        self.refresh(token)
+        self.refresh_for(token, SessionUse::Token { host })
+    }
+
+    /// The binding a session without a host gets when this use of it is
+    /// stored.
+    pub(crate) fn binding_for(&self, used: SessionUse) -> Option<HostBinding> {
+        let tenant = self.tenant_host(used.host()).filter(|t| t.listed);
+        tenant.map(|t| t.binding)
+    }
+
+    /// [`SessionStore::get_current`] for a token that a request presented:
+    /// the stored session can have a host that memory does not know yet.
+    pub fn get_current_for(&self, token: &str, used: SessionUse) -> Option<Session> {
+        self.get_current(token)
+            .filter(|session| self.accepts(session, used))
     }
 
     /// Bind a session that has no host. When that cannot be stored, the
@@ -257,7 +261,7 @@ impl SessionStore {
     }
 
     /// `Ok(false)` when the session has ended or already has a host.
-    fn try_bind(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
+    pub(crate) fn try_bind(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
         if let Some(backend) = &self.backend {
             if !backend.bind_host(token, binding)? {
                 return Ok(false);

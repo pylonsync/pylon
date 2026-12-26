@@ -36,6 +36,7 @@
  * including tool calls, with zero extra plumbing.
  */
 
+import { RUN_SUPERSEDED, type AgentLoopId } from "./agent-internals";
 import { action } from "./define";
 import { v, validateArgs } from "./validators";
 import type {
@@ -151,8 +152,10 @@ export interface AgentResult {
    *  instead of starting a turn. No model call happened on this call;
    *  the running loop picks the message up at its next boundary. */
   queued?: boolean;
-  /** The run stopped because cancel was requested. `text` holds
-   *  whatever the model had produced by then. */
+  /** This turn stopped because cancel was requested, or because a newer
+   *  turn took over the run after this one had been silent for longer than
+   *  the agent's timeout. `text` holds whatever the model had produced by
+   *  then. */
   cancelled?: boolean;
 }
 
@@ -330,7 +333,11 @@ interface CancelWatch {
   stop(): void;
 }
 
-function watchCancel(ctx: ActionCtx, runId: string): CancelWatch {
+function watchCancel(
+  ctx: ActionCtx,
+  runId: string,
+  loop: AgentLoopId,
+): CancelWatch {
   const controller = new AbortController();
   let polling = false;
   const timer = setInterval(() => {
@@ -338,9 +345,12 @@ function watchCancel(ctx: ActionCtx, runId: string): CancelWatch {
     if (polling || controller.signal.aborted) return;
     polling = true;
     void ctx
-      .runQuery<{ cancelRequested: boolean }>("__pylon_agent_poll", { runId })
+      .runQuery<{ cancelRequested: boolean; superseded?: boolean }>(
+        "__pylon_agent_poll",
+        { runId, loop },
+      )
       .then((s) => {
-        if (s.cancelRequested && !controller.signal.aborted) {
+        if ((s.cancelRequested || s.superseded) && !controller.signal.aborted) {
           controller.abort(new Error("agent run cancelled"));
         }
       })
@@ -521,10 +531,14 @@ async function runAgentLoop(
     runId = created.id;
   }
 
+  // Sent with every write after the claim. The server refuses a write from
+  // a loop whose run was taken over as stale.
+  const loop: AgentLoopId = { generation: null, streamId: ctx.stream.id ?? null };
   const write = (op: Record<string, unknown>) =>
     ctx.runMutation<Record<string, unknown>>("__pylon_agent_write", {
       ...op,
       runId,
+      loop,
     });
 
   // 2. Claim the run FIRST (guarded inside the mutation's transaction —
@@ -533,11 +547,12 @@ async function runAgentLoop(
   const claim = await write({
     op: "setStatus",
     status: "running",
-    streamId: ctx.stream.id ?? null,
+    streamId: loop.streamId,
     guardNotRunning: true,
     staleMs,
     ...(args.runId && invocationContext ? { context: invocationContext } : {}),
   });
+  loop.generation = typeof claim.generation === "string" ? claim.generation : null;
 
   // A crash between persisting an assistant tool_use turn and its
   // tool_results leaves a transcript the LLM API rejects on replay.
@@ -566,9 +581,6 @@ async function runAgentLoop(
     repairs.length > 0
       ? [...repairs, { type: "text", text: input }]
       : input;
-  await write({ op: "appendMessage", role: "user", content: opening });
-  history.push({ role: "user", content: opening });
-
   // Tool declarations for the model.
   const tools: LlmTool[] = Object.entries(def.tools ?? {}).map(
     ([name, tool]) => ({
@@ -583,21 +595,30 @@ async function runAgentLoop(
   let finalText = "";
   let steps = 0;
   let cancelled = false;
-  let settled = false;
 
   const drain = (extra: Record<string, unknown>) =>
     write({
       op: "drainInput",
       steps: priorSteps + steps,
-      ...(claim.generation ? { generation: claim.generation } : {}),
       ...extra,
     }) as Promise<unknown> as Promise<DrainResult>;
 
-  const watch = watchCancel(ctx, runId);
+  // What a loop returns that stopped because of a cancel or a newer turn.
+  const stopped = (): AgentResult => ({
+    runId,
+    text: finalText,
+    steps,
+    usage,
+    cancelled: true,
+  });
+
+  const watch = watchCancel(ctx, runId, loop);
   const streamSignal = anySignal(ctx.signal, watch.signal);
   const toolCtx = ctxWithSignal(ctx, watch.signal);
 
   try {
+    await write({ op: "appendMessage", role: "user", content: opening });
+    history.push({ role: "user", content: opening });
     for (;;) {
       steps += 1;
       if (steps > maxSteps) {
@@ -676,7 +697,6 @@ async function runAgentLoop(
           break;
         }
         if (pending.completed) {
-          settled = true;
           break;
         }
         // Steered after the model had stopped: the queued text became
@@ -708,39 +728,42 @@ async function runAgentLoop(
         break;
       }
     }
+    if (cancelled) {
+      await write({
+        op: "setStatus",
+        status: "cancelled",
+        steps: priorSteps + steps,
+      });
+      return stopped();
+    }
   } catch (err) {
+    // A newer turn owns the run and its rows. This loop ends without a
+    // write and without an error.
+    if (isSuperseded(err)) return stopped();
     const message = err instanceof Error ? err.message : String(err);
-    // Best-effort — the failure we surface is the loop's, not the
-    // bookkeeping write's.
-    await write({
-      op: "setStatus",
-      status: "failed",
-      error: message,
-      steps: priorSteps + steps,
-    }).catch(() => {});
+    try {
+      await write({
+        op: "setStatus",
+        status: "failed",
+        error: message,
+        steps: priorSteps + steps,
+      });
+    } catch (writeErr) {
+      if (isSuperseded(writeErr)) return stopped();
+      // Best-effort — the failure we surface is the loop's, not the
+      // bookkeeping write's.
+    }
     throw err;
   } finally {
     watch.stop();
   }
-
-  if (cancelled) {
-    await write({
-      op: "setStatus",
-      status: "cancelled",
-      steps: priorSteps + steps,
-    });
-    return { runId, text: finalText, steps, usage, cancelled: true };
-  }
-  // `settled` means drainInput already wrote the terminal status in
-  // the same transaction that proved nothing was queued.
-  if (!settled) {
-    await write({
-      op: "setStatus",
-      status: "completed",
-      steps: priorSteps + steps,
-    });
-  }
+  // The loop ends without a cancel only when drainInput wrote the terminal
+  // status in the same transaction that proved nothing was queued.
   return { runId, text: finalText, steps, usage };
+}
+
+function isSuperseded(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === RUN_SUPERSEDED;
 }
 
 /** Refuse a turn whose caller may not use the run's stored context. */

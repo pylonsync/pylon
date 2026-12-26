@@ -58,6 +58,7 @@ export {
   type Me,
   type ProofMethod,
   type TotpEnrollment,
+  type RegisteredSession,
   type Session,
 } from "./auth";
 export { useNetworkStatus } from "./useNetworkStatus";

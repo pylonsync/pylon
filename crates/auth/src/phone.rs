@@ -306,7 +306,8 @@ impl PhoneCodeStore {
             return Err(PhoneCodeError::NotFound);
         };
         if entry.expires_at <= now {
-            self.backend.remove(&normalized);
+            // Only expired codes: another server may have stored a new one.
+            self.backend.prune_expired(now);
             return Err(PhoneCodeError::Expired);
         }
         let live = LiveCode {

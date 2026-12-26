@@ -147,6 +147,7 @@ export type {
 	PasswordChanged,
 	ProofMethod,
 	RevokedCredentials,
+	RegisterResponse,
 	SessionResponse,
 	TotpEnrollment,
 } from "./lib/api";

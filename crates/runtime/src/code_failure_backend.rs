@@ -77,6 +77,25 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
             rusqlite::params![key, at as i64],
         );
     }
+    fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool {
+        let Ok(guard) = self.conn.lock() else {
+            tracing::warn!("[sqlite] code-failure record: lock poisoned");
+            return true;
+        };
+        guard
+            .execute(
+                &format!(
+                    "INSERT INTO {TABLE} (key, at) SELECT ?1, ?2
+                     WHERE NOT EXISTS (SELECT 1 FROM {TABLE} WHERE key = ?1 AND at >= ?3)"
+                ),
+                rusqlite::params![key, at as i64, since as i64],
+            )
+            .map(|n| n > 0)
+            .unwrap_or_else(|e| {
+                tracing::warn!("[sqlite] code-failure record failed: {e}");
+                true
+            })
+    }
     fn count_since(&self, key: &str, since: u64) -> u32 {
         let Ok(guard) = self.conn.lock() else {
             return 0;
@@ -162,6 +181,30 @@ mod pg {
             }) {
                 tracing::warn!("[pg] code-failure record failed: {e}");
             }
+        }
+        fn record_unless_since(&self, key: &str, at: u64, since: u64) -> bool {
+            let recorded = self.conn.with_client(|c| {
+                let mut tx = c.transaction()?;
+                // A second statement, so it sees what the previous holder of
+                // the lock committed.
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('pylon:code:' || $1::text, 0))",
+                    &[&key],
+                )?;
+                let recorded = tx.execute(
+                    &format!(
+                        "INSERT INTO {TABLE} (key, at) SELECT $1::text, $2::bigint
+                         WHERE NOT EXISTS (SELECT 1 FROM {TABLE} WHERE key = $1 AND at >= $3)"
+                    ),
+                    &[&key, &(at as i64), &(since as i64)],
+                )?;
+                tx.commit()?;
+                Ok(recorded > 0)
+            });
+            recorded.unwrap_or_else(|e| {
+                tracing::warn!("[pg] code-failure record failed: {e}");
+                true
+            })
         }
         fn count_since(&self, key: &str, since: u64) -> u32 {
             match self.conn.with_client(|c| {

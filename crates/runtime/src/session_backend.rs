@@ -281,12 +281,20 @@ impl SessionBackend for SqliteSessionBackend {
         remove().map_err(|e| format!("sqlite session apply_attached failed: {e}"))
     }
 
-    fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
+    fn rotate(
+        &self,
+        old_token: &str,
+        old_host: Option<&str>,
+        new: &Session,
+    ) -> Result<bool, String> {
         self.execute(
             &format!(
                 "UPDATE {TABLE} SET token = ?2, expires_at = ?3, created_at = ?4,
-                     session_id = ?5
-                 WHERE token = ?1"
+                     session_id = ?5,
+                     bound_host = COALESCE(bound_host, ?7),
+                     bound_attachment =
+                         CASE WHEN bound_host IS NULL THEN ?8 ELSE bound_attachment END
+                 WHERE token = ?1 AND bound_host IS ?6"
             ),
             rusqlite::params![
                 old_token,
@@ -294,6 +302,9 @@ impl SessionBackend for SqliteSessionBackend {
                 new.expires_at as i64,
                 new.created_at as i64,
                 new.id,
+                old_host,
+                new.bound_host.as_ref().map(|b| &b.host),
+                new.bound_host.as_ref().map(|b| &b.attachment),
             ],
         )
         .map(|n| n > 0)
@@ -563,12 +574,20 @@ mod pg {
                 .map_err(|e| format!("pg session apply_attached failed: {e}"))
         }
 
-        fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
+        fn rotate(
+            &self,
+            old_token: &str,
+            old_host: Option<&str>,
+            new: &Session,
+        ) -> Result<bool, String> {
             let replaced = self.execute(
                 &format!(
                     "UPDATE {PG_TABLE} SET token = $2, expires_at = $3, created_at = $4,
-                         session_id = $5
-                     WHERE token = $1"
+                         session_id = $5,
+                         bound_host = COALESCE(bound_host, $7),
+                         bound_attachment =
+                             CASE WHEN bound_host IS NULL THEN $8 ELSE bound_attachment END
+                     WHERE token = $1 AND bound_host IS NOT DISTINCT FROM $6"
                 ),
                 &[
                     &old_token,
@@ -576,6 +595,9 @@ mod pg {
                     &(new.expires_at as i64),
                     &(new.created_at as i64),
                     &new.id,
+                    &old_host,
+                    &new.bound_host.as_ref().map(|b| &b.host),
+                    &new.bound_host.as_ref().and_then(|b| b.attachment.as_ref()),
                 ],
             )?;
             // The pool sends the statement again after a lost connection, and
@@ -605,11 +627,20 @@ mod pg {
         }
 
         fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
-            self.execute(
-                &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
-                &[&user_id],
-            )
-            .map(|n| n as usize)
+            // A session that another one made while a DELETE ran is not in the
+            // rows that statement sees. The next one removes it. After a
+            // DELETE that finds none, no session is left to make another.
+            let mut removed = 0;
+            loop {
+                let found = self.execute(
+                    &format!("DELETE FROM {PG_TABLE} WHERE user_id = $1"),
+                    &[&user_id],
+                )?;
+                if found == 0 {
+                    return Ok(removed);
+                }
+                removed += found as usize;
+            }
         }
 
         fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
@@ -701,14 +732,14 @@ mod tests {
             id: old.id.clone(),
             ..Session::new("u".to_string())
         };
-        assert_eq!(backend.rotate(&old.token, &new), Ok(true));
+        assert_eq!(backend.rotate(&old.token, None, &new), Ok(true));
         assert_eq!(backend.remove_by_id("other", &old.id), Ok(None));
         assert_eq!(
             backend.remove_by_id("u", &old.id),
             Ok(Some(new.token.clone()))
         );
         assert_eq!(backend.remove_by_id("u", &old.id), Ok(None));
-        assert_eq!(backend.rotate(&new.token, &old), Ok(false));
+        assert_eq!(backend.rotate(&new.token, None, &old), Ok(false));
         // A row from before sessions had a stored id.
         backend
             .execute("UPDATE _pylon_sessions SET session_id = NULL", [])
@@ -727,10 +758,10 @@ mod tests {
             id: old.id.clone(),
             ..Session::new("u".to_string())
         };
-        assert_eq!(backend.rotate(&old.token, &new), Ok(true));
+        assert_eq!(backend.rotate(&old.token, None, &new), Ok(true));
         assert_eq!(backend.load_all().unwrap(), vec![new.clone()]);
         let late = Session::new("u".to_string());
-        assert_eq!(backend.rotate(&old.token, &late), Ok(false));
+        assert_eq!(backend.rotate(&old.token, None, &late), Ok(false));
         assert_eq!(backend.load_all().unwrap(), vec![new]);
     }
 
@@ -767,7 +798,10 @@ mod tests {
             // No other write changes the host.
             assert_eq!(backend.update(&session), Ok(true));
             let new = Session::new("u".to_string());
-            assert_eq!(backend.rotate(&session.token, &new), Ok(true));
+            assert_eq!(
+                backend.rotate(&session.token, Some(&binding.host), &new),
+                Ok(true)
+            );
             let stored = backend.load(&new.token).unwrap().unwrap();
             assert_eq!(stored.bound_host.as_ref(), Some(binding));
         }

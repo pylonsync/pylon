@@ -60,7 +60,7 @@ function store(opts: { withoutGenerations?: boolean } = {}) {
       return at >= 0;
     },
   };
-  return { rows, db: { ...ops, unsafe: ops } };
+  return { rows, db: { ...ops, unsafe: ops, advisoryLock: async () => {} } };
 }
 
 /** `turns` runs once per model call; what it returns is the reply. */
@@ -69,14 +69,18 @@ function call(
   def: AgentDefinition,
   caller: Caller,
   args: Record<string, unknown>,
-  opts: { server?: { context: unknown }; model?: () => Promise<unknown> } = {},
+  opts: {
+    server?: { context: unknown };
+    model?: () => Promise<unknown>;
+    streamId?: string;
+  } = {},
 ) {
   const auth = { isAdmin: false, tenantId: null, roles: [], ...caller };
   const run = (name: string, a: Record<string, unknown>) =>
     (internals.get(name)!.handler as unknown as Handler)({ db: s.db, auth }, a);
   const ctx = {
     auth,
-    stream: { id: null, write() {}, writeEvent() {} },
+    stream: { id: opts.streamId ?? null, write() {}, writeEvent() {} },
     llm: {
       stream: async () =>
         (await opts.model?.()) ?? {
@@ -244,6 +248,123 @@ describe("steering", () => {
       s.rows("_AgentGeneration")[0].streamId = "another";
     });
     expect(older).not.toContain("left over");
+  });
+});
+
+describe("a run that a newer turn took over", () => {
+  const u1 = { userId: "u1" };
+  const reply = (content: unknown[], stop_reason = "end_turn") => ({
+    model: "m",
+    content,
+    stop_reason,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+  /** Runs a turn whose first model call lasts until a second turn has taken
+   *  over the run and is generating. `finish` is how that first call ends.
+   *  Then the second turn completes. */
+  async function takenOver(
+    s: ReturnType<typeof store>,
+    finish: () => unknown,
+    def: AgentDefinition = {},
+  ) {
+    let newerDone!: () => void;
+    const hold = new Promise<void>((r) => (newerDone = r));
+    let newer!: Promise<unknown>;
+    let before: Record<string, unknown> = {};
+    let calls = 0;
+    const older = await call(s, def, u1, { input: "first" }, {
+      streamId: "old",
+      model: async () => {
+        calls += 1;
+        const run = s.rows("AgentRun")[0];
+        run.updatedAt = new Date(0).toISOString();
+        await new Promise<void>((generating) => {
+          newer = call(s, def, u1, { input: "second", runId: run.id }, {
+            streamId: "new",
+            model: async () => {
+              generating();
+              await hold;
+              return reply([{ type: "text", text: "answer" }]);
+            },
+          });
+        });
+        // Steering for the new turn. The old one must not take it.
+        run.pendingInput = ["for the new turn"];
+        before = structuredClone({ run, all: s.rows("AgentMessage") });
+        return finish();
+      },
+    }).catch((err) => ({ threw: err }));
+    const run = s.rows("AgentRun")[0];
+    expect({ run, all: s.rows("AgentMessage") }).toEqual(before as never);
+    expect(calls).toBe(1);
+    newerDone();
+    expect(await newer).toMatchObject({ text: "answer" });
+    expect(run.status).toBe("completed");
+    expect(run.error ?? null).toBeNull();
+    const texts = s.rows("AgentMessage").map((m) => m.content);
+    expect(texts).toContain("for the new turn");
+    return older;
+  }
+
+  const endings: [string, () => unknown][] = [
+    ["answers", () => reply([{ type: "text", text: "late" }])],
+    ["calls a tool", () => reply([{ type: "tool_use", id: "t", name: "x", input: {} }], "tool_use")],
+    [
+      "fails",
+      () => {
+        throw new Error("provider down");
+      },
+    ],
+  ];
+  for (const withoutGenerations of [false, true]) {
+    for (const [name, finish] of endings) {
+      const where = withoutGenerations ? "on an older server" : "";
+      test(`the old loop ${name} and writes nothing ${where}`, async () => {
+        const s = store({ withoutGenerations });
+        expect(await takenOver(s, finish)).toMatchObject({ cancelled: true });
+      });
+    }
+  }
+
+  test("every write of the old loop is refused", async () => {
+    const s = store();
+    const auth = { ...u1, isAdmin: false, tenantId: null, roles: [] };
+    const send = (args: Record<string, unknown>) =>
+      (internals.get("__pylon_agent_write")!.handler as unknown as Handler)(
+        { db: s.db, auth },
+        args,
+      ) as Promise<Record<string, string>>;
+    const { id: runId } = await send({ op: "createRun", agent: "helper" });
+    // No stream id: only the generation tells the loops apart.
+    const claim = { op: "setStatus", status: "running", streamId: null, runId };
+    const old = await send(claim);
+    const current = await send(claim);
+    const state = () =>
+      structuredClone([s.rows("AgentRun"), s.rows("AgentMessage"), s.rows("_AgentGeneration")]);
+    const before = state();
+    for (const write of [
+      { op: "setStatus", status: "cancelled" },
+      { op: "setStatus", status: "failed", error: "x" },
+      { op: "setStatus", status: "completed" },
+      { op: "appendMessage", role: "user", content: "x" },
+      { op: "drainInput", steps: 9 },
+      { op: "drainInput", completeIfEmpty: true },
+    ]) {
+      for (const loop of [{ generation: old.generation, streamId: null }, undefined]) {
+        await expect(send({ ...write, runId, loop })).rejects.toMatchObject({
+          code: "RUN_SUPERSEDED",
+        });
+      }
+    }
+    expect(state()).toEqual(before);
+    await send({
+      op: "setStatus",
+      status: "cancelled",
+      runId,
+      loop: { generation: current.generation, streamId: null },
+    });
+    expect(s.rows("AgentRun")[0].status).toBe("cancelled");
   });
 });
 

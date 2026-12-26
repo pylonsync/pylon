@@ -18,9 +18,14 @@ Bulk backup routes (`GET /api/export`, `GET /api/export/<entity>`, and
 These routes read or write raw data across tenants. An admin session with
 an active tenant cannot use them. The bulk export has the password hashes
 and other sign-in columns of the `User` entity, so that a restore keeps
-sign-in working. Store it like a database backup. It does not have the
-tokens and keys of [connections](/auth/connections); connect those accounts
-again after a restore.
+sign-in working. Store it like a database backup.
+
+The bulk export does not have the tokens and keys of
+[connections](/auth/connections). It lists the connections in
+`connections_to_reconnect`, not in `entities`, with the user, provider,
+account, and scope. An import does not create them. It returns the same list
+in `connections_to_reconnect`, and does not count them in `failed`. Connect
+those accounts again after a restore.
 
 The export of one user (`/api/admin/users/:id/export`) has no tokens, keys,
 password hashes, or `serverOnly` fields. `omitted_fields` lists, for each

@@ -90,7 +90,7 @@ fn oauth_state_backend_take_is_atomic_single_use() {
 }
 
 #[test]
-fn magic_code_backend_put_get_bump_remove() {
+fn magic_code_backend_replace_get_bump_remove() {
     let Some(url) = pg_url() else {
         return;
     };
@@ -101,7 +101,7 @@ fn magic_code_backend_put_get_bump_remove() {
         expires_at: 9_999_999_999,
         attempts: 0,
     };
-    b.put(&mc.email, &mc).unwrap();
+    assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
     let got = b.get(&mc.email).expect("present");
     assert_eq!(got.code, "654321");
     b.bump_attempts(&mc.email);
@@ -111,7 +111,7 @@ fn magic_code_backend_put_get_bump_remove() {
     assert_eq!(b.consume(&mc.email, "111111"), Ok(false));
     assert_eq!(b.consume(&mc.email, "654321"), Ok(true));
     assert_eq!(b.consume(&mc.email, "654321"), Ok(false));
-    b.put(&mc.email, &mc).unwrap();
+    assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
     assert_eq!(b.get(&mc.email).unwrap().attempts, 0);
     b.remove(&mc.email);
     assert!(b.get(&mc.email).is_none());
@@ -359,10 +359,16 @@ fn verification_store_keeps_a_pending_totp_secret_and_voids_inbox_tokens() {
     };
     let run = format!("{:x}", rand::random::<u64>());
     let user = format!("u-totp-{run}");
-    store().store_pending_totp(&user, "sealed-1").unwrap();
-    store().store_pending_totp(&user, "sealed-2").unwrap();
-    let (id, sealed) = store().pending_totp(&user).unwrap().expect("pending");
-    assert_eq!(sealed, "sealed-2");
+    store()
+        .store_pending_totp(&user, "sealed-1", "old")
+        .unwrap();
+    store()
+        .store_pending_totp(&user, "sealed-2", "old")
+        .unwrap();
+    let pending = store().pending_totp(&user).unwrap().expect("pending");
+    assert_eq!(pending.sealed_secret(), "sealed-2");
+    assert!(pending.replaces("old") && !pending.replaces("other"));
+    let id = pending.id;
     assert!(store().consume_pending_totp(&id));
     assert!(!store().consume_pending_totp(&id));
     assert_eq!(store().pending_totp(&user).unwrap(), None);
@@ -380,7 +386,9 @@ fn verification_store_keeps_a_pending_totp_secret_and_voids_inbox_tokens() {
     ] {
         assert!(store().consume(&token.plaintext, kind).is_err());
     }
-    store().store_pending_totp(&user, "sealed-3").unwrap();
+    store()
+        .store_pending_totp(&user, "sealed-3", "old")
+        .unwrap();
     store().discard_email_changes(&user).unwrap();
     assert!(store()
         .consume(&change.plaintext, TokenKind::EmailChange)
@@ -804,7 +812,7 @@ fn one_email_change_is_left(tokens: &pylon_auth::verification::VerificationStore
     use pylon_auth::verification::TokenKind::{EmailChange, TotpEnroll};
     for _ in 0..rounds {
         let user = format!("u-{:x}", rand::random::<u64>());
-        tokens.store_pending_totp(&user, "sealed").unwrap();
+        tokens.store_pending_totp(&user, "sealed", "old").unwrap();
         let ask = || {
             tokens
                 .mint_only(EmailChange, "new@corp.test", &user, None)
@@ -820,6 +828,133 @@ fn one_email_change_is_left(tokens: &pylon_auth::verification::VerificationStore
         assert!(tokens.check(live, EmailChange).is_err());
         assert!(tokens.pending_totp(&user).unwrap().is_some());
     }
+}
+
+/// The parts one server builds its code stores from. Each call makes another
+/// server on the same database.
+struct CodeServer {
+    magic: Box<dyn MagicCodeBackend>,
+    phone: Box<dyn pylon_auth::phone::PhoneCodeBackend>,
+    ledger: std::sync::Arc<dyn pylon_auth::code_policy::CodeFailureLedger>,
+}
+
+/// Two servers that are asked for a code together send one, and it works.
+fn one_code_is_sent(server: impl Fn() -> CodeServer, rounds: usize) {
+    use pylon_auth::code_policy::{CodeGuard, CodePolicy, CodePurpose};
+    use pylon_auth::{phone::PhoneCodeStore, MagicCodeStore};
+    let stores = || {
+        let CodeServer {
+            magic,
+            phone,
+            ledger,
+        } = server();
+        let guard = CodeGuard::new(CodePolicy::default(), ledger);
+        (
+            MagicCodeStore::with_backend(magic).with_guard(guard.clone()),
+            PhoneCodeStore::with_backend(phone).with_guard(guard),
+        )
+    };
+    let (one, two) = (stores(), stores());
+    let ledgers = (server().ledger, server().ledger);
+    fn sent<E: std::fmt::Debug>(a: Result<String, E>, b: Result<String, E>) -> String {
+        match (a, b) {
+            (Ok(code), Err(_)) | (Err(_), Ok(code)) => code,
+            both => panic!("{both:?}"),
+        }
+    }
+    for _ in 0..rounds {
+        let key = format!("sent:{:x}", rand::random::<u64>());
+        let (a, b) = together(
+            || ledgers.0.record_unless_since(&key, 100, 40),
+            || ledgers.1.record_unless_since(&key, 100, 40),
+        );
+        assert!(a != b);
+        assert_eq!(ledgers.0.count_since(&key, 0), 1);
+        assert!(ledgers.0.record_unless_since(&key, 161, 101));
+
+        let email = format!("{:x}@corp.test", rand::random::<u64>());
+        let (a, b) = together(|| one.0.try_create(&email), || two.0.try_create(&email));
+        let code = sent(a, b);
+        assert_eq!(one.0.try_verify(&email, &code), Ok(()));
+
+        let ask = |store: &MagicCodeStore| {
+            store.try_create_for(CodePurpose::TotpEnroll, "u-1", &email, "")
+        };
+        let (a, b) = together(|| ask(&one.0), || ask(&two.0));
+        let code = sent(a, b);
+        let works = two
+            .0
+            .try_verify_for(CodePurpose::TotpEnroll, "u-1", &email, &code, "");
+        assert_eq!(works, Ok(()));
+
+        let phone = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+        let (a, b) = together(|| one.1.try_create(&phone), || two.1.try_create(&phone));
+        assert_eq!(two.1.try_verify(&phone, &sent(a, b)), Ok(()));
+    }
+}
+
+/// A code replaces the one that was read, not one stored since.
+fn a_code_replaces_what_was_read(codes: &dyn MagicCodeBackend) {
+    let email = format!("{:x}@corp.test", rand::random::<u64>());
+    let code = |code: &str, expires_at| MagicCode {
+        email: email.clone(),
+        code: code.into(),
+        expires_at,
+        attempts: 0,
+    };
+    let (first, second) = (code("111111", 100), code("222222", 200));
+    assert_eq!(codes.replace(&email, Some(&first), &second), Ok(false));
+    assert_eq!(codes.replace(&email, None, &first), Ok(true));
+    assert_eq!(codes.replace(&email, None, &second), Ok(false));
+    codes.bump_attempts(&email);
+    assert_eq!(codes.replace(&email, Some(&first), &second), Ok(true));
+    assert_eq!(codes.replace(&email, Some(&first), &first), Ok(false));
+    let stored = codes.get(&email).unwrap();
+    assert_eq!((stored.code.as_str(), stored.attempts), ("222222", 0));
+}
+
+#[test]
+fn two_servers_on_one_sqlite_file_send_one_code() {
+    use pylon_runtime::{
+        code_failure_backend::SqliteCodeFailureLedger, magic_code_backend::SqliteMagicCodeBackend,
+        phone_code_backend::SqlitePhoneCodeBackend,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.db");
+    let path = path.to_str().unwrap();
+    one_code_is_sent(
+        || CodeServer {
+            magic: Box::new(SqliteMagicCodeBackend::open(path).unwrap()),
+            phone: Box::new(SqlitePhoneCodeBackend::open(path).unwrap()),
+            ledger: std::sync::Arc::new(SqliteCodeFailureLedger::open(path).unwrap()),
+        },
+        100,
+    );
+    a_code_replaces_what_was_read(&SqliteMagicCodeBackend::open(path).unwrap());
+    a_code_replaces_what_was_read(&pylon_auth::InMemoryMagicCodeBackend::new());
+}
+
+#[test]
+fn two_servers_on_one_postgres_database_send_one_code() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    use pylon_runtime::{
+        code_failure_backend::PostgresCodeFailureLedger,
+        phone_code_backend::PostgresPhoneCodeBackend,
+    };
+    let pool = pool(&url);
+    one_code_is_sent(
+        || CodeServer {
+            magic: Box::new(PostgresMagicCodeBackend::with_pool(pool.clone()).unwrap()),
+            phone: Box::new(PostgresPhoneCodeBackend::with_pool(pool.clone()).unwrap()),
+            ledger: std::sync::Arc::new(
+                PostgresCodeFailureLedger::with_pool(pool.clone()).unwrap(),
+            ),
+        },
+        60,
+    );
+    a_code_replaces_what_was_read(&PostgresMagicCodeBackend::with_pool(pool).unwrap());
 }
 
 #[test]
