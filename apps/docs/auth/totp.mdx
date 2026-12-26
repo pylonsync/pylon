@@ -66,6 +66,8 @@ curl -X POST https://your-app/api/auth/totp/enroll \
   -d '{"code": "123456"}'
 ```
 
+The working secret stays until the user confirms the new one. `/totp/verify` accepts codes of the old secret until then, so a user who closes the page keeps their 2FA. The first code of the new secret completes the change, and the old secret stops working. The new secret expires after 1 hour. Backup codes stay the same.
+
 A wrong code returns `401 INVALID_TOTP_CODE`. This matches `/password/change`, which also requires the current password.
 
 ## Verifying
@@ -83,8 +85,10 @@ Response:
 { "verified": true, "enrolled": true, "trust_device": false }
 ```
 
-- `enrolled: true` is set only on the first successful verify (when `totpVerified` flips from `false` to `true`).
+- `enrolled: true` is set when the code confirms a new secret: on the first enrollment and on a re-enrollment.
 - `trust_device: true` is set when the request body included `trust_device: true` and Pylon minted a `pylon_trusted_device` cookie. See [Trusted devices](/auth/trusted-devices).
+
+Pylon stores on the session that it passed the second factor. The [OIDC provider](/auth/oidc-provider#users-with-totp) requires this before it signs a user with TOTP in to a client app. A new sign-in starts without it.
 
 Failure modes:
 
@@ -99,7 +103,7 @@ Failure modes:
 
 ## Backup codes
 
-If `totpBackupCodes` is populated on the user row, `/totp/verify` accepts a backup code as an alternative to the live TOTP code. Pylon hashes backup codes with SHA-256 at rest (hex-encoded) and shows the plaintext to the user once, at generation time.
+If `totpBackupCodes` is populated on the user row and TOTP is on, `/totp/verify` accepts a backup code as an alternative to the live TOTP code. A backup code cannot confirm a new secret. Pylon hashes backup codes with SHA-256 at rest (hex-encoded) and shows the plaintext to the user once, at generation time.
 
 Generating a fresh set invalidates the previous one:
 
@@ -157,7 +161,7 @@ To rotate the key, set the new key and leave the old one in place. `unseal_secre
 
 ## Rate limiting
 
-Pylon rate-limits verify per account through the shared `AuthRateLimiter`, the same limiter that gates password login. When a caller hits the limit, the response is `429 RATE_LIMITED` with `retry_after_secs`. This defends against an attacker who guesses the live code (about 1 in a million per try) or tries to churn through backup codes.
+Pylon rate-limits verify, enroll and disable together, per account, through the shared `AuthRateLimiter`, the same limiter that gates password login. When a caller hits the limit, the response is `429 RATE_LIMITED` with `retry_after_secs`. This defends against an attacker who guesses the live code (about 1 in a million per try) or tries to churn through backup codes.
 
 ## Configuration
 

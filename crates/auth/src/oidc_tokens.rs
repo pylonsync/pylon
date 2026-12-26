@@ -11,6 +11,11 @@
 //! (RFC 7009, refresh-token theft, user deletion, sign-out everywhere)
 //! removes the whole grant.
 //!
+//! The store also holds the authorization codes of `/oidc/authorize`, by
+//! hash, so every server can redeem and revoke them. A redeemed code stays
+//! until its tokens are stored: [`OidcTokenStore::insert_tokens`] removes it
+//! in the same step, and refuses when a revocation removed it first.
+//!
 //! The in-memory store here is for tests and dev runs. The SQLite and
 //! Postgres stores live in `pylon-runtime` (`oidc_token_backend.rs`).
 
@@ -75,6 +80,33 @@ impl OidcTokenRecord {
     }
 }
 
+/// A stored authorization code. Never carries the raw code, only its hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcCodeRecord {
+    /// Lowercase hex SHA-256 of the raw code. Primary key.
+    pub code_hash: String,
+    pub user_id: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub scopes: Vec<String>,
+    pub nonce: Option<String>,
+    /// PKCE S256 challenge.
+    pub code_challenge: String,
+    /// Unix seconds.
+    pub expires_at: u64,
+}
+
+/// What has to exist for new tokens to be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueRequires<'a> {
+    Nothing,
+    /// A live refresh token of the same grant, user and client.
+    LiveGrant,
+    /// The redeemed authorization code with this hash, for the same user and
+    /// client. Storing the tokens removes it.
+    RedeemedCode(&'a str),
+}
+
 /// Split a stored space-separated scope string.
 pub fn split_scopes(raw: &str) -> Vec<String> {
     raw.split_whitespace().map(String::from).collect()
@@ -97,17 +129,28 @@ pub trait OidcTokenStore: Send + Sync {
     /// Store a new token. A token whose insert fails must not be handed
     /// to the client.
     fn insert(&self, record: &OidcTokenRecord) -> Result<(), String> {
-        self.insert_tokens(std::slice::from_ref(record), false)
+        self.insert_tokens(std::slice::from_ref(record), IssueRequires::Nothing)
+            .map(|_| ())
     }
 
     /// Insert one token bundle atomically with respect to revocation.
-    /// For a refresh, require a live refresh token for this grant, user,
-    /// and client. A revoked grant must not be recreated.
+    /// `Ok(false)`, with nothing stored, when what `requires` names is gone:
+    /// a revoked grant or code must not turn into new tokens.
     fn insert_tokens(
         &self,
         records: &[OidcTokenRecord],
-        require_live_grant: bool,
-    ) -> Result<(), String>;
+        requires: IssueRequires<'_>,
+    ) -> Result<bool, String>;
+
+    /// Store a new authorization code.
+    fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String>;
+
+    /// Redeem a code, in one atomic step: only the first call gets it.
+    /// `None` when it is unknown, expired, revoked or already redeemed.
+    fn redeem_code(&self, code_hash: &str, now: u64) -> Result<Option<OidcCodeRecord>, String>;
+
+    /// Delete a code.
+    fn delete_code(&self, code_hash: &str) -> Result<(), String>;
 
     /// Find a token by hash. Expired rows are deleted and reported as
     /// `None`.
@@ -122,11 +165,11 @@ pub trait OidcTokenStore: Send + Sync {
     /// Delete every token of a grant. Returns how many rows were removed.
     fn revoke_grant(&self, grant_id: &str) -> Result<usize, String>;
 
-    /// Delete every token of every grant of a user. Returns how many
-    /// grants were revoked.
+    /// Delete every token of every grant of a user, and every code issued
+    /// to them. Returns how many grants were revoked.
     fn revoke_user(&self, user_id: &str) -> Result<usize, String>;
 
-    /// Delete expired rows. Returns how many were removed.
+    /// Delete expired tokens and codes. Returns how many were removed.
     fn sweep_expired(&self, now: u64) -> Result<usize, String>;
 }
 
@@ -149,7 +192,14 @@ pub fn validate_token_bundle(records: &[OidcTokenRecord]) -> Result<&OidcTokenRe
 /// In-memory token store. Lost on restart; tests and dev only.
 #[derive(Default)]
 pub struct InMemoryOidcTokenStore {
-    rows: Mutex<HashMap<String, OidcTokenRecord>>,
+    state: Mutex<InMemoryState>,
+}
+
+#[derive(Default)]
+struct InMemoryState {
+    rows: HashMap<String, OidcTokenRecord>,
+    /// Codes by hash, and whether each was redeemed.
+    codes: HashMap<String, (OidcCodeRecord, bool)>,
 }
 
 impl InMemoryOidcTokenStore {
@@ -157,8 +207,8 @@ impl InMemoryOidcTokenStore {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, OidcTokenRecord>> {
-        self.rows.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, InMemoryState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -166,20 +216,26 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
     fn insert_tokens(
         &self,
         records: &[OidcTokenRecord],
-        require_live_grant: bool,
-    ) -> Result<(), String> {
+        requires: IssueRequires<'_>,
+    ) -> Result<bool, String> {
         let first = validate_token_bundle(records)?;
-        let mut rows = self.lock();
-        if require_live_grant
-            && !rows.values().any(|r| {
+        let mut state = self.lock();
+        let InMemoryState { rows, codes } = &mut *state;
+        let active = match requires {
+            IssueRequires::Nothing => true,
+            IssueRequires::LiveGrant => rows.values().any(|r| {
                 r.grant_id == first.grant_id
                     && r.user_id == first.user_id
                     && r.client_id == first.client_id
                     && r.kind == OidcTokenKind::Refresh
                     && !r.is_expired(first.created_at)
-            })
-        {
-            return Err("OIDC grant is no longer active".into());
+            }),
+            IssueRequires::RedeemedCode(hash) => codes.get(hash).is_some_and(|(c, redeemed)| {
+                *redeemed && c.user_id == first.user_id && c.client_id == first.client_id
+            }),
+        };
+        if !active {
+            return Ok(false);
         }
         if records.iter().any(|r| rows.contains_key(&r.token_hash)) {
             return Err("duplicate OIDC token hash".into());
@@ -187,11 +243,38 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
         for r in records {
             rows.insert(r.token_hash.clone(), r.clone());
         }
+        if let IssueRequires::RedeemedCode(hash) = requires {
+            codes.remove(hash);
+        }
+        Ok(true)
+    }
+
+    fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
+        self.lock()
+            .codes
+            .insert(code.code_hash.clone(), (code.clone(), false));
+        Ok(())
+    }
+
+    fn redeem_code(&self, code_hash: &str, now: u64) -> Result<Option<OidcCodeRecord>, String> {
+        let mut state = self.lock();
+        let Some((code, redeemed)) = state.codes.get_mut(code_hash) else {
+            return Ok(None);
+        };
+        if *redeemed || code.expires_at <= now {
+            return Ok(None);
+        }
+        *redeemed = true;
+        Ok(Some(code.clone()))
+    }
+
+    fn delete_code(&self, code_hash: &str) -> Result<(), String> {
+        self.lock().codes.remove(code_hash);
         Ok(())
     }
 
     fn find(&self, token_hash: &str, now: u64) -> Result<Option<OidcTokenRecord>, String> {
-        let mut rows = self.lock();
+        let rows = &mut self.lock().rows;
         match rows.get(token_hash) {
             Some(r) if r.is_expired(now) => {
                 rows.remove(token_hash);
@@ -203,21 +286,24 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
     }
 
     fn mark_rotated(&self, token_hash: &str, now: u64) -> Result<Option<u64>, String> {
-        let mut rows = self.lock();
-        Ok(rows
+        Ok(self
+            .lock()
+            .rows
             .get_mut(token_hash)
             .map(|r| *r.rotated_at.get_or_insert(now)))
     }
 
     fn revoke_grant(&self, grant_id: &str) -> Result<usize, String> {
-        let mut rows = self.lock();
+        let rows = &mut self.lock().rows;
         let before = rows.len();
         rows.retain(|_, r| r.grant_id != grant_id);
         Ok(before - rows.len())
     }
 
     fn revoke_user(&self, user_id: &str) -> Result<usize, String> {
-        let mut rows = self.lock();
+        let mut state = self.lock();
+        let InMemoryState { rows, codes } = &mut *state;
+        codes.retain(|_, (c, _)| c.user_id != user_id);
         let grants: std::collections::HashSet<String> = rows
             .values()
             .filter(|r| r.user_id == user_id)
@@ -228,10 +314,12 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
     }
 
     fn sweep_expired(&self, now: u64) -> Result<usize, String> {
-        let mut rows = self.lock();
-        let before = rows.len();
+        let mut state = self.lock();
+        let InMemoryState { rows, codes } = &mut *state;
+        let before = rows.len() + codes.len();
         rows.retain(|_, r| !r.is_expired(now));
-        Ok(before - rows.len())
+        codes.retain(|_, (c, _)| c.expires_at > now);
+        Ok(before - rows.len() - codes.len())
     }
 }
 
@@ -261,6 +349,86 @@ pub mod conformance {
         }
     }
 
+    fn code(hash: &str, user: &str, exp: u64) -> OidcCodeRecord {
+        OidcCodeRecord {
+            code_hash: hash.into(),
+            user_id: user.into(),
+            client_id: "client-a".into(),
+            redirect_uri: "https://app.example/cb".into(),
+            scopes: vec!["openid".into(), "offline_access".into()],
+            nonce: Some("n".into()),
+            code_challenge: "challenge".into(),
+            expires_at: exp,
+        }
+    }
+
+    /// Codes are shared by the stores `a` and `b` of one database, work once,
+    /// and give no tokens after a revocation, whenever it happens.
+    pub fn codes(a: &dyn OidcTokenStore, b: &dyn OidcTokenStore, tag: &str) {
+        let now = 1_000;
+        let h = |s: &str| format!("{tag}-code-{s}");
+        let user = format!("{tag}-code-user");
+        let other = format!("{tag}-code-other");
+        let token = |s: &str, user: &str| {
+            let grant = format!("{tag}-code-grant-{s}");
+            record(&h(s), OidcTokenKind::Refresh, &grant, user, now + 600)
+        };
+        let issue = |store: &dyn OidcTokenStore, s: &str, user: &str| {
+            store.insert_tokens(&[token(s, user)], IssueRequires::RedeemedCode(&h(s)))
+        };
+
+        // Every field survives, and only the first redemption gets the code.
+        a.insert_code(&code(&h("one"), &user, now + 60)).unwrap();
+        assert_eq!(issue(b, "one", &user), Ok(false), "not redeemed yet");
+        let got = b.redeem_code(&h("one"), now).unwrap();
+        assert_eq!(got, Some(code(&h("one"), &user, now + 60)));
+        assert_eq!(a.redeem_code(&h("one"), now).unwrap(), None);
+        assert_eq!(issue(a, "one", &other), Ok(false), "another user");
+        assert_eq!(issue(a, "one", &user), Ok(true));
+        assert_eq!(issue(a, "one", &user), Ok(false), "one grant for one code");
+
+        // Expired, unknown and deleted codes.
+        a.insert_code(&code(&h("old"), &user, now)).unwrap();
+        assert_eq!(a.redeem_code(&h("old"), now).unwrap(), None);
+        assert_eq!(a.redeem_code(&h("missing"), now).unwrap(), None);
+        a.insert_code(&code(&h("gone"), &user, now + 60)).unwrap();
+        b.delete_code(&h("gone")).unwrap();
+        assert_eq!(a.redeem_code(&h("gone"), now).unwrap(), None);
+        assert!(a.sweep_expired(now).unwrap() >= 1);
+        assert_eq!(a.redeem_code(&h("old"), 0).unwrap(), None);
+
+        // A revocation in another store ends an unused code, and one that is
+        // being redeemed. Another user's code stays.
+        for (s, owner) in [("unused", &user), ("redeeming", &user), ("kept", &other)] {
+            b.insert_code(&code(&h(s), owner, now + 60)).unwrap();
+        }
+        assert!(b.redeem_code(&h("redeeming"), now).unwrap().is_some());
+        a.revoke_user(&user).unwrap();
+        assert_eq!(b.redeem_code(&h("unused"), now).unwrap(), None);
+        assert_eq!(issue(b, "redeeming", &user), Ok(false));
+        assert!(b.redeem_code(&h("kept"), now).unwrap().is_some());
+        a.revoke_user(&other).unwrap();
+
+        // Whichever comes first, no token is left.
+        for i in 0..10 {
+            let s = format!("race-{i}");
+            a.insert_code(&code(&h(&s), &user, now + 60)).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let redeem = scope.spawn(|| {
+                    barrier.wait();
+                    if a.redeem_code(&h(&s), now).unwrap().is_some() {
+                        issue(a, &s, &user).unwrap();
+                    }
+                });
+                barrier.wait();
+                b.revoke_user(&user).unwrap();
+                redeem.join().unwrap();
+            });
+            assert!(a.find(&h(&s), now).unwrap().is_none());
+        }
+    }
+
     /// Check that a refresh cannot restore access after either revocation path.
     pub fn concurrent_revocation(a: &dyn OidcTokenStore, b: &dyn OidcTokenStore, tag: &str) {
         for user_wide in [false, true] {
@@ -286,7 +454,7 @@ pub mod conformance {
                 std::thread::scope(|scope| {
                     let issue = scope.spawn(|| {
                         barrier.wait();
-                        a.insert_tokens(std::slice::from_ref(&next), true)
+                        a.insert_tokens(std::slice::from_ref(&next), IssueRequires::LiveGrant)
                     });
                     barrier.wait();
                     if user_wide {
@@ -298,7 +466,10 @@ pub mod conformance {
                     let _ = issue.join().unwrap();
                 });
                 assert!(a.find(&next.token_hash, 100).unwrap().is_none());
-                assert!(a.insert_tokens(std::slice::from_ref(&next), true).is_err());
+                assert_eq!(
+                    a.insert_tokens(std::slice::from_ref(&next), IssueRequires::LiveGrant),
+                    Ok(false)
+                );
             }
         }
     }
@@ -312,6 +483,7 @@ pub mod conformance {
         let u = |s: &str| format!("{tag}-user-{s}");
 
         concurrent_revocation(store, store, tag);
+        codes(store, store, tag);
         // An insert failure must roll back the whole bundle.
         let existing = record(
             &h("duplicate"),
@@ -329,13 +501,14 @@ pub mod conformance {
         );
         store.insert(&existing).unwrap();
         assert!(store
-            .insert_tokens(&[fresh.clone(), existing.clone()], true)
+            .insert_tokens(&[fresh.clone(), existing.clone()], IssueRequires::LiveGrant)
             .is_err());
         assert!(store.find(&fresh.token_hash, now).unwrap().is_none());
         store.revoke_grant(&existing.grant_id).unwrap();
-        assert!(store
-            .insert_tokens(std::slice::from_ref(&fresh), true)
-            .is_err());
+        assert_eq!(
+            store.insert_tokens(std::slice::from_ref(&fresh), IssueRequires::LiveGrant),
+            Ok(false)
+        );
 
         // Round trip keeps every field.
         let access = record(&h("a1"), OidcTokenKind::Access, &g("1"), &u("1"), now + 60);

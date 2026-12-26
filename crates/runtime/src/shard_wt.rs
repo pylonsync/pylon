@@ -331,6 +331,12 @@ async fn accept_loop(
                 request.too_many_requests().await;
                 return;
             };
+            // A page can connect to another host than its own. Its session is
+            // the page's, so the page's host counts.
+            let host = request
+                .origin()
+                .and_then(crate::tenant_hosts::authority_of_origin)
+                .unwrap_or_else(|| request.authority().to_string());
             let conn = match request.accept().await {
                 Ok(c) => c,
                 Err(e) => {
@@ -339,7 +345,7 @@ async fn accept_loop(
                 }
             };
             let started = Instant::now();
-            let end = run_session(&conn, registry, auth).await;
+            let end = run_session(&conn, registry, auth, host).await;
             log_connection_end_as("WT", started, &end);
         });
     }
@@ -492,6 +498,7 @@ async fn run_session(
     conn: &Connection,
     registry: Arc<dyn DynShardRegistry>,
     auth: Arc<AuthResolver>,
+    host: String,
 ) -> ConnectionEnd {
     let opened = tokio::time::timeout(HELLO_TIMEOUT, async {
         let (send, mut recv) = conn
@@ -519,7 +526,7 @@ async fn run_session(
     let resolved = {
         let (auth, creds) = (
             Arc::clone(&auth),
-            Credentials::explicit(hello.token.clone()),
+            Credentials::explicit(hello.token.clone(), &host),
         );
         tokio::task::spawn_blocking(move || auth.identify_explicit(&creds, Surface::App)).await
     };
@@ -591,6 +598,7 @@ async fn run_session(
                 send,
                 recv,
                 &hello,
+                &host,
                 datagram_max,
                 &machine_id,
                 &address,
@@ -777,11 +785,13 @@ async fn run_session(
 /// datagrams without their header, and the client's stream messages and
 /// datagrams (acks) go up as version 3 binary messages, which use the same
 /// type bytes.
+#[allow(clippy::too_many_arguments)]
 async fn relay(
     conn: &Connection,
     mut send: SendStream,
     recv: RecvStream,
     hello: &Hello,
+    client_host: &str,
     datagram_max: usize,
     machine_id: &str,
     address: &str,
@@ -833,6 +843,7 @@ async fn relay(
         }
     };
     header(crate::shard_cluster::FORWARDED_HEADER, &forwarded);
+    header("host", client_host);
     if let Some(token) = &hello.token {
         header("authorization", &format!("Bearer {token}"));
     }

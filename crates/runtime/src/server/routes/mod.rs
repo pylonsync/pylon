@@ -139,36 +139,12 @@ fn build_request_meta(
         // the origin keeps credentials working and stays equally
         // permissive — `is_localhost_origin` already covers every
         // dev origin we care about.
-        let wildcard = cors_allowlist.iter().any(|o| o == "*");
-        match &req_origin_header {
-            Some(o)
-                if pylon_auth::is_localhost_origin(o)
-                        || cors_allowlist.iter().any(|a| a == o)
-                        // Platform (tenant) custom domains — reflected (with
-                        // credentials) when the control plane lists the host as
-                        // a ready tenant domain for this project. Exact-host
-                        // match only; empty on self-host.
-                        || crate::tenant_hosts::is_trusted_origin(o) =>
-            {
-                o.clone()
-            }
-            Some(_) if wildcard => "*".to_string(),
-            Some(o) => {
-                tracing::warn!(
-                    "[cors] gate rejected origin {o:?} — add to \
-                         manifest.auth.trustedOrigins or PYLON_CORS_ORIGIN"
-                );
-                cors_allowlist
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "null".to_string())
-            }
-            None if wildcard => "*".to_string(),
-            None => cors_allowlist
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "null".to_string()),
-        }
+        let host = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Host"))
+            .map(|h| h.value.as_str());
+        cors_response_origin(req_origin_header.as_deref(), cors_allowlist, host)
     };
     // Credentials can ride only when the response Origin is a
     // concrete value, never literal "*". The boot-time
@@ -387,11 +363,18 @@ fn run_middleware_and_auth(
         // without needing Origin headers.
         // Form routes resolve identity from cookies. They do not validate
         // the bearer header before dispatch, so it cannot exempt them.
-        let is_form_route = is_bearer
-            && frontend_config.is_active()
-            && crate::frontend::match_form_route(&url, &frontend_config.ssr_routes).is_some();
-        if (!is_bearer || is_form_route)
-            && !matches!(method, Method::Get | Method::Head | Method::Options)
+        let is_form_route = || {
+            frontend_config.is_active()
+                && crate::frontend::match_form_route(&url, &frontend_config.ssr_routes).is_some()
+        };
+        let content_type = request
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().eq_ignore_ascii_case("content-type"))
+            .map(|h| h.value.as_str());
+        let exempt = is_bearer || is_provider_post(method_str, &url, content_type);
+        if !matches!(method, Method::Get | Method::Head | Method::Options)
+            && (!exempt || is_form_route())
         {
             if let Err(err) = csrf_check(&request, &csrf, is_dev) {
                 let body = json_error(&err.code, &err.message);

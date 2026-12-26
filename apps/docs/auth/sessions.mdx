@@ -114,6 +114,8 @@ Response:
 ```json
 [
   {
+    "id": "5f0c6d1a9b7e4c2d8a3f1e0b6c5d4a39",
+    "current": true,
     "token_prefix": "pylon_a1",
     "user_id": "usr_xyz",
     "device": "iPhone 15 / iOS 17",
@@ -123,7 +125,16 @@ Response:
 ]
 ```
 
-The full token is never returned. The response shows only the first 8 chars for display. Power users can audit active sign-ins and revoke individual ones.
+The full token is never returned. `current` is `true` for the session that made the request.
+
+### End one session
+
+```bash
+curl -X DELETE https://your-app/api/auth/sessions/5f0c6d1a9b7e4c2d8a3f1e0b6c5d4a39 \
+  -H 'Authorization: Bearer pylon_token'
+```
+
+The path takes the `id` from the list. The answer is `{ "revoked": true }`, or `404 SESSION_NOT_FOUND` when the session has ended or belongs to another user. An API key cannot end a session. In the TypeScript client: `revokeSession(id)` from `@pylonsync/client`.
 
 ## Cookies vs bearer tokens
 
@@ -152,6 +163,8 @@ The cookie name is `pylon_session`. It's automatically set on:
 And cleared on `/api/auth/session` DELETE.
 
 When both a cookie and an `Authorization: Bearer` header are present on the same request, the bearer header wins.
+
+A session made on a [customer domain](/ssr/customer-domains#a-session-works-on-one-domain) works only on that domain, with a cookie and with a bearer token. It ends when you detach the domain.
 
 ## Multi-tenant: switching organizations
 

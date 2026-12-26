@@ -11,7 +11,8 @@
 //! A forwarded request carries `X-Pylon-Shard-Forwarded: <client ip>;<sig>`,
 //! signed for the receiving machine over the IP, method, and URL. The
 //! receiver serves it locally (it never forwards again) and counts it
-//! against the client's IP, not the proxying machine's.
+//! against the client's IP, not the proxying machine's. The `Host` header is
+//! the client's: a session can work on one host only.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -161,8 +162,15 @@ pub fn authority(address: &str) -> Option<&str> {
         .map(|a| a.split('/').next().unwrap_or(a))
 }
 
+/// The `Host` the client sent.
+fn client_host(request: &Request) -> Option<&str> {
+    let host = request.headers().iter().find(|h| h.field.equiv("Host"))?;
+    Some(host.value.as_str())
+}
+
 /// Headers passed on to the machine that runs the shard: the client's,
-/// minus hop-by-hop ones and any forwarding header it sent.
+/// minus `Host` (see [`client_host`]), hop-by-hop ones, and any forwarding
+/// header it sent.
 fn passed_headers(request: &Request) -> Vec<(String, String)> {
     request
         .headers()
@@ -199,6 +207,7 @@ fn open_upstream(
         TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
     let forwarded = forwarded_value(client_ip, method, url, machine_id)
         .ok_or("this machine is not in the shard directory")?;
+    let host = client_host(request).unwrap_or(host);
     let mut head = format!("{method} {url} HTTP/1.1\r\nHost: {host}\r\n");
     for (k, v) in passed_headers(request) {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -661,6 +670,9 @@ fn forward_http(mut request: Request, machine_id: &str, address: &str, client_ip
     let mut call = agent
         .request(&method, &format!("{address}{url}"))
         .set(FORWARDED_HEADER, &forwarded);
+    if let Some(host) = client_host(&request) {
+        call = call.set("Host", host);
+    }
     for (k, v) in passed_headers(&request) {
         if !k.eq_ignore_ascii_case("connection") {
             call = call.set(&k, &v);

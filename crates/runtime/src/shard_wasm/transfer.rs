@@ -41,7 +41,7 @@
 
 use std::sync::Arc;
 
-use pylon_realtime::{Shard, ShardAuth, SubscriberId};
+use pylon_realtime::{Holder, Shard, ShardAuth, SubscriberId};
 
 use super::{validate_shard_id, WasmShardHost, WasmSim};
 use crate::shard_cluster::{self, RemoteOp, RemoteReply, Settle, ShardDirectory, Transfer};
@@ -218,6 +218,21 @@ struct TicketAuth {
     user_id: Option<String>,
     #[serde(default)]
     claims: serde_json::Value,
+    /// Whose connections get the ticket. None when the subscriber was not
+    /// known to the shard, and in a row an older server wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holder: Option<Holder>,
+}
+
+/// Whose connections get the ticket for `t`.
+pub(super) fn holder_of(t: &Transfer) -> Option<Holder> {
+    let auth: TicketAuth = serde_json::from_value(t.auth.clone()).unwrap_or_default();
+    auth.holder.or_else(|| {
+        auth.user_id.map(|user| Holder {
+            user_id: Some(user),
+            ..Default::default()
+        })
+    })
 }
 
 fn new_transfer_id() -> String {
@@ -302,19 +317,20 @@ impl WasmShardHost {
         // The user a ticket named, else the session's. Claims are the
         // caller's: claims issued for the source mean nothing on the target.
         let auth = source.subscriber_auth(&sid);
-        let user_id = auth.as_ref().and_then(|a| {
-            a.ticket
-                .as_ref()
-                .and_then(|t| t.user_id.clone())
-                .or_else(|| a.user_id.clone())
-        });
+        let holder = auth.as_ref().map(Holder::of);
+        let user_id = holder.as_ref().and_then(|h| h.user_id.clone());
         let t = Transfer {
             id: new_transfer_id(),
             subscriber: subscriber.to_string(),
             from_shard: from.to_string(),
             to_shard: to.to_string(),
             state: Vec::new(),
-            auth: serde_json::to_value(TicketAuth { user_id, claims }).unwrap_or_default(),
+            auth: serde_json::to_value(TicketAuth {
+                user_id,
+                claims,
+                holder,
+            })
+            .unwrap_or_default(),
             status: "out".into(),
         };
         let t = self.begin(&source, at, &sid, t)?;
@@ -463,6 +479,7 @@ impl WasmShardHost {
         if self.is_current(&t.from_shard, at) {
             source.hand_off(
                 sid,
+                holder_of(t).as_ref(),
                 &pylon_realtime::wire::TransferNotice {
                     shard: done.shard.clone(),
                     ticket: done.ticket.clone(),
@@ -1061,6 +1078,7 @@ impl WasmShardHost {
             let done = self.ticket_for(t);
             shard.remember_move(
                 &SubscriberId::new(t.subscriber.as_str()),
+                holder_of(t).as_ref(),
                 &pylon_realtime::wire::TransferNotice {
                     shard: done.shard,
                     ticket: done.ticket,

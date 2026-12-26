@@ -1316,6 +1316,12 @@ fn complete_login(
                 refreshed.refresh_token = existing.refresh_token;
                 refreshed.refresh_token_expires_at = existing.refresh_token_expires_at;
             }
+            // A native sign-in may bring no access token at all.
+            if tokens.access_token.is_empty() {
+                refreshed.access_token = existing.access_token;
+                refreshed.access_token_expires_at = existing.access_token_expires_at;
+                refreshed.scope = existing.scope;
+            }
             if vouched {
                 // The claim removes every link of the row, this one too.
                 ctx.account_store.upsert(&refreshed);
@@ -1367,7 +1373,9 @@ fn complete_login(
             email_link,
         )?
     };
-    let mut session = ctx.session_store.create(user_id.clone());
+    let mut session = ctx
+        .session_store
+        .create_on(ctx.request_host(), user_id.clone(), None);
     require_link(ctx, &session, provider, &userinfo.provider_account_id)?;
     // Federated org mirroring (0.6.2): when this provider is the app's
     // configured IdP, reconcile local Org memberships against the `orgs`
@@ -1386,7 +1394,7 @@ fn complete_login(
             );
             // The login just mirrored a fresh claim; /api/auth/me need not
             // fetch another for the next interval.
-            if let Some(resync) = ctx.org_resync {
+            if let Some(resync) = ctx.org_resync.filter(|_| userinfo.orgs.is_some()) {
                 resync.record_login(&user_id);
             }
             // Land in the first MIRRORED org — the tenant the IdP vouches
@@ -2507,7 +2515,7 @@ pub(crate) fn delete_user_connections(
     store: &dyn DataStore,
     user_id: &str,
 ) -> Result<usize, pylon_http::DataError> {
-    const ENTITY: &str = "_Connection";
+    const ENTITY: &str = CONNECTION_ENTITY;
     if !store.manifest().entities.iter().any(|e| e.name == ENTITY) {
         return Ok(0);
     }
@@ -2688,11 +2696,15 @@ pub fn broadcast_change_with_crdt(
     prev_data: Option<&serde_json::Value>,
 ) {
     broadcast_change_event(notifier, seq, entity, row_id, kind.clone(), data, prev_data);
-    broadcast_crdt_frame(notifier, store, seq, entity, row_id, &kind, data);
+    broadcast_crdt_frame(notifier, store, seq, entity, row_id, &kind);
 }
 
 /// The CRDT half of [`broadcast_change_with_crdt`]: the row's document
 /// frame, when the entity replicates its CRDT and a subscriber wants it.
+///
+/// The bytes come from the document as it is now, which can hold later
+/// writes than the event that caused the call. The read rules therefore
+/// check the row as it is after the bytes were read, not the event's row.
 pub fn broadcast_crdt_frame(
     notifier: &dyn ChangeNotifier,
     store: &dyn DataStore,
@@ -2700,7 +2712,6 @@ pub fn broadcast_crdt_frame(
     entity: &str,
     row_id: &str,
     kind: &ChangeKind,
-    data: Option<&serde_json::Value>,
 ) {
     let manifest = store.manifest();
     if matches!(kind, ChangeKind::Delete)
@@ -2755,6 +2766,19 @@ pub fn broadcast_crdt_frame(
         if store.has_private_crdt_history(entity) {
             return;
         }
+        // Read after the bytes, so the row is at least as new as they are. A
+        // deleted row reaches the clients as a delete.
+        let row = match store.get_by_id(entity, row_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    "[crdt] frame of {entity}/{row_id} not sent, the row could not be read: {}",
+                    e.message
+                );
+                return;
+            }
+        };
         // notify_crdt takes (entity, row_id, snapshot|delta) — the
         // wire framing is owned by the notifier, but it always
         // ships frame type 0x10 (snapshot) today. Pylon's
@@ -2765,7 +2789,7 @@ pub fn broadcast_crdt_frame(
         // on it. We pass the bytes through unchanged; the
         // delta-vs-snapshot decision was made here.
         let _ = fell_back_to_snapshot; // intentionally unused — see note above
-        notifier.notify_crdt(entity, row_id, &payload, data, seq);
+        notifier.notify_crdt(entity, row_id, &payload, Some(&row), seq);
         // Stash the post-write VV so the NEXT write's delta is
         // computed against this point. Skip the update on
         // backends that don't support VV tracking (returns None).
@@ -2832,14 +2856,27 @@ const USER_REF_FIELDS: &[&str] = &[
 /// every row referencing the user across every manifest entity, plus the
 /// User row itself when present. Format is stable — clients can diff
 /// exports across time to see what's changed.
+///
+/// Rows leave through the client projection, so the export has no password
+/// hash, token, key or other server-only value. `omitted_fields` names what
+/// was left out per entity, so an operator can see what the app itself has to
+/// add to a complete answer.
 pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     let manifest = ctx.store.manifest();
     let user_entity = &manifest.auth.user.entity;
     let mut entities = serde_json::Map::new();
+    let mut omitted_fields = serde_json::Map::new();
+    let mut add = |entity: &str, rows: Vec<serde_json::Value>| {
+        let (rows, omitted) = export_rows(manifest, entity, rows);
+        entities.insert(entity.to_string(), serde_json::Value::Array(rows));
+        if !omitted.is_empty() {
+            omitted_fields.insert(entity.to_string(), serde_json::json!(omitted));
+        }
+    };
 
     // The User row itself (if the schema has a User entity).
     if let Ok(Some(user_row)) = ctx.store.get_by_id(user_entity, user_id) {
-        entities.insert(user_entity.clone(), serde_json::json!([user_row]));
+        add(user_entity, vec![user_row]);
     }
 
     // Every entity that has a user-ref field: list all rows matching.
@@ -2854,9 +2891,7 @@ pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
         let Some(field) = user_field else { continue };
         let filter = serde_json::json!({ &field.name: user_id });
         match ctx.store.query_filtered(&ent.name, &filter) {
-            Ok(rows) if !rows.is_empty() => {
-                entities.insert(ent.name.clone(), serde_json::Value::Array(rows));
-            }
+            Ok(rows) if !rows.is_empty() => add(&ent.name, rows),
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!("[gdpr] export: query {} failed: {}", ent.name, e.message);
@@ -2868,8 +2903,70 @@ pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
         "user_id": user_id,
         "exported_at": pylon_kernel::util::now_iso(),
         "entities": entities,
+        "omitted_fields": omitted_fields,
     });
     (200, envelope.to_string())
+}
+
+/// The framework entity that holds third-party tokens and keys.
+const CONNECTION_ENTITY: &str = "_Connection";
+
+/// The columns of a stored third-party connection that are not secret.
+const CONNECTION_EXPORT_FIELDS: &[&str] = &[
+    "id",
+    "userId",
+    "name",
+    "provider",
+    "accountId",
+    "scope",
+    "expiresAt",
+    "updatedAt",
+];
+
+/// The rows of a bulk backup. A provider token or key works outside the app,
+/// so connections are listed without them.
+pub(crate) fn backup_rows(entity: &str, rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    if entity != CONNECTION_ENTITY {
+        return rows;
+    }
+    rows.into_iter().map(connection_without_secrets).collect()
+}
+
+/// A stored connection without its tokens and keys.
+fn connection_without_secrets(row: serde_json::Value) -> serde_json::Value {
+    match row {
+        serde_json::Value::Object(mut obj) => {
+            obj.retain(|name, _| CONNECTION_EXPORT_FIELDS.contains(&name.as_str()));
+            serde_json::Value::Object(obj)
+        }
+        other => other,
+    }
+}
+
+/// `rows` as an export may show them, and the names of the fields left out.
+fn export_rows(
+    manifest: &pylon_kernel::AppManifest,
+    entity: &str,
+    rows: Vec<serde_json::Value>,
+) -> (Vec<serde_json::Value>, std::collections::BTreeSet<String>) {
+    let mut omitted = std::collections::BTreeSet::new();
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let names: Vec<String> = row
+                .as_object()
+                .map(|obj| obj.keys().cloned().collect())
+                .unwrap_or_default();
+            let shown = if entity == CONNECTION_ENTITY {
+                connection_without_secrets(row)
+            } else {
+                project_row_for_wire(manifest, &manifest.auth.user, entity, row)
+            };
+            omitted.extend(names.into_iter().filter(|name| shown.get(name).is_none()));
+            shown
+        })
+        .collect();
+    (rows, omitted)
 }
 
 /// Hard-delete every row tied to `user_id`, and everything they can sign in
@@ -5839,6 +5936,16 @@ mod auth_gate_tests {
             fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
                 Ok(true)
             }
+            fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn remove_detached(
+                &self,
+                _: &[pylon_auth::HostBinding],
+                _: u64,
+            ) -> Result<Vec<(String, String)>, String> {
+                Ok(Vec::new())
+            }
             fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
                 Ok(false)
             }
@@ -6303,6 +6410,32 @@ mod auth_gate_tests {
         ) -> Result<bool, pylon_http::DataError> {
             *self.last_update.lock().unwrap() = Some((entity.into(), id.into(), data.clone()));
             Ok(true)
+        }
+        fn update_if_matches(
+            &self,
+            entity: &str,
+            id: &str,
+            expected: &serde_json::Value,
+            data: &serde_json::Value,
+        ) -> Result<bool, pylon_http::DataError> {
+            let mut row = self.get_by_id(entity, id)?.unwrap_or_default();
+            if row["writesFail"] == true {
+                return Err(pylon_http::DataError {
+                    code: "UPDATE_FAILED".into(),
+                    message: "disk full".into(),
+                });
+            }
+            let mut fields = expected.as_object().unwrap().iter();
+            if !fields
+                .all(|(name, value)| row.get(name).unwrap_or(&serde_json::Value::Null) == value)
+            {
+                return Ok(false);
+            }
+            for (name, value) in data.as_object().unwrap() {
+                row[name] = value.clone();
+            }
+            *self.row_override.lock().unwrap() = Some(row);
+            self.update(entity, id, data)
         }
         fn delete(&self, _e: &str, _i: &str) -> Result<bool, pylon_http::DataError> {
             Ok(true)
@@ -6904,8 +7037,8 @@ mod auth_gate_tests {
                 "totpSecret": pylon_auth::totp::seal_secret(&secret),
                 "totpVerified": true,
                 "totpBackupCodes": [format!("{:x}", Sha256::digest(b"TEST-CODE"))],
+                "writesFail": true,
             }));
-            // This store has no atomic update implementation. It must fail closed.
             let (status, body, _) = route(
                 ctx,
                 HttpMethod::Post,
@@ -7044,6 +7177,16 @@ mod auth_gate_tests {
                 Err("connection closed".into())
             }
             fn update(&self, _: &pylon_auth::Session) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn bind_host(&self, _: &str, _: &pylon_auth::HostBinding) -> Result<bool, String> {
+                Err("connection closed".into())
+            }
+            fn remove_detached(
+                &self,
+                _: &[pylon_auth::HostBinding],
+                _: u64,
+            ) -> Result<Vec<(String, String)>, String> {
                 Err("connection closed".into())
             }
             fn rotate(&self, _: &str, _: &pylon_auth::Session) -> Result<bool, String> {
@@ -7224,7 +7367,9 @@ mod auth_gate_tests {
                         }
                     }
                     let kept = ctx.api_keys.verify(&key).is_ok();
-                    assert_eq!(kept, verified, "{proof}: API key, verified={verified}");
+                    // A reset is account recovery: it removes them either way.
+                    let keeps = verified && proof != "password_reset";
+                    assert_eq!(kept, keeps, "{proof}: API key, verified={verified}");
                     let change_kept = ctx
                         .verification
                         .consume(
@@ -7232,7 +7377,7 @@ mod auth_gate_tests {
                             pylon_auth::verification::TokenKind::EmailChange,
                         )
                         .is_ok();
-                    assert_eq!(change_kept, verified, "{proof}: email change");
+                    assert_eq!(change_kept, keeps, "{proof}: email change");
                     if !verified || proof != "password_reset" {
                         let live = ctx.session_store.resolve(Some(&session.token));
                         assert_eq!(live.user_id.is_some(), verified, "{proof}: session");
@@ -7676,6 +7821,7 @@ mod auth_gate_tests {
         calls: std::sync::Mutex<Vec<(String, serde_json::Value, Option<String>)>>,
         fail: bool,
         /// Return value for successful calls. Default `{ "ok": true }`.
+        raw_response: pylon_functions::trace::RawResponseOrigin,
         reply: Option<serde_json::Value>,
         /// The `RequestInfo` of the last call.
         last_request: std::sync::Mutex<Option<pylon_functions::protocol::RequestInfo>>,
@@ -7699,6 +7845,7 @@ mod auth_gate_tests {
                 calls: std::sync::Mutex::new(Vec::new()),
                 fail,
                 reply: None,
+                raw_response: Default::default(),
                 last_request: std::sync::Mutex::new(None),
                 defs: std::collections::HashMap::new(),
             }
@@ -7707,6 +7854,12 @@ mod auth_gate_tests {
         fn replying(mut self, value: serde_json::Value) -> Self {
             self.reply = Some(value);
             self
+        }
+
+        /// Reply with what `ctx.response` built.
+        fn responding(mut self, value: serde_json::Value) -> Self {
+            self.raw_response = pylon_functions::trace::RawResponseOrigin::Helper;
+            self.replying(value)
         }
 
         fn define(
@@ -7792,17 +7945,18 @@ mod auth_gate_tests {
                     message: "boom".into(),
                 });
             }
+            let mut trace = pylon_functions::trace::TraceBuilder::new(
+                "c1".into(),
+                fn_name.to_string(),
+                pylon_functions::protocol::FnType::Mutation,
+                auth.user_id,
+            )
+            .finish_ok(None);
+            trace.raw_response = self.raw_response;
+            let reply = self.reply.clone();
             Ok((
-                self.reply
-                    .clone()
-                    .unwrap_or_else(|| serde_json::json!({ "ok": true })),
-                pylon_functions::trace::TraceBuilder::new(
-                    "c1".into(),
-                    fn_name.to_string(),
-                    pylon_functions::protocol::FnType::Mutation,
-                    auth.user_id,
-                )
-                .finish_ok(None),
+                reply.unwrap_or_else(|| serde_json::json!({ "ok": true })),
+                trace,
             ))
         }
         fn recent_traces(&self, _limit: usize) -> Vec<pylon_functions::trace::FnTrace> {
@@ -7852,7 +8006,7 @@ mod auth_gate_tests {
     #[test]
     fn webhook_sends_a_raw_response_as_is() {
         let anon = AuthContext::anonymous();
-        let fns = webhook_fns().replying(twiml_reply());
+        let fns = webhook_fns().responding(twiml_reply());
         with_ctx_functions(&anon, empty_manifest(), Some(&fns), |ctx| {
             let (status, body, ct) = route(
                 ctx,
@@ -7897,9 +8051,29 @@ mod auth_gate_tests {
     }
 
     #[test]
+    fn webhook_sends_data_with_response_fields_as_json() {
+        let anon = AuthContext::anonymous();
+        let fns = webhook_fns().replying(twiml_reply());
+        with_ctx_functions(&anon, empty_manifest(), Some(&fns), |ctx| {
+            let (status, body, ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/stripeWebhook",
+                "",
+                None,
+            );
+            assert_eq!(status, 200);
+            assert_eq!(ct, "application/json");
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value, twiml_reply());
+            assert!(ctx.take_response_headers().is_empty());
+        });
+    }
+
+    #[test]
     fn webhook_answers_500_for_an_invalid_raw_response() {
         let anon = AuthContext::anonymous();
-        let fns = webhook_fns().replying(serde_json::json!({
+        let fns = webhook_fns().responding(serde_json::json!({
             "__pylonResponse": 1,
             "headers": { "Set-Cookie": "session=stolen" },
         }));
@@ -8045,7 +8219,7 @@ mod auth_gate_tests {
     #[test]
     fn fn_route_returns_a_raw_response_as_plain_json() {
         let user = AuthContext::authenticated("u1".into());
-        let fns = webhook_fns().replying(twiml_reply());
+        let fns = webhook_fns().responding(twiml_reply());
         with_ctx_functions(&user, empty_manifest(), Some(&fns), |ctx| {
             let (status, body, ct) = route(ctx, HttpMethod::Post, "/api/fn/chargeCard", "{}", None);
             assert_eq!(status, 200, "{body}");
@@ -8263,6 +8437,101 @@ mod auth_gate_tests {
             assert_eq!(v["user_id"], "alice");
             assert!(v["entities"].is_object());
             assert!(v["exported_at"].is_string());
+        });
+    }
+
+    /// Neither the export of one user nor the bulk backup hands out a value
+    /// that signs somebody in or works at a provider.
+    #[test]
+    fn exports_leave_out_tokens_keys_and_credentials() {
+        let manifest: AppManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1,
+            "name": "exports",
+            "version": "1.0.0",
+            "entities": [
+                { "name": "User", "indexes": [], "relations": [], "fields": [
+                    { "name": "email", "type": "string", "unique": false, "optional": false },
+                    { "name": "passwordHash", "type": "string", "unique": false, "optional": true },
+                    { "name": "totpSecret", "type": "string", "unique": false, "optional": true }
+                ]},
+                { "name": "Note", "indexes": [], "relations": [], "fields": [
+                    { "name": "userId", "type": "string", "unique": false, "optional": false },
+                    { "name": "text", "type": "string", "unique": false, "optional": false },
+                    { "name": "apiSecret", "type": "string", "unique": false, "optional": false, "serverOnly": true }
+                ]},
+                { "name": "_Connection", "indexes": [], "relations": [], "fields": [
+                    { "name": "userId", "type": "string", "unique": false, "optional": false },
+                    { "name": "accessToken", "type": "string", "unique": false, "optional": false, "serverOnly": true }
+                ]}
+            ],
+            "routes": [], "queries": [], "actions": [], "policies": []
+        }))
+        .unwrap();
+        let store = crate::privileged_user_write_tests::MemRowStore::new(manifest.clone());
+        store.seed(
+            "User",
+            "alice",
+            serde_json::json!({
+                "id": "alice", "email": "a@x.test",
+                "passwordHash": "SECRET-hash", "totpSecret": "SECRET-totp",
+            }),
+        );
+        store.seed(
+            "Note",
+            "n1",
+            serde_json::json!({
+                "id": "n1", "userId": "alice", "text": "hello", "apiSecret": "SECRET-note",
+            }),
+        );
+        store.seed(
+            "_Connection",
+            "c1",
+            serde_json::json!({
+                "id": "c1", "userId": "alice", "name": "shop", "provider": "square",
+                "accountId": "M1", "scope": "ITEMS_READ", "updatedAt": 5,
+                "accessToken": "SECRET-at", "refreshToken": "SECRET-rt",
+                "credentials": "SECRET-keys",
+            }),
+        );
+        let policy = pylon_policy::PolicyEngine::from_manifest(&manifest);
+        let admin = AuthContext::admin();
+        with_ctx(true, &admin, |base| {
+            let ctx = &RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let (status, body, _) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/admin/users/alice/export",
+                "",
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            assert!(!body.contains("SECRET"), "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["entities"]["User"][0]["email"], "a@x.test");
+            assert_eq!(v["entities"]["Note"][0]["text"], "hello");
+            assert_eq!(
+                v["omitted_fields"]["Note"],
+                serde_json::json!(["apiSecret"])
+            );
+            let connection = &v["entities"]["_Connection"][0];
+            assert_eq!(connection["provider"], "square");
+            assert_eq!(connection["accountId"], "M1");
+            assert_eq!(connection["scope"], "ITEMS_READ");
+            assert_eq!(connection["updatedAt"], 5);
+
+            for url in ["/api/export", "/api/export/_Connection"] {
+                let (status, body, _) = route(ctx, HttpMethod::Get, url, "", None);
+                assert_eq!(status, 200, "{body}");
+                for secret in ["SECRET-at", "SECRET-rt", "SECRET-keys"] {
+                    assert!(!body.contains(secret), "{url}: {body}");
+                }
+                assert!(body.contains("ITEMS_READ"), "{url}: {body}");
+            }
         });
     }
 
@@ -11588,14 +11857,14 @@ mod privileged_user_write_tests {
         ));
     }
 
-    struct MemRowStore {
+    pub(crate) struct MemRowStore {
         manifest: AppManifest,
         rows: Mutex<HashMap<(String, String), serde_json::Value>>,
         crdt_error: Option<(&'static str, &'static str)>,
     }
 
     impl MemRowStore {
-        fn new(manifest: AppManifest) -> Self {
+        pub(crate) fn new(manifest: AppManifest) -> Self {
             Self {
                 manifest,
                 rows: Mutex::new(HashMap::new()),
@@ -11608,7 +11877,7 @@ mod privileged_user_write_tests {
             self
         }
 
-        fn seed(&self, entity: &str, id: &str, row: serde_json::Value) {
+        pub(crate) fn seed(&self, entity: &str, id: &str, row: serde_json::Value) {
             self.rows
                 .lock()
                 .unwrap()

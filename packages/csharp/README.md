@@ -65,7 +65,7 @@ example `UNAUTHENTICATED`), and `ServerMessage` come from the server.
 
 Other sign-in methods:
 
-- `StartMagicCodeAsync(email)` and `VerifyMagicCodeAsync(email, code)`
+- `StartMagicCodeAsync(email)`, which returns the number of digits in the code, and `VerifyMagicCodeAsync(email, code)`
 - `SignInWithPasswordAsync(email, password)`
 - `RegisterWithPasswordAsync(email, password)`
 

@@ -197,7 +197,7 @@ Four root-level files under `app/` serve generated documents instead of pages. E
 - `app/sitemap.ts` → `/sitemap.xml`
 - `app/robots.ts` → `/robots.txt`
 - `app/llms.ts` → `/llms.txt`
-- `app/**/opengraph-image.tsx` → a PNG for that route
+- `app/**/opengraph-image.tsx` → a PNG for that route. A remote `<img>` in it must be on a public address and 10 MB or smaller. All remote images of one card must load within 10 seconds.
 
 Every page also answers as markdown when a client asks for it. See [Agent-readable pages](/ssr/agents).
 

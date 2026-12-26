@@ -22,10 +22,13 @@
 //!      identity. Otherwise the connection is anonymous.
 //!   4. With no explicit token, a trusted cookie is used. An untrusted one is
 //!      refused; the transport decides whether that rejects the connection.
+//!   5. A session that works on one host only (see
+//!      `pylon_auth::session_host`), or a JWT made from it, resolves to no
+//!      one on another host.
 
 use std::sync::Arc;
 
-use pylon_auth::{api_key::ApiKeyStore, AccountStore, AuthContext, SessionStore};
+use pylon_auth::{api_key::ApiKeyStore, AccountStore, AuthContext, SessionStore, SessionUse};
 
 /// The credentials a connection presented.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub struct Credentials {
     /// The `bearer.<token>` subprotocol the client offered, to echo in a
     /// WebSocket handshake response (browsers refuse the socket otherwise).
     pub subprotocol: Option<String>,
+    /// The host the client connected to (the `Host` header).
+    pub host: Option<String>,
 }
 
 impl Credentials {
@@ -52,6 +57,7 @@ impl Credentials {
         let mut proto_token: Option<String> = None;
         let mut subprotocol: Option<String> = None;
         let mut cookie_header: Option<&str> = None;
+        let mut host: Option<String> = None;
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("authorization") {
                 if let Some(token) = bearer_from_authorization(value) {
@@ -71,6 +77,8 @@ impl Credentials {
                 }
             } else if name.eq_ignore_ascii_case("cookie") {
                 cookie_header = Some(value);
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.trim().to_string());
             }
         }
         let cookie = cookie_header.and_then(|cookies| {
@@ -82,13 +90,15 @@ impl Credentials {
             explicit: header_token.or(proto_token),
             cookie,
             subprotocol,
+            host,
         }
     }
 
-    /// Only an explicit token (a shard hello, a native client).
-    pub fn explicit(token: Option<String>) -> Self {
+    /// Only an explicit token (a shard hello) from a client on `host`.
+    pub fn explicit(token: Option<String>, host: &str) -> Self {
         Self {
             explicit: token,
+            host: Some(host.to_string()),
             ..Self::default()
         }
     }
@@ -234,14 +244,17 @@ impl AuthResolver {
     }
 
     /// Resolve one token: the admin token, a `pk.` API key, a JWT (when
-    /// configured), or a session. Counts as a use of an API key.
+    /// configured), or a session. `used` says how the request presented it.
+    /// Counts as a use of an API key.
     pub fn resolve_token(
         &self,
         token: Option<&str>,
+        used: SessionUse,
         surface: Surface,
     ) -> Result<AuthContext, &'static str> {
         let mut ctx = pylon_auth::resolve_bearer_token(
             token,
+            used,
             &self.sessions,
             &self.api_keys,
             self.admin_token.as_deref(),
@@ -329,21 +342,28 @@ impl AuthResolver {
         surface: Surface,
         cookie_trusted: impl FnOnce() -> bool,
     ) -> Result<Identity, &'static str> {
-        identify_with(creds, cookie_trusted, |token| {
-            self.resolve_token(Some(token), surface)
+        let host = creds.host.as_deref();
+        identify_with(creds, cookie_trusted, |token, from_cookie| {
+            let used = if from_cookie {
+                SessionUse::Cookie { host }
+            } else {
+                SessionUse::Token { host }
+            };
+            self.resolve_token(Some(token), used, surface)
         })
     }
 }
 
 /// [`AuthResolver::identify`] over any token resolver, so the rules are
-/// testable without stores.
+/// testable without stores. `resolve` gets the token, and whether it is the
+/// session cookie.
 pub(crate) fn identify_with(
     creds: &Credentials,
     cookie_trusted: impl FnOnce() -> bool,
-    resolve: impl Fn(&str) -> Result<AuthContext, &'static str>,
+    resolve: impl Fn(&str, bool) -> Result<AuthContext, &'static str>,
 ) -> Result<Identity, &'static str> {
     let cookie_identity = |cookie: &str| {
-        resolve(cookie)
+        resolve(cookie, true)
             .ok()
             .filter(has_identity)
             .map(|ctx| (ctx, cookie.to_string()))
@@ -355,7 +375,7 @@ pub(crate) fn identify_with(
         if !cookie_trusted() {
             return Ok(anonymous(None, false, true));
         }
-        let ctx = resolve(cookie)?;
+        let ctx = resolve(cookie, true)?;
         return Ok(Identity {
             ctx,
             token: Some(cookie.to_string()),
@@ -364,7 +384,7 @@ pub(crate) fn identify_with(
             cookie_refused: false,
         });
     };
-    let ctx = resolve(explicit)?;
+    let ctx = resolve(explicit, false)?;
     if has_identity(&ctx) {
         return Ok(Identity {
             ctx,
@@ -416,7 +436,7 @@ mod tests {
 
     /// "good-*" resolves to that user, "admin" to the admin, "pk.bad" is
     /// rejected, anything else is anonymous.
-    fn resolve(token: &str) -> Result<AuthContext, &'static str> {
+    fn resolve(token: &str, _from_cookie: bool) -> Result<AuthContext, &'static str> {
         match token {
             "admin" => Ok(AuthContext::admin()),
             "pk.bad" => Err("INVALID_API_KEY"),
@@ -430,6 +450,7 @@ mod tests {
             explicit: explicit.map(String::from),
             cookie: cookie.map(String::from),
             subprotocol: None,
+            host: None,
         }
     }
 
@@ -501,6 +522,55 @@ mod tests {
             identify_with(&creds(None, None), || panic!("no cookie to trust"), resolve).unwrap();
         assert_eq!(user(&id), None);
         assert!(!id.cookie_auth && !id.cookie_refused && !id.explicit_rejected);
+    }
+
+    /// A session made on a tenant host, and a JWT from it, are no one on
+    /// another host, as a bearer token and as a cookie. An open connection
+    /// keeps the identity.
+    #[test]
+    fn a_session_bound_to_a_host_is_no_one_elsewhere() {
+        use pylon_auth::{HostBinding, TenantHost};
+        let sessions = Arc::new(SessionStore::new());
+        sessions.set_tenant_host_lookup(Arc::new(|host| {
+            (host == "tenant.test").then(|| TenantHost {
+                binding: HostBinding::new(host, None),
+                listed: true,
+            })
+        }));
+        let session = sessions.create_on(Some("tenant.test"), "u".into(), None);
+        let claims = pylon_auth::jwt::JwtClaims {
+            sub: "u".into(),
+            iat: session.created_at,
+            exp: session.expires_at,
+            iss: "iss".into(),
+            tenant_id: None,
+            roles: Vec::new(),
+            session_id: Some(session.id.clone()),
+        };
+        let jwt = pylon_auth::jwt::mint(b"secret", &claims);
+        let resolver = AuthResolver {
+            jwt_secret: Some("secret".into()),
+            jwt_issuer: Some("iss".into()),
+            ..Arc::into_inner(AuthResolver::from_sessions(sessions)).unwrap()
+        };
+        let at = |host: &str, header: (&str, String)| {
+            let headers = [("Host", host), (header.0, header.1.as_str())];
+            let creds = Credentials::from_headers(headers, &["app_session"]);
+            let identity = resolver.identify(&creds, Surface::App, || true);
+            identity.ok().and_then(|i| i.ctx.user_id)
+        };
+        for header in [
+            ("Authorization", format!("Bearer {}", session.token)),
+            ("Authorization", format!("Bearer {jwt}")),
+            ("Cookie", format!("app_session={}", session.token)),
+        ] {
+            assert_eq!(at("tenant.test", header.clone()).as_deref(), Some("u"));
+            assert_eq!(at("app.test", header), None);
+        }
+        for token in [&session.token, &jwt] {
+            let now = resolver.current_identity(token, Surface::App).unwrap();
+            assert_eq!(now.user_id.as_deref(), Some("u"));
+        }
     }
 
     #[test]

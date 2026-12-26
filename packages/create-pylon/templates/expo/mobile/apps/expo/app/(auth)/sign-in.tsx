@@ -129,8 +129,8 @@ export default function SignIn() {
     setBusy("email");
     track("sign_in_started", { method: "email" });
     try {
-      await sendEmailCode(address);
-      router.push({ pathname: "/(auth)/verify", params: { email: address, next: params.next ?? "" } });
+      const { codeLength } = await sendEmailCode(address);
+      router.push({ pathname: "/(auth)/verify", params: { email: address, next: params.next ?? "", length: String(codeLength ?? 6) } });
     } catch (e) {
       Alert.alert("Couldn't send the code", messageOf(e));
     } finally {

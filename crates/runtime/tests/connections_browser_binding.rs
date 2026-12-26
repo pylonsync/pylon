@@ -132,6 +132,25 @@ fn a_connect_flow_does_not_finish_in_another_persons_browser() {
     };
 
     let (attacker, victim) = (sign_in("attacker"), sign_in("victim"));
+
+    // An API key acts for its user, but it cannot start a connect flow.
+    let key = http(
+        port,
+        "POST",
+        "/api/auth/api-keys",
+        &bearer(&attacker),
+        r#"{"name":"ci"}"#,
+    );
+    let key = key.body["key"].as_str().expect("an API key").to_string();
+    let r = http(
+        port,
+        "POST",
+        "/api/connections/github/auth-url",
+        &bearer(&key),
+        "{}",
+    );
+    assert_eq!((r.status, r.code()), (401, "CONNECTION_FORBIDDEN"));
+
     let (attacker_session, victim_session) = (format!("sess={attacker}"), format!("sess={victim}"));
     let (for_victim, _) = start(&attacker);
     let (for_stranger, _) = start(&attacker);

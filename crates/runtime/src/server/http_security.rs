@@ -124,40 +124,71 @@ pub(super) fn canonical_redirect_target(canonical: &str, host: &str, url: &str) 
 /// A `*` allowlist entry does not trust anything here: the cookie is a
 /// credential, and `*` never carries credentials (see the CORS gate).
 ///
-/// `same_host` (dev only) is the handshake's `Host` header. An Origin on the
-/// same host, any port, is the app's own page: the WS server listens on
-/// `port + 1`, so a page opened by LAN address is cross-port but not
-/// cross-site.
+/// `host` is the handshake's `Host` header. A page on a tenant domain is
+/// trusted only for that domain (see [`crate::tenant_hosts::tenant_origin`]).
+/// In dev, an Origin on the same host, any port, is the app's own page: the WS
+/// server listens on `port + 1`, so a page opened by LAN address is cross-port
+/// but not cross-site.
 pub(super) fn ws_cookie_origin_trusted(
     origin: Option<&str>,
     allowlist: &[String],
-    same_host: Option<&str>,
+    host: Option<&str>,
+    is_dev: bool,
 ) -> bool {
-    match origin {
-        Some(o) => {
-            pylon_auth::is_localhost_origin(o)
-                || allowlist.iter().any(|a| a == o)
-                || same_host.is_some_and(|h| origin_host_matches(o, h))
-                // Platform (tenant) custom domains — trusted dynamically from
-                // the control plane so a tenant's browser can open a
-                // cookie-authed sync WS without the host being in the boot
-                // allowlist. Exact-host match only; empty set on self-host.
-                || crate::tenant_hosts::is_trusted_origin(o)
+    let Some(o) = origin else {
+        return false;
+    };
+    crate::tenant_hosts::tenant_origin(o, host).unwrap_or_else(|| {
+        pylon_auth::is_localhost_origin(o)
+            || allowlist.iter().any(|a| a == o)
+            || (is_dev && host.is_some_and(|h| origin_host_matches(o, h)))
+    })
+}
+
+/// The `Access-Control-Allow-Origin` value for a request to `host` from
+/// `origin`: the origin itself when it is trusted, `*` when the allowlist has
+/// it, else another origin, so the browser reports the mismatch. A page on a
+/// tenant domain is trusted only for that domain (see
+/// [`crate::tenant_hosts::tenant_origin`]).
+pub(super) fn cors_response_origin(
+    origin: Option<&str>,
+    allowlist: &[String],
+    host: Option<&str>,
+) -> String {
+    let wildcard = allowlist.iter().any(|o| o == "*");
+    if let Some(o) = origin {
+        let trusted = crate::tenant_hosts::tenant_origin(o, host).unwrap_or_else(|| {
+            pylon_auth::is_localhost_origin(o) || allowlist.iter().any(|a| a == o)
+        });
+        if trusted {
+            return o.to_string();
         }
-        None => false,
     }
+    if wildcard {
+        return "*".to_string();
+    }
+    if let Some(o) = origin {
+        tracing::warn!(
+            "[cors] gate rejected origin {o:?} — add to \
+             manifest.auth.trustedOrigins or PYLON_CORS_ORIGIN"
+        );
+    }
+    allowlist
+        .iter()
+        .find(|a| Some(a.as_str()) != origin)
+        .cloned()
+        .unwrap_or_else(|| "null".to_string())
 }
 
 /// The SSE port's [`crate::request_auth::CookieTrust`]. An EventSource
 /// request is a GET the browser subjects to CORS, and a cross-site one
 /// always carries `Origin`; a same-origin one (the port proxied under the
 /// app's origin) may omit it. So a missing Origin trusts the cookie, and a
-/// present one must pass [`ws_cookie_origin_trusted`]. The `Host` header
-/// counts only in dev mode, as on the sync WebSocket.
+/// present one must pass [`ws_cookie_origin_trusted`].
 pub(super) fn sse_cookie_trust(allowlist: Arc<Vec<String>>) -> crate::request_auth::CookieTrust {
     Arc::new(move |origin: Option<&str>, host: Option<&str>| {
-        let host = host.filter(|_| crate::dev_access::dev_mode_enabled());
-        origin.is_none() || ws_cookie_origin_trusted(origin, &allowlist, host)
+        let is_dev = crate::dev_access::dev_mode_enabled();
+        origin.is_none() || ws_cookie_origin_trusted(origin, &allowlist, host, is_dev)
     })
 }
 
@@ -749,18 +780,21 @@ mod ws_origin_tests {
         assert!(ws_cookie_origin_trusted(
             Some("https://app.example.com"),
             &allow,
-            None
+            None,
+            false
         ));
         // Localhost dev origins → trusted (mirrors CORS reflection).
         assert!(ws_cookie_origin_trusted(
             Some("http://localhost:3000"),
             &allow,
-            None
+            None,
+            false
         ));
         assert!(ws_cookie_origin_trusted(
             Some("http://127.0.0.1:5173"),
             &allow,
-            None
+            None,
+            false
         ));
 
         // The CSWSH case: an attacker page's Origin is NOT in the allowlist
@@ -768,16 +802,18 @@ mod ws_origin_tests {
         assert!(!ws_cookie_origin_trusted(
             Some("https://evil.example"),
             &allow,
-            None
+            None,
+            false
         ));
         // A near-miss sibling subdomain is still untrusted unless allowlisted.
         assert!(!ws_cookie_origin_trusted(
             Some("https://evil.app.example.com"),
             &allow,
-            None
+            None,
+            false
         ));
         // Absent Origin on a cookie-authed upgrade → fail closed.
-        assert!(!ws_cookie_origin_trusted(None, &allow, None));
+        assert!(!ws_cookie_origin_trusted(None, &allow, None, false));
     }
 
     #[test]
@@ -787,14 +823,16 @@ mod ws_origin_tests {
         assert!(!ws_cookie_origin_trusted(
             Some("https://anything.test"),
             &star,
-            None
+            None,
+            false
         ));
-        assert!(!ws_cookie_origin_trusted(None, &star, None));
+        assert!(!ws_cookie_origin_trusted(None, &star, None, false));
         // Loopback pages are still trusted.
         assert!(ws_cookie_origin_trusted(
             Some("http://localhost:4321"),
             &star,
-            None
+            None,
+            false
         ));
     }
 
@@ -804,28 +842,33 @@ mod ws_origin_tests {
         assert!(ws_cookie_origin_trusted(
             Some("http://192.168.1.20:4321"),
             &[],
-            Some("192.168.1.20:4321")
+            Some("192.168.1.20:4321"),
+            true
         ));
         assert!(ws_cookie_origin_trusted(
             Some("http://192.168.1.20:4321"),
             &[],
-            Some("192.168.1.20:4322")
+            Some("192.168.1.20:4322"),
+            true
         ));
         assert!(ws_cookie_origin_trusted(
             Some("http://[fe80::1]:4321"),
             &[],
-            Some("[fe80::1]:4321")
+            Some("[fe80::1]:4321"),
+            true
         ));
         // Another host is still cross-site.
         assert!(!ws_cookie_origin_trusted(
             Some("https://evil.example"),
             &[],
-            Some("192.168.1.20:4321")
+            Some("192.168.1.20:4321"),
+            true
         ));
         assert!(!ws_cookie_origin_trusted(
             Some("http://192.168.1.200:4321"),
             &[],
-            Some("192.168.1.20:4321")
+            Some("192.168.1.20:4321"),
+            true
         ));
     }
 }
@@ -892,10 +935,75 @@ mod canonical_redirect_tests {
     }
 }
 
+/// Whether this is a sign-in answer that an identity provider's page posts
+/// from its own origin: the OAuth `response_mode=form_post` callback (Sign in
+/// with Apple) or the SAML assertion consumer. The CSRF origin check does not
+/// apply to them. Both take nothing from the session cookie and finish only
+/// with a single-use state, in the browser that holds the cookie set when
+/// that sign-in started; a SAML answer must also be signed.
+///
+/// The JSON form of the OAuth callback comes from the app's own page, so it
+/// keeps the check.
+pub(super) fn is_provider_post(method: &str, url: &str, content_type: Option<&str>) -> bool {
+    let form = content_type.is_some_and(|v| {
+        v.split(';').next().is_some_and(|t| {
+            t.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    });
+    if method != "POST" || !form {
+        return false;
+    }
+    let path = url.split('?').next().unwrap_or(url);
+    let one_segment = |s: &str| !s.is_empty() && !s.contains('/');
+    path.strip_prefix("/api/auth/callback/")
+        .is_some_and(one_segment)
+        || path
+            .strip_prefix("/api/auth/orgs/")
+            .and_then(|rest| rest.strip_suffix("/saml/acs"))
+            .is_some_and(one_segment)
+}
+
+#[cfg(test)]
+mod provider_post_tests {
+    use super::is_provider_post;
+
+    #[test]
+    fn only_the_form_posts_of_identity_providers() {
+        const FORM: Option<&str> = Some("application/x-www-form-urlencoded; charset=UTF-8");
+        for url in [
+            "/api/auth/callback/apple",
+            "/api/auth/callback/apple?x=1",
+            "/api/auth/orgs/org_1/saml/acs",
+        ] {
+            assert!(is_provider_post("POST", url, FORM), "{url}");
+            for other in [Some("application/json"), Some("text/plain"), None] {
+                assert!(!is_provider_post("POST", url, other), "{url} {other:?}");
+            }
+            assert!(!is_provider_post("DELETE", url, FORM), "{url}");
+        }
+        for url in [
+            "/api/auth/callback/",
+            "/api/auth/callback/apple/more",
+            "/api/auth/callback",
+            "/api/auth/orgs//saml/acs",
+            "/api/auth/orgs/a/b/saml/acs",
+            "/api/auth/orgs/org_1/saml/acs/more",
+            "/api/auth/orgs/org_1/saml",
+            "/api/auth/orgs/org_1/members?x=/saml/acs",
+            "/api/auth/password/login",
+            "/form?x=/api/auth/callback/apple",
+        ] {
+            assert!(!is_provider_post("POST", url, FORM), "{url}");
+        }
+    }
+}
+
 /// The CSRF Origin/Referer check that a request authenticated by the
-/// session cookie must pass. Safe methods (GET, HEAD, OPTIONS) pass. In dev,
-/// an Origin that matches the Host also passes (see the CSRF allowlist
-/// comment at boot).
+/// session cookie must pass. Safe methods (GET, HEAD, OPTIONS) pass. A page
+/// on a tenant domain passes only for that domain (see
+/// [`crate::tenant_hosts::tenant_origin`]). In dev, an Origin that matches the
+/// Host also passes (see the CSRF allowlist comment at boot).
 pub(super) fn csrf_check(
     request: &crate::http_transport::Request,
     csrf: &pylon_plugin::builtin::csrf::CsrfPlugin,
@@ -908,13 +1016,87 @@ pub(super) fn csrf_check(
             .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str().to_string())
     };
-    let host = if is_dev { header("Host") } else { None };
-    csrf.check_with_host(
+    csrf_origin_check(
+        csrf,
         request.method().as_str(),
         header("Origin").as_deref(),
         header("Referer").as_deref(),
-        host.as_deref(),
+        header("Host").as_deref(),
+        is_dev,
     )
+}
+
+fn csrf_origin_check(
+    csrf: &pylon_plugin::builtin::csrf::CsrfPlugin,
+    method: &str,
+    origin: Option<&str>,
+    referer: Option<&str>,
+    host: Option<&str>,
+    is_dev: bool,
+) -> Result<(), pylon_plugin::PluginError> {
+    use pylon_plugin::builtin::csrf::CsrfPlugin;
+    if !CsrfPlugin::is_safe_method(method) {
+        if let Some(from) = CsrfPlugin::effective_origin(origin, referer) {
+            match crate::tenant_hosts::tenant_origin(&from, host) {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(CsrfPlugin::rejected(&from)),
+                None => {}
+            }
+        }
+    }
+    csrf.check_with_host(method, origin, referer, host.filter(|_| is_dev))
+}
+
+#[cfg(test)]
+mod tenant_origin_tests {
+    use super::*;
+    use pylon_plugin::builtin::csrf::CsrfPlugin;
+
+    /// The CORS, CSRF, WebSocket and SSE checks give the same answer for a
+    /// page on a tenant domain, also when an allowlist names the domain.
+    #[test]
+    fn every_origin_check_uses_the_tenant_host_rule() {
+        crate::tenant_hosts::tests::set_list_for_this_test(
+            r#"{"hosts":["a.test","b.test"],"tenants":{"a.test":"1","b.test":"2"}}"#,
+        );
+        let named: Vec<String> = ["https://a.test", "http://a.test", "https://app.example.com"]
+            .map(String::from)
+            .to_vec();
+        let app_only = vec!["https://app.example.com".to_string()];
+        for (origin, host, trusted) in [
+            ("https://a.test", "a.test", true),
+            ("https://a.test", "app.example.com", false),
+            ("https://a.test", "b.test", false),
+            ("http://a.test", "a.test", false),
+            ("https://a.test:8443", "a.test", false),
+            ("https://app.example.com", "a.test", true),
+            ("https://evil.test", "a.test", false),
+        ] {
+            for allowlist in [&named, &app_only] {
+                let case = format!("{origin} to {host} with {allowlist:?}");
+                let (o, h) = (Some(origin), Some(host));
+                let cors = cors_response_origin(o, allowlist, h);
+                assert_eq!(cors == origin, trusted, "CORS: {case}");
+                assert_ne!(cors, "*");
+                let ws = ws_cookie_origin_trusted(o, allowlist, h, false);
+                assert_eq!(ws, trusted, "WebSocket: {case}");
+                let sse = sse_cookie_trust(Arc::new(allowlist.clone()));
+                assert_eq!(sse(o, h), trusted, "SSE: {case}");
+                let csrf = CsrfPlugin::new(allowlist.clone());
+                let page = format!("{origin}/page");
+                for (o, referer) in [(o, None), (None, Some(page.as_str()))] {
+                    let csrf = csrf_origin_check(&csrf, "POST", o, referer, h, false);
+                    assert_eq!(csrf.is_ok(), trusted, "CSRF: {case}");
+                }
+            }
+        }
+        let star = ["*".to_string()];
+        let host = Some("app.example.com");
+        assert_eq!(
+            cors_response_origin(Some("https://a.test"), &star, host),
+            "*"
+        );
+    }
 }
 
 pub(super) fn json_error(code: &str, message: &str) -> String {

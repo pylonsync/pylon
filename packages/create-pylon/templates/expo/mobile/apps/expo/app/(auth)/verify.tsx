@@ -6,10 +6,16 @@ import { track } from "@/analytics";
 import { space } from "@/theme";
 import { Body, Button, Field, Screen, Spacer, Title } from "@/ui";
 
-/** Enter the 6-digit code that was emailed. Auto-submits on the sixth digit. */
+/** Enter the code that was emailed. Auto-submits on the last digit. */
 export default function Verify() {
   const router = useRouter();
-  const { email, next } = useLocalSearchParams<{ email: string; next?: string }>();
+  const { email, next, length } = useLocalSearchParams<{
+    email: string;
+    next?: string;
+    length?: string;
+  }>();
+  // The server sends a longer code while someone is guessing codes for the address.
+  const [codeLength, setCodeLength] = useState(Number(length) || 6);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [resent, setResent] = useState(false);
@@ -21,7 +27,7 @@ export default function Verify() {
   }, []);
 
   async function submit(value: string) {
-    if (value.length !== 6 || busy) return;
+    if (value.length !== codeLength || busy) return;
     setBusy(true);
     try {
       await verifyEmailCode(email, value);
@@ -40,7 +46,9 @@ export default function Verify() {
 
   async function resend() {
     try {
-      await sendEmailCode(email);
+      const sent = await sendEmailCode(email);
+      setCodeLength(sent.codeLength ?? 6);
+      setCode("");
       setResent(true);
     } catch (e) {
       Alert.alert("Couldn't resend", e instanceof Error ? e.message : String(e));
@@ -52,26 +60,26 @@ export default function Verify() {
       <Spacer h={space.xxl} />
       <Title>Check your email</Title>
       <Body muted style={{ marginTop: space.sm }}>
-        We sent a 6-digit code to {email}.
+        We sent a {codeLength}-digit code to {email}.
       </Body>
       <Spacer h={space.xxl} />
       <Field
         ref={input}
-        placeholder="123456"
+        placeholder={"123456789012".slice(0, codeLength)}
         keyboardType="number-pad"
         textContentType="oneTimeCode"
         autoComplete="one-time-code"
-        maxLength={6}
+        maxLength={codeLength}
         value={code}
         onChangeText={(v) => {
           const digits = v.replace(/\D/g, "");
           setCode(digits);
-          if (digits.length === 6) void submit(digits);
+          if (digits.length === codeLength) void submit(digits);
         }}
-        style={{ fontSize: 24, letterSpacing: 8, textAlign: "center" }}
+        style={{ fontSize: 24, letterSpacing: codeLength > 8 ? 2 : 8, textAlign: "center" }}
       />
       <Spacer />
-      <Button title="Continue" loading={busy} disabled={code.length !== 6} onPress={() => void submit(code)} />
+      <Button title="Continue" loading={busy} disabled={code.length !== codeLength} onPress={() => void submit(code)} />
       <Spacer h={space.sm} />
       <Button title={resent ? "Code sent again" : "Resend code"} variant="ghost" disabled={resent} onPress={() => void resend()} />
       <Button title="Use a different email" variant="ghost" onPress={() => router.back()} />

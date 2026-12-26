@@ -74,6 +74,7 @@ function manifest(routes: Array<{ path: string; component: string }>): string {
 async function readyFrame(runner: string, cwd: string): Promise<any> {
   const proc = Bun.spawn(["bun", runner], {
     cwd,
+    env: { ...process.env, PYLON_FRAME_TOKEN: "stdin" },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -82,8 +83,11 @@ async function readyFrame(runner: string, cwd: string): Promise<any> {
   const decoder = new TextDecoder();
   let buf = "";
   const deadline = Date.now() + 15_000;
+  proc.stdin.write("frame-test\n");
+  proc.stdin.flush();
   try {
-    while (!buf.includes("\n")) {
+    // The line that announces the token, then the ready frame with it.
+    while (buf.split("\n").length < 3) {
       if (Date.now() > deadline) throw new Error("runner sent no frame");
       const { value, done } = await reader.read();
       if (done) {
@@ -92,7 +96,10 @@ async function readyFrame(runner: string, cwd: string): Promise<any> {
       }
       buf += decoder.decode(value, { stream: true });
     }
-    return JSON.parse(buf.slice(0, buf.indexOf("\n")));
+    const [hello, ready] = buf.split("\n");
+    expect(hello.trim()).toBe("frame-test");
+    expect(ready.startsWith("frame-test ")).toBe(true);
+    return JSON.parse(ready.slice("frame-test ".length));
   } finally {
     proc.kill();
   }

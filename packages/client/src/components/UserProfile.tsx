@@ -18,7 +18,9 @@ import {
 	createApiKey,
 	listActiveSessions,
 	listApiKeys,
+	persistSession,
 	revokeAllSessions,
+	revokeSession,
 	revokeApiKey,
 } from "../lib/api";
 import { cn } from "../lib/cn";
@@ -120,7 +122,9 @@ function PasswordChange() {
 		}
 		setPending(true);
 		try {
-			await changePassword({ currentPassword: current, newPassword: next });
+			persistSession(
+				await changePassword({ currentPassword: current, newPassword: next }),
+			);
 			setStatus({ ok: true, message: "Password updated." });
 			setCurrent("");
 			setNext("");
@@ -222,11 +226,11 @@ function Sessions() {
 		void refresh();
 	}, [refresh]);
 
-	async function onSignOutOthers() {
+	async function run(work: () => Promise<unknown>) {
 		setError(null);
 		setPending(true);
 		try {
-			await revokeAllSessions();
+			await work();
 			void refresh();
 		} catch (err) {
 			setError(messageFromError(err));
@@ -242,7 +246,7 @@ function Sessions() {
 				{sessions && sessions.length > 1 ? (
 					<button
 						type="button"
-						onClick={onSignOutOthers}
+						onClick={() => run(revokeAllSessions)}
 						disabled={pending}
 						className="text-xs font-medium text-[var(--pylon-error-ink,#b91c1c)] hover:underline disabled:opacity-50"
 					>
@@ -262,7 +266,7 @@ function Sessions() {
 				<ul className="divide-y divide-[var(--pylon-rule,#e5e7eb)] rounded-md border border-[var(--pylon-rule,#e5e7eb)]">
 					{sessions.map((s) => (
 						<li
-							key={s.token_prefix + s.created_at}
+							key={s.id}
 							className="flex items-center justify-between gap-2 px-3 py-2 text-sm"
 						>
 							<span className="min-w-0">
@@ -274,6 +278,20 @@ function Sessions() {
 									{formatRelative(s.expires_at)}
 								</span>
 							</span>
+							{s.current ? (
+								<span className="shrink-0 text-xs text-[var(--pylon-ink-3,#71717a)]">
+									This device
+								</span>
+							) : (
+								<button
+									type="button"
+									onClick={() => run(() => revokeSession(s.id))}
+									disabled={pending}
+									className="shrink-0 text-xs font-medium text-[var(--pylon-error-ink,#b91c1c)] hover:underline disabled:opacity-50"
+								>
+									Sign out
+								</button>
+							)}
 						</li>
 					))}
 				</ul>

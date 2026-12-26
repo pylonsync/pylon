@@ -27,10 +27,19 @@ final class PylonClientTests: XCTestCase {
         }
         let storage = MemoryStorage()
         let client = makeClient(transport: transport, storage: storage)
-        try await client.startMagicCode(email: "alice@example.com")
+        let olderServer = try await client.startMagicCode(email: "alice@example.com")
+        XCTAssertNil(olderServer)
         let resp = try await client.verifyMagicCode(email: "alice@example.com", code: "123456")
         XCTAssertEqual(resp.token, "tok_abc")
         XCTAssertEqual(storage.get(StorageKeys.token()), "tok_abc")
+    }
+
+    func testStartMagicCodeReturnsTheCodeLength() async throws {
+        let transport = MockTransport()
+        transport.setHandler { _ in (200, Data("{\"sent\":true,\"codeLength\":12}".utf8)) }
+        let client = makeClient(transport: transport, storage: MemoryStorage())
+        let length = try await client.startMagicCode(email: "alice@example.com")
+        XCTAssertEqual(length, 12)
     }
 
     func testAppleAndGoogleSignInUseTheNativeRoutes() async throws {

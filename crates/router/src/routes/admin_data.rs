@@ -27,6 +27,7 @@ pub(crate) fn handle(
             match ctx.store.list(&ent.name) {
                 Ok(rows) => {
                     counts_map.insert(ent.name.clone(), serde_json::json!(rows.len()));
+                    let rows = crate::backup_rows(&ent.name, rows);
                     entities_map.insert(ent.name.clone(), serde_json::Value::Array(rows));
                 }
                 Err(e) => {
@@ -66,6 +67,7 @@ pub(crate) fn handle(
                     let mut entities_map = serde_json::Map::new();
                     let mut counts_map = serde_json::Map::new();
                     counts_map.insert(entity_name.to_string(), serde_json::json!(rows.len()));
+                    let rows = crate::backup_rows(entity_name, rows);
                     entities_map.insert(entity_name.to_string(), serde_json::Value::Array(rows));
                     (
                         200,

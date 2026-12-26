@@ -5,26 +5,32 @@
 //! **Length.** `PYLON_AUTH_CODE_LENGTH` sets how many digits a code has,
 //! from 4 to 8. The default is 6. Any other value is a startup error.
 //!
-//! **Guard.** Each code allows a few wrong guesses before it burns, and a
-//! new code can be requested every minute or so. Without a limit across
-//! codes, an attacker could make thousands of guesses a day against one
-//! account, and a short code space falls quickly. So the stores count
-//! wrong guesses per email or phone over a rolling 24 hours, in a durable
-//! [`CodeFailureLedger`], and refuse new codes and verifies once the count
-//! reaches [`CodePolicy::daily_failure_limit`]. The limit scales with the
-//! code space (`10^length / 1000`, at least 10), which keeps an attacker's
-//! daily chance of guessing a code near 0.1% at every length:
+//! **Guard.** A code burns after [`MAX_ATTEMPTS`] wrong guesses, but anyone
+//! can request the next one. The stores therefore count the wrong guesses
+//! against one email or phone over a rolling 24 hours, in a durable
+//! [`CodeFailureLedger`]. Two limits apply to codes of the configured length
+//! ([`CodePolicy::daily_guess_limit`], [`CodePolicy::source_guess_limit`]):
 //!
-//! | length | codes      | wrong guesses allowed per 24 h |
-//! |--------|------------|--------------------------------|
-//! | 4      | 10,000     | 10                             |
-//! | 5      | 100,000    | 100                            |
-//! | 6      | 1,000,000  | 1,000                          |
-//! | 7      | 10,000,000 | 10,000                         |
-//! | 8      | 100,000,000| 100,000                        |
+//! | length | guesses per identifier in 24 h | from one network | daily chance |
+//! |--------|--------------------------------|------------------|--------------|
+//! | 4      | 10                             | 5                | 0.1%         |
+//! | 5      | 50                             | 10               | 0.05%        |
+//! | 6      | 50                             | 10               | 0.005%       |
+//! | 7      | 50                             | 10               | 0.0005%      |
+//! | 8      | 50                             | 10               | 0.00005%     |
 //!
-//! A correct code clears the identifier's failures, so a member who
-//! mistypes a few times and then signs in starts fresh.
+//! A limit never locks the identifier. Past it, a new code has
+//! [`LONG_CODE_LENGTH`] digits. A long code is accepted from anyone, does not
+//! burn and is not counted: ten million guesses in a day against it succeed
+//! with a chance of 0.001%. So the person who reads the mailbox can always
+//! sign in, however many strangers guess at the same time.
+//!
+//! **Sends.** Anyone can also request codes for an identifier. While the live
+//! code is recent, another request sends the same code again, so a stranger
+//! cannot replace the code that somebody is typing in. After
+//! [`FAST_SENDS_PER_HOUR`] sends in an hour, codes go out every
+//! [`SLOW_SEND_SECS`] seconds, half the life of a code, so there is always a
+//! usable code in the mailbox or a new one can be requested.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,8 +43,22 @@ pub const DEFAULT_CODE_LENGTH: u8 = 6;
 pub const MIN_CODE_LENGTH: u8 = 4;
 /// Longest allowed code.
 pub const MAX_CODE_LENGTH: u8 = 8;
+/// Digits of a code for an identifier over its guess limit.
+pub const LONG_CODE_LENGTH: u8 = 12;
 /// The window wrong guesses are counted over.
 pub const FAILURE_WINDOW_SECS: u64 = 24 * 60 * 60;
+/// Seconds a code is valid.
+pub const CODE_TTL_SECS: u64 = 10 * 60;
+/// Wrong guesses before a code of the configured length burns. Leaves room
+/// for typing errors.
+pub const MAX_ATTEMPTS: u32 = 5;
+/// Sends to one identifier in an hour before they slow down.
+pub const FAST_SENDS_PER_HOUR: u32 = 5;
+/// Seconds between two sends after [`FAST_SENDS_PER_HOUR`].
+pub const SLOW_SEND_SECS: u64 = CODE_TTL_SECS / 2;
+/// Wrong guesses after which a repeated request gets a new code instead of
+/// the same one.
+const RESEND_MAX_ATTEMPTS: u32 = 3;
 
 /// How long codes are and how many wrong guesses an identifier gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,20 +111,40 @@ impl CodePolicy {
         self.length
     }
 
-    /// A new code from a CSPRNG, zero-padded to the configured length.
-    pub fn generate(&self) -> String {
-        use rand::Rng;
-        let space = 10u32.pow(self.length as u32);
-        let n = rand::thread_rng().gen_range(0..space);
-        format!("{:0width$}", n, width = self.length as usize)
+    /// Wrong guesses against codes of this length that one identifier takes
+    /// in [`FAILURE_WINDOW_SECS`], from everybody together.
+    pub fn daily_guess_limit(&self) -> u32 {
+        (10u32.pow(self.length as u32) / 1000).clamp(10, 50)
     }
 
-    /// Wrong guesses one identifier may make in [`FAILURE_WINDOW_SECS`]
-    /// before new codes and verifies are refused. `10^length / 1000`,
-    /// never below 10.
-    pub fn daily_failure_limit(&self) -> u32 {
-        (10u32.pow(self.length as u32) / 1000).max(10)
+    /// The part of [`Self::daily_guess_limit`] one network can use.
+    pub fn source_guess_limit(&self) -> u32 {
+        (self.daily_guess_limit() / 5).max(MAX_ATTEMPTS)
     }
+}
+
+/// A code from a CSPRNG, zero-padded to `length` digits.
+fn generate(length: u8) -> String {
+    use rand::Rng;
+    let n = rand::thread_rng().gen_range(0..10u64.pow(length as u32));
+    format!("{n:0width$}", width = length as usize)
+}
+
+/// A code as a person types it: a long code may come in groups.
+pub fn typed_code(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
+}
+
+/// The network a request came from, for [`CodePolicy::source_guess_limit`].
+/// `None` for an address that does not name one: a proxy, a private network
+/// or an unknown peer.
+pub fn source_of(peer_ip: &str) -> Option<String> {
+    use crate::rate_limit::{ip_key, is_non_public_ip};
+    let known = peer_ip.parse::<std::net::IpAddr>().is_ok() && !is_non_public_ip(peer_ip);
+    known.then(|| ip_key(peer_ip))
 }
 
 /// Ledger key for an email identifier.
@@ -112,12 +152,18 @@ pub fn email_key(email: &str) -> String {
     format!("email:{email}")
 }
 
+/// Ledger key for the codes that confirm an email change of `user_id`, sent to
+/// their current address `email`.
+pub fn email_change_key(user_id: &str, email: &str) -> String {
+    format!("email-change:{user_id}:{email}")
+}
+
 /// Ledger key for a phone identifier (E.164).
 pub fn phone_key(phone: &str) -> String {
     format!("phone:{phone}")
 }
 
-/// Durable record of wrong code guesses, per identifier. The runtime
+/// Durable record of events per key: wrong guesses and sends. The runtime
 /// ships SQLite and Postgres implementations so the count survives a
 /// restart or deploy; an in-memory count would reset and hand an attacker
 /// a fresh budget each time.
@@ -125,13 +171,13 @@ pub fn phone_key(phone: &str) -> String {
 /// Methods are infallible from the caller's side: a backend that cannot
 /// write logs the error. Timestamps are Unix seconds.
 pub trait CodeFailureLedger: Send + Sync {
-    /// Record one wrong guess for `key` at `at`.
+    /// Record one event for `key` at `at`.
     fn record(&self, key: &str, at: u64);
-    /// Wrong guesses for `key` at or after `since`.
+    /// Events for `key` at or after `since`.
     fn count_since(&self, key: &str, since: u64) -> u32;
-    /// The earliest wrong guess for `key` at or after `since`, if any.
+    /// The earliest event for `key` at or after `since`, if any.
     fn oldest_since(&self, key: &str, since: u64) -> Option<u64>;
-    /// Forget every wrong guess for `key` (after a correct code).
+    /// Forget every event for `key`.
     fn clear(&self, key: &str);
     /// Drop records older than `before`. Called opportunistically.
     fn prune(&self, before: u64);
@@ -195,44 +241,179 @@ impl CodeFailureLedger for InMemoryCodeFailureLedger {
 pub struct CodeGuard {
     pub policy: CodePolicy,
     pub ledger: std::sync::Arc<dyn CodeFailureLedger>,
+    /// Sends and guesses for one key run one at a time in this process, so
+    /// parallel guesses cannot pass a limit together.
+    locks: std::sync::Arc<[Mutex<()>; 64]>,
 }
 
 impl Default for CodeGuard {
     fn default() -> Self {
-        Self {
-            policy: CodePolicy::default(),
-            ledger: std::sync::Arc::new(InMemoryCodeFailureLedger::new()),
-        }
+        Self::new(
+            CodePolicy::default(),
+            std::sync::Arc::new(InMemoryCodeFailureLedger::new()),
+        )
     }
+}
+
+/// A stored code that has not expired.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveCode<'a> {
+    pub code: &'a str,
+    pub issued_at: u64,
+    pub attempts: u32,
+}
+
+impl LiveCode<'_> {
+    fn is_long(&self) -> bool {
+        self.code.len() >= LONG_CODE_LENGTH as usize
+    }
+}
+
+/// What a request for a code does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendPlan {
+    /// Send nothing for this many seconds.
+    Wait(u64),
+    /// Send the live code again.
+    Resend,
+    /// Store and send this new code.
+    Issue(String),
+}
+
+/// The result of one guess at a live code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guess {
+    Correct,
+    /// Wrong. `counted` says that the store must count it against the code.
+    Wrong {
+        counted: bool,
+    },
+    /// The code burned, or the guess limit is reached. Not compared.
+    Refused,
 }
 
 impl CodeGuard {
     pub fn new(policy: CodePolicy, ledger: std::sync::Arc<dyn CodeFailureLedger>) -> Self {
-        Self { policy, ledger }
-    }
-
-    /// `Some(retry_after_secs)` when `key` has used its wrong-guess budget
-    /// for the window ending at `now`; `None` when it may continue.
-    pub fn locked_for(&self, key: &str, now: u64) -> Option<u64> {
-        let since = now.saturating_sub(FAILURE_WINDOW_SECS);
-        if self.ledger.count_since(key, since) < self.policy.daily_failure_limit() {
-            return None;
+        Self {
+            policy,
+            ledger,
+            locks: std::sync::Arc::new([const { Mutex::new(()) }; 64]),
         }
-        // The lock lifts when the oldest counted failure leaves the window.
-        let oldest = self.ledger.oldest_since(key, since).unwrap_or(now);
-        Some((oldest + FAILURE_WINDOW_SECS).saturating_sub(now).max(1))
     }
 
-    /// Record a wrong guess and drop records that have left the window.
-    pub fn record_failure(&self, key: &str, now: u64) {
-        self.ledger.record(key, now);
+    /// Hold this while a code of `key` is read and changed.
+    pub fn lock(&self, key: &str) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let slot = hasher.finish() as usize % self.locks.len();
+        self.locks[slot].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn over_daily_limit(&self, key: &str, now: u64) -> bool {
+        let since = now.saturating_sub(FAILURE_WINDOW_SECS);
+        self.ledger.count_since(key, since) >= self.policy.daily_guess_limit()
+    }
+
+    fn over_source_limit(&self, key: &str, source: Option<&str>, now: u64) -> bool {
+        let since = now.saturating_sub(FAILURE_WINDOW_SECS);
+        source.is_some_and(|source| {
+            self.ledger.count_since(&source_key(key, source), since)
+                >= self.policy.source_guess_limit()
+        })
+    }
+
+    /// Decide what a request for a code does, and record the send. `live` is
+    /// the stored code, if it has not expired; `spacing` is the shortest time
+    /// between two sends.
+    pub fn plan_send(
+        &self,
+        key: &str,
+        source: Option<&str>,
+        live: Option<LiveCode>,
+        spacing: u64,
+        now: u64,
+    ) -> SendPlan {
+        let sends = send_key(key);
+        let hour_ago = now.saturating_sub(60 * 60);
+        let spacing = if self.ledger.count_since(&sends, hour_ago) >= FAST_SENDS_PER_HOUR {
+            spacing.max(SLOW_SEND_SECS)
+        } else {
+            spacing
+        };
+        // An event `spacing` seconds old no longer blocks.
+        let blocking_since = (now + 1).saturating_sub(spacing);
+        if let Some(last) = self.ledger.oldest_since(&sends, blocking_since) {
+            return SendPlan::Wait((last + spacing).saturating_sub(now).max(1));
+        }
+
+        let over_daily = self.over_daily_limit(key, now);
+        let needs_long = over_daily || self.over_source_limit(key, source, now);
+        let recent = live.filter(|live| {
+            now.saturating_sub(live.issued_at) < SLOW_SEND_SECS
+                && live.attempts < RESEND_MAX_ATTEMPTS
+        });
+        let plan = match recent {
+            Some(live) if live.is_long() == needs_long => SendPlan::Resend,
+            // Only this network is over its limit. Somebody else may be
+            // typing in the short code.
+            Some(live) if needs_long && !over_daily => {
+                return SendPlan::Wait(
+                    (live.issued_at + SLOW_SEND_SECS).saturating_sub(now).max(1),
+                );
+            }
+            _ => SendPlan::Issue(generate(if needs_long {
+                LONG_CODE_LENGTH
+            } else {
+                self.policy.length
+            })),
+        };
+        self.ledger.record(&sends, now);
         self.ledger.prune(now.saturating_sub(FAILURE_WINDOW_SECS));
+        plan
     }
 
-    /// A correct code: start the identifier fresh.
-    pub fn record_success(&self, key: &str) {
-        self.ledger.clear(key);
+    /// Check one guess against the live code, and record a wrong one.
+    pub fn guess(
+        &self,
+        key: &str,
+        source: Option<&str>,
+        live: LiveCode,
+        guess: &str,
+        now: u64,
+    ) -> Guess {
+        let refused = !live.is_long()
+            && (live.attempts >= MAX_ATTEMPTS
+                || self.over_daily_limit(key, now)
+                || self.over_source_limit(key, source, now));
+        let correct = crate::constant_time_eq(live.code.as_bytes(), guess.as_bytes());
+        if refused {
+            return Guess::Refused;
+        }
+        if correct {
+            // A person who signs in and out can request codes at full speed.
+            // The wrong guesses stay: they may be a stranger's.
+            self.ledger.clear(&send_key(key));
+            return Guess::Correct;
+        }
+        if live.is_long() {
+            return Guess::Wrong { counted: false };
+        }
+        self.ledger.record(key, now);
+        if let Some(source) = source {
+            self.ledger.record(&source_key(key, source), now);
+        }
+        self.ledger.prune(now.saturating_sub(FAILURE_WINDOW_SECS));
+        Guess::Wrong { counted: true }
     }
+}
+
+fn source_key(key: &str, source: &str) -> String {
+    format!("{key}|{source}")
+}
+
+fn send_key(key: &str) -> String {
+    format!("sent:{key}")
 }
 
 #[cfg(test)]
@@ -264,69 +445,186 @@ mod tests {
     }
 
     #[test]
-    fn generated_codes_have_the_configured_length_and_are_digits() {
-        for n in 4..=8u8 {
-            let p = CodePolicy::new(n).unwrap();
+    fn generated_codes_have_the_length_and_are_zero_padded() {
+        for n in [4, 5, 6, 7, 8, LONG_CODE_LENGTH] {
             for _ in 0..200 {
-                let c = p.generate();
+                let c = generate(n);
                 assert_eq!(c.len(), n as usize);
                 assert!(c.bytes().all(|b| b.is_ascii_digit()));
             }
         }
-    }
-
-    #[test]
-    fn small_values_are_zero_padded() {
         // 10_000 draws from a 4-digit space make a leading zero near-certain.
-        let p = CodePolicy::new(4).unwrap();
-        assert!((0..10_000)
-            .map(|_| p.generate())
-            .any(|c| c.starts_with('0') && c.len() == 4));
+        assert!((0..10_000).map(|_| generate(4)).any(|c| c.starts_with('0')));
     }
 
     #[test]
-    fn daily_limit_table() {
-        let limits: Vec<u32> = (4..=8u8)
-            .map(|n| CodePolicy::new(n).unwrap().daily_failure_limit())
+    fn guess_limits() {
+        let limits: Vec<_> = (4..=8u8)
+            .map(|n| CodePolicy::new(n).unwrap())
+            .map(|p| (p.daily_guess_limit(), p.source_guess_limit()))
             .collect();
-        assert_eq!(limits, vec![10, 100, 1_000, 10_000, 100_000]);
-    }
-
-    #[test]
-    fn guard_locks_at_the_limit_and_lifts_when_the_window_passes() {
-        let guard = CodeGuard::new(
-            CodePolicy::new(4).unwrap(),
-            Arc::new(InMemoryCodeFailureLedger::new()),
-        );
-        let t0 = 1_000_000;
-        for i in 0..9 {
-            guard.record_failure("email:a@x.com", t0 + i);
-        }
-        assert_eq!(guard.locked_for("email:a@x.com", t0 + 10), None);
-        guard.record_failure("email:a@x.com", t0 + 9);
-        let retry = guard.locked_for("email:a@x.com", t0 + 10).expect("locked");
-        assert_eq!(retry, FAILURE_WINDOW_SECS - 10);
-        // Other identifiers are unaffected.
-        assert_eq!(guard.locked_for("email:b@x.com", t0 + 10), None);
-        // Once the oldest failure leaves the window, one more guess is allowed.
         assert_eq!(
-            guard.locked_for("email:a@x.com", t0 + FAILURE_WINDOW_SECS + 1),
-            None
+            limits,
+            vec![(10, 5), (50, 10), (50, 10), (50, 10), (50, 10)]
         );
     }
 
     #[test]
-    fn success_clears_failures() {
-        let guard = CodeGuard::new(
-            CodePolicy::new(4).unwrap(),
-            Arc::new(InMemoryCodeFailureLedger::new()),
-        );
-        for i in 0..10 {
-            guard.record_failure("phone:+15551234567", 100 + i);
+    fn only_public_addresses_name_a_network() {
+        assert_eq!(source_of("203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(source_of("2001:db8:1:2::5"), source_of("2001:db8:1:2::6"));
+        for shared in ["", "unknown", "127.0.0.1", "10.0.0.3", "fd00::1"] {
+            assert_eq!(source_of(shared), None);
         }
-        assert!(guard.locked_for("phone:+15551234567", 200).is_some());
-        guard.record_success("phone:+15551234567");
-        assert_eq!(guard.locked_for("phone:+15551234567", 200), None);
+    }
+
+    const KEY: &str = "email:a@x.com";
+    const SPACING: u64 = 60;
+
+    fn live(code: &str, issued_at: u64) -> LiveCode<'_> {
+        LiveCode {
+            code,
+            issued_at,
+            attempts: 0,
+        }
+    }
+
+    fn issued(plan: SendPlan) -> String {
+        match plan {
+            SendPlan::Issue(code) => code,
+            other => panic!("expected a new code, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guesses_from_everywhere_share_one_budget_that_does_not_lock() {
+        let guard = CodeGuard::default();
+        let t0 = 1_000_000;
+        let mut compared = 0;
+        for i in 0..1_000u64 {
+            let network = format!("198.51.{}.{}", i / 250, i % 250);
+            let guess = guard.guess(KEY, Some(&network), live("123456", t0), "000000", t0 + i);
+            compared += (guess == Guess::Wrong { counted: true }) as u32;
+        }
+        assert_eq!(compared, 50);
+        let now = t0 + 1_000;
+        // The short code no longer works, for anybody.
+        assert_eq!(
+            guard.guess(KEY, None, live("123456", now), "123456", now),
+            Guess::Refused
+        );
+        // The next code is long. Wrong guesses do not burn or refuse it.
+        let code = issued(guard.plan_send(KEY, None, Some(live("123456", now)), SPACING, now));
+        assert_eq!(code.len(), LONG_CODE_LENGTH as usize);
+        for _ in 0..1_000 {
+            assert_eq!(
+                guard.guess(KEY, None, live(&code, now), "000000", now),
+                Guess::Wrong { counted: false }
+            );
+        }
+        assert_eq!(
+            guard.guess(KEY, None, live(&code, now), &code, now),
+            Guess::Correct
+        );
+        // Signing in does not give the strangers a new budget.
+        let code = issued(guard.plan_send(KEY, None, None, SPACING, now + 1));
+        assert_eq!(code.len(), LONG_CODE_LENGTH as usize);
+        // Other identifiers are not affected, and the limit ends.
+        for (key, at) in [("email:b@x.com", now), (KEY, now + FAILURE_WINDOW_SECS)] {
+            assert_eq!(
+                issued(guard.plan_send(key, None, None, SPACING, at)).len(),
+                6
+            );
+        }
+    }
+
+    #[test]
+    fn one_network_cannot_spend_the_budget_or_the_short_code() {
+        let guard = CodeGuard::default();
+        let (stranger, owner) = (Some("203.0.113.7"), Some("198.51.100.4"));
+        let t0 = 1_000_000;
+        let code = issued(guard.plan_send(KEY, owner, None, SPACING, t0));
+        for i in 0..10 {
+            assert_eq!(
+                guard.guess(KEY, stranger, live(&code, t0), "x", t0 + i),
+                Guess::Wrong { counted: true }
+            );
+        }
+        assert_eq!(
+            guard.guess(KEY, stranger, live(&code, t0), &code, t0 + 60),
+            Guess::Refused
+        );
+        // The stranger cannot replace the code of the owner either.
+        assert_eq!(
+            guard.plan_send(KEY, stranger, Some(live(&code, t0)), SPACING, t0 + 60),
+            SendPlan::Wait(SLOW_SEND_SECS - 60)
+        );
+        assert_eq!(
+            guard.guess(KEY, owner, live(&code, t0), &code, t0 + 61),
+            Guess::Correct
+        );
+        // Somebody behind the same address as the stranger gets a long code,
+        // the owner elsewhere a short one.
+        let long = issued(guard.plan_send(KEY, stranger, None, SPACING, t0 + 70));
+        assert_eq!(long.len(), LONG_CODE_LENGTH as usize);
+        assert_eq!(
+            guard.guess(KEY, stranger, live(&long, t0 + 70), &long, t0 + 80),
+            Guess::Correct
+        );
+        assert_eq!(
+            issued(guard.plan_send(KEY, owner, Some(live(&long, t0 + 90)), SPACING, t0 + 90)).len(),
+            6
+        );
+    }
+
+    #[test]
+    fn a_repeated_request_sends_the_same_code_while_it_is_recent() {
+        let guard = CodeGuard::default();
+        let t0 = 1_000_000;
+        let code = issued(guard.plan_send(KEY, None, None, SPACING, t0));
+        let again = |at: u64, attempts: u32| {
+            let live = LiveCode {
+                attempts,
+                ..live(&code, t0)
+            };
+            CodeGuard::default().plan_send(KEY, None, Some(live), SPACING, at)
+        };
+        assert_eq!(
+            guard.plan_send(KEY, None, Some(live(&code, t0)), SPACING, t0 + 59),
+            SendPlan::Wait(1)
+        );
+        assert_eq!(
+            guard.plan_send(KEY, None, Some(live(&code, t0)), SPACING, t0 + 60),
+            SendPlan::Resend
+        );
+        // Not when it is old or partly used up.
+        issued(again(t0 + SLOW_SEND_SECS, 0));
+        issued(again(t0 + 60, RESEND_MAX_ATTEMPTS));
+    }
+
+    #[test]
+    fn sends_slow_down_but_never_stop() {
+        let guard = CodeGuard::default();
+        let t0 = 1_000_000;
+        let mut sent_at = Vec::new();
+        // A stranger asks every second for a day.
+        for now in t0..t0 + 24 * 60 * 60 {
+            if !matches!(
+                guard.plan_send(KEY, None, None, SPACING, now),
+                SendPlan::Wait(_)
+            ) {
+                sent_at.push(now);
+            }
+        }
+        assert!(sent_at
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] <= SLOW_SEND_SECS));
+        assert!(sent_at.len() <= 24 * 13, "{} sends", sent_at.len());
+        // A sign-in ends the slow-down.
+        let now = t0 + 24 * 60 * 60 + SLOW_SEND_SECS;
+        let code = issued(guard.plan_send(KEY, None, None, SPACING, now));
+        guard.guess(KEY, None, live(&code, now), &code, now + 1);
+        issued(guard.plan_send(KEY, None, None, SPACING, now + 2));
     }
 
     #[test]

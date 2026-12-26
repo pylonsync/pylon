@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::protocol::{DbOp, FnType};
+use crate::redact::{redact_text, redact_value};
 
 // ---------------------------------------------------------------------------
 // Trace types
@@ -34,6 +35,23 @@ pub struct FnTrace {
     pub schedules: Vec<ScheduleTrace>,
     /// Total schedules equal `schedules.len() + schedules_omitted`.
     pub schedules_omitted: u64,
+    /// Where a raw HTTP response in the result comes from. For the webhook
+    /// route; not part of the stored trace.
+    #[serde(skip)]
+    pub raw_response: RawResponseOrigin,
+}
+
+/// Whether a function's result is a raw HTTP response (`ctx.response`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RawResponseOrigin {
+    /// The result is data, whatever its fields are.
+    #[default]
+    Data,
+    /// The runtime reported that its `ctx.response` helper built the result.
+    Helper,
+    /// The runtime is older than that report. The result can be a response
+    /// or data with the same fields.
+    Unknown,
 }
 
 /// How the function completed.
@@ -85,7 +103,12 @@ const MAX_TRACE_VALUE_BYTES: usize = 4 * 1024;
 const MAX_TRACE_VALUE_NODES: usize = 128;
 const MAX_TRACE_VALUE_DEPTH: usize = 16;
 
+/// `text` as a trace stores it: without credentials and with a size limit.
 fn trace_error_text(text: &str) -> String {
+    bounded_error_text(&redact_text(&bounded_error_text(text)))
+}
+
+fn bounded_error_text(text: &str) -> String {
     if text.len() <= MAX_TRACE_ERROR_BYTES {
         return text.to_owned();
     }
@@ -99,24 +122,6 @@ fn trace_error_text(text: &str) -> String {
     bounded.push_str(&text[..end]);
     bounded.push_str(SUFFIX);
     bounded
-}
-
-/// Stored traces are readable later through the admin trace endpoint, so a
-/// plaintext API key a function returns (for example the result of
-/// `ctx.apiKeys.create`) must not be kept there. Replace every string that
-/// is or holds a Pylon key (`pk.key_…`) before the value is stored.
-fn redact_api_keys(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::String(s) if s.contains("pk.key_") => Value::String("[redacted API key]".into()),
-        Value::Array(items) => Value::Array(items.into_iter().map(redact_api_keys).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, redact_api_keys(v)))
-                .collect(),
-        ),
-        other => other,
-    }
 }
 
 fn trace_value_fits(value: &serde_json::Value) -> bool {
@@ -287,14 +292,14 @@ impl TraceBuilder {
     /// Finalize the trace. Omit result values that exceed the trace budget.
     pub fn finish_ok(self, value: Option<serde_json::Value>) -> FnTrace {
         self.finish(FnOutcome::Ok {
-            value: value.filter(trace_value_fits).map(redact_api_keys),
+            value: value.filter(trace_value_fits).map(redact_value),
         })
     }
 
     /// Inspect the result before cloning it. Large responses need no trace copy.
     pub fn finish_ok_ref(self, value: &serde_json::Value) -> FnTrace {
         self.finish(FnOutcome::Ok {
-            value: trace_value_fits(value).then(|| redact_api_keys(value.clone())),
+            value: trace_value_fits(value).then(|| redact_value(value.clone())),
         })
     }
 
@@ -334,6 +339,7 @@ impl TraceBuilder {
             stream_bytes: self.stream_bytes,
             stream_chunks: self.stream_chunks,
             schedules: self.schedules,
+            raw_response: RawResponseOrigin::Data,
         }
     }
 }
@@ -463,19 +469,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_trace_values_hide_api_keys() {
-        let key =
-            "pk.key_abcdefghijklmnopqrstuvwxyz012345.secretsecretsecretsecretsecretsecretsecre";
-        let value = serde_json::json!({
-            "key": key,
-            "id": "key_abc",
-            "nested": [{ "token": format!("Bearer {key}") }, "plain"],
-        });
-        let out = redact_api_keys(value);
-        assert_eq!(out["key"], "[redacted API key]");
-        assert_eq!(out["nested"][0]["token"], "[redacted API key]");
-        assert_eq!(out["id"], "key_abc");
-        assert_eq!(out["nested"][1], "plain");
+    fn a_stored_trace_holds_no_credentials() {
+        let builder = || TraceBuilder::new("c".into(), "f".into(), FnType::Action, None);
+        let value = serde_json::json!({ "url": "/api/files/f?sig=abc123&exp=9", "n": 1 });
+        for trace in [
+            builder().finish_ok_ref(&value),
+            builder().finish_ok(Some(value.clone())),
+            builder().finish_error_ref("FAILED", "GET https://x.example/?token=abc123 failed"),
+            builder().finish_rolled_back("FAILED".into(), "token=abc123".into()),
+        ] {
+            let stored = serde_json::to_string(&trace).unwrap();
+            assert!(!stored.contains("abc123"), "{stored}");
+        }
     }
 
     fn make_trace(name: &str, duration_ms: f64) -> FnTrace {
@@ -493,6 +498,7 @@ mod tests {
             stream_bytes: 0,
             stream_chunks: 0,
             schedules: vec![],
+            raw_response: RawResponseOrigin::Data,
         }
     }
 

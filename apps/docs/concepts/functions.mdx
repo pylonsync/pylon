@@ -430,6 +430,8 @@ By default the return value is sent as JSON with status 200. Return
 `ctx.response({ status, contentType, headers, body })` to send a
 different status, content type, or body. Only `/api/webhooks/<action>`
 sends it raw; `/api/fn/<action>` returns the same value as JSON.
+Return the object that `ctx.response` gives you. A copy of it, or the
+result of another action that called `ctx.response`, is sent as JSON.
 `status` must be 200-599. The server sets `Content-Length`,
 `Connection`, `Transfer-Encoding`, CORS, and its security headers, so an
 action cannot set those, and it cannot set `Set-Cookie`. Header values
@@ -735,6 +737,14 @@ if (msg.length > 2000) {
 The client receives `{ code, message }` and can render different UI for each code.
 
 ## Function traces
+
+A trace does not store credentials. Pylon replaces these parts of the stored return value, error code, and error message:
+
+- the value of a field with a credential name, such as `token`, `ticket`, `clientSecret`, `password`, or `apiKey`
+- the signature or token parameters of a URL, such as `sig` and `X-Amz-Signature`, and the user name and password of a URL
+- shard tickets, JWTs, and Pylon API keys in any text
+
+An opaque credential in a field with another name, or in the path of a URL, is stored as written. Use a field name from the list for it.
 
 Successful function traces store small return values. A trace omits the return value if it exceeds the 4 KiB content and value-size budget, 128 JSON values, or 16 nesting levels. The client still receives the complete response.
 

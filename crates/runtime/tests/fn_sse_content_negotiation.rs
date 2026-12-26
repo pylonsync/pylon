@@ -45,6 +45,7 @@ fn stub_trace(name: &str) -> pylon_functions::trace::FnTrace {
         stream_bytes: 0,
         stream_chunks: 0,
         schedules: vec![],
+        raw_response: Default::default(),
     }
 }
 

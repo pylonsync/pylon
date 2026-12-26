@@ -75,6 +75,7 @@ fn start(sign_up_disabled: bool) -> (u16, Arc<Runtime>) {
         std::env::set_var("PYLON_SESSION_IN_MEMORY", "1");
         std::env::set_var("PYLON_DISABLE_HIBP", "1");
         std::env::set_var("PYLON_AUTH_SIGN_UP_IP_PER_MIN", "1000");
+        std::env::set_var("PYLON_AUTH_LOGIN_IP_PER_MIN", "1000");
         std::env::remove_var("PYLON_OPENAPI_PUBLIC");
     });
     let port = loop {
@@ -297,4 +298,52 @@ fn the_manifest_is_for_admins() {
     let (status, reply) = get(Some(ADMIN_TOKEN));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["entities"][0]["name"], "User");
+}
+
+#[test]
+fn a_user_can_end_one_of_their_sessions() {
+    let (port, rt) = start(false);
+    let (_, first) = account(port, &rt, "two-devices@company.test", true);
+    let (_, stranger) = account(port, &rt, "stranger@company.test", true);
+    let none = serde_json::json!({});
+    let (_, reply) = call(
+        port,
+        "POST",
+        "/api/auth/password/login",
+        None,
+        serde_json::json!({ "email": "two-devices@company.test", "password": PASSWORD }),
+    );
+    let second = reply["token"].as_str().unwrap().to_string();
+
+    let list = |token: &str| call(port, "GET", "/api/auth/sessions", Some(token), none.clone()).1;
+    let sessions = list(&first);
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let id_of = |current: bool| {
+        let s = sessions.iter().find(|s| s["current"] == current).unwrap();
+        s["id"].as_str().unwrap().to_string()
+    };
+    let end = |token: &str, id: &str| {
+        let path = format!("/api/auth/sessions/{id}");
+        call(port, "DELETE", &path, Some(token), none.clone())
+    };
+
+    let (status, reply) = end(&stranger, &id_of(false));
+    assert_eq!((status, code(&reply)), (404, "SESSION_NOT_FOUND"));
+    let (_, reply) = call(
+        port,
+        "POST",
+        "/api/auth/api-keys",
+        Some(&first),
+        serde_json::json!({ "name": "k" }),
+    );
+    let (status, _) = end(reply["key"].as_str().unwrap(), &id_of(false));
+    assert!(matches!(status, 401 | 403), "an API key got {status}");
+    assert_eq!(list(&first).as_array().unwrap().len(), 2);
+
+    assert_eq!(end(&first, &id_of(false)).0, 200);
+    assert_eq!(list(&second)["error"]["code"], "AUTH_REQUIRED");
+    assert_eq!(list(&first).as_array().unwrap().len(), 1);
+    assert_eq!(end(&first, &id_of(true)).0, 200);
+    assert_eq!(list(&first)["error"]["code"], "AUTH_REQUIRED");
 }

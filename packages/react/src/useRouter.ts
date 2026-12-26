@@ -414,7 +414,7 @@ export function useRouter(): PylonRouter {
       refresh() {
         if (typeof window === "undefined") return;
         void window.__pylon?.navigate(
-          window.location.pathname + window.location.search,
+          window.location.origin + window.location.pathname + window.location.search,
           { replace: true },
         );
       },

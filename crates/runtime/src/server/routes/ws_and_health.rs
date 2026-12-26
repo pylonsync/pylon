@@ -386,15 +386,6 @@ pub(super) fn try_handle(
             // open an authenticated socket as the victim (the HTTP API is
             // already CORS/allowlist-gated; the WS upgrade was not).
             // Explicit bearer/subprotocol auth is non-ambient and exempt.
-            let ws_host = if is_dev {
-                request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.equiv("Host"))
-                    .map(|h| h.value.as_str().to_string())
-            } else {
-                None
-            };
             // The cookie counts (alone, or in place of a stale explicit
             // token) only from a trusted Origin; see `request_auth`.
             let identity = ws_auth.identify(
@@ -404,7 +395,8 @@ pub(super) fn try_handle(
                     ws_cookie_origin_trusted(
                         req_origin_header.as_deref(),
                         &cors_allowlist,
-                        ws_host.as_deref(),
+                        upgrade_req.credentials.host.as_deref(),
+                        is_dev,
                     )
                 },
             );

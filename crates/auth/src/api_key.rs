@@ -443,8 +443,16 @@ mod tests {
                 .expect("recheck");
         assert_eq!(ctx.user_id.as_deref(), Some("user_1"));
         assert_eq!(store.backend.get(&key.id).unwrap().last_used_at, None);
-        crate::resolve_bearer_token(Some(&plaintext), &sessions, &store, None, None, None)
-            .expect("resolve");
+        crate::resolve_bearer_token(
+            Some(&plaintext),
+            crate::SessionUse::Token { host: None },
+            &sessions,
+            &store,
+            None,
+            None,
+            None,
+        )
+        .expect("resolve");
         assert!(store.backend.get(&key.id).unwrap().last_used_at.is_some());
         // A revoked key fails the re-check.
         store.revoke(&key.id);

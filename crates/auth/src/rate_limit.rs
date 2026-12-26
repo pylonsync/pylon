@@ -22,20 +22,24 @@ use std::sync::Mutex;
 /// Auth endpoint families with distinct rate limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBucket {
-    /// `/api/auth/password/login`, `/api/auth/totp/verify` — credential
-    /// guesses — and `/api/auth/password/change`. Strictest cap.
+    /// `/api/auth/password/login`, `/api/auth/password/change`,
+    /// `/api/auth/totp/*` and the proof of `/api/auth/email/change/request` —
+    /// credential guesses. Strictest cap.
     Login,
     /// `/api/auth/magic-link/send`, `/api/auth/magic/send`,
-    /// `/api/auth/password/reset/request`, `/api/auth/phone/send-code` —
-    /// sends an email/SMS. Caps email-bombing.
+    /// `/api/auth/password/reset/request`, `/api/auth/phone/send-code`,
+    /// `/api/auth/email/change/*` — sends an email/SMS. Caps email-bombing.
+    /// The two code routes for sign-in count per IP only:
+    /// [`crate::code_policy`] spaces out the codes to one address.
     Send,
     /// `/api/auth/password/register` — creates a user and sends one email.
     /// The account key is the address. Looser than `Send` per IP: people
     /// behind one office or event network sign up at the same time.
     SignUp,
-    /// `/api/auth/passkey/login/finish`, `/api/auth/siwe/verify` —
-    /// public verify endpoints with cryptographic gates. Caps the
-    /// signature-fuzzing class.
+    /// `/api/auth/passkey/login/finish`, `/api/auth/siwe/verify`,
+    /// `/api/auth/magic/verify`, `/api/auth/email/verify`,
+    /// `/api/auth/phone/verify` — public verify endpoints. Caps signature
+    /// fuzzing, and code guesses spread over many addresses.
     Verify,
     /// `/api/auth/siwe/nonce` — public endpoint that allocates a
     /// per-address slot in the in-process `NonceStore`. Without a

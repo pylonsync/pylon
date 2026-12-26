@@ -63,11 +63,11 @@ import type {
 import { normalizeAuthClaims } from "./auth";
 import { AGENT_INVOCATION, isAgentDefinition } from "./agent";
 import { makeRequireMember } from "./member";
-import { response } from "./response";
+import { isBuiltResponse, response } from "./response";
 import { isDevMode } from "./ssr-runtime";
 import { validateArgs } from "./validators";
 import { serverBundle } from "./server-bundle";
-import { fenceStdout } from "./stdout-fence";
+import { fenceStdout, writeFrame } from "./stdout-fence";
 import { readdirSync } from "fs";
 import { join, basename, resolve } from "path";
 import { pathToFileURL } from "url";
@@ -76,14 +76,7 @@ import { pathToFileURL } from "url";
 // consuming apps type-check this source under node/DOM where the `Bun` global
 // is absent — so declare the surface we touch (mirrors the ambient in
 // ssr-client-bundler.ts). Keeps `tsc` clean in a scaffolded app.
-interface BunFileSink {
-  write(chunk: string): number;
-  flush(): number | Promise<number>;
-}
 declare const Bun: {
-  write(destination: unknown, input: string): Promise<number>;
-  stdout: { writer(): BunFileSink };
-  stderr: unknown;
   stdin: { stream(): ReadableStream<Uint8Array> };
 };
 
@@ -114,27 +107,8 @@ interface ResultMessage {
 // Send
 // ---------------------------------------------------------------------------
 
-// Protocol frames go through ONE FileSink over stdout. The old
-// `Bun.write(Bun.stdout, line)` returned an UNAWAITED promise, so once a
-// runner multiplexes concurrent calls (since the v0.3.259 runner change) two
-// handlers emitting frames larger than PIPE_BUF (~4KB) could race their
-// write() syscalls and interleave on stdout — the host's NDJSON reader then
-// failed to parse the corrupted line and dropped the frame, hanging the caller
-// to its timeout. A single sink appends every frame to one ordered buffer, so
-// writes can't interleave; `send` is the only stdout writer.
-let stdoutSink: BunFileSink | undefined;
 function send(msg: Record<string, unknown>): void {
-  const line = JSON.stringify(msg) + "\n";
-  if (!stdoutSink) stdoutSink = Bun.stdout.writer();
-  stdoutSink.write(line);
-  // flush() can return a Promise under pipe backpressure. The single sink
-  // already preserves frame order, so we don't await — just keep a flush
-  // error (e.g. EPIPE after the host exits) from becoming an unhandled
-  // rejection.
-  const flushed = stdoutSink.flush();
-  if (flushed && typeof (flushed as Promise<number>).then === "function") {
-    (flushed as Promise<number>).then(undefined, () => {});
-  }
+  writeFrame(JSON.stringify(msg));
 }
 
 // ---------------------------------------------------------------------------
@@ -2085,6 +2059,7 @@ async function runCall(msg: CallMessage): Promise<void> {
       type: "return",
       call_id: msg.call_id,
       value: result ?? null,
+      ...(isBuiltResponse(result) ? { raw_response: true } : {}),
     });
   } catch (err: any) {
     // A cancelled call's host stopped listening — its demux route is
@@ -2191,9 +2166,7 @@ function listModuleFiles(
 }
 
 async function main() {
-  // Fence user `console.*` away from stdout BEFORE any user code is
-  // imported — the import side-effects alone could print a stray line
-  // that the host parses as a protocol frame.
+  // Before any app module loads: a module can print while it is imported.
   fenceStdout();
 
   const fnDir = process.argv[2] || "./functions";
@@ -2350,7 +2323,7 @@ async function main() {
         ? Math.floor(def.timeout)
         : null,
   }));
-  send({ type: "ready", functions, workflows });
+  send({ type: "ready", functions, workflows, raw_responses: true });
 
   // Belt-and-suspenders against orphaning: if the host dies in a way that
   // somehow leaves our stdin open, we'll have been REPARENTED — our ppid

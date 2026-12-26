@@ -28,6 +28,7 @@
 pub mod deps;
 pub mod pool;
 pub mod protocol;
+mod redact;
 pub mod registry;
 pub mod runner;
 pub mod trace;

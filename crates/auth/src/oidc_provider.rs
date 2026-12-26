@@ -34,9 +34,8 @@
 //!   - Access and refresh tokens are stored as SHA-256 hashes in the
 //!     persistent [`OidcTokenStore`](crate::oidc_tokens::OidcTokenStore)
 //!     (SQLite or Postgres), so they survive restarts and are shared by
-//!     every replica. Auth codes stay in process memory: they live 10
-//!     minutes, are single-use, and a lost code only means the user
-//!     signs in again.
+//!     every replica. So are the hashes of auth codes, which live 10
+//!     minutes and are single-use.
 //!
 //! What pylon implements:
 //!   - `/.well-known/openid-configuration` discovery doc
@@ -61,7 +60,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::oidc_tokens::{
-    hash_token, InMemoryOidcTokenStore, OidcTokenKind, OidcTokenRecord, OidcTokenStore,
+    hash_token, InMemoryOidcTokenStore, IssueRequires, OidcCodeRecord, OidcTokenKind,
+    OidcTokenRecord, OidcTokenStore,
 };
 
 /// `.well-known/openid-configuration` shape — same fields pylon's
@@ -169,63 +169,20 @@ impl Jwks {
     }
 }
 
-/// Minimal pending-authcode store. Pylon-issued auth codes are
-/// random 32-byte tokens, single-use, 10-minute expiry. The stored
-/// value carries the `(user_id, client_id, redirect_uri, scopes,
-/// nonce, code_challenge?)` tuple so /token can re-bind the
-/// originating /authorize request.
+/// How long an authorization code can be redeemed.
+pub const AUTH_CODE_TTL_SECS: u64 = 10 * 60;
+
+/// What `/oidc/authorize` accepted, which `/oidc/token` checks when the code
+/// comes back.
 #[derive(Debug, Clone)]
-pub struct AuthCode {
-    pub code: String,
-    pub user_id: String,
-    pub client_id: String,
-    pub redirect_uri: String,
+pub struct AuthCodeGrant<'a> {
+    pub user_id: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
     pub scopes: Vec<String>,
     pub nonce: Option<String>,
-    pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<String>,
-    pub expires_at: u64,
-}
-
-pub struct AuthCodeStore {
-    codes: std::sync::Mutex<std::collections::HashMap<String, AuthCode>>,
-}
-
-impl Default for AuthCodeStore {
-    fn default() -> Self {
-        Self {
-            codes: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-}
-
-impl AuthCodeStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn put(&self, code: AuthCode) {
-        self.codes.lock().unwrap().insert(code.code.clone(), code);
-    }
-
-    /// Atomically take a code (single-use). Returns `None` for
-    /// unknown / expired codes.
-    pub fn take(&self, code: &str) -> Option<AuthCode> {
-        let mut map = self.codes.lock().unwrap();
-        let entry = map.remove(code)?;
-        if entry.expires_at <= now_secs() {
-            return None;
-        }
-        Some(entry)
-    }
-
-    /// Drop the unused codes issued to a user.
-    pub fn remove_user(&self, user_id: &str) {
-        self.codes
-            .lock()
-            .unwrap()
-            .retain(|_, code| code.user_id != user_id);
-    }
+    /// PKCE S256 challenge.
+    pub code_challenge: &'a str,
 }
 
 fn now_secs() -> u64 {
@@ -563,6 +520,16 @@ pub struct IssuedTokens {
     pub refresh_expires_in: Option<u64>,
 }
 
+/// Why no tokens were issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueError {
+    /// The grant or the authorization code was revoked. `invalid_grant` on
+    /// the wire.
+    Revoked,
+    /// The token store failed.
+    Storage(String),
+}
+
 /// Why a refresh was refused. Every variant except `Storage` is
 /// `invalid_grant` on the wire (RFC 6749 §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -588,20 +555,18 @@ pub struct AcceptedRefresh {
 }
 
 // ---------------------------------------------------------------------------
-// Process-singleton: provider state (keystore + clients + code/token stores)
+// Process-singleton: provider state (keystore + clients + token store)
 // ---------------------------------------------------------------------------
 
 /// All the state a pylon-as-IdP needs that the HTTP routes share
 /// across requests. Lazy-initialized on first /oidc/* request that
 /// requires it.
 ///
-/// Wraps the keystore + the client registry + the auth code store
-/// + the token store in one Arc-able bundle so the route layer does
-/// ONE lookup per request.
+/// Wraps the keystore + the client registry + the token store in one
+/// Arc-able bundle so the route layer does ONE lookup per request.
 pub struct OidcProvider {
     pub keystore: std::sync::Arc<OidcKeyStore>,
     pub clients: Vec<OidcClient>,
-    pub auth_codes: AuthCodeStore,
     pub tokens: std::sync::Arc<dyn OidcTokenStore>,
     last_sweep: std::sync::atomic::AtomicU64,
 }
@@ -615,7 +580,6 @@ impl OidcProvider {
         Self {
             keystore,
             clients,
-            auth_codes: AuthCodeStore::new(),
             tokens,
             last_sweep: std::sync::atomic::AtomicU64::new(0),
         }
@@ -623,6 +587,49 @@ impl OidcProvider {
 
     pub fn find_client(&self, client_id: &str) -> Option<&OidcClient> {
         self.clients.iter().find(|c| c.client_id == client_id)
+    }
+
+    /// Store a new authorization code and return it.
+    pub fn issue_code(&self, grant: AuthCodeGrant<'_>) -> Result<String, String> {
+        let now = now_secs();
+        self.maybe_sweep(now);
+        let code = mint_random_token();
+        self.tokens.insert_code(&OidcCodeRecord {
+            code_hash: hash_token(&code),
+            user_id: grant.user_id.to_string(),
+            client_id: grant.client_id.to_string(),
+            redirect_uri: grant.redirect_uri.to_string(),
+            scopes: grant.scopes,
+            nonce: grant.nonce,
+            code_challenge: grant.code_challenge.to_string(),
+            expires_at: now + AUTH_CODE_TTL_SECS,
+        })?;
+        Ok(code)
+    }
+
+    /// Redeem a code. Only the first call gets it. The caller checks what
+    /// the code is bound to, then calls
+    /// [`issue_tokens_for_code`](Self::issue_tokens_for_code).
+    pub fn redeem_code(&self, code: &str) -> Result<Option<OidcCodeRecord>, String> {
+        self.tokens.redeem_code(&hash_token(code), now_secs())
+    }
+
+    /// Take back a code that was not handed out.
+    pub fn delete_code(&self, code: &str) -> Result<(), String> {
+        self.tokens.delete_code(&hash_token(code))
+    }
+
+    /// Issue the first tokens of a redeemed code. Refused when the user's
+    /// grants were revoked after the code was issued.
+    pub fn issue_tokens_for_code(&self, code: &OidcCodeRecord) -> Result<IssuedTokens, IssueError> {
+        self.issue(
+            mint_random_token(),
+            IssueRequires::RedeemedCode(&code.code_hash),
+            &code.user_id,
+            &code.client_id,
+            &code.scopes,
+            Some(&code.scopes),
+        )
     }
 
     /// Issue an access token, plus a refresh token when `refresh_scopes`
@@ -639,11 +646,32 @@ impl OidcProvider {
         client_id: &str,
         access_scopes: &[String],
         refresh_scopes: Option<&[String]>,
-    ) -> Result<IssuedTokens, String> {
+    ) -> Result<IssuedTokens, IssueError> {
+        let (grant_id, requires) = match grant_id {
+            Some(id) => (id.to_string(), IssueRequires::LiveGrant),
+            None => (mint_random_token(), IssueRequires::Nothing),
+        };
+        self.issue(
+            grant_id,
+            requires,
+            user_id,
+            client_id,
+            access_scopes,
+            refresh_scopes,
+        )
+    }
+
+    fn issue(
+        &self,
+        grant_id: String,
+        requires: IssueRequires<'_>,
+        user_id: &str,
+        client_id: &str,
+        access_scopes: &[String],
+        refresh_scopes: Option<&[String]>,
+    ) -> Result<IssuedTokens, IssueError> {
         let now = now_secs();
         self.maybe_sweep(now);
-        let require_live_grant = grant_id.is_some();
-        let grant_id = grant_id.map(String::from).unwrap_or_else(mint_random_token);
         let record =
             |token: &str, kind: OidcTokenKind, scopes: &[String], ttl: u64| OidcTokenRecord {
                 token_hash: hash_token(token),
@@ -677,7 +705,13 @@ impl OidcProvider {
             }
             None => None,
         };
-        self.tokens.insert_tokens(&records, require_live_grant)?;
+        if !self
+            .tokens
+            .insert_tokens(&records, requires)
+            .map_err(IssueError::Storage)?
+        {
+            return Err(IssueError::Revoked);
+        }
         Ok(IssuedTokens {
             grant_id,
             access_token,
@@ -751,7 +785,6 @@ impl OidcProvider {
     /// Revoke every grant of a user, and the codes that could still be
     /// exchanged for one. Returns the number of grants.
     pub fn revoke_user(&self, user_id: &str) -> Result<usize, String> {
-        self.auth_codes.remove_user(user_id);
         self.tokens.revoke_user(user_id)
     }
 
@@ -773,7 +806,7 @@ impl OidcProvider {
         }
         match self.tokens.sweep_expired(now) {
             Ok(0) => {}
-            Ok(n) => tracing::debug!("[oidc] swept {n} expired token rows"),
+            Ok(n) => tracing::debug!("[oidc] swept {n} expired token and code rows"),
             Err(e) => tracing::warn!("[oidc] expired-token sweep failed: {e}"),
         }
     }
@@ -857,6 +890,13 @@ fn load_clients_from_env() -> Vec<OidcClient> {
             Vec::new()
         }
     }
+}
+
+/// The `at_hash` claim (OpenID Connect Core §3.1.3.6) that ties an RS256
+/// id_token to the access token issued with it.
+pub fn at_hash(access_token: &str) -> String {
+    use sha2::Digest;
+    b64url(&Sha256::digest(access_token.as_bytes())[..16])
 }
 
 /// Generate a fresh URL-safe 32-byte token (auth code or access
@@ -950,65 +990,52 @@ mod tests {
         assert!(json.contains("\"alg\":\"RS256\""));
     }
 
-    #[test]
-    fn auth_code_store_round_trip() {
-        let store = AuthCodeStore::new();
-        let code = AuthCode {
-            code: "tok123".into(),
-            user_id: "u1".into(),
-            client_id: "c1".into(),
-            redirect_uri: "https://app/cb".into(),
-            scopes: vec!["openid".into()],
-            nonce: Some("n".into()),
-            code_challenge: None,
-            code_challenge_method: None,
-            expires_at: 9_999_999_999,
-        };
-        store.put(code.clone());
-        let taken = store.take("tok123").unwrap();
-        assert_eq!(taken.user_id, "u1");
-        // Single-use.
-        assert!(store.take("tok123").is_none());
+    fn issue_code(provider: &OidcProvider, user_id: &str) -> String {
+        provider
+            .issue_code(AuthCodeGrant {
+                user_id,
+                client_id: "c1",
+                redirect_uri: "https://app/cb",
+                scopes: vec!["openid".into(), OFFLINE_ACCESS_SCOPE.into()],
+                nonce: Some("n".into()),
+                code_challenge: "challenge",
+            })
+            .unwrap()
     }
 
     #[test]
-    fn revoking_a_user_drops_their_unused_codes() {
-        let provider = test_provider(std::sync::Arc::new(
-            crate::oidc_tokens::InMemoryOidcTokenStore::default(),
-        ));
-        for user in ["u1", "u2"] {
-            provider.auth_codes.put(AuthCode {
-                code: format!("code-{user}"),
-                user_id: user.into(),
-                client_id: "c1".into(),
-                redirect_uri: "https://app/cb".into(),
-                scopes: vec![],
-                nonce: None,
-                code_challenge: None,
-                code_challenge_method: None,
-                expires_at: 9_999_999_999,
-            });
-        }
-        provider.revoke_user("u1").unwrap();
-        assert!(provider.auth_codes.take("code-u1").is_none());
-        assert!(provider.auth_codes.take("code-u2").is_some());
+    fn a_code_works_once_on_any_server() {
+        let store = std::sync::Arc::new(InMemoryOidcTokenStore::default());
+        let (a, b) = (test_provider(store.clone()), test_provider(store));
+        let raw = issue_code(&a, "u1");
+        let code = b.redeem_code(&raw).unwrap().unwrap();
+        assert_eq!(code.user_id, "u1");
+        assert_ne!(code.code_hash, raw);
+        assert!(a.redeem_code(&raw).unwrap().is_none());
+        assert!(b.issue_tokens_for_code(&code).is_ok());
     }
 
     #[test]
-    fn auth_code_expired_rejected() {
-        let store = AuthCodeStore::new();
-        store.put(AuthCode {
-            code: "old".into(),
-            user_id: "u1".into(),
-            client_id: "c1".into(),
-            redirect_uri: "x".into(),
-            scopes: vec![],
-            nonce: None,
-            code_challenge: None,
-            code_challenge_method: None,
-            expires_at: 1, // ancient
-        });
-        assert!(store.take("old").is_none());
+    fn revoking_a_user_ends_their_codes_on_every_server() {
+        let store = std::sync::Arc::new(InMemoryOidcTokenStore::default());
+        let (a, b) = (test_provider(store.clone()), test_provider(store));
+        let unused = issue_code(&b, "u1");
+        let redeeming = b.redeem_code(&issue_code(&b, "u1")).unwrap().unwrap();
+        let other = issue_code(&b, "u2");
+        a.revoke_user("u1").unwrap();
+        assert!(b.redeem_code(&unused).unwrap().is_none());
+        assert_eq!(
+            b.issue_tokens_for_code(&redeeming).unwrap_err(),
+            IssueError::Revoked
+        );
+        assert!(b.redeem_code(&other).unwrap().is_some());
+    }
+
+    #[test]
+    fn at_hash_is_the_left_half_of_the_token_hash() {
+        // OpenID Connect Core, appendix A.3.
+        let token = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y";
+        assert_eq!(at_hash(token), "77QmUPtjPfzWtF2AnpK9RQ");
     }
 
     fn tmp_key_path() -> std::path::PathBuf {

@@ -40,7 +40,8 @@ fn session_backend_roundtrip() {
         return;
     };
     let b = PostgresSessionBackend::with_pool(pool(&url)).expect("with_pool");
-    let s = Session::new("user_pg_session".into());
+    let mut s = Session::new("user_pg_session".into());
+    s.second_factor_at = Some(1_700_000_000);
     b.insert(&s).unwrap();
     let all = b.load_all().unwrap();
     assert!(all.iter().any(|x| x.token == s.token));
@@ -100,11 +101,18 @@ fn magic_code_backend_put_get_bump_remove() {
         expires_at: 9_999_999_999,
         attempts: 0,
     };
-    b.put(&mc.email, &mc);
+    b.put(&mc.email, &mc).unwrap();
     let got = b.get(&mc.email).expect("present");
     assert_eq!(got.code, "654321");
     b.bump_attempts(&mc.email);
     assert_eq!(b.get(&mc.email).unwrap().attempts, 1);
+    // One of two servers with the right code uses it, and an older code that
+    // was replaced removes nothing.
+    assert_eq!(b.consume(&mc.email, "111111"), Ok(false));
+    assert_eq!(b.consume(&mc.email, "654321"), Ok(true));
+    assert_eq!(b.consume(&mc.email, "654321"), Ok(false));
+    b.put(&mc.email, &mc).unwrap();
+    assert_eq!(b.get(&mc.email).unwrap().attempts, 0);
     b.remove(&mc.email);
     assert!(b.get(&mc.email).is_none());
 }
@@ -324,14 +332,60 @@ fn verification_backend_consumes_all_tokens_of_one_user() {
         expires_at: 9_999_999_999,
         consumed_at: None,
     };
-    b.put(&token(&id("mine"), Some(&user)));
-    b.put(&token(&id("other"), Some(&other)));
-    b.put(&token(&id("inbox"), None));
+    b.put(&token(&id("mine"), Some(&user))).unwrap();
+    b.put(&token(&id("other"), Some(&other))).unwrap();
+    b.put(&token(&id("inbox"), None)).unwrap();
+    let pending = b.unconsumed_for_user(&user).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id("mine"));
     assert_eq!(b.consume_all_for_user(&user, 200), Ok(1));
     assert_eq!(b.consume_all_for_user(&user, 300), Ok(0));
     assert_eq!(b.get(&id("mine")).unwrap().consumed_at, Some(200));
     assert_eq!(b.get(&id("other")).unwrap().consumed_at, None);
     assert_eq!(b.get(&id("inbox")).unwrap().consumed_at, None);
+    assert!(b.unconsumed_for_user(&user).unwrap().is_empty());
+}
+
+#[test]
+fn verification_store_keeps_a_pending_totp_secret_and_voids_inbox_tokens() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    use pylon_auth::verification::{TokenKind, VerificationStore};
+    let store = || {
+        VerificationStore::with_backend(Box::new(
+            PostgresVerificationBackend::with_pool(pool(&url)).expect("with_pool"),
+        ))
+    };
+    let run = format!("{:x}", rand::random::<u64>());
+    let user = format!("u-totp-{run}");
+    store().store_pending_totp(&user, "sealed-1").unwrap();
+    store().store_pending_totp(&user, "sealed-2").unwrap();
+    let (id, sealed) = store().pending_totp(&user).unwrap().expect("pending");
+    assert_eq!(sealed, "sealed-2");
+    assert!(store().consume_pending_totp(&id));
+    assert!(!store().consume_pending_totp(&id));
+    assert_eq!(store().pending_totp(&user).unwrap(), None);
+
+    let email = format!("{run}@corp.test");
+    let mint =
+        |kind, user_id: Option<&str>| store().mint(kind, &email, user_id.map(String::from), None);
+    let reset = mint(TokenKind::PasswordReset, None);
+    let link = mint(TokenKind::MagicLink, None);
+    let change = mint(TokenKind::EmailChange, Some(&user));
+    assert_eq!(store().revoke_for_email(&email), Ok(2));
+    for (token, kind) in [
+        (&reset, TokenKind::PasswordReset),
+        (&link, TokenKind::MagicLink),
+    ] {
+        assert!(store().consume(&token.plaintext, kind).is_err());
+    }
+    store().store_pending_totp(&user, "sealed-3").unwrap();
+    store().discard_email_changes(&user).unwrap();
+    assert!(store()
+        .consume(&change.plaintext, TokenKind::EmailChange)
+        .is_err());
+    assert!(store().pending_totp(&user).unwrap().is_some());
 }
 
 #[test]
@@ -432,6 +486,9 @@ fn oidc_token_backend_passes_conformance() {
             .as_nanos()
     );
     pylon_auth::oidc_tokens::conformance::run(&b, &tag);
+    // A code issued by one server, redeemed and revoked by another.
+    let other = PostgresOidcTokenBackend::with_pool(pool(&url)).expect("with_pool");
+    pylon_auth::oidc_tokens::conformance::codes(&b, &other, &format!("{tag}-two"));
 }
 
 /// Two concurrent rotations of one refresh token agree on one time: the

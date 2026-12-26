@@ -14,7 +14,8 @@
 //!   data center comes from a separate metadata call.
 //! - The account id is a token field (Square `merchant_id`, Stripe
 //!   `stripe_user_id`, Calendly `owner`), a callback query parameter
-//!   (Clover `merchant_id`), or a metadata field (Mailchimp `user_id`).
+//!   (Clover `merchant_id`, confirmed with a call that uses the new token),
+//!   or a metadata field (Mailchimp `user_id`).
 //!
 //! Keeping them out of the sign-in table means `/api/auth/login/square`
 //! never exists. A spec here is data; the request builders and the
@@ -63,10 +64,24 @@ pub enum Expiry {
 pub enum AccountId {
     /// A field of the token response.
     TokenField(&'static str),
-    /// A query parameter on the callback URL.
-    CallbackParam(&'static str),
+    /// A query parameter on the callback URL. The browser controls it, so
+    /// it counts only after `check` confirms it with the new access token.
+    CallbackParam {
+        param: &'static str,
+        check: AccountCheck,
+    },
     /// A field of the metadata response (see [`Metadata`]).
     MetadataField(&'static str),
+}
+
+/// A GET for one account, made with the new credential. The provider
+/// answers it only for an account that the credential belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountCheck {
+    /// The account id is appended to this.
+    pub url_prefix: &'static str,
+    /// The response field that repeats the account id.
+    pub id_field: &'static str,
 }
 
 /// A GET made with the new access token right after the code exchange,
@@ -165,7 +180,14 @@ pub static CLOVER: IntegrationSpec = IntegrationSpec {
     refresh_fields: &[ClientId, RefreshToken],
     refreshes: true,
     expiry: Expiry::UnixSeconds("access_token_expiration"),
-    account_id: Some(AccountId::CallbackParam("merchant_id")),
+    account_id: Some(AccountId::CallbackParam {
+        param: "merchant_id",
+        // Needs the Merchant read permission on the Clover app.
+        check: AccountCheck {
+            url_prefix: "https://api.clover.com/v3/merchants/",
+            id_field: "id",
+        },
+    }),
     metadata: None,
 };
 
@@ -422,14 +444,9 @@ impl std::fmt::Debug for Tokens {
     }
 }
 
-/// Read a token response. `callback` is the callback URL's query
-/// parameters (empty for a refresh); `now` is Unix seconds.
-pub fn parse_tokens(
-    spec: &IntegrationSpec,
-    body: &str,
-    callback: &HashMap<String, String>,
-    now: u64,
-) -> Result<Tokens, String> {
+/// Read a token response. `now` is Unix seconds. An account id that is not
+/// in the token response stays `None` here.
+pub fn parse_tokens(spec: &IntegrationSpec, body: &str, now: u64) -> Result<Tokens, String> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|_| {
         format!(
             "{} returned a token response that is not JSON",
@@ -474,8 +491,7 @@ pub fn parse_tokens(
     };
     let account_id = match spec.account_id {
         Some(AccountId::TokenField(f)) => str_field(f),
-        Some(AccountId::CallbackParam(p)) => callback.get(p).filter(|v| !v.is_empty()).cloned(),
-        Some(AccountId::MetadataField(_)) | None => None,
+        Some(AccountId::CallbackParam { .. } | AccountId::MetadataField(_)) | None => None,
     };
     Ok(Tokens {
         access_token,
@@ -548,7 +564,60 @@ fn read_response(result: Result<ureq::Response, ureq::Error>) -> Result<String, 
     }
 }
 
-/// Exchange the callback's code and, when the spec has one, make the
+/// Ask the provider for the account `claimed` with the new credential.
+/// Returns the id the provider reports, and fails when the provider refuses
+/// the request or reports another account.
+#[cfg(not(target_arch = "wasm32"))]
+fn confirm_account(
+    display_name: &str,
+    url_prefix: &str,
+    id_field: &str,
+    claimed: &str,
+    access_token: &str,
+    headers: &[(&str, &str)],
+) -> Result<String, String> {
+    // The id becomes a path segment.
+    if claimed.is_empty()
+        || claimed.len() > 64
+        || !claimed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!("{display_name} did not send a valid account id"));
+    }
+    let mut request = super::ureq_agent()
+        .get(&format!("{url_prefix}{claimed}"))
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("Accept", "application/json");
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let body = match request.call() {
+        Ok(resp) => resp.into_string().map_err(|e| format!("read body: {e}"))?,
+        Err(ureq::Error::Status(401 | 403 | 404, _)) => {
+            return Err(format!(
+                "{display_name} did not confirm account {claimed} for these credentials. Check that the credentials belong to this account and may read it"
+            ))
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!(
+                "{display_name} account check failed with HTTP {code}"
+            ))
+        }
+        Err(e) => return Err(format!("HTTP error: {e}")),
+    };
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| format!("{display_name} returned an account that is not JSON"))?;
+    match json.get(id_field).and_then(|v| v.as_str()) {
+        Some(id) if id.eq_ignore_ascii_case(claimed) => Ok(id.to_string()),
+        _ => Err(format!(
+            "{display_name} did not confirm account {claimed} for these credentials"
+        )),
+    }
+}
+
+/// Exchange the callback's code, confirm an account id that came from the
+/// callback and, when the spec has one, make the
 /// metadata call.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn exchange_code(
@@ -560,8 +629,19 @@ pub fn exchange_code(
 ) -> Result<Tokens, String> {
     let body = send(&code_request(spec, client, code, code_verifier))
         .map_err(super::sanitize_token_error)?;
-    let mut tokens = parse_tokens(spec, &body, callback, super::now_secs())
-        .map_err(super::sanitize_token_error)?;
+    let mut tokens =
+        parse_tokens(spec, &body, super::now_secs()).map_err(super::sanitize_token_error)?;
+    if let Some(AccountId::CallbackParam { param, check }) = spec.account_id {
+        let claimed = callback.get(param).map(String::as_str).unwrap_or("");
+        tokens.account_id = Some(confirm_account(
+            spec.display_name,
+            check.url_prefix,
+            check.id_field,
+            claimed,
+            &tokens.access_token,
+            &[],
+        )?);
+    }
     if let Some(meta) = spec.metadata {
         let agent = super::ureq_agent();
         let result = agent
@@ -598,8 +678,8 @@ pub fn refresh(
     let req = refresh_request(spec, client, refresh_token)
         .ok_or_else(|| format!("{} tokens do not refresh", spec.display_name))?;
     let body = send(&req).map_err(super::sanitize_token_error)?;
-    let mut tokens = parse_tokens(spec, &body, &HashMap::new(), super::now_secs())
-        .map_err(super::sanitize_token_error)?;
+    let mut tokens =
+        parse_tokens(spec, &body, super::now_secs()).map_err(super::sanitize_token_error)?;
     if tokens.refresh_token.is_none() {
         tokens.refresh_token = Some(refresh_token.to_string());
     }
@@ -705,6 +785,28 @@ pub fn check_known_prefix(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_key_response(
+    spec: &ApiKeySpec,
+    result: Result<ureq::Response, ureq::Error>,
+) -> Result<serde_json::Value, String> {
+    match result {
+        Ok(resp) => {
+            let body = resp.into_string().map_err(|e| format!("read body: {e}"))?;
+            serde_json::from_str(&body)
+                .map_err(|_| format!("{} returned a response that is not JSON", spec.display_name))
+        }
+        Err(ureq::Error::Status(401 | 403, _)) => {
+            Err(format!("{} did not accept the key", spec.display_name))
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!(
+            "{} check failed with HTTP {code}",
+            spec.display_name
+        )),
+        Err(e) => Err(format!("HTTP error: {e}")),
+    }
+}
+
 /// Make the provider's check call. Returns the account id when the
 /// provider reports one.
 #[cfg(not(target_arch = "wasm32"))]
@@ -714,28 +816,10 @@ pub fn check_api_key(
 ) -> Result<Option<String>, String> {
     let agent = super::ureq_agent();
     let field = |k: &str| creds.get(k).map(String::as_str).unwrap_or("");
-    let read_json =
-        |result: Result<ureq::Response, ureq::Error>| -> Result<serde_json::Value, String> {
-            match result {
-                Ok(resp) => {
-                    let body = resp.into_string().map_err(|e| format!("read body: {e}"))?;
-                    serde_json::from_str(&body).map_err(|_| {
-                        format!("{} returned a response that is not JSON", spec.display_name)
-                    })
-                }
-                Err(ureq::Error::Status(401 | 403, _)) => {
-                    Err(format!("{} did not accept the key", spec.display_name))
-                }
-                Err(ureq::Error::Status(code, _)) => Err(format!(
-                    "{} check failed with HTTP {code}",
-                    spec.display_name
-                )),
-                Err(e) => Err(format!("HTTP error: {e}")),
-            }
-        };
     match spec.id {
         "stripe" => {
-            let json = read_json(
+            let json = read_key_response(
+                spec,
                 agent
                     .get("https://api.stripe.com/v1/account")
                     .set("Authorization", &format!("Bearer {}", field("secretKey")))
@@ -744,7 +828,8 @@ pub fn check_api_key(
             Ok(json.get("id").and_then(|v| v.as_str()).map(String::from))
         }
         "square" => {
-            let json = read_json(
+            let json = read_key_response(
+                spec,
                 agent
                     .get("https://connect.squareup.com/v2/merchants/me")
                     .set("Authorization", &format!("Bearer {}", field("accessToken")))
@@ -755,30 +840,45 @@ pub fn check_api_key(
                 .and_then(|v| v.as_str())
                 .map(String::from))
         }
-        "toast" => {
-            let body = serde_json::json!({
-                "clientId": field("clientId"),
-                "clientSecret": field("clientSecret"),
-                "userAccessType": "TOAST_MACHINE_CLIENT",
-            })
-            .to_string();
-            let json = read_json(
-                agent
-                    .post("https://ws-api.toasttab.com/authentication/v1/authentication/login")
-                    .set("Content-Type", "application/json")
-                    .send_string(&body),
-            )?;
-            if json
-                .pointer("/token/accessToken")
-                .and_then(|v| v.as_str())
-                .is_none()
-            {
-                return Err("Toast did not return a token for these credentials".into());
-            }
-            Ok(Some(field("restaurantGuid").to_string()))
-        }
+        "toast" => Ok(Some(check_toast(TOAST_API, creds)?)),
         _ => Ok(None),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const TOAST_API: &str = "https://ws-api.toasttab.com";
+
+/// Log in to Toast, then read the restaurant with the new token. A login
+/// alone says nothing about which restaurants the credentials may use.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_toast(base: &str, creds: &HashMap<String, String>) -> Result<String, String> {
+    let field = |k: &str| creds.get(k).map(String::as_str).unwrap_or("");
+    let login = serde_json::json!({
+        "clientId": field("clientId"),
+        "clientSecret": field("clientSecret"),
+        "userAccessType": "TOAST_MACHINE_CLIENT",
+    })
+    .to_string();
+    let json = read_key_response(
+        &TOAST_KEY,
+        super::ureq_agent()
+            .post(&format!("{base}/authentication/v1/authentication/login"))
+            .set("Content-Type", "application/json")
+            .send_string(&login),
+    )?;
+    let token = json
+        .pointer("/token/accessToken")
+        .and_then(|v| v.as_str())
+        .ok_or("Toast did not return a token for these credentials")?;
+    let guid = field("restaurantGuid");
+    confirm_account(
+        TOAST_KEY.display_name,
+        &format!("{base}/restaurants/v1/restaurants/"),
+        "guid",
+        guid,
+        token,
+        &[("Toast-Restaurant-External-ID", guid)],
+    )
 }
 
 #[cfg(test)]
@@ -927,7 +1027,7 @@ mod tests {
     #[test]
     fn parses_square_rfc3339_expiry_and_merchant() {
         let body = r#"{"access_token":"EAAA","token_type":"bearer","expires_at":"2026-11-09T00:00:00Z","merchant_id":"M1","refresh_token":"R1"}"#;
-        let t = parse_tokens(&SQUARE, body, &HashMap::new(), 0).unwrap();
+        let t = parse_tokens(&SQUARE, body, 0).unwrap();
         assert_eq!(t.access_token, "EAAA");
         assert_eq!(t.expires_at, Some(1_794_182_400));
         assert_eq!(t.account_id.as_deref(), Some("M1"));
@@ -936,28 +1036,140 @@ mod tests {
     }
 
     #[test]
-    fn parses_clover_unix_expiry_and_callback_merchant() {
+    fn parses_clover_unix_expiry_and_leaves_the_merchant_unconfirmed() {
         let body = r#"{"access_token":"a","access_token_expiration":1800000000,"refresh_token":"r","refresh_token_expiration":1900000000}"#;
-        let cb = HashMap::from([("merchant_id".to_string(), "MID".to_string())]);
-        let t = parse_tokens(&CLOVER, body, &cb, 0).unwrap();
+        let t = parse_tokens(&CLOVER, body, 0).unwrap();
         assert_eq!(t.expires_at, Some(1_800_000_000));
-        assert_eq!(t.account_id.as_deref(), Some("MID"));
+        assert_eq!(t.account_id, None);
+    }
+
+    /// A provider that answers `routes` (request line prefix, status, body)
+    /// and records each request head.
+    fn provider(
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut bytes = Vec::new();
+                let mut byte = [0u8; 1];
+                while !bytes.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                    bytes.push(byte[0]);
+                }
+                let head = String::from_utf8(bytes).unwrap();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0usize);
+                let mut rest = vec![0u8; len];
+                stream.read_exact(&mut rest).unwrap();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| head.starts_with(prefix))
+                    .map(|(_, status, body)| (*status, *body))
+                    .unwrap_or((401, "{}"));
+                log.lock().unwrap().push(head);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    #[test]
+    fn clover_merchant_must_belong_to_the_new_token() {
+        let (base, seen) = provider(vec![
+            ("POST /token ", 200, r#"{"access_token":"tok"}"#),
+            ("GET /v3/merchants/MINE ", 200, r#"{"id":"MINE"}"#),
+            ("GET /v3/merchants/ALIAS ", 200, r#"{"id":"MINE"}"#),
+        ]);
+        let spec = IntegrationSpec {
+            token_url: leak(format!("{base}/token")),
+            account_id: Some(AccountId::CallbackParam {
+                param: "merchant_id",
+                check: AccountCheck {
+                    url_prefix: leak(format!("{base}/v3/merchants/")),
+                    id_field: "id",
+                },
+            }),
+            ..CLOVER.clone()
+        };
+        let connect = |merchant: Option<&str>| {
+            let callback = merchant
+                .map(|m| ("merchant_id".to_string(), m.to_string()))
+                .into_iter()
+                .collect();
+            exchange_code(&spec, &client(), "code", None, &callback)
+        };
+        assert_eq!(
+            connect(Some("MINE")).unwrap().account_id.as_deref(),
+            Some("MINE")
+        );
+        assert!(seen.lock().unwrap()[1].contains("Authorization: Bearer tok"));
+        // Another merchant, an answer for another merchant, a path, none.
+        for merchant in [
+            Some("OTHER"),
+            Some("ALIAS"),
+            Some("MINE/../X"),
+            Some(""),
+            None,
+        ] {
+            assert!(connect(merchant).is_err(), "{merchant:?}");
+        }
+    }
+
+    #[test]
+    fn toast_restaurant_must_belong_to_the_credentials() {
+        let (base, seen) = provider(vec![
+            (
+                "POST /authentication/v1/authentication/login ",
+                200,
+                r#"{"token":{"accessToken":"tok"}}"#,
+            ),
+            (
+                "GET /restaurants/v1/restaurants/0a1b2c3d-0000-4000-8000-123456789abc ",
+                200,
+                r#"{"guid":"0a1b2c3d-0000-4000-8000-123456789abc","general":{}}"#,
+            ),
+            ("GET ", 403, "{}"),
+        ]);
+        let creds = |guid: &str| {
+            HashMap::from([
+                ("clientId".to_string(), "c".to_string()),
+                ("clientSecret".to_string(), "s".to_string()),
+                ("restaurantGuid".to_string(), guid.to_string()),
+            ])
+        };
+        let mine = "0a1b2c3d-0000-4000-8000-123456789abc";
+        assert_eq!(check_toast(&base, &creds(mine)).unwrap(), mine);
+        assert!(seen.lock().unwrap()[1].contains(&format!("Toast-Restaurant-External-ID: {mine}")));
+        assert!(check_toast(&base, &creds("ffffffff-0000-4000-8000-123456789abc")).is_err());
     }
 
     #[test]
     fn expires_in_zero_means_no_expiry() {
-        let t = parse_tokens(
-            &MAILCHIMP,
-            r#"{"access_token":"a","expires_in":0}"#,
-            &HashMap::new(),
-            100,
-        )
-        .unwrap();
+        let t = parse_tokens(&MAILCHIMP, r#"{"access_token":"a","expires_in":0}"#, 100).unwrap();
         assert_eq!(t.expires_at, None);
         let t = parse_tokens(
             &CALENDLY,
             r#"{"access_token":"a","expires_in":7200,"owner":"https://api.calendly.com/users/U"}"#,
-            &HashMap::new(),
             100,
         )
         .unwrap();
@@ -973,23 +1185,16 @@ mod tests {
         let err = parse_tokens(
             &STRIPE,
             r#"{"error":"invalid_grant","error_description":"Authorization code expired"}"#,
-            &HashMap::new(),
             0,
         )
         .unwrap_err();
         assert_eq!(err, "Stripe: Authorization code expired");
-        assert!(parse_tokens(&STRIPE, "<html>", &HashMap::new(), 0).is_err());
+        assert!(parse_tokens(&STRIPE, "<html>", 0).is_err());
     }
 
     #[test]
     fn mailchimp_metadata_fills_account_and_keeps_listed_fields() {
-        let mut t = parse_tokens(
-            &MAILCHIMP,
-            r#"{"access_token":"a","expires_in":0}"#,
-            &HashMap::new(),
-            0,
-        )
-        .unwrap();
+        let mut t = parse_tokens(&MAILCHIMP, r#"{"access_token":"a","expires_in":0}"#, 0).unwrap();
         apply_metadata(&MAILCHIMP, &mut t, r#"{"dc":"us21","api_endpoint":"https://us21.api.mailchimp.com","user_id":12345,"login":{"email":"x@y.z"}}"#).unwrap();
         assert_eq!(t.account_id.as_deref(), Some("12345"));
         let m = t.metadata.unwrap();

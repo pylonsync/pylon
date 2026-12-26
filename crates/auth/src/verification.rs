@@ -31,6 +31,10 @@ pub enum TokenKind {
     /// the account; `user_id` is None until verify creates/looks
     /// up the user.
     MagicLink,
+    /// `/api/auth/totp/enroll` → `/verify`, for a user who already has a
+    /// working second factor. `user_id` is the user and `payload` the sealed
+    /// new secret. Nobody holds the plaintext token; the row is found by user.
+    TotpEnroll,
 }
 
 impl TokenKind {
@@ -39,6 +43,7 @@ impl TokenKind {
             Self::PasswordReset => "password_reset",
             Self::EmailChange => "email_change",
             Self::MagicLink => "magic_link",
+            Self::TotpEnroll => "totp_enroll",
         }
     }
 }
@@ -96,7 +101,7 @@ impl std::fmt::Display for VerificationError {
 }
 
 pub trait VerificationBackend: Send + Sync {
-    fn put(&self, token: &VerificationToken);
+    fn put(&self, token: &VerificationToken) -> Result<(), String>;
     fn get(&self, id: &str) -> Option<VerificationToken>;
     /// Lookup by `token_prefix` — backends index this column so
     /// `consume_by_plaintext` is one fast SQL hit per attempt.
@@ -107,6 +112,11 @@ pub trait VerificationBackend: Send + Sync {
     /// Mark every unconsumed token bound to `user_id` as consumed. Returns
     /// how many there were.
     fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String>;
+    /// Mark every unconsumed token addressed to `email` that is bound to no
+    /// user as consumed. Returns how many there were.
+    fn consume_all_for_email(&self, email: &str, now: u64) -> Result<usize, String>;
+    /// The unconsumed tokens bound to `user_id`, expired ones included.
+    fn unconsumed_for_user(&self, user_id: &str) -> Result<Vec<VerificationToken>, String>;
     /// Best-effort delete of every expired row. A background tick calls it.
     fn purge_expired(&self, now: u64);
 }
@@ -124,11 +134,12 @@ impl Default for InMemoryVerificationBackend {
 }
 
 impl VerificationBackend for InMemoryVerificationBackend {
-    fn put(&self, token: &VerificationToken) {
+    fn put(&self, token: &VerificationToken) -> Result<(), String> {
         self.tokens
             .lock()
             .unwrap()
             .insert(token.id.clone(), token.clone());
+        Ok(())
     }
     fn get(&self, id: &str) -> Option<VerificationToken> {
         self.tokens.lock().unwrap().get(id).cloned()
@@ -164,6 +175,25 @@ impl VerificationBackend for InMemoryVerificationBackend {
         }
         Ok(consumed)
     }
+    fn consume_all_for_email(&self, email: &str, now: u64) -> Result<usize, String> {
+        let mut map = self.tokens.lock().unwrap();
+        let mut consumed = 0;
+        for t in map.values_mut() {
+            if t.user_id.is_none() && t.email == email && t.consumed_at.is_none() {
+                t.consumed_at = Some(now);
+                consumed += 1;
+            }
+        }
+        Ok(consumed)
+    }
+    fn unconsumed_for_user(&self, user_id: &str) -> Result<Vec<VerificationToken>, String> {
+        let map = self.tokens.lock().unwrap();
+        Ok(map
+            .values()
+            .filter(|t| t.user_id.as_deref() == Some(user_id) && t.consumed_at.is_none())
+            .cloned()
+            .collect())
+    }
     fn purge_expired(&self, now: u64) {
         let mut map = self.tokens.lock().unwrap();
         map.retain(|_, t| t.expires_at > now);
@@ -196,6 +226,7 @@ impl VerificationStore {
     const PASSWORD_RESET_TTL_SECS: u64 = 30 * 60; // 30 min
     const MAGIC_LINK_TTL_SECS: u64 = 15 * 60; // 15 min
     const EMAIL_CHANGE_TTL_SECS: u64 = 24 * 60 * 60; // 24 hours
+    const TOTP_ENROLL_TTL_SECS: u64 = 60 * 60; // 1 hour
 
     pub fn new() -> Self {
         Self::with_backend(Box::new(InMemoryVerificationBackend::default()))
@@ -207,9 +238,23 @@ impl VerificationStore {
 
     /// Mint + store a token. Returns the plaintext (caller emails it
     /// to the user) alongside the persisted record (whose
-    /// `token_hash` is what's saved).
+    /// `token_hash` is what's saved). A backend failure is logged; the token
+    /// then does not work.
     pub fn mint(
         &self,
+        kind: TokenKind,
+        email: &str,
+        user_id: Option<String>,
+        payload: Option<String>,
+    ) -> MintedToken {
+        let minted = Self::new_token(kind, email, user_id, payload);
+        if let Err(e) = self.backend.put(&minted.token) {
+            tracing::error!("[auth] storing a {} token failed: {e}", kind.as_str());
+        }
+        minted
+    }
+
+    fn new_token(
         kind: TokenKind,
         email: &str,
         user_id: Option<String>,
@@ -224,6 +269,7 @@ impl VerificationStore {
             TokenKind::PasswordReset => Self::PASSWORD_RESET_TTL_SECS,
             TokenKind::MagicLink => Self::MAGIC_LINK_TTL_SECS,
             TokenKind::EmailChange => Self::EMAIL_CHANGE_TTL_SECS,
+            TokenKind::TotpEnroll => Self::TOTP_ENROLL_TTL_SECS,
         };
         let token = VerificationToken {
             id,
@@ -237,7 +283,6 @@ impl VerificationStore {
             expires_at: now + ttl,
             consumed_at: None,
         };
-        self.backend.put(&token);
         MintedToken { token, plaintext }
     }
 
@@ -303,8 +348,81 @@ impl VerificationStore {
         Err(VerificationError::NotFound)
     }
 
+    /// Keep `sealed_secret` as the pending TOTP secret of `user_id`, in place
+    /// of an earlier one.
+    pub fn store_pending_totp(&self, user_id: &str, sealed_secret: &str) -> Result<(), String> {
+        self.discard_pending_totp(user_id)?;
+        let minted = Self::new_token(
+            TokenKind::TotpEnroll,
+            "",
+            Some(user_id.to_string()),
+            Some(sealed_secret.to_string()),
+        );
+        self.backend.put(&minted.token)
+    }
+
+    /// The pending TOTP secret of `user_id`, sealed, with the id that
+    /// [`Self::consume_pending_totp`] takes.
+    pub fn pending_totp(&self, user_id: &str) -> Result<Option<(String, String)>, String> {
+        let now = now_secs();
+        Ok(self
+            .backend
+            .unconsumed_for_user(user_id)?
+            .into_iter()
+            .filter(|t| t.kind == TokenKind::TotpEnroll && t.expires_at > now)
+            .max_by_key(|t| t.created_at)
+            .and_then(|t| Some((t.id, t.payload?))))
+    }
+
+    /// `true` for the one caller that ends the pending enrollment `id`.
+    pub fn consume_pending_totp(&self, id: &str) -> bool {
+        self.backend.mark_consumed(id, now_secs())
+    }
+
+    /// Drop the pending TOTP secret of `user_id`.
+    pub fn discard_pending_totp(&self, user_id: &str) -> Result<(), String> {
+        self.discard(user_id, TokenKind::TotpEnroll)
+    }
+
+    /// Void the email changes `user_id` asked for.
+    pub fn discard_email_changes(&self, user_id: &str) -> Result<(), String> {
+        self.discard(user_id, TokenKind::EmailChange)
+    }
+
+    /// Void the pending tokens of one kind of `user_id`. An error means one
+    /// may still work.
+    fn discard(&self, user_id: &str, kind: TokenKind) -> Result<(), String> {
+        let pending = || {
+            let mut tokens = self.backend.unconsumed_for_user(user_id)?;
+            tokens.retain(|t| t.kind == kind);
+            Ok::<_, String>(tokens)
+        };
+        let now = now_secs();
+        let tokens = pending()?;
+        let mut all_marked = true;
+        for token in &tokens {
+            all_marked &= self.backend.mark_consumed(&token.id, now);
+        }
+        // `false` is a failed write, or a token that another request used.
+        if !all_marked
+            && pending()?
+                .iter()
+                .any(|left| tokens.iter().any(|t| t.id == left.id))
+        {
+            return Err(format!("a {} token could not be voided", kind.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Void the pending password reset and magic links addressed to `email`.
+    pub fn revoke_for_email(&self, email: &str) -> Result<usize, String> {
+        self.backend
+            .consume_all_for_email(&email.to_lowercase(), now_secs())
+    }
+
     /// Void every pending token bound to `user_id` (email changes the user
-    /// requested). Tokens addressed to an inbox carry no user id and stay.
+    /// requested, a pending TOTP secret). Tokens addressed to an inbox carry
+    /// no user id and stay; see [`Self::revoke_for_email`].
     pub fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
         self.backend.consume_all_for_user(user_id, now_secs())
     }
@@ -453,6 +571,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_pending_totp_secret_replaces_the_earlier_one() {
+        let store = VerificationStore::new();
+        store.store_pending_totp("u-1", "first").unwrap();
+        store.store_pending_totp("u-1", "second").unwrap();
+        store.store_pending_totp("u-2", "other").unwrap();
+        let (id, secret) = store.pending_totp("u-1").unwrap().unwrap();
+        assert_eq!(secret, "second");
+        assert!(store.consume_pending_totp(&id));
+        assert!(!store.consume_pending_totp(&id));
+        assert_eq!(store.pending_totp("u-1"), Ok(None));
+        store.revoke_for_user("u-2").unwrap();
+        assert_eq!(store.pending_totp("u-2"), Ok(None));
+    }
+
+    #[test]
+    fn revoke_for_email_voids_links_to_that_inbox_only() {
+        let store = VerificationStore::new();
+        let reset = store.mint(TokenKind::PasswordReset, "A@b.com", None, None);
+        let link = store.mint(TokenKind::MagicLink, "a@b.com", None, None);
+        let other = store.mint(TokenKind::MagicLink, "c@b.com", None, None);
+        // Somebody else's request to move to this address.
+        let change = store.mint(TokenKind::EmailChange, "a@b.com", Some("u-2".into()), None);
+        assert_eq!(store.revoke_for_email("a@b.com"), Ok(2));
+        for (token, kind) in [
+            (reset, TokenKind::PasswordReset),
+            (link, TokenKind::MagicLink),
+        ] {
+            assert_eq!(
+                store.consume(&token.plaintext, kind),
+                Err(VerificationError::AlreadyConsumed)
+            );
+        }
+        assert!(store
+            .consume(&other.plaintext, TokenKind::MagicLink)
+            .is_ok());
+        assert!(store
+            .consume(&change.plaintext, TokenKind::EmailChange)
+            .is_ok());
+    }
+
+    #[test]
     fn expired_token_rejected() {
         let store = VerificationStore::new();
         let minted = store.mint(TokenKind::MagicLink, "a@b.com", None, None);
@@ -460,7 +619,7 @@ mod tests {
         let backend = InMemoryVerificationBackend::default();
         let mut expired = minted.token.clone();
         expired.expires_at = 1;
-        backend.put(&expired);
+        backend.put(&expired).unwrap();
         let store2 = VerificationStore::with_backend(Box::new(backend));
         let err = store2
             .consume(&minted.plaintext, TokenKind::MagicLink)

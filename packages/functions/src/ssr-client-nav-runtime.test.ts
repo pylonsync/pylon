@@ -106,6 +106,17 @@ test("navigate opens web, mail and phone links, and refuses a URL that runs as t
   expect(report.leaving.refused).toBe(4);
 });
 
+test("a navigation takes page data only from a marked response of this site", () => {
+  const shown = { heading: "slow /slow", title: "Slow", forgedHead: 0 };
+  const { untrusted } = report;
+  for (const href of ["/api/files/f1", "/unmarked", "/away"]) {
+    expect(untrusted[href]).toMatchObject({ ...shown, fullLoads: [href] });
+  }
+  // The request stays on this site, for the path //other.example/x.
+  const dotted = untrusted["/.//other.example/x"];
+  expect(dotted).toMatchObject({ ...shown, fetches: ["//other.example/x"] });
+});
+
 describe("a deploy while the page is open", () => {
   const early = (url: string) => ({ url, skipIfPendingWrites: true });
   const recheck = (url: string) => ({ url, recheck: true });

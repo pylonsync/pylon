@@ -24,6 +24,7 @@ fn kind_from_str(s: &str) -> Result<TokenKind, String> {
         "password_reset" => Ok(TokenKind::PasswordReset),
         "email_change" => Ok(TokenKind::EmailChange),
         "magic_link" => Ok(TokenKind::MagicLink),
+        "totp_enroll" => Ok(TokenKind::TotpEnroll),
         other => Err(format!("verification: unknown kind '{other}'")),
     }
 }
@@ -71,12 +72,18 @@ impl SqliteVerificationBackend {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
+
+    fn locked(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite verification mutex poisoned: {e}"))
+    }
 }
 
 impl VerificationBackend for SqliteVerificationBackend {
-    fn put(&self, t: &VerificationToken) {
-        if let Ok(c) = self.conn.lock() {
-            let _ = c.execute(
+    fn put(&self, t: &VerificationToken) -> Result<(), String> {
+        self.locked()?
+            .execute(
                 &format!(
                     "INSERT INTO {SQLITE_TABLE}
                        (id, kind, email, user_id, payload, token_hash, token_prefix,
@@ -97,8 +104,9 @@ impl VerificationBackend for SqliteVerificationBackend {
                     t.expires_at as i64,
                     t.consumed_at.map(|v| v as i64),
                 ],
-            );
-        }
+            )
+            .map(|_| ())
+            .map_err(|e| format!("sqlite verification put failed: {e}"))
     }
 
     fn get(&self, id: &str) -> Option<VerificationToken> {
@@ -152,18 +160,41 @@ impl VerificationBackend for SqliteVerificationBackend {
     }
 
     fn consume_all_for_user(&self, user_id: &str, now: u64) -> Result<usize, String> {
-        let c = self
-            .conn
-            .lock()
-            .map_err(|e| format!("sqlite verification mutex poisoned: {e}"))?;
-        c.execute(
-            &format!(
-                "UPDATE {SQLITE_TABLE} SET consumed_at = ?2
-                 WHERE user_id = ?1 AND consumed_at IS NULL"
-            ),
-            rusqlite::params![user_id, now as i64],
-        )
-        .map_err(|e| format!("sqlite verification consume_all_for_user failed: {e}"))
+        self.locked()?
+            .execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET consumed_at = ?2
+                     WHERE user_id = ?1 AND consumed_at IS NULL"
+                ),
+                rusqlite::params![user_id, now as i64],
+            )
+            .map_err(|e| format!("sqlite verification consume_all_for_user failed: {e}"))
+    }
+
+    fn consume_all_for_email(&self, email: &str, now: u64) -> Result<usize, String> {
+        self.locked()?
+            .execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET consumed_at = ?2
+                     WHERE email = ?1 AND user_id IS NULL AND consumed_at IS NULL"
+                ),
+                rusqlite::params![email, now as i64],
+            )
+            .map_err(|e| format!("sqlite verification consume_all_for_email failed: {e}"))
+    }
+
+    fn unconsumed_for_user(&self, user_id: &str) -> Result<Vec<VerificationToken>, String> {
+        let c = self.locked()?;
+        let read = || -> rusqlite::Result<Vec<VerificationToken>> {
+            c.prepare(&format!(
+                "SELECT id, kind, email, user_id, payload, token_hash, token_prefix,
+                        created_at, expires_at, consumed_at
+                 FROM {SQLITE_TABLE} WHERE user_id = ?1 AND consumed_at IS NULL"
+            ))?
+            .query_map([user_id], row_to_token)?
+            .collect()
+        };
+        read().map_err(|e| format!("sqlite verification unconsumed_for_user failed: {e}"))
     }
 
     fn purge_expired(&self, now: u64) {
@@ -237,8 +268,8 @@ mod pg {
     }
 
     impl VerificationBackend for PostgresVerificationBackend {
-        fn put(&self, t: &VerificationToken) {
-            if let Err(e) = self.conn.with_client(|c| {
+        fn put(&self, t: &VerificationToken) -> Result<(), String> {
+            let stored = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
                         "INSERT INTO {PG_TABLE}
@@ -260,9 +291,10 @@ mod pg {
                         &t.consumed_at.map(|v| v as i64),
                     ],
                 )
-            }) {
-                tracing::warn!("[pg] verification put failed: {e}");
-            }
+            });
+            stored
+                .map(|_| ())
+                .map_err(|e| format!("pg verification put failed: {e}"))
         }
 
         fn get(&self, id: &str) -> Option<VerificationToken> {
@@ -337,6 +369,37 @@ mod pg {
                 .map_err(|e| format!("pg verification consume_all_for_user failed: {e}"))
         }
 
+        fn consume_all_for_email(&self, email: &str, now: u64) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "UPDATE {PG_TABLE} SET consumed_at = $2
+                             WHERE email = $1 AND user_id IS NULL AND consumed_at IS NULL"
+                        ),
+                        &[&email, &(now as i64)],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| format!("pg verification consume_all_for_email failed: {e}"))
+        }
+
+        fn unconsumed_for_user(&self, user_id: &str) -> Result<Vec<VerificationToken>, String> {
+            self.conn
+                .with_client(|c| {
+                    c.query(
+                        &format!(
+                            "SELECT id, kind, email, user_id, payload, token_hash, token_prefix,
+                                    created_at, expires_at, consumed_at
+                             FROM {PG_TABLE} WHERE user_id = $1 AND consumed_at IS NULL"
+                        ),
+                        &[&user_id],
+                    )
+                })
+                .map(|rows| rows.iter().filter_map(pg_row_to_token).collect())
+                .map_err(|e| format!("pg verification unconsumed_for_user failed: {e}"))
+        }
+
         fn purge_expired(&self, now: u64) {
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
@@ -390,7 +453,7 @@ mod tests {
             expires_at: 9_999_999_999,
             consumed_at: None,
         };
-        b.put(&t);
+        b.put(&t).unwrap();
         assert_eq!(b.get("vt_x").unwrap().email, "a@b.com");
         assert_eq!(b.by_prefix("abcd1234").len(), 1);
         assert_eq!(b.by_prefix("nope0000").len(), 0);
@@ -415,14 +478,37 @@ mod tests {
             expires_at: 9_999_999_999,
             consumed_at: None,
         };
-        b.put(&token("vt_mine", Some("u-1")));
-        b.put(&token("vt_other", Some("u-2")));
-        b.put(&token("vt_inbox", None));
+        b.put(&token("vt_mine", Some("u-1"))).unwrap();
+        b.put(&token("vt_other", Some("u-2"))).unwrap();
+        b.put(&token("vt_inbox", None)).unwrap();
         assert_eq!(b.consume_all_for_user("u-1", 200), Ok(1));
         assert_eq!(b.consume_all_for_user("u-1", 300), Ok(0));
         assert_eq!(b.get("vt_mine").unwrap().consumed_at, Some(200));
         assert_eq!(b.get("vt_other").unwrap().consumed_at, None);
         assert_eq!(b.get("vt_inbox").unwrap().consumed_at, None);
+    }
+
+    #[test]
+    fn a_pending_totp_secret_survives_reopen() {
+        use pylon_auth::verification::VerificationStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let open = || {
+            let backend = SqliteVerificationBackend::open(path.to_str().unwrap()).unwrap();
+            VerificationStore::with_backend(Box::new(backend))
+        };
+        open().store_pending_totp("u-1", "enc:v2:x").unwrap();
+        let link = open().mint(TokenKind::MagicLink, "a@b.com", None, None);
+        let store = open();
+        let (id, secret) = store.pending_totp("u-1").unwrap().unwrap();
+        assert_eq!(secret, "enc:v2:x");
+        assert_eq!(store.pending_totp("u-2"), Ok(None));
+        assert_eq!(store.revoke_for_email("a@b.com"), Ok(1));
+        assert!(store
+            .consume(&link.plaintext, TokenKind::MagicLink)
+            .is_err());
+        assert!(store.consume_pending_totp(&id));
+        assert_eq!(open().pending_totp("u-1"), Ok(None));
     }
 
     #[test]
@@ -444,7 +530,8 @@ mod tests {
                 created_at: 1,
                 expires_at,
                 consumed_at,
-            });
+            })
+            .unwrap();
         }
         b.purge_expired(100);
         assert!(b.get("vt_done").is_none());

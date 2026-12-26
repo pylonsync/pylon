@@ -430,6 +430,73 @@ fn native_app_signs_in_to_a_federated_app_through_token_exchange() {
         .or_else(|| listed.get("orgs").and_then(|v| v.as_array()))
         .expect("orgs array");
     assert_eq!(list.len(), 2, "IdP org + its local mirror: {listed}");
+
+    // ── An access token that is not the one issued with the id_token. ───
+    let federated = |body: serde_json::Value| {
+        http_request(
+            "POST",
+            &format!("{origin}/api/auth/federated/selfidp"),
+            Some(&body.to_string()),
+            &[],
+        )
+    };
+    let (_, _, _, body) = exchange("self-app", &idp_token, "");
+    let other: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for wrong in ["anything", other["access_token"].as_str().unwrap()] {
+        let (status, _, _, body) = federated(
+            serde_json::json!({ "id_token": id_token, "access_token": wrong, "expires_in": 9_999_999 }),
+        );
+        assert_eq!(status, 401, "{body}");
+        assert!(body.contains("INVALID_ACCESS_TOKEN"), "{body}");
+    }
+
+    // ── The user leaves the org at the IdP. The id_token from before still
+    // lists it, and must not bring the membership back. ─────────────────
+    let memberships = || rt.list("OrgMember").unwrap();
+    assert_eq!(memberships().len(), 2);
+    let idp_org = rt
+        .list("Org")
+        .unwrap()
+        .into_iter()
+        .find(|o| o["externalId"].is_null())
+        .unwrap();
+    let mirror = rt
+        .list("Org")
+        .unwrap()
+        .into_iter()
+        .find(|o| o["externalId"] == idp_org["id"])
+        .unwrap();
+    let in_mirror = || memberships().iter().any(|m| m["orgId"] == mirror["id"]);
+    assert!(in_mirror());
+    let left = memberships()
+        .into_iter()
+        .find(|m| m["orgId"] == idp_org["id"])
+        .unwrap();
+    rt.delete("OrgMember", left["id"].as_str().unwrap())
+        .unwrap();
+
+    // Without the access token, nothing says what the memberships are now.
+    let (status, _, _, body) = federated(serde_json::json!({ "id_token": id_token }));
+    assert_eq!(status, 200, "{body}");
+    assert!(in_mirror());
+
+    // With it, the IdP's current answer ends the membership.
+    let (status, _, _, body) =
+        federated(serde_json::json!({ "id_token": id_token, "access_token": access_token }));
+    assert_eq!(status, 200, "{body}");
+    assert!(!in_mirror());
+
+    // The old id_token alone does not bring it back.
+    let (status, _, _, body) = federated(serde_json::json!({ "id_token": id_token }));
+    assert_eq!(status, 200, "{body}");
+    assert!(!in_mirror());
+    let (status, _, _, body) = http_request(
+        "POST",
+        &format!("{origin}/api/auth/orgs/refresh"),
+        None,
+        &[("Authorization", app_bearer.as_str())],
+    );
+    assert_eq!(status, 200, "the stored access token still works: {body}");
 }
 
 fn url_encode(s: &str) -> String {

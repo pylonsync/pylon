@@ -519,6 +519,16 @@ pub fn verify_assertion(
     Ok(updated)
 }
 
+/// Whether the authenticator checked the person (PIN, fingerprint, face), not
+/// only that somebody touched it. Call it with authenticator data that
+/// [`verify_assertion`] accepted.
+pub fn user_verified(authenticator_data: &[u8]) -> bool {
+    // Bit 2 of the flags byte after the 32-byte RP id hash.
+    authenticator_data
+        .get(32)
+        .is_some_and(|flags| flags & 0x04 != 0)
+}
+
 // ---------------------------------------------------------------------------
 // Registration verification
 // ---------------------------------------------------------------------------
@@ -922,6 +932,14 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_verified_reads_its_own_flag() {
+        let data = |flags: u8| [&[0u8; 32][..], &[flags, 0, 0, 0, 0]].concat();
+        assert!(user_verified(&data(0x05)));
+        assert!(!user_verified(&data(0x01)), "only a touch");
+        assert!(!user_verified(&[]));
+    }
 
     #[test]
     fn challenge_round_trip() {

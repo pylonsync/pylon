@@ -12,8 +12,11 @@
 //!
 //! let client = RemoteCacheClient::new("http://localhost:6380");
 //! client.set("greeting", "hello", None).unwrap();
-//! assert_eq!(client.get("greeting").unwrap(), Some("hello".to_string()));
+//! assert_eq!(client.get_key("greeting").unwrap(), Some("hello".to_string()));
 //! ```
+//!
+//! A server on another machine requires a token. Add it with
+//! [`RemoteCacheClient::with_token`].
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -28,6 +31,8 @@ use std::time::Duration;
 pub struct RemoteCacheClient {
     /// Parsed host:port string (no scheme, no trailing path).
     host_port: String,
+    /// `Authorization` header line, empty without a token.
+    auth_line: String,
 }
 
 impl RemoteCacheClient {
@@ -44,7 +49,20 @@ impl RemoteCacheClient {
             .next()
             .unwrap_or(stripped)
             .to_string();
-        Self { host_port }
+        Self {
+            host_port,
+            auth_line: String::new(),
+        }
+    }
+
+    /// Send `token` with every request. It is the server's
+    /// `PYLON_CACHE_REQUIRE_TOKEN` value.
+    pub fn with_token(mut self, token: &str) -> Result<Self, String> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("The cache token must be printable ASCII with no spaces.".into());
+        }
+        self.auth_line = format!("Authorization: Bearer {token}\r\n");
+        Ok(self)
     }
 
     /// Send a POST request to `path` with a JSON body.
@@ -52,8 +70,8 @@ impl RemoteCacheClient {
     fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
         let payload = body.to_string();
         let request = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            path, self.host_port, payload.len(), payload
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+            path, self.host_port, payload.len(), self.auth_line, payload
         );
 
         let mut stream = TcpStream::connect(&self.host_port)
@@ -81,8 +99,8 @@ impl RemoteCacheClient {
     /// Send a GET request to `path`.
     fn get(&self, path: &str) -> Result<serde_json::Value, String> {
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            path, self.host_port
+            "GET {} HTTP/1.1\r\nHost: {}\r\n{}Connection: close\r\n\r\n",
+            path, self.host_port, self.auth_line
         );
 
         let mut stream = TcpStream::connect(&self.host_port)
@@ -704,5 +722,34 @@ mod tests {
     fn parse_base_url_with_path() {
         let c = RemoteCacheClient::new("http://localhost:6380/some/path");
         assert_eq!(c.host_port, "localhost:6380");
+    }
+
+    #[test]
+    fn a_token_goes_out_with_get_and_post() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut head = String::new();
+                    s.read_to_string(&mut head).unwrap();
+                    s.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap();
+                    head
+                })
+                .collect::<Vec<_>>()
+        });
+        let c = RemoteCacheClient::new(&format!("http://{addr}"))
+            .with_token("secret")
+            .unwrap();
+        c.flushall().unwrap();
+        c.health().unwrap();
+        for head in seen.join().unwrap() {
+            assert!(
+                head.contains("\r\nAuthorization: Bearer secret\r\n"),
+                "{head}"
+            );
+        }
+        assert!(RemoteCacheClient::new("x").with_token("a\r\nX: 1").is_err());
     }
 }

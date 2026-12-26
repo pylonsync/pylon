@@ -9,7 +9,7 @@
 //! the provider with their own account, stops before the callback, and has
 //! somebody else's browser open the callback URL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, OnceLock};
@@ -123,7 +123,7 @@ fn server() -> &'static Server {
             std::env::set_var("PYLON_PUBLIC_URL", &origin);
             std::env::set_var("PYLON_SAML_ENTITY_ID", "https://app.example/saml");
             // A website that may call this API.
-            std::env::set_var("PYLON_CSRF_ORIGINS", "https://spa.example,https://idp.example");
+            std::env::set_var("PYLON_CSRF_ORIGINS", "https://spa.example");
             std::env::set_var("PYLON_OIDC_ISSUER", &origin);
             std::env::set_var(
                 "PYLON_OIDC_CLIENTS",
@@ -279,6 +279,8 @@ fn send(
 #[derive(Default)]
 struct Browser {
     jars: BTreeMap<String, BTreeMap<String, String>>,
+    /// The cookies a browser also sends on a cross-site POST.
+    cross_site: BTreeSet<String>,
 }
 
 impl Browser {
@@ -292,8 +294,12 @@ impl Browser {
             None => (format!("127.0.0.1:{}", s.port), url.to_string()),
         };
         let jar = self.jars.entry(host.clone()).or_default();
+        let foreign_page = headers
+            .iter()
+            .any(|(k, v)| *k == "Origin" && (*v == "null" || !v.ends_with(&format!("://{host}"))));
         let cookie = jar
             .iter()
+            .filter(|(name, _)| !foreign_page || self.cross_site.contains(*name))
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
@@ -308,6 +314,9 @@ impl Browser {
                 jar.remove(name);
             } else {
                 jar.insert(name.to_string(), value.to_string());
+                if c.contains("SameSite=None") && c.contains("Secure") {
+                    self.cross_site.insert(name.to_string());
+                }
             }
         }
         resp
@@ -417,21 +426,48 @@ fn a_callback_url_signs_in_no_other_browser() {
     }
 }
 
-/// Apple answers with a form post.
+/// Apple answers with a form that its own page posts here. No setting trusts
+/// that origin, and the browser sends only `SameSite=None` cookies with it.
 #[test]
 fn a_form_post_callback_is_tied_to_the_browser_too() {
-    let post = |browser: &mut Browser, callback: &str| {
-        let (path, form) = callback.split_once('?').unwrap();
-        browser.request("POST", path, form, &[("Content-Type", FORM)])
-    };
-    let callback = sign_in_at_provider(Browser::default().start().location());
-    assert_refused(&post(&mut Browser::default(), &callback));
+    for origin in ["https://appleid.apple.com", "null"] {
+        let post = |browser: &mut Browser, callback: &str| {
+            let (path, form) = callback.split_once('?').unwrap();
+            let headers = [("Content-Type", FORM), ("Origin", origin)];
+            browser.request("POST", path, form, &headers)
+        };
+        let callback = sign_in_at_provider(Browser::default().start().location());
+        assert_refused(&post(&mut Browser::default(), &callback));
 
-    let mut browser = Browser::default();
-    let start = browser.start();
-    let callback = sign_in_at_provider(start.location());
-    let r = post(&mut browser, &callback);
-    assert_signed_in(&mut browser, &r);
+        let mut browser = Browser::default();
+        let start = browser.start();
+        let callback = sign_in_at_provider(start.location());
+        let r = post(&mut browser, &callback);
+        assert_signed_in(&mut browser, &r);
+    }
+}
+
+/// Only those form posts may come from an unknown origin.
+#[test]
+fn other_posts_from_an_unknown_origin_are_refused() {
+    let json = "application/json";
+    for (path, content_type) in [
+        ("/api/auth/callback/selfidp", json),
+        ("/api/auth/callback/selfidp", "text/plain"),
+        ("/api/auth/callback/selfidp/more", FORM),
+        ("/api/auth/orgs/org_browser/saml/acs", json),
+        ("/api/auth/orgs/org_browser/saml", FORM),
+        ("/api/auth/password/login", FORM),
+        ("/api/auth/logout", FORM),
+    ] {
+        let headers = [
+            ("Content-Type", content_type),
+            ("Origin", "https://appleid.apple.com"),
+        ];
+        let r = Browser::default().request("POST", path, "{}", &headers);
+        assert_eq!(r.status, 403, "{path} {content_type}: {}", r.body);
+        assert!(r.body.contains("CSRF_REJECTED"), "{path}: {}", r.body);
+    }
 }
 
 #[test]

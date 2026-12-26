@@ -27,7 +27,7 @@ impl CsrfPlugin {
     }
 
     /// Safe (read-only) methods that do not require origin validation.
-    fn is_safe_method(method: &str) -> bool {
+    pub fn is_safe_method(method: &str) -> bool {
         matches!(method, "GET" | "HEAD" | "OPTIONS")
     }
 
@@ -53,6 +53,26 @@ impl CsrfPlugin {
             return false;
         };
         !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim())
+    }
+
+    /// The origin a request came from: its `Origin`, else the origin of its
+    /// `Referer`.
+    pub fn effective_origin(origin: Option<&str>, referer: Option<&str>) -> Option<String> {
+        origin
+            .map(String::from)
+            .or_else(|| referer.and_then(Self::origin_from_referer))
+    }
+
+    /// The error for a request from an origin that is not trusted.
+    pub fn rejected(origin: &str) -> PluginError {
+        PluginError {
+            code: "CSRF_REJECTED".into(),
+            message: format!(
+                "CSRF gate rejected origin {origin:?} — add it to \
+                 manifest.auth.trustedOrigins (or PYLON_CSRF_ORIGINS)"
+            ),
+            status: 403,
+        }
     }
 
     /// Extract the origin portion (`scheme://host[:port]`) from a full URL
@@ -127,21 +147,10 @@ impl CsrfPlugin {
             return Ok(());
         }
 
-        let effective_origin = origin
-            .map(String::from)
-            .or_else(|| referer.and_then(Self::origin_from_referer));
-
-        match effective_origin {
+        match Self::effective_origin(origin, referer) {
             Some(ref o) if self.is_allowed_origin(o) => Ok(()),
             Some(ref o) if host.is_some_and(|h| Self::is_same_origin(o, h)) => Ok(()),
-            Some(ref o) => Err(PluginError {
-                code: "CSRF_REJECTED".into(),
-                message: format!(
-                    "CSRF gate rejected origin {o:?} — add it to \
-                     manifest.auth.trustedOrigins (or PYLON_CSRF_ORIGINS)"
-                ),
-                status: 403,
-            }),
+            Some(ref o) => Err(Self::rejected(o)),
             // Server-to-server caller — see contract above.
             None => Ok(()),
         }

@@ -8,14 +8,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::{Session, SessionBackend};
+use pylon_auth::{HostBinding, Session, SessionBackend};
 use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_sessions";
 
 /// The columns every read selects, in the order the row mappers use.
 const COLUMNS: &str =
-    "token, user_id, expires_at, created_at, device, tenant_id, is_guest, session_id";
+    "token, user_id, expires_at, created_at, device, tenant_id, is_guest, session_id, \
+     second_factor_at, bound_host, bound_attachment";
 
 /// Persistent session backend backed by a SQLite connection.
 ///
@@ -56,7 +57,10 @@ impl SqliteSessionBackend {
                 device TEXT,
                 tenant_id TEXT,
                 is_guest INTEGER NOT NULL DEFAULT 0,
-                session_id TEXT
+                session_id TEXT,
+                second_factor_at INTEGER,
+                bound_host TEXT,
+                bound_attachment TEXT
             );
             CREATE INDEX IF NOT EXISTS {TABLE}_user_idx ON {TABLE}(user_id);
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
@@ -76,6 +80,19 @@ impl SqliteSessionBackend {
             &format!("ALTER TABLE {TABLE} ADD COLUMN session_id TEXT"),
             [],
         );
+        let _ = conn.execute(
+            &format!("ALTER TABLE {TABLE} ADD COLUMN second_factor_at INTEGER"),
+            [],
+        );
+        for column in ["bound_host", "bound_attachment"] {
+            let _ = conn.execute(&format!("ALTER TABLE {TABLE} ADD COLUMN {column} TEXT"), []);
+        }
+        // After the columns: an older table gets them above.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {TABLE}_host_idx
+                 ON {TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;"
+        ))
+        .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -107,6 +124,10 @@ impl SqliteSessionBackend {
     }
 }
 
+fn host_binding(host: Option<String>, attachment: Option<String>) -> Option<HostBinding> {
+    host.map(|host| HostBinding { host, attachment })
+}
+
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let token: String = row.get(0)?;
     let id = row.get::<_, Option<String>>(7)?;
@@ -119,6 +140,8 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         device: row.get(4)?,
         tenant_id: row.get(5)?,
         is_guest: row.get::<_, i64>(6)? != 0,
+        second_factor_at: row.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+        bound_host: host_binding(row.get(9)?, row.get(10)?),
     })
 }
 
@@ -139,7 +162,7 @@ impl SessionBackend for SqliteSessionBackend {
         self.execute(
             &format!(
                 "INSERT INTO {TABLE} ({COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             ),
             rusqlite::params![
                 session.token,
@@ -150,6 +173,9 @@ impl SessionBackend for SqliteSessionBackend {
                 session.tenant_id,
                 session.is_guest as i64,
                 session.id,
+                session.second_factor_at.map(|n| n as i64),
+                session.bound_host.as_ref().map(|b| &b.host),
+                session.bound_host.as_ref().map(|b| &b.attachment),
             ],
         )
         .map(|_| ())
@@ -159,7 +185,7 @@ impl SessionBackend for SqliteSessionBackend {
         self.execute(
             &format!(
                 "UPDATE {TABLE} SET user_id = ?2, expires_at = ?3, device = ?4,
-                     tenant_id = ?5, is_guest = ?6
+                     tenant_id = ?5, is_guest = ?6, second_factor_at = ?7
                  WHERE token = ?1"
             ),
             rusqlite::params![
@@ -169,9 +195,63 @@ impl SessionBackend for SqliteSessionBackend {
                 session.device,
                 session.tenant_id,
                 session.is_guest as i64,
+                session.second_factor_at.map(|n| n as i64),
             ],
         )
         .map(|n| n > 0)
+    }
+
+    fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
+        self.execute(
+            &format!(
+                "UPDATE {TABLE} SET bound_host = ?2, bound_attachment = ?3
+                 WHERE token = ?1 AND bound_host IS NULL"
+            ),
+            rusqlite::params![token, binding.host, binding.attachment],
+        )
+        .map(|n| n > 0)
+    }
+
+    fn remove_detached(
+        &self,
+        attached: &[HostBinding],
+        created_before: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn()?;
+        let remove = || -> rusqlite::Result<Vec<(String, String)>> {
+            let bound: Vec<HostBinding> = conn
+                .prepare_cached(&format!(
+                    "SELECT DISTINCT bound_host, bound_attachment FROM {TABLE}
+                     WHERE bound_host IS NOT NULL"
+                ))?
+                .query_map([], |row| {
+                    Ok(HostBinding {
+                        host: row.get(0)?,
+                        attachment: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut removed = Vec::new();
+            for binding in bound {
+                if attached.iter().any(|a| a.is_same(&binding)) {
+                    continue;
+                }
+                let mut delete = conn.prepare_cached(&format!(
+                    "DELETE FROM {TABLE}
+                     WHERE bound_host = ?1 AND bound_attachment IS ?2 AND created_at < ?3
+                     RETURNING token, user_id"
+                ))?;
+                let rows = delete.query_map(
+                    rusqlite::params![binding.host, binding.attachment, created_before as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                for row in rows {
+                    removed.push(row?);
+                }
+            }
+            Ok(removed)
+        };
+        remove().map_err(|e| format!("sqlite session remove_detached failed: {e}"))
     }
 
     fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
@@ -252,10 +332,18 @@ mod pg {
                         device TEXT,
                         tenant_id TEXT,
                         is_guest BOOLEAN NOT NULL DEFAULT FALSE,
-                        session_id TEXT
+                        session_id TEXT,
+                        second_factor_at BIGINT,
+                        bound_host TEXT,
+                        bound_attachment TEXT
                     );
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS session_id TEXT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS second_factor_at BIGINT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS bound_host TEXT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS bound_attachment TEXT;
+                    CREATE INDEX IF NOT EXISTS {PG_TABLE}_host_idx
+                        ON {PG_TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_exp_idx ON {PG_TABLE}(expires_at);"
                 ))
@@ -306,6 +394,8 @@ mod pg {
             device: row.get(4),
             tenant_id: row.get(5),
             is_guest: row.get(6),
+            second_factor_at: row.get::<_, Option<i64>>(8).map(|n| n as u64),
+            bound_host: host_binding(row.get(9), row.get(10)),
         }
     }
 
@@ -328,7 +418,7 @@ mod pg {
                 // lost connection.
                 &format!(
                     "INSERT INTO {PG_TABLE} ({COLUMNS})
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                      ON CONFLICT (token) DO NOTHING"
                 ),
                 &[
@@ -340,6 +430,12 @@ mod pg {
                     &session.tenant_id,
                     &session.is_guest,
                     &session.id,
+                    &session.second_factor_at.map(|n| n as i64),
+                    &session.bound_host.as_ref().map(|b| &b.host),
+                    &session
+                        .bound_host
+                        .as_ref()
+                        .and_then(|b| b.attachment.as_ref()),
                 ],
             )
             .map(|_| ())
@@ -349,7 +445,7 @@ mod pg {
             self.execute(
                 &format!(
                     "UPDATE {PG_TABLE} SET user_id = $2, expires_at = $3, device = $4,
-                         tenant_id = $5, is_guest = $6
+                         tenant_id = $5, is_guest = $6, second_factor_at = $7
                      WHERE token = $1"
                 ),
                 &[
@@ -359,9 +455,61 @@ mod pg {
                     &session.device,
                     &session.tenant_id,
                     &session.is_guest,
+                    &session.second_factor_at.map(|n| n as i64),
                 ],
             )
             .map(|n| n > 0)
+        }
+
+        fn bind_host(&self, token: &str, binding: &HostBinding) -> Result<bool, String> {
+            let bound = self.execute(
+                &format!(
+                    "UPDATE {PG_TABLE} SET bound_host = $2, bound_attachment = $3
+                     WHERE token = $1 AND bound_host IS NULL"
+                ),
+                &[&token, &binding.host, &binding.attachment],
+            )?;
+            Ok(bound > 0)
+        }
+
+        fn remove_detached(
+            &self,
+            attached: &[HostBinding],
+            created_before: u64,
+        ) -> Result<Vec<(String, String)>, String> {
+            self.conn
+                .with_client(|c| {
+                    let bound = c.query(
+                        &format!(
+                            "SELECT DISTINCT bound_host, bound_attachment FROM {PG_TABLE}
+                             WHERE bound_host IS NOT NULL"
+                        ),
+                        &[],
+                    )?;
+                    let mut removed = Vec::new();
+                    for row in &bound {
+                        let binding = HostBinding {
+                            host: row.get(0),
+                            attachment: row.get(1),
+                        };
+                        if attached.iter().any(|a| a.is_same(&binding)) {
+                            continue;
+                        }
+                        let rows = c.query(
+                            &format!(
+                                "DELETE FROM {PG_TABLE}
+                                 WHERE bound_host = $1
+                                   AND bound_attachment IS NOT DISTINCT FROM $2
+                                   AND created_at < $3
+                                 RETURNING token, user_id"
+                            ),
+                            &[&binding.host, &binding.attachment, &(created_before as i64)],
+                        )?;
+                        removed.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
+                    }
+                    Ok(removed)
+                })
+                .map_err(|e| format!("pg session remove_detached failed: {e}"))
         }
 
         fn rotate(&self, old_token: &str, new: &Session) -> Result<bool, String> {
@@ -453,6 +601,31 @@ mod tests {
         assert!(backend.load_all().unwrap().is_empty());
     }
 
+    /// A session table from before a column existed opens, and its sessions
+    /// have no second factor.
+    #[test]
+    fn an_older_table_gets_the_missing_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _pylon_sessions (
+                token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL, device TEXT
+            );
+            INSERT INTO _pylon_sessions VALUES ('old', 'u', 9999999999, 1, NULL);",
+        )
+        .unwrap();
+        let store = pylon_auth::SessionStore::with_backend(Box::new(
+            SqliteSessionBackend::from_connection(conn).unwrap(),
+        ));
+        assert_eq!(store.get("old").unwrap().second_factor_at, None);
+        assert_eq!(store.get("old").unwrap().bound_host, None);
+        assert_eq!(store.mark_second_factor("old"), Ok(true));
+        let refreshed = store.refresh("old").unwrap().unwrap();
+        let stored = store.get_current(&refreshed.token).unwrap();
+        assert!(stored.second_factor_at.is_some());
+        assert_eq!(stored, refreshed);
+    }
+
     #[test]
     fn a_rotated_session_replaces_its_row() {
         let backend = SqliteSessionBackend::in_memory().unwrap();
@@ -482,5 +655,50 @@ mod tests {
         backend.remove(&session.token).unwrap();
         assert_eq!(backend.update(&session), Ok(false));
         assert!(backend.load_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_host_binding_is_set_once_and_a_detach_removes_its_sessions() {
+        let backend = SqliteSessionBackend::in_memory().unwrap();
+        let attached = HostBinding::new("a.test", Some("1".into()));
+        let again = HostBinding::new("a.test", Some("2".into()));
+        let unknown = HostBinding::new("a.test", None);
+        let other = HostBinding::new("b.test", None);
+        let own = Session::new("own".to_string());
+        backend.insert(&own).unwrap();
+        for binding in [&attached, &again, &unknown, &other] {
+            let session = Session::new("u".to_string());
+            backend.insert(&session).unwrap();
+            assert_eq!(backend.bind_host(&session.token, binding), Ok(true));
+            assert_eq!(backend.bind_host(&session.token, &other), Ok(false));
+            // No other write changes the host.
+            assert_eq!(backend.update(&session), Ok(true));
+            let new = Session::new("u".to_string());
+            assert_eq!(backend.rotate(&session.token, &new), Ok(true));
+            let stored = backend.load(&new.token).unwrap().unwrap();
+            assert_eq!(stored.bound_host.as_ref(), Some(binding));
+        }
+        assert_eq!(backend.bind_host("gone", &other), Ok(false));
+        let bound = || {
+            let mut left: Vec<_> = backend
+                .load_all()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.bound_host)
+                .collect();
+            left.sort_by_key(|b| b.clone().map(|b| (b.host, b.attachment)));
+            left
+        };
+        // Sessions younger than the list stay.
+        assert_eq!(backend.remove_detached(&[], own.created_at), Ok(Vec::new()));
+        assert_eq!(bound().len(), 5);
+        let later = own.created_at + 60;
+        let removed = backend
+            .remove_detached(std::slice::from_ref(&again), later)
+            .unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(bound(), vec![None, Some(unknown), Some(again)]);
+        assert_eq!(backend.remove_detached(&[], later).unwrap().len(), 2);
+        assert_eq!(backend.load_all().unwrap(), vec![own]);
     }
 }

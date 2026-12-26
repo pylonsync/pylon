@@ -85,6 +85,16 @@ const Fast = page("fast");
 const Slow = page("slow");
 const Offline = page("offline");
 
+/** A page response as this server sends it: marked, at `url`. */
+function pageResponse(url: string, body: string, headers: Record<string, string> = { "X-Pylon-Nav": "1" }): Response {
+  const res = new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8", ...headers },
+  });
+  Object.defineProperty(res, "url", { value: new URL(url, "http://localhost").href });
+  return res;
+}
+
 const fetches: string[] = [];
 /** The X-Pylon-Nav and X-Pylon-Prefetch headers of each fetch, by URL. */
 const fetchHeaders: Record<string, { nav: string | null; prefetch: string | null }> = {};
@@ -178,6 +188,7 @@ async function setUp() {
   g.Event = win.Event;
   g.MouseEvent = win.MouseEvent;
   g.DOMParser = win.DOMParser;
+  g.Document = win.Document;
   g.MutationObserver = win.MutationObserver;
   g.requestAnimationFrame = (cb: any) => setTimeout(() => cb(Date.now()), 0);
   g.cancelAnimationFrame = (id: any) => clearTimeout(id);
@@ -193,7 +204,11 @@ async function setUp() {
     set: (value: string) => fullLoads.push(value),
   });
   const fakeFetch = async (input: any, init?: any) => {
-    const url = typeof input === "string" ? input : input.url;
+    const requested = typeof input === "string" ? input : input.url;
+    // The runtime asks for pages by their full address. Another host keeps its
+    // name here, so a test sees a fetch that leaves the site.
+    const { origin, pathname, search, href } = new URL(requested, "http://localhost/");
+    const url = origin === "http://localhost" ? pathname + search : href;
     fetches.push(url);
     const sent = new Headers(init?.headers);
     fetchHeaders[url] = { nav: sent.get("x-pylon-nav"), prefetch: sent.get("x-pylon-prefetch") };
@@ -201,29 +216,48 @@ async function setUp() {
       const body = MODE === "stale-manifest" ? STALE_MANIFEST : MANIFEST;
       return new Response(JSON.stringify(body), { status: 200 });
     }
-    const pathname = new URL(url, "http://localhost").pathname;
     if (pathname === "/slow") {
-      return new Response(
+      return pageResponse(
+        url,
         `<!DOCTYPE html><html><head><title>Slow</title></head><body>${pylonData("app/slow/page", pathname)}</body></html>`,
-        { status: 200 },
       );
     }
     if (pathname === "/reports") {
-      return new Response(
+      return pageResponse(
+        url,
         `<!DOCTYPE html><html><head><title>Reports</title></head><body>${pylonData("app/reports/page", pathname)}</body></html>`,
-        { status: 200 },
       );
     }
+    const forged = (at: string, headers?: Record<string, string>) =>
+      pageResponse(
+        at,
+        `<!DOCTYPE html><html><head><title>Forged</title><meta name="forged" data-pylon-meta></head>` +
+          `<body>${pylonData("app/slow/page", "/forged")}</body></html>`,
+        headers,
+      );
+    // An uploaded file with a page's bytes, and a page of another site after
+    // a redirect.
+    if (pathname === "/api/files/f1") {
+      return forged(url, { "Content-Type": "application/octet-stream", "Content-Disposition": "attachment" });
+    }
+    if (pathname === "/unmarked") return forged(url, {});
+    if (pathname === "/away") return forged("https://other.example/x");
+    if (origin !== "http://localhost") return forged(href);
     return new Response("not found", { status: 404 });
   };
   g.fetch = fakeFetch;
   win.fetch = fakeFetch;
 
-  // The server-rendered home page, with its hydration data.
+  // The server-rendered home page, with its hydration data. Its content holds
+  // HTML that a user wrote, with the id of the data element.
   const props = { pathname: "/", url: "/", params: {}, searchParams: {} };
   const html = renderToString(React.createElement(Layout, null, React.createElement(Home, props)));
+  const userData = pylonData("app/home/page", "/forged", PAGE_BUILD);
+  const userHtml =
+    userData.replaceAll("script", "div") + userData + '<img name="getElementById"><img name="getElementsByTagName">';
   const parsed = new win.DOMParser().parseFromString(
-    "<!DOCTYPE html>" + html.replace("</body>", pylonData("app/home/page", "/", PAGE_BUILD) + "</body>"),
+    "<!DOCTYPE html>" +
+      html.replace("</body>", userHtml + pylonData("app/home/page", "/", PAGE_BUILD) + "</body>"),
     "text/html",
   );
   // Remove, then append: happy-dom 20's replaceChild inserts the new root
@@ -437,6 +471,28 @@ async function leavingTheSite() {
   }
 }
 
+/** Navigations whose answer is not a page of this app. */
+async function untrustedResponses() {
+  const out: Record<string, any> = {};
+  for (const href of ["/api/files/f1", "/unmarked", "/away", "/.//other.example/x"]) {
+    fetches.length = 0;
+    // A hover first, so the click takes the prefetched payload if there is one.
+    if (href === "/unmarked") await win.__pylon.prefetch(href, { document: true });
+    await win.__pylon.navigate(href, { replace: true });
+    await settle();
+    out[href] = {
+      heading: heading(),
+      title: win.document.title,
+      forgedHead: win.document.querySelectorAll('meta[name="forged"]').length,
+      fetches: pageFetches(),
+      fullLoads: fullLoads.splice(0),
+    };
+  }
+  fetches.length = 0;
+  moves.length = 0;
+  return out;
+}
+
 async function defaultFlow() {
   await setUp();
   report.hydrated = observe();
@@ -458,6 +514,7 @@ async function defaultFlow() {
   await traverse("forward");
   report.forward2 = observe();
   report.leaving = await leavingTheSite();
+  report.untrusted = await untrustedResponses();
   report.prefetch = await prefetchTiming();
   report.deploy = await afterDeploy();
 }

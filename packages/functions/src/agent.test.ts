@@ -887,6 +887,7 @@ describe("agent loop", () => {
   test("a continued run uses its stored context; a new invocation context replaces it", async () => {
     const runs: unknown[] = [];
     const def = agent({
+      canUseContext: () => true,
       tools: {
         whoami: {
           description: "who",

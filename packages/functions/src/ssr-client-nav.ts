@@ -151,3 +151,88 @@ export function carriedPageProps(
     cookies: {},
   };
 }
+
+/** The document fields `pageDataElement` reads. */
+interface PageDocument {
+  getElementsByTagName(name: string): ArrayLike<PageElement>;
+}
+interface PageElement {
+  namespaceURI: string | null;
+  textContent: string | null;
+  getAttribute(name: string): string | null;
+}
+
+/**
+ * The script element that holds a document's page data.
+ *
+ * Page content can contain HTML that users wrote, and that HTML can repeat
+ * any id. The server appends the page data after React's whole stream (also
+ * after the late content of <Suspense> boundaries, which arrives in that
+ * stream), so nothing a page renders comes after it. The page data is thus
+ * the last JSON script with the id, whatever the page content holds.
+ *
+ * The lookup goes through the prototype: an `<img name="getElementById">` in
+ * the page replaces the method of that name on `document`.
+ */
+export function pageDataElement<D extends PageDocument>(doc: D): PageElement | null {
+  const proto = (globalThis as { Document?: { prototype: PageDocument } }).Document?.prototype;
+  const lookup = proto ? proto.getElementsByTagName : doc.getElementsByTagName;
+  const scripts = lookup.call(doc, "script");
+  for (let i = scripts.length - 1; i >= 0; i--) {
+    const el = scripts[i]!;
+    if (
+      el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+      el.getAttribute("id") === "__PYLON_DATA__" &&
+      el.getAttribute("type") === "application/json"
+    ) {
+      return el;
+    }
+  }
+  return null;
+}
+
+/** The header a server puts on the navigation response of a page. */
+export const NAV_RESPONSE_HEADER = "X-Pylon-Nav";
+
+/** Whether the server marked `res` as the navigation response of a page. */
+export function isMarkedPage(res: { headers: { get(name: string): string | null } }): boolean {
+  return res.headers.get(NAV_RESPONSE_HEADER) === "1";
+}
+
+/**
+ * Whether a navigation may take page data and head tags from `res`. The
+ * response must come from this origin, after redirects too, and carry the
+ * server's page mark.
+ *
+ * `serverMarks` is false while the page has not seen a server that sends the
+ * mark. An app can run on an older server than its client was built with;
+ * its pages are then recognized as documents the browser itself would open
+ * as HTML on this origin. An uploaded file never is one: the server sends it
+ * as a download, or in a sandbox.
+ */
+export function isPageResponse(
+  res: { ok: boolean; url: string; headers: { get(name: string): string | null } },
+  origin: string,
+  serverMarks: boolean,
+): boolean {
+  if (!res.ok) return false;
+  try {
+    if (new URL(res.url).origin !== origin) return false;
+  } catch {
+    return false;
+  }
+  if (isMarkedPage(res)) return true;
+  if (serverMarks) return false;
+  const type = (res.headers.get("Content-Type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (type !== "text/html" || res.headers.get("Content-Disposition") !== null) return false;
+  return !/\bsandbox\b/i.test(res.headers.get("Content-Security-Policy") ?? "");
+}
+
+/**
+ * The address of a page on this origin, with the origin in it. A path alone
+ * is not enough: `new URL("/.//host/x")` has this origin and the path
+ * `//host/x`, which fetch and history read as another host.
+ */
+export function pageAddress(url: { origin: string; pathname: string; search: string }): string {
+  return url.origin + url.pathname + url.search;
+}

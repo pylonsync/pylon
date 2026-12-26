@@ -1,5 +1,5 @@
-//! Durable ledgers of wrong sign-in code guesses, for the per-identifier
-//! limit in [`pylon_auth::code_policy`].
+//! Durable ledgers of wrong sign-in code guesses and of sends, for the
+//! limits in [`pylon_auth::code_policy`].
 //!
 //! - [`SqliteCodeFailureLedger`]: same SQLite file as sessions and magic
 //!   codes (`PYLON_SESSION_DB`).
@@ -9,8 +9,8 @@
 //! The count must survive a restart or deploy. An in-memory count would
 //! reset to zero and give an attacker a new daily budget each time.
 //!
-//! One row per wrong guess. Rows older than the 24-hour window are pruned
-//! on every write, so a table holds at most one window of failures.
+//! One row per event. Rows older than the 24-hour window are pruned
+//! on every write, so a table holds at most one window of events.
 
 use std::sync::{Arc, Mutex};
 
@@ -215,7 +215,7 @@ mod pg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pylon_auth::code_policy::{CodeGuard, CodePolicy, FAILURE_WINDOW_SECS};
+    use pylon_auth::code_policy::{CodeGuard, CodePolicy, SendPlan, FAILURE_WINDOW_SECS};
 
     #[test]
     fn sqlite_records_counts_clears_and_prunes() {
@@ -247,36 +247,13 @@ mod tests {
         }
         let l = SqliteCodeFailureLedger::open(path).unwrap();
         assert_eq!(l.count_since("email:a@b.com", 0), 10);
+        // The next code is long, until the guesses leave the window.
         let guard = CodeGuard::new(CodePolicy::new(4).unwrap(), Arc::new(l));
-        assert!(guard.locked_for("email:a@b.com", 2_000).is_some());
-        assert_eq!(
-            guard.locked_for("email:a@b.com", 1_001 + FAILURE_WINDOW_SECS),
-            None
-        );
-    }
-
-    #[test]
-    fn sqlite_ledger_locks_a_magic_code_store() {
-        let ledger: Arc<dyn CodeFailureLedger> =
-            Arc::new(SqliteCodeFailureLedger::in_memory().unwrap());
-        let store = pylon_auth::MagicCodeStore::new()
-            .with_guard(CodeGuard::new(CodePolicy::new(4).unwrap(), ledger.clone()));
-        let code = store.try_create("a@b.com").unwrap();
-        let bad = if code == "0000" { "0001" } else { "0000" };
-        for _ in 0..5 {
-            let _ = store.try_verify("a@b.com", bad);
-        }
-        assert_eq!(ledger.count_since("email:a@b.com", 0), 5);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        for _ in 0..5 {
-            ledger.record("email:a@b.com", now);
-        }
-        assert!(matches!(
-            store.try_create("a@b.com"),
-            Err(pylon_auth::MagicCodeError::Locked { .. })
-        ));
+        let digits = |now| match guard.plan_send("email:a@b.com", None, None, 60, now) {
+            SendPlan::Issue(code) => code.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(digits(2_000), 12);
+        assert_eq!(digits(1_001 + FAILURE_WINDOW_SECS), 4);
     }
 }

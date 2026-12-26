@@ -111,7 +111,50 @@ Errors:
 
 ## Changing the address
 
-`POST /api/auth/email/change/request` with `{"newEmail": "..."}` emails a link to the new address. The link opens `<public-url>/email-change/confirm?token=<token>`, a page in your app. The email names the account that asked for the change.
+A session is not enough to change the address. The user also gives one fresh proof. The account decides which one:
+
+| The account has | `method` | Field in the request |
+| --- | --- | --- |
+| Verified TOTP | `totp` | `code`: a TOTP code or a backup code |
+| A password, no TOTP | `password` | `currentPassword` |
+| A verified email only | `email_code` | `emailCode`: a code sent to the current address |
+| None of these (phone or wallet) | `recent_sign_in` | None. The user must have signed in during the last 10 minutes. A session refresh does not count as a sign-in |
+
+Send `POST /api/auth/email/change/request` with the new address. Without the proof it answers `401` and names the method:
+
+```json
+{ "error": { "code": "PROOF_REQUIRED", "message": "Enter your current password to change the email address.", "method": "password" } }
+```
+
+Show the input for that `method`, then send the request again:
+
+```ts
+import { ApiError, requestEmailChange, sendEmailChangeCode } from "@pylonsync/client";
+
+try {
+  await requestEmailChange("new@example.com");
+} catch (err) {
+  if (!(err instanceof ApiError) || err.code !== "PROOF_REQUIRED") throw err;
+  if (err.method === "email_code") await sendEmailChangeCode();
+  showProofInput(err.method); // your UI
+}
+
+await requestEmailChange("new@example.com", { currentPassword });
+```
+
+`@pylonsync/react-native` has the same functions, with `AuthError` as the error class. Over HTTP, `POST /api/auth/email/change/send-code` sends the code to the current address and answers `{ "sent": true, "email": "...", "codeLength": 6 }`.
+
+The request answers `{ "sent": true }`, also when another account uses the address. Errors of the proof carry `method` too:
+
+| Status | Code | Reason |
+| --- | --- | --- |
+| 401 | `PROOF_REQUIRED` | The request has no proof, or the sign-in is more than 10 minutes old |
+| 401 | `INVALID_TOTP_CODE`, `WRONG_PASSWORD`, `INVALID_CODE` | The proof is wrong |
+| 400 | `EMAIL_CODE_NOT_ACCEPTED` | `send-code` for an account that uses another method |
+| 400 | `INVALID_EMAIL` | `newEmail` is not an address |
+| 429 | `RATE_LIMITED` | Too many attempts |
+
+Pylon emails a link to the new address. The link opens `<public-url>/email-change/confirm?token=<token>`, a page in your app. The email names the account that asked for the change.
 
 The page posts the token from the same signed-in browser:
 
@@ -123,7 +166,13 @@ await fetch("/api/auth/email/change/confirm", {
 });
 ```
 
-The link alone changes nothing. The request needs a session of the user who asked for the change. When the user opens the link in a browser where they are signed out, send them to your sign-in page and post the token after they sign in. Pylon then changes `email`, stamps `emailVerified`, ends the user's other sessions, and answers with a new session in `token`.
+The link alone changes nothing. The request needs a session of the user who asked for the change. When the user opens the link in a browser where they are signed out, send them to your sign-in page and post the token after they sign in. Pylon then changes `email`, stamps `emailVerified`, ends every session, trusted device and OIDC grant of the user, and voids their other pending email changes. The answer has a new session in `token`:
+
+```json
+{ "changed": true, "email": "new@example.com", "token": "pylon_...", "user_id": "usr_xyz", "expires_at": 1735689600 }
+```
+
+The old address gets a notice with a masked form of the new one (`ne***@example.com`). To change the two emails, set `PYLON_EMAIL_TEMPLATE_EMAIL_CHANGE_CODE_SUBJECT` and `_BODY` (`{{code}}`, `{{app_name}}`), and `PYLON_EMAIL_TEMPLATE_EMAIL_CHANGED_SUBJECT` and `_BODY` (`{{new_email}}`, `{{app_name}}`).
 
 | Status | Code | Reason |
 | --- | --- | --- |
@@ -131,6 +180,7 @@ The link alone changes nothing. The request needs a session of the user who aske
 | 403 | `WRONG_ACCOUNT` | Another account asked for the change. The link still works for that account |
 | 401 | `INVALID_TOKEN` | Wrong, expired, or used token |
 | 404 | `USER_NOT_FOUND` | The account was deleted |
+| 409 | `ACCOUNT_CHANGED` | The account changed at the same time. Request the change again |
 
 ## Accounts registered before the address was verified
 
@@ -184,7 +234,7 @@ Pylon does not add `auth.emailVerified` to the policy DSL today. The field lives
 
 ## Security guarantees
 
-- **Code generation, comparison, throttling shared with [magic-codes](/auth/magic-codes)** — numeric (6 digits by default, `PYLON_AUTH_CODE_LENGTH`), 10-minute TTL, burn-after-5-wrong-attempts, the same daily wrong-guess limit per email (`429 CODE_LOCKED`), constant-time comparison.
+- **Code generation, comparison, throttling shared with [magic-codes](/auth/magic-codes)** — numeric (6 digits by default, `PYLON_AUTH_CODE_LENGTH`), 10-minute TTL, burn-after-5-wrong-attempts, the same [daily wrong-guess limit](/auth/magic-codes#wrong-guess-limit) per email, constant-time comparison.
 - **Session-gated** — only the authenticated user can request and verify their own email. There is no admin override. To mark an email verified from another process, write the User row directly with admin auth.
 - **ISO 8601 timestamp format** — `pylon_kernel::util::now_iso()` produces `2026-01-15T10:30:00Z`. An email is verified only when `emailVerified` is non-null.
 

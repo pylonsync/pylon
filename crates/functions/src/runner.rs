@@ -40,7 +40,7 @@ impl Drop for CallRoute {
 use pylon_http::DataStore;
 
 use crate::protocol::*;
-use crate::trace::{TraceBuilder, TraceLog};
+use crate::trace::{RawResponseOrigin, TraceBuilder, TraceLog};
 
 /// Default ceiling on how long a single function call may go without
 /// producing a frame (an IDLE timeout — activity restarts it). Holds the
@@ -598,6 +598,9 @@ pub struct FnRunner {
     /// app's `workflows/` dir). Repopulated on every start/respawn; the
     /// host registers them with the WorkflowEngine.
     workflows: Mutex<Vec<crate::protocol::WorkflowInfo>>,
+    /// Whether the runtime says which results its `ctx.response` helper
+    /// built (`ReadyMessage::raw_responses`). Set on every start/respawn.
+    reports_raw_responses: AtomicBool,
     /// When the runner last went from idle to busy (ms epoch). Paired with
     /// `heard` in the health probe: silence is measured from
     /// max(last frame from the child, start of the current busy period),
@@ -641,6 +644,7 @@ impl FnRunner {
             policy_gate: Mutex::new(None),
             per_fn_timeouts: Mutex::new(std::collections::HashMap::new()),
             workflows: Mutex::new(Vec::new()),
+            reports_raw_responses: AtomicBool::new(false),
             busy_since: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -900,13 +904,15 @@ impl FnRunner {
             // App code gets neither.
             .env_remove("PYLON_SERVICES_TOKEN")
             .env_remove("PYLON_STUDIO_TOKEN")
+            // Tells the runtime that its first line of stdin is the token.
+            .env("PYLON_FRAME_TOKEN", "stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("Failed to start function runner: {e}"))?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| kill_and_msg(&mut child, "Failed to capture stdin".to_string()))?;
@@ -914,6 +920,13 @@ impl FnRunner {
             .stdout
             .take()
             .ok_or_else(|| kill_and_msg(&mut child, "Failed to capture stdout".to_string()))?;
+
+        // A runtime from before the token ignores the line. A child that
+        // reads no stdin can be gone already; the handshake reports that.
+        let marks = FrameMarks::new();
+        let _ = stdin
+            .write_all(format!("{}\n", marks.token).as_bytes())
+            .and_then(|()| stdin.flush());
 
         // A fresh demux table for THIS child. The reader routes call messages
         // here by call_id; the one-shot `Ready` (no call_id) goes to ready_tx.
@@ -929,6 +942,7 @@ impl FnRunner {
             .spawn(move || {
                 reader_loop(
                     BufReader::new(stdout),
+                    marks,
                     routes_for_reader,
                     ready_tx,
                     heard_for_reader,
@@ -963,6 +977,8 @@ impl FnRunner {
                 // same handshake; the host registers them with the
                 // WorkflowEngine after spawn (see try_spawn_functions).
                 *self.workflows.lock().unwrap() = r.workflows;
+                self.reports_raw_responses
+                    .store(r.raw_responses, Ordering::Release);
                 r.functions
             }
             other => {
@@ -2844,7 +2860,14 @@ impl FnRunner {
                 }
 
                 TsMessage::Return(ret) if ret.call_id == call_id => {
-                    let fn_trace = trace.finish_ok_ref(&ret.value);
+                    let mut fn_trace = trace.finish_ok_ref(&ret.value);
+                    fn_trace.raw_response = if ret.raw_response {
+                        RawResponseOrigin::Helper
+                    } else if self.reports_raw_responses.load(Ordering::Acquire) {
+                        RawResponseOrigin::Data
+                    } else {
+                        RawResponseOrigin::Unknown
+                    };
                     self.trace_log.push(fn_trace.clone());
                     return Ok((ret.value, fn_trace));
                 }
@@ -3341,8 +3364,46 @@ fn drain_to_newline<R: BufRead>(r: &mut R) -> std::io::Result<bool> {
     }
 }
 
+/// Tells the runtime's frames from anything else on the child's stdout.
+///
+/// The host gives each child a random token, and the runtime starts each
+/// frame with it. A runtime from before the token sends plain frames, which
+/// count until the first line with the token. The runtime sends that line
+/// before it loads any app code.
+struct FrameMarks {
+    token: String,
+    seen: bool,
+}
+
+impl FrameMarks {
+    fn new() -> Self {
+        let bytes: [u8; 32] = rand::random();
+        // The first letter keeps the line from being JSON.
+        let mut token = String::from("frame-");
+        for b in bytes {
+            token.push_str(&format!("{b:02x}"));
+        }
+        Self { token, seen: false }
+    }
+
+    /// The JSON of the frame in `line`, or `None` when the line is not a
+    /// frame. Output without a final newline can stand before the token.
+    fn frame<'a>(&mut self, line: &'a [u8]) -> Option<&'a [u8]> {
+        let token = self.token.as_bytes();
+        match line.windows(token.len()).position(|w| w == token) {
+            Some(at) => {
+                self.seen = true;
+                Some(&line[at + token.len()..])
+            }
+            None if self.seen => None,
+            None => Some(line),
+        }
+    }
+}
+
 fn reader_loop(
     mut stdout: BufReader<std::process::ChildStdout>,
+    mut marks: FrameMarks,
     routes: Arc<RouteTable>,
     ready_tx: Sender<TsMessage>,
     heard: Arc<Heard>,
@@ -3359,9 +3420,20 @@ fn reader_loop(
                 continue;
             }
         };
+        let Some(frame) = marks.frame(&buf) else {
+            tracing::warn!(
+                "[functions] A line on the runtime's stdout is not from the runtime. It is ignored: {:?}",
+                String::from_utf8_lossy(&buf).trim()
+            );
+            continue;
+        };
+        // The line that only announces the token.
+        if frame.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         // `from_slice` tolerates the trailing newline (whitespace). Bytes, not a
         // String, so a non-UTF-8 frame is a parse error we skip — not a panic.
-        match serde_json::from_slice::<TsMessage>(&buf) {
+        match serde_json::from_slice::<TsMessage>(frame) {
             Ok(msg) => {
                 heard.record(&msg);
                 if !matches!(msg, TsMessage::Pong) {
@@ -3371,7 +3443,7 @@ fn reader_loop(
             Err(e) => {
                 tracing::warn!(
                     "[functions] Skipping unparseable line from Bun runtime: {e} (line={:?})",
-                    String::from_utf8_lossy(&buf).trim()
+                    String::from_utf8_lossy(frame).trim()
                 );
             }
         }
@@ -4326,6 +4398,21 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_runtime_sends_only_marked_frames() {
+        let mut marks = FrameMarks::new();
+        assert_ne!(marks.token, FrameMarks::new().token);
+        let marked = format!("printed text{} {{}}\n", marks.token);
+
+        // A runtime from before the token never marks a frame.
+        assert_eq!(
+            marks.frame(b"{\"type\":\"pong\"}\n"),
+            Some(&b"{\"type\":\"pong\"}\n"[..])
+        );
+        assert_eq!(marks.frame(marked.as_bytes()), Some(&b" {}\n"[..]));
+        assert_eq!(marks.frame(b"{\"type\":\"pong\"}\n"), None);
+    }
+
+    #[test]
     fn per_function_timeout_overrides_global_and_feeds_supervisor() {
         use crate::registry::{FnAuthMode, FnDef};
         let def = |name: &str, t: Option<u64>| FnDef {
@@ -4381,6 +4468,7 @@ mod tests {
             TsMessage::Return(ReturnMessage {
                 call_id: id.to_string(),
                 value: serde_json::json!(id),
+                raw_response: false,
             })
         };
 
@@ -4402,6 +4490,7 @@ mod tests {
             TsMessage::Ready(ReadyMessage {
                 functions: vec![],
                 workflows: vec![],
+                raw_responses: false,
                 error: None,
             }),
         );
@@ -4427,6 +4516,7 @@ mod tests {
             TsMessage::Ready(ReadyMessage {
                 functions: vec![],
                 workflows: vec![],
+                raw_responses: false,
                 error: None,
             })
             .call_id(),
@@ -4436,6 +4526,7 @@ mod tests {
             TsMessage::Return(ReturnMessage {
                 call_id: "c_1".into(),
                 value: serde_json::Value::Null,
+                raw_response: false,
             })
             .call_id(),
             Some("c_1")

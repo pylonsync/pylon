@@ -46,7 +46,14 @@ Content-Type: application/json
 { "id_token": "<jwt>", "access_token": "<IdP access token>" }
 ```
 
-`<provider>` is the app's OIDC provider name (`PYLON_OAUTH_<NAME>_OIDC_ISSUER`). The app checks the token against the IdP's published keys: signature, issuer, audience (its own client id) and expiry. The email must be verified. The sign-in then runs the same path as the browser callback, including the org federation mirror from the `orgs` claim. The answer is `{ token, user_id, expires_at, provider }`; send the token as `Authorization: Bearer`.
+`<provider>` is the app's OIDC provider name (`PYLON_OAUTH_<NAME>_OIDC_ISSUER`). The app checks the token against the IdP's published keys: signature, issuer, audience (its own client id) and expiry. The email must be verified. The sign-in then runs the same path as the browser callback, including the org federation mirror. The answer is `{ token, user_id, expires_at, provider }`; send the token as `Authorization: Bearer`.
+
+Send the `access_token` that came with the id_token. The app reads the user's workspaces from the IdP with it. The `orgs` claim of the id_token is not used, because it can be out of date. Without an access token the user signs in and their workspaces stay as they are, so a new user has none.
+
+| Status | Code | Reason |
+| --- | --- | --- |
+| 401 | `INVALID_ACCESS_TOKEN` | The access token is not valid, or belongs to another sign-in |
+| 502 | `PROVIDER_UNAVAILABLE` | The IdP did not answer. Try again |
 
 Unless `auth.org.federation` sets `removeMissing: false`, a membership that came from the IdP needs the IdP to keep confirming it. The app asks the IdP at most every 5 minutes while the user is active. The membership ends when the IdP no longer lists the org, or when the IdP ends the user's grant. When the IdP cannot be reached, the membership counts for 7 days after the last answer.
 

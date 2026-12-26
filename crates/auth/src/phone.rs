@@ -3,7 +3,7 @@
 //! Mirror of the email magic-code flow but with phone numbers as
 //! the identity. Same code shape (numeric, 6 digits by default — see
 //! [`crate::code_policy`]), same expiry (10 min), same single-use
-//! semantics, same per-identifier wrong-guess limit. Pluggable SMS transport
+//! semantics, same per-identifier wrong-guess limits. Pluggable SMS transport
 //! lets apps use Twilio / MessageBird / a webhook.
 //!
 //! Phone numbers are E.164-normalized (`+15551234567`) before any
@@ -24,6 +24,10 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::code_policy::{
+    phone_key, source_of, typed_code, Guess, LiveCode, SendPlan, CODE_TTL_SECS, MAX_ATTEMPTS,
+};
+
 /// Stored pending code. Same shape as MagicCode but keyed on phone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhoneCode {
@@ -43,12 +47,9 @@ pub enum PhoneCodeError {
     NotFound,
     Expired,
     BadCode,
+    /// The code no longer works: too many wrong guesses. A new one does.
     TooManyAttempts,
     Throttled {
-        retry_after_secs: u64,
-    },
-    /// This phone has used its wrong-guess budget for the last 24 hours.
-    Locked {
         retry_after_secs: u64,
     },
     InvalidPhone,
@@ -65,9 +66,6 @@ impl std::fmt::Display for PhoneCodeError {
             Self::TooManyAttempts => f.write_str("too many failed attempts; request a new code"),
             Self::Throttled { retry_after_secs } => {
                 write!(f, "wait {retry_after_secs}s before requesting another code")
-            }
-            Self::Locked { retry_after_secs } => {
-                write!(f, "too many wrong codes; try again in {retry_after_secs}s")
             }
             Self::InvalidPhone => f.write_str("phone number not in E.164 format"),
             Self::StorageError => f.write_str("temporary storage error; please retry"),
@@ -188,9 +186,7 @@ impl Default for PhoneCodeStore {
 }
 
 impl PhoneCodeStore {
-    const TTL_SECS: u64 = 10 * 60;
     const RESEND_THROTTLE_SECS: u64 = 30;
-    const MAX_ATTEMPTS: u32 = 5;
 
     pub fn new() -> Self {
         Self::with_backend(Box::new(InMemoryPhoneCodeBackend::default()))
@@ -209,32 +205,57 @@ impl PhoneCodeStore {
         self
     }
 
-    /// Digits per code (`PYLON_AUTH_CODE_LENGTH`, 6 by default).
-    pub fn code_length(&self) -> u8 {
-        self.guard.policy.length()
+    /// [`Self::try_create_from`] an unknown network.
+    pub fn try_create(&self, phone: &str) -> Result<String, PhoneCodeError> {
+        self.try_create_from(phone, "")
     }
 
-    /// Generate + store a code, returning it for the caller to send via
-    /// SMS. Throttled to one request per 30 seconds per phone to make
-    /// SMS-cost-bombing impractical, and refused while the phone is over
-    /// its wrong-guess limit.
-    pub fn try_create(&self, phone: &str) -> Result<String, PhoneCodeError> {
+    /// The code to send to `phone` for a request from `peer_ip`: a new one, or
+    /// the live one while it is recent
+    /// ([`crate::code_policy::CodeGuard::plan_send`]). Two sends to one phone
+    /// are at least 30 seconds apart.
+    pub fn try_create_from(&self, phone: &str, peer_ip: &str) -> Result<String, PhoneCodeError> {
+        self.create_at(phone, peer_ip, now_secs())
+    }
+
+    fn create_at(&self, phone: &str, peer_ip: &str, now: u64) -> Result<String, PhoneCodeError> {
         let normalized = normalize(phone).ok_or(PhoneCodeError::InvalidPhone)?;
-        let now = now_secs();
-        if let Some(retry_after_secs) = self
-            .guard
-            .locked_for(&crate::code_policy::phone_key(&normalized), now)
-        {
-            return Err(PhoneCodeError::Locked { retry_after_secs });
-        }
-        let code = self.guard.policy.generate();
+        let key = phone_key(&normalized);
+        let _one_at_a_time = self.guard.lock(&key);
+        let source = source_of(peer_ip);
+        let stored = self
+            .backend
+            .get(&normalized)
+            .map_err(|_| PhoneCodeError::StorageError)?
+            .filter(|c| c.expires_at > now);
+        let live = stored.as_ref().map(|c| LiveCode {
+            code: &c.code,
+            issued_at: c.issued_at,
+            attempts: c.attempts,
+        });
+        let plan = self.guard.plan_send(
+            &key,
+            source.as_deref(),
+            live,
+            Self::RESEND_THROTTLE_SECS,
+            now,
+        );
+        let code = match (plan, stored) {
+            (SendPlan::Wait(retry_after_secs), _) => {
+                return Err(PhoneCodeError::Throttled { retry_after_secs })
+            }
+            (SendPlan::Resend, Some(stored)) => return Ok(stored.code),
+            (SendPlan::Resend, None) => return Err(PhoneCodeError::NotFound),
+            (SendPlan::Issue(code), _) => code,
+        };
         let pc = PhoneCode {
             phone: normalized.clone(),
             code: code.clone(),
             issued_at: now,
-            expires_at: now + Self::TTL_SECS,
+            expires_at: now + CODE_TTL_SECS,
             attempts: 0,
         };
+        // Another server can have stored a code since the read above.
         match self
             .backend
             .put(&normalized, &pc, Self::RESEND_THROTTLE_SECS, now)
@@ -245,60 +266,70 @@ impl PhoneCodeStore {
         }
     }
 
-    /// Verify a code. Equalizes timing between "no pending code"
-    /// and "wrong code" paths by always running a constant-time
-    /// compare against a dummy value when the lookup misses, so
-    /// an attacker can't enumerate which phone numbers have
-    /// requested codes.
+    /// [`Self::try_verify_from`] an unknown network.
     pub fn try_verify(&self, phone: &str, code: &str) -> Result<(), PhoneCodeError> {
+        self.try_verify_from(phone, code, "")
+    }
+
+    /// Verify and consume a code. A guess from `peer_ip` counts toward the
+    /// limits of [`crate::code_policy`]; past them, a code of the configured
+    /// length returns `TooManyAttempts` and the next code is long.
+    ///
+    /// The path with no pending code runs the same constant-time compare, so
+    /// the response time does not tell which numbers have requested codes.
+    pub fn try_verify_from(
+        &self,
+        phone: &str,
+        code: &str,
+        peer_ip: &str,
+    ) -> Result<(), PhoneCodeError> {
+        self.verify_at(phone, code, peer_ip, now_secs())
+    }
+
+    fn verify_at(
+        &self,
+        phone: &str,
+        code: &str,
+        peer_ip: &str,
+        now: u64,
+    ) -> Result<(), PhoneCodeError> {
         let normalized = normalize(phone).ok_or(PhoneCodeError::InvalidPhone)?;
-        let now = now_secs();
-        let key = crate::code_policy::phone_key(&normalized);
-        if let Some(retry_after_secs) = self.guard.locked_for(&key, now) {
-            // Same compare cost as a real verify; never accepts.
-            let _ = crate::constant_time_eq(b"nocode", code.trim().as_bytes());
-            return Err(PhoneCodeError::Locked { retry_after_secs });
-        }
-        let entry = self
+        let code = typed_code(code);
+        let key = phone_key(&normalized);
+        let _one_at_a_time = self.guard.lock(&key);
+        let Some(entry) = self
             .backend
             .get(&normalized)
-            .map_err(|_| PhoneCodeError::StorageError)?;
-        match entry {
-            None => {
-                // P3-2 (codex Wave-5 review): equalize timing.
-                let _ = crate::constant_time_eq(b"nocode", code.trim().as_bytes());
-                Err(PhoneCodeError::NotFound)
-            }
-            Some(mut entry) => {
-                if entry.expires_at <= now {
-                    self.backend.remove(&normalized);
-                    return Err(PhoneCodeError::Expired);
-                }
-                if entry.attempts >= Self::MAX_ATTEMPTS {
-                    self.backend.remove(&normalized);
-                    return Err(PhoneCodeError::TooManyAttempts);
-                }
-                let submitted = code.trim();
-                let ok = crate::constant_time_eq(entry.code.as_bytes(), submitted.as_bytes());
-                if ok {
-                    match self.backend.consume(&normalized, submitted, now) {
-                        Ok(true) => {
-                            self.guard.record_success(&key);
-                            Ok(())
-                        }
-                        Ok(false) => Err(PhoneCodeError::NotFound),
-                        Err(_) => Err(PhoneCodeError::StorageError),
-                    }
-                } else {
-                    entry.attempts += 1;
-                    self.guard.record_failure(&key, now);
-                    self.backend.put_attempts(&normalized, entry.attempts);
-                    if entry.attempts >= Self::MAX_ATTEMPTS {
-                        self.backend.remove(&normalized);
+            .map_err(|_| PhoneCodeError::StorageError)?
+        else {
+            let _ = crate::constant_time_eq(b"nocode", code.as_bytes());
+            return Err(PhoneCodeError::NotFound);
+        };
+        if entry.expires_at <= now {
+            self.backend.remove(&normalized);
+            return Err(PhoneCodeError::Expired);
+        }
+        let live = LiveCode {
+            code: &entry.code,
+            issued_at: entry.issued_at,
+            attempts: entry.attempts,
+        };
+        let source = source_of(peer_ip);
+        match self.guard.guess(&key, source.as_deref(), live, &code, now) {
+            Guess::Correct => match self.backend.consume(&normalized, &code, now) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(PhoneCodeError::NotFound),
+                Err(_) => Err(PhoneCodeError::StorageError),
+            },
+            Guess::Refused => Err(PhoneCodeError::TooManyAttempts),
+            Guess::Wrong { counted } => {
+                if counted {
+                    self.backend.put_attempts(&normalized, entry.attempts + 1);
+                    if entry.attempts + 1 >= MAX_ATTEMPTS {
                         return Err(PhoneCodeError::TooManyAttempts);
                     }
-                    Err(PhoneCodeError::BadCode)
                 }
+                Err(PhoneCodeError::BadCode)
             }
         }
     }
@@ -432,7 +463,6 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_policy::CodeFailureLedger;
 
     #[test]
     fn normalize_strips_formatting() {
@@ -490,10 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn too_many_attempts_locks() {
+    fn too_many_attempts_burn_the_code() {
         let store = PhoneCodeStore::new();
         let _ = store.try_create("+15551234567").unwrap();
-        for _ in 0..PhoneCodeStore::MAX_ATTEMPTS - 1 {
+        for _ in 0..MAX_ATTEMPTS - 1 {
             let _ = store.try_verify("+15551234567", "000000");
         }
         // Last failure flips to TooManyAttempts.
@@ -523,63 +553,48 @@ mod tests {
         assert!(matches!(err, PhoneCodeError::Throttled { .. }));
     }
 
-    fn four_digit_store() -> (
-        PhoneCodeStore,
-        std::sync::Arc<crate::code_policy::InMemoryCodeFailureLedger>,
-    ) {
-        use crate::code_policy::{CodeGuard, CodePolicy, InMemoryCodeFailureLedger};
-        let ledger = std::sync::Arc::new(InMemoryCodeFailureLedger::new());
-        let guard = CodeGuard::new(CodePolicy::new(4).unwrap(), ledger.clone());
-        (PhoneCodeStore::new().with_guard(guard), ledger)
-    }
-
     #[test]
     fn phone_code_uses_the_configured_length() {
-        let (store, _) = four_digit_store();
-        assert_eq!(store.code_length(), 4);
+        use crate::code_policy::{CodeGuard, CodePolicy, InMemoryCodeFailureLedger};
+        let ledger = std::sync::Arc::new(InMemoryCodeFailureLedger::new());
+        let store =
+            PhoneCodeStore::new().with_guard(CodeGuard::new(CodePolicy::new(4).unwrap(), ledger));
         let code = store.try_create("+15551234567").unwrap();
         assert_eq!(code.len(), 4);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
     }
 
+    /// Strangers on many networks burn every short code. The owner still
+    /// signs in with the code from their phone.
     #[test]
-    fn phone_wrong_guesses_are_recorded_and_success_clears_them() {
-        let (store, ledger) = four_digit_store();
-        let code = store.try_create("+15551234567").unwrap();
-        let bad = if code == "0000" { "0001" } else { "0000" };
-        assert_eq!(
-            store.try_verify("+1 555 123 4567", bad),
-            Err(PhoneCodeError::BadCode)
-        );
-        assert_eq!(ledger.count_since("phone:+15551234567", 0), 1);
-        store.try_verify("+15551234567", &code).unwrap();
-        assert_eq!(ledger.count_since("phone:+15551234567", 0), 0);
-    }
-
-    #[test]
-    fn phone_locked_number_gets_no_code_and_no_verify() {
-        let (store, ledger) = four_digit_store();
-        let code = store.try_create("+15551234567").unwrap();
-        let now = now_secs();
-        for _ in 0..10 {
-            ledger.record("phone:+15551234567", now);
+    fn phone_owner_signs_in_while_strangers_guess() {
+        let store = PhoneCodeStore::new();
+        let phone = "+15551234567";
+        let start = 1_000_000;
+        let mut now = start;
+        let mut compared = 0;
+        let mut signed_in = false;
+        while now < start + 24 * 60 * 60 && !signed_in {
+            let Ok(code) = store.create_at(phone, "198.51.100.4", now) else {
+                now += 30;
+                continue;
+            };
+            let wrong = if code.starts_with('0') { "1" } else { "0" }.to_string() + &code[1..];
+            for guess in 0..200u64 {
+                let stranger = format!("203.0.{}.{}", (now / 30) % 250, guess % 250);
+                let result = store.verify_at(phone, &wrong, &stranger, now);
+                if code.len() == 6 {
+                    compared += (result == Err(PhoneCodeError::BadCode)) as u32;
+                }
+            }
+            signed_in = store
+                .verify_at(phone, &code, "198.51.100.4", now + 20)
+                .is_ok();
+            now += 30;
         }
-        assert!(matches!(
-            store.try_verify("+15551234567", &code),
-            Err(PhoneCodeError::Locked { .. })
-        ));
-        assert!(matches!(
-            store.try_create("+15551234567"),
-            Err(PhoneCodeError::Locked { .. })
-        ));
-        assert!(store.try_create("+15557654321").is_ok());
-        // The lock lifts once the failures leave the window.
-        ledger.clear("phone:+15551234567");
-        let old = now - crate::code_policy::FAILURE_WINDOW_SECS - 1;
-        for _ in 0..10 {
-            ledger.record("phone:+15551234567", old);
-        }
-        assert!(store.try_verify("+15551234567", &code).is_ok());
+        assert!(signed_in);
+        assert!(compared <= 50, "{compared} guesses");
+        assert!(now - start <= 60 * 60, "{} s", now - start);
     }
 
     #[test]

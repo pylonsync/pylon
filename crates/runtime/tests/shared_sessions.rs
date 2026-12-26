@@ -6,7 +6,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use pylon_auth::{Session, SessionBackend, SessionEnd, SessionStore};
+use pylon_auth::{
+    HostBinding, Session, SessionBackend, SessionEnd, SessionStore, SessionUse, TenantHost,
+};
 use pylon_runtime::session_backend::{PostgresSessionBackend, SqliteSessionBackend};
 use pylon_storage::pg_datastore::PgPool;
 
@@ -138,6 +140,62 @@ fn an_org_selected_on_one_server_counts_on_the_other() {
         assert!(b.set_device(&session.token, "phone".into()));
         forget(&a, user);
         assert_eq!(tenant(&a).as_deref(), Some("org"));
+    });
+}
+
+/// The host of a session is stored: every server applies it, a refresh and a
+/// second session keep it, and a detach ends them on every server.
+#[test]
+fn a_session_of_a_tenant_host_is_bound_on_every_server() {
+    on_each_database("host", |server, user| {
+        let host = format!("{user}.test");
+        let watching = || {
+            let (store, host) = (server(), host.clone());
+            store.set_tenant_host_lookup(Arc::new(move |h: &str| {
+                (h == host).then(|| TenantHost {
+                    binding: HostBinding::new(h, Some("1".into())),
+                    listed: true,
+                })
+            }));
+            store
+        };
+        let (a, b) = (watching(), watching());
+        let here = SessionUse::Token { host: Some(&host) };
+        let cookie = SessionUse::Cookie { host: Some(&host) };
+        let elsewhere = SessionUse::Token {
+            host: Some("app.test"),
+        };
+        let own = a.create_on(Some("app.test"), user.into(), None);
+        let first = a.create_on(Some(&host), user.into(), None);
+        assert_eq!(b.refresh_on(&first.token, Some("app.test")), Ok(None));
+        let bound = b.refresh_on(&first.token, Some(&host)).unwrap().unwrap();
+        let second = b.create_from(&bound.token).unwrap();
+        // From before the host was recorded: the cookie names the host.
+        let older = a.create(user.into());
+        assert!(b.get_for(&older.token, elsewhere).is_some());
+        assert!(b.get_for(&older.token, cookie).is_some());
+        forget(&a, user);
+        let restarted = watching();
+        for session in [&bound, &second, &older] {
+            for store in [&a, &b, &restarted] {
+                assert!(store.get_for(&session.token, here).is_some());
+                assert!(store.get_for(&session.token, elsewhere).is_none());
+            }
+        }
+
+        // Still attached: nothing ends.
+        let later = own.created_at + 3600;
+        let attached = |id: &str| [HostBinding::new(&host, Some(id.into()))];
+        assert_eq!(a.end_detached(&attached("1"), later), Ok(0));
+        assert_eq!(b.end_detached(&attached("2"), later), Ok(3));
+        forget(&a, user);
+        for store in [&a, &b, &restarted, &watching()] {
+            assert!(store.get(&own.token).is_some());
+        }
+        for session in [&bound, &second, &older] {
+            assert!(a.get(&session.token).is_none());
+            assert!(b.get(&session.token).is_none());
+        }
     });
 }
 

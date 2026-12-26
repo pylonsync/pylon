@@ -50,8 +50,8 @@ namespace Pylon.Tests
         {
             var (client, http) = Make();
             const string ok = "{\"token\":\"t\",\"user_id\":\"u\",\"expires_at\":1900000000}";
-            http.Reply(200, "{\"sent\":true}").Reply(200, ok).Reply(200, ok).Reply(200, ok).Reply(200, ok);
-            await client.StartMagicCodeAsync("a@b.co");
+            http.Reply(200, "{\"sent\":true,\"codeLength\":12}").Reply(200, ok).Reply(200, ok).Reply(200, ok).Reply(200, ok);
+            Assert.Equal(12, await client.StartMagicCodeAsync("a@b.co"));
             var magic = await client.VerifyMagicCodeAsync("a@b.co", "123456");
             await client.SignInWithPasswordAsync("a@b.co", "pw");
             await client.RegisterWithPasswordAsync("a@b.co", "pw");

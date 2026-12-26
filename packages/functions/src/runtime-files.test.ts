@@ -16,7 +16,7 @@ import { buildActionFiles, buildFiles } from ${JSON.stringify(RUNTIME)};
 
 buildFiles("c_i").info("file_1").catch(() => {});
 buildActionFiles("c_r").read("file_2").then((f) => {
-  process.stdout.write(JSON.stringify({ probe: "read", id: f.id, size: f.size, contentType: f.contentType, text: new TextDecoder().decode(f.data) }) + "\\n");
+  require("node:fs").writeSync(1, JSON.stringify({ probe: "read", id: f.id, size: f.size, contentType: f.contentType, text: new TextDecoder().decode(f.data) }) + "\\n");
   process.exit(0);
 }).catch((e) => { console.log(JSON.stringify({ probe: "error", message: String(e) })); process.exit(1); });
 setTimeout(() => process.exit(2), 3000);
@@ -68,7 +68,7 @@ import { buildActionFiles } from ${JSON.stringify(RUNTIME)};
 
 buildActionFiles("c_u").storeFromUrl("https://media.example.com/take.mp4", { name: "take.mp4", public: false }).catch(() => {});
 buildActionFiles("c_e").externalUrl("private_f1", { ttlSecs: 7200 }).then((url) => {
-  process.stdout.write(JSON.stringify({ probe: "external", url }) + "\\n");
+  require("node:fs").writeSync(1, JSON.stringify({ probe: "external", url }) + "\\n");
   process.exit(0);
 }).catch((e) => { console.log(JSON.stringify({ probe: "error", message: String(e) })); process.exit(1); });
 setTimeout(() => process.exit(2), 3000);
@@ -159,7 +159,7 @@ const results: Record<string, string> = {};
 const done = (name: string) => (url: string) => {
   results[name] = url;
   if (Object.keys(results).length === 2) {
-    process.stdout.write(JSON.stringify({ probe: "results", ...results }) + "\\n");
+    require("node:fs").writeSync(1, JSON.stringify({ probe: "results", ...results }) + "\\n");
     process.exit(0);
   }
 };
@@ -214,7 +214,7 @@ import { buildActionFiles } from ${JSON.stringify(RUNTIME)};
 
 const files = buildActionFiles("c_t");
 const report = (probe: string) => (e: { code?: string }) =>
-  process.stdout.write(JSON.stringify({ probe, code: e.code }) + "\\n");
+  require("node:fs").writeSync(1, JSON.stringify({ probe, code: e.code }) + "\\n");
 await files.externalUrl("file_x", { ttlSecs: 1.5 }).catch(report("external"));
 await files.signedUrl("file_x", { ttlSecs: 1.5 }).catch(report("signed"));
 files.externalUrl("file_y", { ttlSecs: 30 * 86400 }).catch(() => {});
@@ -239,7 +239,7 @@ const stored = await buildActionFiles("c_legacy").store("hello bytes", {
   contentType: "image/jpeg",
   public: true,
 });
-process.stdout.write(JSON.stringify({ probe: "stored", stored }) + "\\n");
+require("node:fs").writeSync(1, JSON.stringify({ probe: "stored", stored }) + "\\n");
 process.exit(0);
 `;
 

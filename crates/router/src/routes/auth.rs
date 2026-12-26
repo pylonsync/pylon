@@ -10,6 +10,7 @@ use super::sign_in_browser::{
     bind_client, browser_callback, client_callback, oauth_start_url, start_url_on_callback_host,
     BrowserCallback, CallbackSite, ClientCallback, OTHER_BROWSER_CODE, OTHER_BROWSER_MESSAGE,
 };
+use super::{federated_token, oidc_second_factor};
 use crate::{
     complete_oauth_login_pkce, json_error, json_error_safe, json_error_with_hint, parse_query,
     redact_email, url_encode, RouterContext,
@@ -19,7 +20,7 @@ use pylon_http::HttpMethod;
 /// Build an `AuditEventBuilder` pre-populated with the per-request
 /// fields (peer IP, User-Agent header, current tenant). Caller adds
 /// action-specific bits via `.user(...)`, `.failed(...)`, `.meta(...)`.
-fn audit(
+pub(super) fn audit(
     ctx: &RouterContext,
     action: pylon_auth::audit::AuditAction,
 ) -> pylon_auth::audit::AuditEventBuilder {
@@ -40,7 +41,7 @@ fn audit(
 
 /// Extract the User-Agent header value (case-insensitive). Returns
 /// None if absent or empty.
-fn request_user_agent<'a>(ctx: &'a RouterContext) -> Option<&'a str> {
+pub(super) fn request_user_agent<'a>(ctx: &'a RouterContext) -> Option<&'a str> {
     ctx.request_headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
@@ -110,10 +111,15 @@ fn insert_oidc_email_claims(
 /// Mint a session pre-tagged with the parsed device label (so
 /// `/api/auth/sessions` can show "Chrome on macOS" instead of the
 /// raw User-Agent). Falls back to a no-device session for non-
-/// browser callers without a UA header.
-fn create_session_with_device(ctx: &RouterContext, user_id: String) -> pylon_auth::Session {
+/// browser callers without a UA header. On a tenant host the session works on
+/// that host only.
+pub(super) fn create_session_with_device(
+    ctx: &RouterContext,
+    user_id: String,
+) -> pylon_auth::Session {
     let device = request_user_agent(ctx).map(pylon_auth::device::parse_user_agent);
-    ctx.session_store.create_with_device(user_id, device)
+    ctx.session_store
+        .create_on(ctx.request_host(), user_id, device)
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +271,7 @@ fn sign_in_error_location(error_callback_url: &str, code: &str, message: &str) -
 
 /// Which guest session a completed sign-in may merge into the account.
 #[derive(Debug, Clone, Copy)]
-enum GuestMerge<'a> {
+pub(super) enum GuestMerge<'a> {
     /// The identity was proved in this request (password, magic code,
     /// passkey, SIWE, phone code, an id_token from a native app, a
     /// trusted mint): the caller's guest session merges.
@@ -319,7 +325,7 @@ fn complete_sign_in(
 /// The guest half of [`complete_sign_in`], for routes that write their own
 /// audit record (sign-up, password reset) or already wrote the sign-in
 /// record (the tenant-host hand-off after an OAuth callback).
-fn merge_guest_into(ctx: &RouterContext, user_id: &str, merge: GuestMerge) {
+pub(super) fn merge_guest_into(ctx: &RouterContext, user_id: &str, merge: GuestMerge) {
     let merged = maybe_merge_anonymous(ctx, user_id, merge);
     log_guest_merge(ctx, user_id, merged);
 }
@@ -691,7 +697,7 @@ fn build_sso_redirect_uri(ctx: &RouterContext, org_id: &str) -> Option<String> {
 /// is skipped when `PYLON_DISABLE_HIBP=1`, and on an HIBP error or timeout:
 /// sign-up and password changes keep working while the service is down,
 /// and the skip is logged.
-fn pwned_password_error(password: &str) -> Option<(u16, String)> {
+pub(super) fn pwned_password_error(password: &str) -> Option<(u16, String)> {
     if std::env::var("PYLON_DISABLE_HIBP").ok().as_deref() == Some("1") {
         return None;
     }
@@ -763,7 +769,7 @@ fn invite_accept_url(base: &str, invite_url: Option<&str>, token: &str) -> Strin
     }
 }
 
-fn auth_link_base(ctx: &RouterContext) -> String {
+pub(super) fn auth_link_base(ctx: &RouterContext) -> String {
     pick_auth_base(
         ctx.request_origin(),
         ctx.trusted_origins,
@@ -1313,7 +1319,7 @@ fn maybe_merge_anonymous(
 /// The caller just proved control of `email` (a magic code or link, an
 /// email verification code, a password-reset link, or an identity
 /// provider's assertion): accept every pending invite addressed to it.
-fn accept_invites_for_verified_email(ctx: &RouterContext, user_id: &str, email: &str) {
+pub(super) fn accept_invites_for_verified_email(ctx: &RouterContext, user_id: &str, email: &str) {
     for m in ctx.orgs.accept_pending_for_verified_email(user_id, email) {
         audit_invite_accept(ctx, user_id, &m.org_id, "verified_email");
     }
@@ -1363,13 +1369,15 @@ const SIGN_IN_USER_FIELDS: [&str; 6] = [
 /// only while the address is unproven (`connections::AccountState`). Claims of one user run one
 /// at a time (see [`lock_email_claim`]), on a fresh read of the row: of
 /// two proofs that arrive together, the second must not end the session the
-/// first one made. No-op for a verified row,
+/// first one made. Returns how many credentials it removed.
+///
+/// No-op for a verified row,
 /// and for a User entity without an `emailVerified` field, where a first proof
 /// cannot be told from a later one.
 pub(crate) fn claim_account_by_email_proof(
     ctx: &RouterContext,
     row: &serde_json::Value,
-) -> Result<(), pylon_http::DataError> {
+) -> Result<RevokedCredentials, pylon_http::DataError> {
     let manifest = ctx.store.manifest();
     let entity = manifest.auth.user.entity.as_str();
     let fields = manifest
@@ -1379,10 +1387,10 @@ pub(crate) fn claim_account_by_email_proof(
         .map(|e| e.fields.as_slice())
         .unwrap_or_default();
     let Some(verified_field) = fields.iter().find(|f| f.name == "emailVerified") else {
-        return Ok(());
+        return Ok(RevokedCredentials::default());
     };
     if !crate::is_email_unverified(row) {
-        return Ok(());
+        return Ok(RevokedCredentials::default());
     }
     let user_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if user_id.is_empty() {
@@ -1400,12 +1408,13 @@ pub(crate) fn claim_account_by_email_proof(
         });
     };
     if !crate::is_email_unverified(&row) {
-        return Ok(());
+        return Ok(RevokedCredentials::default());
     }
 
     let holds_session = holds_session_of(ctx, user_id);
+    let mut removed = RevokedCredentials::default();
     if !holds_session {
-        remove_credentials(ctx, &row, user_id, fields)?;
+        removed = remove_credentials(ctx, &row, user_id, fields)?;
     }
 
     ctx.store.update(
@@ -1414,9 +1423,9 @@ pub(crate) fn claim_account_by_email_proof(
         &serde_json::json!({ "emailVerified": verified_value(verified_field) }),
     )?;
     if !holds_session {
-        crate::delete_user_connections(ctx.store, user_id)?;
+        removed.connections += crate::delete_user_connections(ctx.store, user_id)?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// The account a caller who proved `row`'s phone number signs in to, for a
@@ -1499,7 +1508,7 @@ pub(crate) fn verified_value(field: &pylon_kernel::ManifestField) -> serde_json:
 }
 
 /// Runs the claims of one user one at a time in this process.
-fn lock_email_claim(user_id: &str) -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock_email_claim(user_id: &str) -> std::sync::MutexGuard<'static, ()> {
     use std::hash::{Hash, Hasher};
     static LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1530,7 +1539,7 @@ fn cleared_value(
 
 /// The 429 for a caller over the limit of `bucket`, which counts per IP and,
 /// with `account`, per account.
-fn rate_limited(
+pub(super) fn rate_limited(
     ctx: &RouterContext,
     bucket: pylon_auth::rate_limit::AuthBucket,
     account: Option<&str>,
@@ -1554,7 +1563,7 @@ fn rate_limited(
 }
 
 /// [`rate_limited`] for a guess of the user's TOTP code.
-fn totp_rate_limited(ctx: &RouterContext, user_id: &str) -> Option<(u16, String)> {
+pub(super) fn totp_rate_limited(ctx: &RouterContext, user_id: &str) -> Option<(u16, String)> {
     rate_limited(
         ctx,
         pylon_auth::rate_limit::AuthBucket::Login,
@@ -1564,13 +1573,17 @@ fn totp_rate_limited(ctx: &RouterContext, user_id: &str) -> Option<(u16, String)
 }
 
 /// How many of each credential [`revoke_credentials`] removed.
-struct RevokedCredentials {
-    sessions: usize,
-    api_keys: usize,
-    passkeys: usize,
-    accounts: usize,
-    trusted_devices: usize,
-    oidc_grants: usize,
+#[derive(Default)]
+pub(crate) struct RevokedCredentials {
+    pub(super) sessions: usize,
+    pub(super) api_keys: usize,
+    pub(super) passkeys: usize,
+    pub(super) accounts: usize,
+    pub(super) connections: usize,
+    pub(super) trusted_devices: usize,
+    pub(super) oidc_grants: usize,
+    /// Pending email changes and TOTP enrollments.
+    pub(super) pending_tokens: usize,
 }
 
 /// Remove every credential Pylon's own stores hold for a user. Fails when a
@@ -1584,7 +1597,7 @@ struct RevokedCredentials {
 /// `caller_token` is the session of a caller who may have to retry. It stays
 /// until everything else is gone, and the stores it can write to are cleared
 /// again after it.
-fn revoke_credentials(
+pub(super) fn revoke_credentials(
     ctx: &RouterContext,
     user_id: &str,
     caller_token: Option<&str>,
@@ -1627,13 +1640,14 @@ fn revoke_credentials(
             .passkeys
             .delete_for_user(user_id)
             .map_err(|e| failed("passkeys", e))?;
-        ctx.verification
+        let pending_tokens = ctx
+            .verification
             .revoke_for_user(user_id)
             .map_err(|e| failed("verification tokens", e))?;
-        crate::delete_user_connections(ctx.store, user_id)?;
-        Ok::<_, pylon_http::DataError>((api_keys, passkeys))
+        let connections = crate::delete_user_connections(ctx.store, user_id)?;
+        Ok::<_, pylon_http::DataError>([api_keys, passkeys, pending_tokens, connections])
     };
-    let (mut api_keys, mut passkeys) = clear_created()?;
+    let mut created = clear_created()?;
     let accounts = ctx
         .account_store
         .delete_for_user(user_id)
@@ -1642,24 +1656,29 @@ fn revoke_credentials(
         .trusted_devices
         .revoke_all_for_user(user_id)
         .map_err(|e| failed("trusted devices", e))?;
-    let oidc_grants =
+    let mut oidc_grants =
         try_revoke_oidc_grants_for_user(user_id).map_err(|e| failed("OIDC grants", e))?;
     sessions += ctx
         .session_store
         .try_revoke_all_for_user(user_id)
         .map_err(|e| failed("sessions", e))?;
     if caller_token.is_some() {
-        let (late_keys, late_passkeys) = clear_created()?;
-        api_keys += late_keys;
-        passkeys += late_passkeys;
+        for (count, late) in created.iter_mut().zip(clear_created()?) {
+            *count += late;
+        }
+        oidc_grants +=
+            try_revoke_oidc_grants_for_user(user_id).map_err(|e| failed("OIDC grants", e))?;
     }
+    let [api_keys, passkeys, pending_tokens, connections] = created;
     Ok(RevokedCredentials {
         sessions,
         api_keys,
         passkeys,
         accounts,
+        connections,
         trusted_devices,
         oidc_grants,
+        pending_tokens,
     })
 }
 
@@ -1670,7 +1689,7 @@ fn remove_credentials(
     row: &serde_json::Value,
     user_id: &str,
     fields: &[pylon_kernel::ManifestField],
-) -> Result<(), pylon_http::DataError> {
+) -> Result<RevokedCredentials, pylon_http::DataError> {
     let entity = ctx.store.manifest().auth.user.entity.as_str();
     // The credentials on the row go before the sessions, so nobody can
     // sign in again between the two.
@@ -1710,7 +1729,7 @@ fn remove_credentials(
             .build(),
         );
     }
-    Ok(())
+    Ok(revoked)
 }
 
 /// Whether a SIWE message signed for `domain` is for this app: the host of
@@ -1736,11 +1755,32 @@ fn siwe_domain_is_trusted(
             || (is_dev && crate::public_url::is_loopback_host(&domain)))
 }
 
+/// Whether a SIWE message signed for `domain` may sign in on `request_host`.
+/// A message for a tenant host works only on that host, and only such a
+/// message works there: the session belongs to the host. The app's own hosts
+/// can differ, for a page and an API on two of them.
+fn siwe_domain_fits_host(
+    domain: &str,
+    request_host: Option<&str>,
+    is_tenant_host: impl Fn(&str) -> bool,
+) -> bool {
+    let authority = |host: &str| {
+        let host = host.trim().to_ascii_lowercase();
+        host.strip_suffix(":443")
+            .map(str::to_string)
+            .unwrap_or(host)
+    };
+    if request_host.is_some_and(|host| authority(host) == authority(domain)) {
+        return true;
+    }
+    !is_tenant_host(domain) && !request_host.is_some_and(is_tenant_host)
+}
+
 /// The 403 for a caller that authenticated with an API key or a JWT, on a
 /// route that issues or manages credentials. An API key can be scoped and
 /// revoked, and a JWT ends with its session; a credential obtained through
 /// one of them would escape that.
-fn refuse_delegated(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
+pub(super) fn refuse_delegated(ctx: &RouterContext, message: &str) -> Option<(u16, String)> {
     if ctx.auth_ctx.is_api_key_auth() {
         Some((403, json_error("API_KEY_AUTH_FORBIDDEN", message)))
     } else if ctx.auth_ctx.is_jwt_auth() {
@@ -1759,7 +1799,7 @@ fn refuse_delegated(ctx: &RouterContext, message: &str) -> Option<(u16, String)>
 /// session is read again here: a credential must not come out of a session
 /// that ended in the meantime. Refuses API keys, JWTs, guests, the admin
 /// token and Studio operators, who are not users of the app.
-fn require_current_session(
+pub(super) fn require_current_session(
     ctx: &RouterContext,
     auth_token: Option<&str>,
     message: &str,
@@ -1776,6 +1816,34 @@ fn require_current_session(
         Some(refused) => Err(refused),
         None => Ok(session),
     }
+}
+
+/// End one sign-in of the caller, named by its [`pylon_auth::Session::id`].
+fn end_one_session(ctx: &RouterContext, auth_token: Option<&str>, id: &str) -> (u16, String) {
+    let caller =
+        match require_current_session(ctx, auth_token, "Ending a session requires a session") {
+            Ok(session) => session,
+            Err(refused) => return refused,
+        };
+    let not_found = || {
+        (
+            404,
+            json_error("SESSION_NOT_FOUND", "The session has ended"),
+        )
+    };
+    let Some(session) = ctx.session_store.get_by_id(&caller.user_id, id) else {
+        return not_found();
+    };
+    match ctx.session_store.try_revoke(&session.token) {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(e) => return session_store_failure(&e),
+    }
+    if session.id == caller.id {
+        ctx.add_response_header("Set-Cookie", ctx.response_cookie_config().clear_value());
+    }
+    ctx.notifier.notify_session_changed(&caller.user_id, None);
+    (200, serde_json::json!({ "revoked": true }).to_string())
 }
 
 /// Store the caller's active org. `Some` is the error response.
@@ -1795,7 +1863,7 @@ fn select_tenant(
 }
 
 /// The answer when a session change could not be stored.
-fn session_store_failure(e: &str) -> (u16, String) {
+pub(super) fn session_store_failure(e: &str) -> (u16, String) {
     tracing::error!("[auth] session store: {e}");
     (
         503,
@@ -1854,7 +1922,7 @@ const OPTIONAL_USER_STAMPS: &[&str] = &[
 /// `row` without the [`OPTIONAL_USER_STAMPS`] the User entity does not
 /// declare. A verification time becomes `true` for a boolean `emailVerified`
 /// or `phoneVerified`.
-fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json::Value {
+pub(super) fn stamp_user_fields(ctx: &RouterContext, row: serde_json::Value) -> serde_json::Value {
     let manifest = ctx.store.manifest();
     let Some(user) = manifest
         .entities
@@ -1887,6 +1955,10 @@ pub(crate) fn handle(
     body: &str,
     auth_token: Option<&str>,
 ) -> Option<(u16, String)> {
+    if let Some(answer) = super::account_credentials::handle(ctx, method, url, body, auth_token) {
+        return Some(answer);
+    }
+
     // POST /api/auth/session
     //
     // Mints a session for an arbitrary user_id. This is a privileged operation
@@ -1921,7 +1993,9 @@ pub(crate) fn handle(
             Some(id) => id.to_string(),
             None => return Some((400, json_error("MISSING_USER_ID", "user_id is required"))),
         };
-        let session = ctx.session_store.create(user_id);
+        let session = ctx
+            .session_store
+            .create_on(ctx.request_host(), user_id, None);
         return Some((
             201,
             serde_json::json!({"token": session.token, "user_id": session.user_id}).to_string(),
@@ -2031,7 +2105,7 @@ pub(crate) fn handle(
         if let Some(denied) = guest_issue_rate_limited(ctx) {
             return Some(denied);
         }
-        let session = ctx.session_store.create_guest();
+        let session = ctx.session_store.create_guest_on(ctx.request_host());
         ctx.maybe_set_session_cookie(&session.token);
         return Some((
             201,
@@ -2201,20 +2275,16 @@ pub(crate) fn handle(
         // Rate limit FIRST so an attacker who lacks a valid CAPTCHA
         // token can't bypass the per-IP cap by intentionally tripping
         // the CAPTCHA-fail path repeatedly.
-        let rl = pylon_auth::rate_limit::AuthRateLimiter::shared();
-        if let pylon_auth::rate_limit::RateLimitDecision::Deny { retry_after_secs } = rl.check(
+        //
+        // Counted per IP only. The code store spaces out the mails to one
+        // address; a count per address here would let a stranger use it up.
+        if let Some(refused) = rate_limited(
+            ctx,
             pylon_auth::rate_limit::AuthBucket::Send,
-            ctx.peer_ip,
-            Some(&email),
+            None,
+            "Too many sign-in requests",
         ) {
-            return Some((
-                429,
-                json_error_with_hint(
-                    "RATE_LIMITED",
-                    "Too many sign-in requests",
-                    &format!("Try again in {retry_after_secs}s"),
-                ),
-            ));
+            return Some(refused);
         }
         // Optional CAPTCHA gate. When PYLON_CAPTCHA_PROVIDER+SECRET
         // are set, the request must include `captchaToken`. Skipped
@@ -2235,28 +2305,13 @@ pub(crate) fn handle(
         if let Some(refused) = refuse_disposable_sign_up(ctx, &email) {
             return Some(refused);
         }
-        let code = match ctx.magic_codes.try_create(&email) {
+        let code = match ctx.magic_codes.try_create_from(&email, ctx.peer_ip) {
             Ok(c) => c,
-            Err(pylon_auth::MagicCodeError::Throttled { retry_after_secs }) => {
-                return Some((
-                    429,
-                    json_error_with_hint(
-                        "RATE_LIMITED",
-                        "A sign-in code was requested too recently.",
-                        &format!("Try again in {retry_after_secs} seconds."),
-                    ),
-                ));
-            }
-            Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
-            }
             Err(e) => {
-                return Some((
-                    500,
-                    json_error(
-                        "EMAIL_SEND_FAILED",
-                        &format!("Could not issue code: {:?}", e),
-                    ),
+                return Some(code_send_refused(
+                    ctx,
+                    e,
+                    "A sign-in code was requested too recently.",
                 ));
             }
         };
@@ -2287,7 +2342,7 @@ pub(crate) fn handle(
                 ));
             }
         }
-        let code_length = ctx.magic_codes.code_length();
+        let code_length = code.len();
         if ctx.is_dev {
             return Some((
                 200,
@@ -2338,7 +2393,15 @@ pub(crate) fn handle(
             Some(c) => c,
             None => return Some((400, json_error("MISSING_CODE", "code is required"))),
         };
-        match ctx.magic_codes.try_verify(email, code) {
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::Verify,
+            None,
+            "Too many sign-in attempts",
+        ) {
+            return Some(refused);
+        }
+        match ctx.magic_codes.try_verify_from(email, code, ctx.peer_ip) {
             Ok(()) => {
                 let now = pylon_kernel::util::now_iso();
                 let user_id = match ctx.store.lookup(
@@ -2407,21 +2470,8 @@ pub(crate) fn handle(
                     serde_json::json!({"token": session.token, "user_id": user_id, "expires_at": session.expires_at}).to_string(),
                 ));
             }
-            Err(pylon_auth::MagicCodeError::TooManyAttempts) => {
-                return Some((
-                    429,
-                    json_error(
-                        "RATE_LIMITED",
-                        "Too many verification attempts. Request a new code.",
-                    ),
-                ));
-            }
-            Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
-            }
-            Err(_) => {}
+            Err(e) => return Some(code_refused(e)),
         }
-        return Some((401, json_error("INVALID_CODE", "Invalid or expired code")));
     }
 
     // POST /api/auth/email/send-verification
@@ -2453,28 +2503,13 @@ pub(crate) fn handle(
                 ));
             }
         };
-        let code = match ctx.magic_codes.try_create(&email) {
+        let code = match ctx.magic_codes.try_create_from(&email, ctx.peer_ip) {
             Ok(c) => c,
-            Err(pylon_auth::MagicCodeError::Throttled { retry_after_secs }) => {
-                return Some((
-                    429,
-                    json_error_with_hint(
-                        "RATE_LIMITED",
-                        "A verification code was requested too recently.",
-                        &format!("Try again in {retry_after_secs} seconds."),
-                    ),
-                ));
-            }
-            Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
-            }
             Err(e) => {
-                return Some((
-                    500,
-                    json_error(
-                        "EMAIL_SEND_FAILED",
-                        &format!("Could not issue code: {:?}", e),
-                    ),
+                return Some(code_send_refused(
+                    ctx,
+                    e,
+                    "A verification code was requested too recently.",
                 ));
             }
         };
@@ -2507,7 +2542,7 @@ pub(crate) fn handle(
                 ));
             }
         }
-        let code_length = ctx.magic_codes.code_length();
+        let code_length = code.len();
         if ctx.is_dev {
             return Some((
                 200,
@@ -2566,7 +2601,15 @@ pub(crate) fn handle(
                 ));
             }
         };
-        match ctx.magic_codes.try_verify(&email, code) {
+        if let Some(refused) = rate_limited(
+            ctx,
+            pylon_auth::rate_limit::AuthBucket::Verify,
+            None,
+            "Too many sign-in attempts",
+        ) {
+            return Some(refused);
+        }
+        match ctx.magic_codes.try_verify_from(&email, code, ctx.peer_ip) {
             Ok(()) => {
                 // RFC 3339 / ISO 8601 — what the storage layer's
                 // datetime columns expect. Earlier versions formatted
@@ -2615,21 +2658,8 @@ pub(crate) fn handle(
                     serde_json::json!({"verified": true, "emailVerified": now}).to_string(),
                 ));
             }
-            Err(pylon_auth::MagicCodeError::TooManyAttempts) => {
-                return Some((
-                    429,
-                    json_error(
-                        "RATE_LIMITED",
-                        "Too many verification attempts. Request a new code.",
-                    ),
-                ));
-            }
-            Err(pylon_auth::MagicCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
-            }
-            Err(_) => {}
+            Err(e) => return Some(code_refused(e)),
         }
-        return Some((401, json_error("INVALID_CODE", "Invalid or expired code")));
     }
 
     // POST /api/auth/password/register
@@ -2759,7 +2789,7 @@ pub(crate) fn handle(
         // The dev_code echoes back in dev mode (PYLON_DEV_MODE=true) so
         // local testing doesn't require an email transport at all.
         let mut dev_code: Option<String> = None;
-        match ctx.magic_codes.try_create(&email) {
+        match ctx.magic_codes.try_create_from(&email, ctx.peer_ip) {
             Ok(code) => {
                 let brand = pylon_auth::email_templates::brand_from_body(&data);
                 let mut vars = std::collections::HashMap::from([("code", code.as_str())]);
@@ -2898,7 +2928,21 @@ pub(crate) fn handle(
                 ));
             }
         };
-        let session = create_session_with_device(ctx, user_id.clone());
+        let hash = serde_json::json!(stored_hash);
+        let session = match super::account_credentials::create_session_if(
+            ctx,
+            &user_id,
+            &[("passwordHash", &hash)],
+        ) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return Some((
+                    401,
+                    json_error("INVALID_CREDENTIALS", "Email or password is incorrect"),
+                ))
+            }
+            Err(refused) => return Some(refused),
+        };
         ctx.maybe_set_session_cookie(&session.token);
         complete_sign_in(ctx, &user_id, "password", &[], GuestMerge::Caller);
         return Some((
@@ -3623,13 +3667,15 @@ pub(crate) fn handle(
     // The token is verified against the IdP's published keys: signature,
     // `iss` (the issuer's discovery document), `aud` (this app's client
     // id), expiry. The sign-in then runs the same path as the browser
-    // callback, including the org federation mirror from the `orgs` claim,
-    // so the user lands with the same workspaces as on the web.
+    // callback, including the org federation mirror, so the user lands with
+    // the same workspaces as on the web.
     //
     // Body: { "id_token": "<jwt>", "access_token"?: "<IdP access token>",
-    // "expires_in"?: <seconds> }. The access token is stored on the account
-    // link so the periodic org resync can read the IdP's userinfo, as after
-    // a browser sign-in.
+    // "expires_in"?: <seconds> }. The workspaces come from the IdP's userinfo
+    // endpoint, read with the access token; without one the memberships stay
+    // as they are. The access token is stored on the account link so the
+    // periodic org resync can read userinfo again, as after a browser
+    // sign-in. See `federated_token`.
     //
     // 404 unless `<provider>` is configured with PYLON_OAUTH_<NAME>_OIDC_ISSUER.
     if let Some(provider_name) = url
@@ -3640,9 +3686,9 @@ pub(crate) fn handle(
             return Some((405, json_error("METHOD_NOT_ALLOWED", "POST only")));
         }
         let registry = pylon_auth::OAuthRegistry::shared();
-        let (client_id, issuer) = match registry
+        let (config, issuer) = match registry
             .get(provider_name)
-            .and_then(|c| c.oidc_issuer.clone().map(|i| (c.client_id.clone(), i)))
+            .and_then(|c| c.oidc_issuer.clone().map(|i| (c, i)))
         {
             Some(found) => found,
             None => {
@@ -3713,7 +3759,7 @@ pub(crate) fn handle(
             &spec.issuer,
             &jwks_uri,
             id_token,
-            std::slice::from_ref(&client_id),
+            std::slice::from_ref(&config.client_id),
         ) {
             Ok(c) => c,
             Err(pylon_auth::native_id_token::NativeTokenError::Jwks(msg)) => {
@@ -3765,6 +3811,17 @@ pub(crate) fn handle(
                 ),
             ));
         }
+        let access_token = data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty());
+        let orgs = match access_token
+            .map(|token| federated_token::userinfo_for(config, &claims, token))
+            .transpose()
+        {
+            Ok(info) => info.and_then(|i| i.orgs),
+            Err(refused) => return Some(refused),
+        };
         let userinfo = pylon_auth::UserInfo {
             provider: provider_name.to_string(),
             provider_account_id: sub.to_string(),
@@ -3778,34 +3835,14 @@ pub(crate) fn handle(
                 .get("picture")
                 .and_then(|v| v.as_str())
                 .map(String::from),
-            orgs: pylon_auth::parse_external_orgs(claims.get("orgs")),
+            orgs,
         };
-        // When the access token expires: `expires_in` from the body (the
-        // token exchange answer carries it), else the id_token's own `exp`,
-        // which a Pylon IdP sets earlier than the access token's. Never
-        // "no expiry": `ctx.auth.providerToken` would then hand out the
-        // token after the IdP stopped accepting it.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let access_expires_at = data
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .map(|secs| now.saturating_add(secs))
-            .or_else(|| claims.get("exp").and_then(|v| v.as_u64()));
-        let tokens = pylon_auth::TokenSet {
-            access_token: data
-                .get("access_token")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            refresh_token: None,
-            id_token: Some(id_token.to_string()),
-            expires_at: access_expires_at,
-            scope: None,
-            refresh_token_expires_at: None,
-        };
+        let tokens = federated_token::token_set(
+            id_token,
+            &claims,
+            access_token,
+            data.get("expires_in").and_then(|v| v.as_u64()),
+        );
         return Some(
             match crate::complete_login_from_userinfo(ctx, provider_name, &userinfo, &tokens) {
                 Ok((user_id, session)) => {
@@ -4020,6 +4057,12 @@ pub(crate) fn handle(
         let Some(session) = ctx.session_store.create_from(&parent.token) else {
             return Some((401, json_error("AUTH_REQUIRED", MESSAGE)));
         };
+        // The new session leaves this browser, and its trusted-device cookie.
+        if ctx.auth_ctx.is_trusted_device && session.second_factor_at.is_none() {
+            if let Err(e) = ctx.session_store.mark_second_factor(&session.token) {
+                return Some(session_store_failure(&e));
+            }
+        }
         return Some((
             201,
             serde_json::json!({
@@ -4432,7 +4475,7 @@ pub(crate) fn handle(
             Some(t) => t,
             None => return Some((401, json_error("AUTH_REQUIRED", "No session to refresh"))),
         };
-        match ctx.session_store.refresh(old) {
+        match ctx.session_store.refresh_on(old, ctx.request_host()) {
             Err(e) => return Some(session_store_failure(&e)),
             Ok(Some(session)) => {
                 return Some((
@@ -4556,6 +4599,8 @@ pub(crate) fn handle(
             .iter()
             .map(|s| {
                 serde_json::json!({
+                    "id": s.id,
+                    "current": auth_token == Some(s.token.as_str()),
                     "token_prefix": &s.token[..s.token.len().min(8)],
                     "user_id": s.user_id,
                     "device": s.device,
@@ -4576,10 +4621,31 @@ pub(crate) fn handle(
             Some(u) => u,
             None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
         };
+        // Pending email changes go too: before the sessions, so a failure
+        // leaves the caller signed in to try again, and after them, for a
+        // request that a session made in between.
+        let void_pending = || {
+            ctx.verification.revoke_for_user(user_id).map_err(|e| {
+                tracing::error!("[auth] voiding the tokens of user {user_id} failed: {e}");
+                (
+                    503,
+                    json_error(
+                        "SIGN_OUT_NOT_FINISHED",
+                        "Not everything was signed out. Try again.",
+                    ),
+                )
+            })
+        };
+        if let Err(refused) = void_pending() {
+            return Some(refused);
+        }
         let n = match ctx.session_store.try_revoke_all_for_user(user_id) {
             Ok(n) => n,
             Err(e) => return Some(session_store_failure(&e)),
         };
+        if let Err(refused) = void_pending() {
+            return Some(refused);
+        }
         // Signing out everywhere also signs out of the apps that use this
         // app as their identity provider.
         let oidc_grants = revoke_oidc_grants_for_user(user_id);
@@ -4587,6 +4653,13 @@ pub(crate) fn handle(
             200,
             serde_json::json!({"revoked_count": n, "revoked_oidc_grants": oidc_grants}).to_string(),
         ));
+    }
+
+    // DELETE /api/auth/sessions/:id
+    if let Some(id) = url.strip_prefix("/api/auth/sessions/") {
+        if method == HttpMethod::Delete {
+            return Some(end_one_session(ctx, auth_token, id));
+        }
     }
 
     // ─── API keys ───────────────────────────────────────────────────────
@@ -4764,451 +4837,6 @@ pub(crate) fn handle(
         }
     }
 
-    // ─── Password change (logged in) ───────────────────────────────────
-    if url == "/api/auth/password/change" && method == HttpMethod::Post {
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        // P2 fix (codex Wave-2): API key auth cannot change passwords —
-        // a leaked key shouldn't be able to lock the user out by
-        // changing the password. Real session required.
-        if let Some(refused) =
-            refuse_delegated(ctx, "Password change requires a session, not an API key")
-        {
-            return Some(refused);
-        }
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some((
-                    400,
-                    json_error_safe(
-                        "INVALID_JSON",
-                        "Invalid request body",
-                        &format!("Invalid JSON: {e}"),
-                    ),
-                ));
-            }
-        };
-        let current = data
-            .get("currentPassword")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let new_password = match data.get("newPassword").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => {
-                return Some((
-                    400,
-                    json_error("MISSING_PASSWORD", "newPassword is required"),
-                ));
-            }
-        };
-        if let Some(refused) = rate_limited(
-            ctx,
-            pylon_auth::rate_limit::AuthBucket::Login,
-            Some(&user_id),
-            "Too many password attempts",
-        ) {
-            return Some(refused);
-        }
-        // Pull current row to verify old password (security rule:
-        // session compromise alone shouldn't let an attacker change
-        // the password and lock the user out).
-        let row = match ctx
-            .store
-            .get_by_id(&ctx.store.manifest().auth.user.entity, &user_id)
-        {
-            Ok(Some(r)) => r,
-            _ => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        let stored_hash = row
-            .get("passwordHash")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if stored_hash.is_empty() {
-            return Some((
-                400,
-                json_error(
-                    "NO_PASSWORD_SET",
-                    "This account has no password (signed in via OAuth). Set one first.",
-                ),
-            ));
-        }
-        if !pylon_auth::password::verify_password(current, stored_hash) {
-            return Some((
-                401,
-                json_error("WRONG_PASSWORD", "Current password is incorrect"),
-            ));
-        }
-        if let Err(e) = pylon_auth::password::validate_length(new_password) {
-            return Some((400, json_error("WEAK_PASSWORD", &e.to_string())));
-        }
-        if let Some(err) = pwned_password_error(new_password) {
-            return Some(err);
-        }
-        let new_hash = pylon_auth::password::hash_password(new_password);
-        // The checks above take a while. The session must still be live, and
-        // the password must still be the one that was verified: a reset or an
-        // email proof in between replaced or removed it.
-        if let Err(refused) =
-            require_current_session(ctx, auth_token, "Password change requires a session")
-        {
-            return Some(refused);
-        }
-        const PASSWORD_CHANGED: &str =
-            "The password of this account changed at the same time. Sign in again.";
-        let user_entity = &ctx.store.manifest().auth.user.entity;
-        match ctx.store.update_if_matches(
-            user_entity,
-            &user_id,
-            &serde_json::json!({ "passwordHash": stored_hash }),
-            &serde_json::json!({ "passwordHash": new_hash }),
-        ) {
-            Ok(true) => {}
-            Ok(false) => return Some((409, json_error("PASSWORD_CHANGED", PASSWORD_CHANGED))),
-            Err(e) => return Some(store_failure(&e)),
-        }
-        // P1 fix (codex Wave-2): revoke ALL other sessions on
-        // password change — better-auth pattern. A stolen session
-        // shouldn't survive the password change that's meant to
-        // contain its blast radius. We then re-mint a fresh session
-        // for THIS request so the user isn't logged out of their
-        // own password-change tab.
-        let total_revoked = ctx.session_store.revoke_all_for_user(&user_id);
-        let oidc_grants = revoke_oidc_grants_for_user(&user_id);
-        let session = create_session_with_device(ctx, user_id.clone());
-        // A reset or an email proof writes the row first and ends the
-        // sessions second. If the row still has the new password, one that
-        // runs later finds this session.
-        let current = match ctx.store.get_by_id(user_entity, &user_id) {
-            Ok(row) => row,
-            Err(e) => {
-                ctx.session_store.revoke(&session.token);
-                return Some(store_failure(&e));
-            }
-        };
-        if current.is_none_or(|row| row["passwordHash"] != new_hash.as_str()) {
-            ctx.session_store.revoke(&session.token);
-            return Some((409, json_error("PASSWORD_CHANGED", PASSWORD_CHANGED)));
-        }
-        ctx.maybe_set_session_cookie(&session.token);
-        return Some((
-            200,
-            serde_json::json!({
-                "changed": true,
-                "revoked_sessions": total_revoked,
-                "revoked_oidc_grants": oidc_grants,
-                "token": session.token,
-                "expires_at": session.expires_at,
-            })
-            .to_string(),
-        ));
-    }
-
-    // ─── TOTP (RFC 6238 — 6-digit, 30-second, HMAC-SHA1) ──────────────
-    //
-    // Two-step enrollment: POST /enroll returns a fresh secret +
-    // provisioning URL (NOT yet active); POST /verify with a code from
-    // the user's authenticator app finalizes it. Subsequent password /
-    // magic-code logins don't auto-enforce TOTP — apps gate that
-    // themselves by checking `User.totpVerified`. This matches
-    // better-auth's "you bring the gate" stance.
-    if url == "/api/auth/totp/enroll" && method == HttpMethod::Post {
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        if let Some(refused) = refuse_delegated(ctx, "TOTP enrollment requires a session") {
-            return Some(refused);
-        }
-        // Fetch user row to derive the QR account label (their email).
-        let row = match ctx
-            .store
-            .get_by_id(&ctx.store.manifest().auth.user.entity, &user_id)
-        {
-            Ok(Some(r)) => r,
-            _ => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        // If TOTP is already verified, require a current TOTP code to
-        // re-enroll. Defends against a session-cookie-only attacker
-        // silently rotating the secret to one they control. Same posture
-        // as password change requiring the current password.
-        let already_verified = row
-            .get("totpVerified")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if already_verified {
-            if let Some(refused) = totp_rate_limited(ctx, &user_id) {
-                return Some(refused);
-            }
-            let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let code = data.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            let stored_blob = row.get("totpSecret").and_then(|v| v.as_str()).unwrap_or("");
-            let secret_b32 = pylon_auth::totp::unseal_secret(stored_blob).unwrap_or_default();
-            let secret = pylon_auth::totp::base32_decode(&secret_b32).unwrap_or_default();
-            if !pylon_auth::totp::verify_now(&secret, code) {
-                return Some((
-                    401,
-                    json_error(
-                        "INVALID_TOTP_CODE",
-                        "TOTP is already enrolled — provide a current code to rotate the secret",
-                    ),
-                ));
-            }
-        }
-        let account = row
-            .get("email")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&user_id)
-            .to_string();
-        let issuer = std::env::var("PYLON_TOTP_ISSUER")
-            .unwrap_or_else(|_| ctx.store.manifest().name.clone());
-
-        let secret = pylon_auth::totp::generate_secret();
-        let secret_b32 = pylon_auth::totp::base32_encode(&secret);
-        let url_otp = pylon_auth::totp::provisioning_url(&issuer, &account, &secret_b32);
-        // Persist the secret as PENDING (totpVerified=false), encrypted
-        // at rest with PYLON_TOTP_ENCRYPTION_KEY (fail closed in production
-        // so 2FA seeds are never silently stored in plaintext).
-        let sealed = match pylon_auth::totp::seal_secret_checked(&secret_b32, !ctx.is_dev) {
-            Ok(s) => s,
-            Err(msg) => {
-                return Some((503, json_error("TOTP_ENCRYPTION_KEY_REQUIRED", &msg)));
-            }
-        };
-        match ctx.store.update(
-            &ctx.store.manifest().auth.user.entity,
-            &user_id,
-            &stamp_user_fields(
-                ctx,
-                serde_json::json!({
-                    "totpSecret": sealed,
-                    "totpVerified": false,
-                }),
-            ),
-        ) {
-            Ok(_) => {}
-            Err(e) => return Some(store_failure(&e)),
-        }
-        return Some((
-            200,
-            serde_json::json!({
-                "secret": secret_b32,
-                "url": url_otp,
-                // Apps MAY render the QR code themselves; expose the
-                // raw bytes too for non-web clients.
-                "issuer": issuer,
-                "account": account,
-            })
-            .to_string(),
-        ));
-    }
-
-    if url == "/api/auth/totp/verify" && method == HttpMethod::Post {
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        if let Some(refused) = refuse_delegated(ctx, "TOTP verification requires a session") {
-            return Some(refused);
-        }
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some((
-                    400,
-                    json_error_safe("INVALID_JSON", "Invalid request body", &format!("{e}")),
-                ));
-            }
-        };
-        let code = data
-            .get("code")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let row = match ctx
-            .store
-            .get_by_id(&ctx.store.manifest().auth.user.entity, &user_id)
-        {
-            Ok(Some(r)) => r,
-            _ => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        let secret_blob = match row.get("totpSecret").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s,
-            _ => {
-                return Some((
-                    400,
-                    json_error("TOTP_NOT_ENROLLED", "Call /api/auth/totp/enroll first"),
-                ));
-            }
-        };
-        let secret_b32 = match pylon_auth::totp::unseal_secret(secret_blob) {
-            Ok(s) => s,
-            Err(_) => {
-                return Some((
-                    500,
-                    json_error(
-                        "TOTP_BAD_SECRET",
-                        "Stored secret is corrupt or PYLON_TOTP_ENCRYPTION_KEY missing",
-                    ),
-                ))
-            }
-        };
-        let secret = match pylon_auth::totp::base32_decode(&secret_b32) {
-            Ok(s) => s,
-            Err(_) => {
-                return Some((
-                    500,
-                    json_error("TOTP_BAD_SECRET", "Stored secret is corrupt"),
-                ))
-            }
-        };
-        // Per-account rate limit on verify so backup-code brute
-        // force can't churn through 10 codes in a second.
-        let rl = pylon_auth::rate_limit::AuthRateLimiter::shared();
-        if let pylon_auth::rate_limit::RateLimitDecision::Deny { retry_after_secs } = rl.check(
-            pylon_auth::rate_limit::AuthBucket::Login,
-            ctx.peer_ip,
-            Some(&user_id),
-        ) {
-            return Some((
-                429,
-                json_error_with_hint(
-                    "RATE_LIMITED",
-                    "Too many TOTP attempts",
-                    &format!("Try again in {retry_after_secs}s"),
-                ),
-            ));
-        }
-        // Accept either the current 6-digit TOTP code OR one of the
-        // hashed backup codes (consumed on use). Backup codes are
-        // typically formatted XXXX-XXXX so they're easy to spot.
-        let mut backup_consumed: Option<usize> = None;
-        let totp_ok = pylon_auth::totp::verify_now(&secret, &code);
-        if !totp_ok {
-            // Try backup codes.
-            if let Some(stored) = row.get("totpBackupCodes").and_then(|v| v.as_array()) {
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(code.as_bytes());
-                let candidate = h.finalize();
-                use std::fmt::Write;
-                let mut hex = String::with_capacity(64);
-                for b in candidate {
-                    let _ = write!(hex, "{b:02x}");
-                }
-                for (i, hash) in stored.iter().enumerate() {
-                    if let Some(s) = hash.as_str() {
-                        if pylon_auth::constant_time_eq(s.as_bytes(), hex.as_bytes()) {
-                            backup_consumed = Some(i);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !totp_ok && backup_consumed.is_none() {
-            return Some((401, json_error("INVALID_TOTP_CODE", "Wrong code")));
-        }
-        // Compare the secret and code set under the database write lock.
-        // A concurrent consumption, rotation, or enrollment must reject this snapshot.
-        if let Some(idx) = backup_consumed {
-            let stored = row["totpBackupCodes"]
-                .as_array()
-                .expect("matched backup array");
-            let consumed = &stored[idx];
-            let kept: Vec<_> = stored.iter().filter(|hash| *hash != consumed).collect();
-            let expected = serde_json::json!({
-                "totpSecret": secret_blob,
-                "totpBackupCodes": stored,
-            });
-            match ctx.store.update_if_matches(
-                &ctx.store.manifest().auth.user.entity,
-                &user_id,
-                &expected,
-                &serde_json::json!({"totpBackupCodes": kept}),
-            ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Some((
-                        409,
-                        json_error(
-                            "TOTP_RACE",
-                            "Backup codes changed. Try an unused code again.",
-                        ),
-                    ))
-                }
-                Err(_) => {
-                    return Some((
-                        500,
-                        json_error("TOTP_CONSUME_FAILED", "Could not consume backup code"),
-                    ))
-                }
-            }
-        }
-        let was_verified = row
-            .get("totpVerified")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !was_verified {
-            // Stamp on first successful verify so the app knows
-            // enrollment is finalized.
-            match ctx.store.update(
-                &ctx.store.manifest().auth.user.entity,
-                &user_id,
-                &stamp_user_fields(ctx, serde_json::json!({"totpVerified": true})),
-            ) {
-                Ok(_) => {}
-                Err(e) => return Some((400, json_error(&e.code, &e.message))),
-            }
-        }
-        // Wave-7 E. Optional `trust_device: true` body field: mint a
-        // trusted-device record bound to this user + set the
-        // `pylon_trusted_device` cookie. Apps that gate sensitive flows
-        // on TOTP can then skip the prompt for 30 days from this
-        // browser by checking `ctx.auth.isTrustedDevice`. Skipped
-        // silently when false/absent — opt-in.
-        let trust_requested = data
-            .get("trust_device")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let mut trust_minted: Option<String> = None;
-        if trust_requested {
-            let label = request_user_agent(ctx).map(pylon_auth::device::parse_user_agent);
-            let device = pylon_auth::trusted_device::TrustedDevice::mint(
-                user_id.clone(),
-                label,
-                pylon_auth::trusted_device::DEFAULT_TRUST_LIFETIME_SECS,
-            );
-            trust_minted = Some(device.token.clone());
-            ctx.trusted_devices.create(device);
-            // Cookie shape mirrors the session cookie (HttpOnly, Secure
-            // when applicable, SameSite=Lax). Built from the existing
-            // CookieConfig knobs so secure/SameSite/path stay in lockstep
-            // with sessions — operators don't have to configure two
-            // sets of cookie attributes.
-            if let Some(token) = &trust_minted {
-                let cookie_value = ctx.response_cookie_config().set_value_for(
-                    pylon_auth::trusted_device::TRUST_COOKIE_NAME,
-                    token,
-                    Some(pylon_auth::trusted_device::DEFAULT_TRUST_LIFETIME_SECS),
-                );
-                ctx.add_response_header("Set-Cookie", cookie_value);
-            }
-        }
-        return Some((
-            200,
-            serde_json::json!({
-                "verified": true,
-                "enrolled": !was_verified,
-                "trust_device": trust_minted.is_some(),
-            })
-            .to_string(),
-        ));
-    }
-
     // GET /api/auth/trusted-devices — list current user's trusted
     // browsers. Each entry has the random token (used for revoke), the
     // device label (parsed UA), created_at + expires_at. Useful for an
@@ -5310,57 +4938,6 @@ pub(crate) fn handle(
         }
         let removed = ctx.trusted_devices.revoke_by_id(id);
         return Some((200, serde_json::json!({"revoked": removed}).to_string()));
-    }
-
-    if url == "/api/auth/totp/disable" && method == HttpMethod::Post {
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        if let Some(refused) = refuse_delegated(ctx, "TOTP disable requires a session") {
-            return Some(refused);
-        }
-        if let Some(refused) = totp_rate_limited(ctx, &user_id) {
-            return Some(refused);
-        }
-        // Require a current code to disable — defends against a
-        // session-cookie-only attacker silently turning off 2FA.
-        let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-        let code = data.get("code").and_then(|v| v.as_str()).unwrap_or("");
-        let row = match ctx
-            .store
-            .get_by_id(&ctx.store.manifest().auth.user.entity, &user_id)
-        {
-            Ok(Some(r)) => r,
-            _ => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        if let Some(secret_blob) = row.get("totpSecret").and_then(|v| v.as_str()) {
-            if !secret_blob.is_empty() {
-                let secret_b32 = pylon_auth::totp::unseal_secret(secret_blob).unwrap_or_default();
-                let secret = pylon_auth::totp::base32_decode(&secret_b32).unwrap_or_default();
-                if !pylon_auth::totp::verify_now(&secret, code) {
-                    return Some((
-                        401,
-                        json_error(
-                            "INVALID_TOTP_CODE",
-                            "Provide a current TOTP code to disable 2FA",
-                        ),
-                    ));
-                }
-            }
-        }
-        match ctx.store.update(
-            &ctx.store.manifest().auth.user.entity,
-            &user_id,
-            &stamp_user_fields(
-                ctx,
-                serde_json::json!({"totpSecret": null, "totpVerified": false}),
-            ),
-        ) {
-            Ok(_) => {}
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
-        }
-        return Some((200, serde_json::json!({"disabled": true}).to_string()));
     }
 
     // ─── Email-domain → SSO discovery (unauthenticated) ──────────────────
@@ -6430,10 +6007,11 @@ pub(crate) fn handle(
     if url == "/api/auth/phone/send-code" && method == HttpMethod::Post {
         let data: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let phone = data.get("phone").and_then(|v| v.as_str()).unwrap_or("");
+        // Per IP only, as for /api/auth/magic/send.
         if let Some(refused) = rate_limited(
             ctx,
             pylon_auth::rate_limit::AuthBucket::Send,
-            pylon_auth::phone::normalize(phone).as_deref(),
+            None,
             "Too many sign-in requests",
         ) {
             return Some(refused);
@@ -6447,7 +6025,7 @@ pub(crate) fn handle(
                 return Some((400, json_error("CAPTCHA_FAILED", "CAPTCHA failed")));
             }
         }
-        let code = match ctx.phone_codes.try_create(phone) {
+        let code = match ctx.phone_codes.try_create_from(phone, ctx.peer_ip) {
             Ok(c) => c,
             Err(pylon_auth::phone::PhoneCodeError::Throttled { retry_after_secs }) => {
                 return Some((
@@ -6458,9 +6036,6 @@ pub(crate) fn handle(
                         &format!("Try again in {retry_after_secs}s"),
                     ),
                 ));
-            }
-            Err(pylon_auth::phone::PhoneCodeError::Locked { retry_after_secs }) => {
-                return Some(code_locked(retry_after_secs));
             }
             Err(pylon_auth::phone::PhoneCodeError::InvalidPhone) => {
                 return Some((
@@ -6492,7 +6067,7 @@ pub(crate) fn handle(
         // The code goes back in the response only to a dev caller on this
         // machine (`ctx.is_dev`). Returning it because the SMS did not go
         // out would hand any caller a sign-in code for any phone number.
-        let code_length = ctx.phone_codes.code_length();
+        let code_length = code.len();
         if ctx.is_dev {
             let mut response =
                 serde_json::json!({"sent": sent, "phone": phone, "codeLength": code_length});
@@ -6555,10 +6130,7 @@ pub(crate) fn handle(
                 ),
             ));
         }
-        if let Err(e) = ctx.phone_codes.try_verify(phone, code) {
-            if let pylon_auth::phone::PhoneCodeError::Locked { retry_after_secs } = e {
-                return Some(code_locked(retry_after_secs));
-            }
+        if let Err(e) = ctx.phone_codes.try_verify_from(phone, code, ctx.peer_ip) {
             let http_code = match e {
                 pylon_auth::phone::PhoneCodeError::TooManyAttempts => 429,
                 pylon_auth::phone::PhoneCodeError::InvalidPhone => 400,
@@ -6701,6 +6273,18 @@ pub(crate) fn handle(
                     "SIWE_VERIFY_FAILED",
                     &pylon_auth::siwe::SiweError::DomainMismatch.to_string(),
                     "Set PYLON_PUBLIC_URL to the app's URL, or add the sign-in page's origin to PYLON_TRUSTED_ORIGINS",
+                ),
+            ));
+        }
+        if !siwe_domain_fits_host(&parsed.domain, ctx.request_host(), |host| {
+            ctx.session_store.tenant_host(Some(host)).is_some()
+        }) {
+            return Some((
+                401,
+                json_error_with_hint(
+                    "SIWE_VERIFY_FAILED",
+                    &pylon_auth::siwe::SiweError::DomainMismatch.to_string(),
+                    "On a customer domain, the message must name the domain that receives the request",
                 ),
             ));
         }
@@ -7080,7 +6664,36 @@ pub(crate) fn handle(
             }
             Err(e) => return Some(store_failure(&e)),
         }
-        let session = ctx.session_store.create(key.user_id.clone());
+        let session = create_session_with_device(ctx, key.user_id.clone());
+        // The passkey may have been removed since it was read, together with
+        // the sessions of that time.
+        match ctx.passkeys.get_passkey(&key.id) {
+            Ok(Some(current)) if current.user_id == key.user_id => {}
+            found => {
+                if let Err(e) = ctx.session_store.try_revoke(&session.token) {
+                    return Some(session_store_failure(&e));
+                }
+                return Some(match found {
+                    Ok(_) => (
+                        401,
+                        json_error("PASSKEY_VERIFY_FAILED", "The passkey was removed"),
+                    ),
+                    Err(_) => (
+                        503,
+                        json_error(
+                            "PASSKEY_STORE_FAILED",
+                            "Temporary storage error; please retry sign-in",
+                        ),
+                    ),
+                });
+            }
+        }
+        // Holding the device and passing its check are two factors.
+        if pylon_auth::webauthn::user_verified(&auth_data) {
+            if let Err(e) = ctx.session_store.mark_second_factor(&session.token) {
+                return Some(session_store_failure(&e));
+            }
+        }
         ctx.maybe_set_session_cookie(&session.token);
         complete_sign_in(ctx, &key.user_id, "passkey", &[], GuestMerge::Caller);
         return Some((
@@ -7649,45 +7262,52 @@ pub(crate) fn handle(
         // Phase 3: caller's session. Without a signed-in session (also for
         // a guest, an API key or a JWT), 302 to the app's login page with
         // `next` set so the browser comes back here after auth.
-        let user_id = match require_current_session(ctx, auth_token, "Login required") {
-            Ok(session) => session.user_id,
-            Err(_) => {
-                let login_base =
-                    std::env::var("PYLON_LOGIN_URL").unwrap_or_else(|_| "/login".to_string());
-                let next = format!("/oidc/authorize?{}", query.trim_start_matches('?'));
-                let target = if login_base.contains('?') {
-                    format!("{login_base}&next={}", crate::url_encode(&next))
-                } else {
-                    format!("{login_base}?next={}", crate::url_encode(&next))
-                };
-                ctx.add_response_header("Location", target);
+        let to_login = || {
+            ctx.add_response_header("Location", oidc_second_factor::login_url(query));
+            Some((302, String::new()))
+        };
+        let Ok(session) = require_current_session(ctx, auth_token, "Login required") else {
+            return to_login();
+        };
+        match oidc_second_factor::passed(ctx, &session) {
+            Ok(true) => {}
+            Ok(false) if oidc_second_factor::returned(&q) => {
+                return redirect_err("access_denied", "The sign-in needs a second factor");
+            }
+            Ok(false) => {
+                ctx.add_response_header("Location", oidc_second_factor::totp_url(query));
                 return Some((302, String::new()));
             }
-        };
+            Err(e) => {
+                tracing::error!("[oidc] reading the user failed: {}", e.message);
+                return redirect_err("server_error", "could not read the account");
+            }
+        }
 
         // Phase 4: mint the auth code, redirect back to the client.
-        let code = pylon_auth::oidc_provider::mint_random_token();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        provider
-            .auth_codes
-            .put(pylon_auth::oidc_provider::AuthCode {
-                code: code.clone(),
-                user_id,
-                client_id: client.client_id.clone(),
-                redirect_uri: redirect_uri.to_string(),
-                scopes: scopes.iter().map(|s| s.to_string()).collect(),
-                nonce: if nonce.is_empty() {
-                    None
-                } else {
-                    Some(nonce.to_string())
-                },
-                code_challenge: Some(code_challenge.to_string()),
-                code_challenge_method: Some("S256".into()),
-                expires_at: now + 10 * 60, // 10-minute auth-code TTL per OAuth 2.1
-            });
+        let issued = provider.issue_code(pylon_auth::oidc_provider::AuthCodeGrant {
+            user_id: &session.user_id,
+            client_id: &client.client_id,
+            redirect_uri,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            nonce: (!nonce.is_empty()).then(|| nonce.to_string()),
+            code_challenge,
+        });
+        let code = match issued {
+            Ok(code) => code,
+            Err(e) => {
+                tracing::error!("[oidc] storing an authorization code failed: {e}");
+                return redirect_err("server_error", "could not store the code");
+            }
+        };
+        // A sign-out everywhere ends the sessions first and the codes second.
+        // When it missed this code, the session is gone by now.
+        if ctx.session_store.get_current(&session.token).is_none() {
+            if let Err(e) = provider.delete_code(&code) {
+                tracing::error!("[oidc] removing an authorization code failed: {e}");
+            }
+            return to_login();
+        }
         let mut redirect = format!("{}?code={}", redirect_uri, crate::url_encode(&code),);
         if !state.is_empty() {
             redirect.push_str(&format!("&state={}", crate::url_encode(state)));
@@ -7740,9 +7360,16 @@ pub(crate) fn handle(
             Err(e) => return Some(e),
         };
         // Consume the code (single-use, expiry checked).
-        let stored = match provider.auth_codes.take(code_param) {
-            Some(c) => c,
-            None => {
+        let stored = match provider.redeem_code(code_param) {
+            Ok(Some(c)) => c,
+            Err(e) => {
+                tracing::error!("[oidc] reading an authorization code failed: {e}");
+                return Some((
+                    500,
+                    json_error("server_error", "could not read the token store"),
+                ));
+            }
+            Ok(None) => {
                 return Some((
                     400,
                     json_error(
@@ -7772,11 +7399,8 @@ pub(crate) fn handle(
                 ),
             ));
         }
-        // PKCE verifier check — every authorize required a challenge
-        // so the take() above ALWAYS returned a code with one.
-        let challenge = stored.code_challenge.as_deref().unwrap_or_default();
-        let method = stored.code_challenge_method.as_deref().unwrap_or("S256");
-        if !pylon_auth::oidc_provider::verify_pkce(method, code_verifier, challenge) {
+        // Every authorize request has an S256 challenge.
+        if !pylon_auth::oidc_provider::verify_pkce("S256", code_verifier, &stored.code_challenge) {
             return Some((400, json_error("invalid_grant", "PKCE verifier mismatch")));
         }
 
@@ -7788,7 +7412,7 @@ pub(crate) fn handle(
                 user_id: &stored.user_id,
                 scopes: &stored.scopes,
                 refresh_scopes: Some(&stored.scopes),
-                grant_id: None,
+                grant: OidcMintGrant::Code(&stored),
                 nonce: stored.nonce.as_deref(),
             },
         ));
@@ -8258,94 +7882,6 @@ pub(crate) fn handle(
         // Always 200 — frontend says "if an account exists, we sent a link."
         return Some((200, serde_json::json!({"sent": true}).to_string()));
     }
-    if url == "/api/auth/password/reset/complete" && method == HttpMethod::Post {
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some((
-                    400,
-                    json_error_safe("INVALID_JSON", "Invalid body", &format!("{e}")),
-                ))
-            }
-        };
-        let token = data.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        let new_password = data
-            .get("newPassword")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if token.is_empty() || new_password.is_empty() {
-            return Some((
-                400,
-                json_error("MISSING_FIELD", "token + newPassword required"),
-            ));
-        }
-        if let Err(e) = pylon_auth::password::validate_length(new_password) {
-            return Some((400, json_error("WEAK_PASSWORD", &e.to_string())));
-        }
-        if let Some(err) = pwned_password_error(new_password) {
-            return Some(err);
-        }
-        let consumed = match ctx
-            .verification
-            .consume(token, pylon_auth::verification::TokenKind::PasswordReset)
-        {
-            Ok(t) => t,
-            Err(e) => return Some((401, json_error("INVALID_TOKEN", &e.to_string()))),
-        };
-        let entity = &ctx.store.manifest().auth.user.entity;
-        let row = match ctx.store.lookup(entity, "email", &consumed.email) {
-            Ok(Some(r)) => r,
-            _ => {
-                return Some((
-                    404,
-                    json_error("USER_NOT_FOUND", "Account no longer exists"),
-                ))
-            }
-        };
-        let user_id = row
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if let Err(e) = claim_account_by_email_proof(ctx, &row) {
-            return Some(store_failure(&e));
-        }
-        let new_hash = pylon_auth::password::hash_password(new_password);
-        if let Err(e) = ctx.store.update(
-            entity,
-            &user_id,
-            &serde_json::json!({"passwordHash": new_hash}),
-        ) {
-            return Some(store_failure(&e));
-        }
-        // Revoke ALL existing sessions — same posture as password change.
-        let revoked = ctx.session_store.revoke_all_for_user(&user_id);
-        let oidc_grants = revoke_oidc_grants_for_user(&user_id);
-        accept_invites_for_verified_email(ctx, &user_id, &consumed.email);
-        let session = create_session_with_device(ctx, user_id.clone());
-        ctx.maybe_set_session_cookie(&session.token);
-        merge_guest_into(
-            ctx,
-            &user_id,
-            GuestMerge::StartedBy(consumed.payload.as_deref()),
-        );
-        ctx.audit.log(
-            audit(ctx, pylon_auth::audit::AuditAction::PasswordReset)
-                .user(user_id.clone())
-                .actor(user_id.clone())
-                .meta("revoked_sessions", revoked.to_string())
-                .meta("revoked_oidc_grants", oidc_grants.to_string())
-                .build(),
-        );
-        return Some((
-            200,
-            serde_json::json!({
-                "reset": true, "revoked_sessions": revoked,
-                "token": session.token, "user_id": user_id, "expires_at": session.expires_at,
-            })
-            .to_string(),
-        ));
-    }
     // ─── Magic links ──────────────────────────────────────────────────
     //
     // Like magic codes but the user clicks a URL instead of typing
@@ -8506,192 +8042,6 @@ pub(crate) fn handle(
             ));
         }
     }
-    // ─── Email change ─────────────────────────────────────────────────
-    //
-    // POST /api/auth/email/change/request {newEmail}  (auth required)
-    //   → mints a token bound to (currentUserId, newEmail), emails
-    //     the link to NEW email. New email isn't applied yet — the
-    //     verify step is what swaps it.
-    // POST /api/auth/email/change/confirm {token}   (auth required)
-    //   → applies the change, revokes other sessions. The caller must be
-    //     signed in as the user who asked for it: opening the link proves the
-    //     inbox, and the session proves the account.
-    if url == "/api/auth/email/change/request" && method == HttpMethod::Post {
-        let user_id = match ctx.auth_ctx.user_id.as_deref() {
-            Some(u) => u.to_string(),
-            None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
-        };
-        if let Err(refused) =
-            require_current_session(ctx, auth_token, "Email change requires a session")
-        {
-            return Some(refused);
-        }
-        // Wave-6 codex P2: rate limit email-change-request so an
-        // authenticated user can't email-bomb arbitrary addresses
-        // through the change-confirm send path.
-        let rl = pylon_auth::rate_limit::AuthRateLimiter::shared();
-        if let pylon_auth::rate_limit::RateLimitDecision::Deny { retry_after_secs } = rl.check(
-            pylon_auth::rate_limit::AuthBucket::Send,
-            ctx.peer_ip,
-            Some(&user_id),
-        ) {
-            return Some((
-                429,
-                json_error_with_hint(
-                    "RATE_LIMITED",
-                    "Too many email-change requests",
-                    &format!("Try again in {retry_after_secs}s"),
-                ),
-            ));
-        }
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some((
-                    400,
-                    json_error_safe("INVALID_JSON", "Invalid body", &format!("{e}")),
-                ))
-            }
-        };
-        let new_email = data
-            .get("newEmail")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        if new_email.is_empty() || !new_email.contains('@') {
-            return Some((400, json_error("INVALID_EMAIL", "valid newEmail required")));
-        }
-        let entity = &ctx.store.manifest().auth.user.entity;
-        // Wave-6 codex P2: equalize timing — taken-email path
-        // returned BEFORE the email send, vs free-email path doing
-        // the send. Now both paths skip the send when taken but
-        // pad with a 50ms sleep to mask the wallclock difference.
-        let taken = matches!(ctx.store.lookup(entity, "email", &new_email), Ok(Some(_)));
-        if taken {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            return Some((200, serde_json::json!({"sent": true}).to_string()));
-        }
-        let minted = ctx.verification.mint(
-            pylon_auth::verification::TokenKind::EmailChange,
-            &new_email,
-            Some(user_id.clone()),
-            Some(new_email.clone()),
-        );
-        let public_url = auth_link_base(ctx);
-        let confirm_url = format!(
-            "{public_url}/email-change/confirm?token={}",
-            minted.plaintext
-        );
-        let account = ctx
-            .store
-            .get_by_id(entity, &user_id)
-            .ok()
-            .flatten()
-            .and_then(|row| row.get("email")?.as_str().map(str::to_string))
-            .filter(|email| !email.is_empty())
-            .unwrap_or_else(|| "without an email address".into());
-        let mut vars = std::collections::HashMap::new();
-        vars.insert("url", confirm_url.as_str());
-        vars.insert("account", account.as_str());
-        let (subject, body_text) = pylon_auth::email_templates::render(
-            pylon_auth::email_templates::EmailTemplate::EmailChangeConfirm,
-            &vars,
-        );
-        if let Err(e) = ctx.email.send(&pylon_kernel::EmailMessage::plain(
-            &new_email, &subject, &body_text,
-        )) {
-            tracing::warn!(
-                "[auth] email-change confirm to {} failed: {e}",
-                redact_email(&new_email)
-            );
-        }
-        return Some((200, serde_json::json!({"sent": true}).to_string()));
-    }
-    if url == "/api/auth/email/change/confirm" && method == HttpMethod::Post {
-        let session = match require_current_session(
-            ctx,
-            auth_token,
-            "Sign in to the account that asked for the email change, then open the link again.",
-        ) {
-            Ok(session) => session,
-            Err(refused) => return Some(refused),
-        };
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some((
-                    400,
-                    json_error_safe("INVALID_JSON", "Invalid body", &format!("{e}")),
-                ))
-            }
-        };
-        let token = data.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        if token.is_empty() {
-            return Some((400, json_error("MISSING_TOKEN", "token required")));
-        }
-        let consumed = match ctx.verification.consume_for_user(
-            token,
-            pylon_auth::verification::TokenKind::EmailChange,
-            &session.user_id,
-        ) {
-            Ok(t) => t,
-            Err(pylon_auth::verification::VerificationError::WrongUser) => {
-                return Some((
-                    403,
-                    json_error(
-                        "WRONG_ACCOUNT",
-                        "Another account asked for this email change. Sign in to that account, then open the link again.",
-                    ),
-                ))
-            }
-            Err(e) => return Some((401, json_error("INVALID_TOKEN", &e.to_string()))),
-        };
-        let user_id = consumed.user_id.unwrap_or_default();
-        let new_email = consumed.payload.unwrap_or_default();
-        if user_id.is_empty() || new_email.is_empty() {
-            return Some((
-                400,
-                json_error("INVALID_TOKEN", "token has no embedded user/email"),
-            ));
-        }
-        let entity = &ctx.store.manifest().auth.user.entity;
-        let now = pylon_kernel::util::now_iso();
-        match ctx.store.update(
-            entity,
-            &user_id,
-            &stamp_user_fields(
-                ctx,
-                serde_json::json!({
-                    "email": new_email, "emailVerified": now,
-                }),
-            ),
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Some((
-                    404,
-                    json_error("USER_NOT_FOUND", "Account no longer exists"),
-                ))
-            }
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
-        }
-        // Revoke other sessions on email change — same blast-radius
-        // posture as password change.
-        ctx.session_store.revoke_all_for_user(&user_id);
-        revoke_oidc_grants_for_user(&user_id);
-        accept_invites_for_verified_email(ctx, &user_id, &new_email);
-        let session = create_session_with_device(ctx, user_id.clone());
-        ctx.maybe_set_session_cookie(&session.token);
-        return Some((
-            200,
-            serde_json::json!({
-                "changed": true, "email": new_email,
-                "token": session.token, "user_id": user_id, "expires_at": session.expires_at,
-            })
-            .to_string(),
-        ));
-    }
     // ─── TOTP backup codes ────────────────────────────────────────────
     //
     // POST /api/auth/totp/backup-codes/regenerate (auth required)
@@ -8813,7 +8163,7 @@ pub(crate) fn handle(
         if let Some(denied) = guest_issue_rate_limited(ctx) {
             return Some(denied);
         }
-        let session = ctx.session_store.create_guest();
+        let session = ctx.session_store.create_guest_on(ctx.request_host());
         ctx.maybe_set_session_cookie(&session.token);
         return Some((
             200,
@@ -8968,31 +8318,49 @@ fn refuse_disposable_account(email: &str) -> Option<(u16, String)> {
         .then(|| (400, json_error("DISPOSABLE_EMAIL", crate::DISPOSABLE_EMAIL)))
 }
 
-/// 429 for an email or phone over its daily wrong-code limit
-/// ([`pylon_auth::code_policy`]). Same body on send and verify.
-fn code_locked(retry_after_secs: u64) -> (u16, String) {
-    (
-        429,
-        json_error_with_hint(
-            "CODE_LOCKED",
-            "Too many wrong codes. Try again later.",
-            &format!("Try again in {}.", retry_hint(retry_after_secs)),
-        ),
-    )
+/// The answer when no code could be issued.
+pub(super) fn code_send_refused(
+    ctx: &RouterContext,
+    error: pylon_auth::MagicCodeError,
+    too_soon: &str,
+) -> (u16, String) {
+    match error {
+        pylon_auth::MagicCodeError::Throttled { retry_after_secs } => {
+            ctx.add_response_header("Retry-After", retry_after_secs.to_string());
+            (
+                429,
+                json_error_with_hint(
+                    "RATE_LIMITED",
+                    too_soon,
+                    &format!("Try again in {retry_after_secs} seconds."),
+                ),
+            )
+        }
+        e => {
+            tracing::error!("[auth] issuing a code failed: {e:?}");
+            (
+                503,
+                json_error("EMAIL_SEND_FAILED", "Could not issue a code. Try again."),
+            )
+        }
+    }
 }
 
-/// "about 3 hours", "about 12 minutes", "45 seconds".
-fn retry_hint(secs: u64) -> String {
-    match secs {
-        0..=59 => format!("{secs} seconds"),
-        60..=3599 => {
-            let m = secs.div_ceil(60);
-            format!("about {m} minute{}", if m == 1 { "" } else { "s" })
-        }
-        _ => {
-            let h = secs.div_ceil(3600);
-            format!("about {h} hour{}", if h == 1 { "" } else { "s" })
-        }
+/// The answer to a code that was not accepted.
+pub(super) fn code_refused(error: pylon_auth::MagicCodeError) -> (u16, String) {
+    match error {
+        pylon_auth::MagicCodeError::TooManyAttempts => (
+            429,
+            json_error(
+                "RATE_LIMITED",
+                "Too many verification attempts. Request a new code.",
+            ),
+        ),
+        pylon_auth::MagicCodeError::Storage => (
+            503,
+            json_error("CODE_VERIFY_FAILED", "Could not check the code. Try again."),
+        ),
+        _ => (401, json_error("INVALID_CODE", "Invalid or expired code")),
     }
 }
 
@@ -9045,22 +8413,6 @@ fn handle_org_refresh(ctx: &RouterContext) -> (u16, String) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn code_locked_body_and_retry_hint() {
-        let (status, body) = super::code_locked(3 * 3600 - 10);
-        assert_eq!(status, 429);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["error"]["code"], "CODE_LOCKED");
-        assert_eq!(
-            v["error"]["message"],
-            "Too many wrong codes. Try again later."
-        );
-        assert_eq!(super::retry_hint(45), "45 seconds");
-        assert_eq!(super::retry_hint(60), "about 1 minute");
-        assert_eq!(super::retry_hint(61), "about 2 minutes");
-        assert_eq!(super::retry_hint(3 * 3600 - 10), "about 3 hours");
-    }
-
     use super::{
         cleared_value, insert_oidc_email_claims, invite_accept_url, newest_avatar,
         oidc_email_is_verified,
@@ -9124,6 +8476,30 @@ mod tests {
         }
         assert!(trusted("localhost:4321", true));
         assert!(!trusted("localhost:4321", false));
+    }
+
+    #[test]
+    fn a_siwe_message_for_a_tenant_host_works_only_there() {
+        let fits = |domain: &str, host: Option<&str>| {
+            super::siwe_domain_fits_host(domain, host, |h| {
+                let name = h.split(':').next().unwrap_or(h);
+                ["a.customer.com", "b.customer.com"].contains(&name)
+            })
+        };
+        assert!(fits("a.customer.com", Some("a.customer.com")));
+        assert!(fits("A.customer.com", Some("a.customer.com:443")));
+        // A page and an API of the app.
+        assert!(fits("www.acme.com", Some("api.acme.com")));
+        for (domain, host) in [
+            ("a.customer.com", Some("b.customer.com")),
+            ("a.customer.com", Some("api.acme.com")),
+            ("www.acme.com", Some("a.customer.com")),
+            ("a.customer.com", Some("a.customer.com:8443")),
+            ("a.customer.com:8443", Some("a.customer.com")),
+            ("a.customer.com", None),
+        ] {
+            assert!(!fits(domain, host), "{domain} on {host:?}");
+        }
     }
 
     #[test]
@@ -9288,9 +8664,18 @@ struct OidcMint<'a> {
     /// The grant's full scopes. A refresh token is issued when these
     /// include `offline_access`. `None` issues no refresh token.
     refresh_scopes: Option<&'a [String]>,
-    /// The grant a refresh continues. `None` starts a new grant.
-    grant_id: Option<&'a str>,
+    grant: OidcMintGrant<'a>,
     nonce: Option<&'a str>,
+}
+
+/// What the new tokens come from.
+#[cfg(not(target_arch = "wasm32"))]
+enum OidcMintGrant<'a> {
+    New,
+    /// The grant, by id, that a refresh continues.
+    Refresh(&'a str),
+    /// The redeemed authorization code that starts the grant.
+    Code(&'a pylon_auth::oidc_tokens::OidcCodeRecord),
 }
 
 /// Mint the id_token, the opaque access token for `/oidc/userinfo`, and
@@ -9307,9 +8692,35 @@ fn mint_oidc_tokens(
         user_id,
         scopes,
         refresh_scopes,
-        grant_id,
+        grant,
         nonce,
     } = mint;
+    // Tokens are only returned once the store has them: a token that was
+    // never persisted would fail at /oidc/userinfo and at refresh. A
+    // revocation that ran since the grant was checked refuses them here.
+    use pylon_auth::oidc_provider::IssueError;
+    let issued = match grant {
+        OidcMintGrant::Code(code) => provider.issue_tokens_for_code(code),
+        OidcMintGrant::Refresh(id) => {
+            provider.issue_tokens(Some(id), user_id, client_id, scopes, refresh_scopes)
+        }
+        OidcMintGrant::New => {
+            provider.issue_tokens(None, user_id, client_id, scopes, refresh_scopes)
+        }
+    };
+    let issued = match issued {
+        Ok(t) => t,
+        Err(IssueError::Revoked) => {
+            return (400, json_error("invalid_grant", "the grant was revoked"))
+        }
+        Err(IssueError::Storage(e)) => {
+            tracing::error!("[oidc] token store write failed: {e}");
+            return (
+                500,
+                json_error("server_error", "could not store the tokens"),
+            );
+        }
+    };
     let issuer = std::env::var("PYLON_OIDC_ISSUER").unwrap_or_default();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -9345,6 +8756,10 @@ fn mint_oidc_tokens(
         serde_json::Value::Number((now + id_token_ttl).into()),
     );
     claims.insert("iat".into(), serde_json::Value::Number(now.into()));
+    claims.insert(
+        "at_hash".into(),
+        pylon_auth::oidc_provider::at_hash(&issued.access_token).into(),
+    );
     if let Some(n) = nonce {
         claims.insert("nonce".into(), serde_json::Value::String(n.to_string()));
     }
@@ -9367,18 +8782,6 @@ fn mint_oidc_tokens(
         Err(e) => {
             tracing::error!("[oidc] id_token signing failed: {e}");
             return (500, json_error("server_error", "id_token signing failed"));
-        }
-    };
-    // Tokens are only returned once the store has them: a token that was
-    // never persisted would fail at /oidc/userinfo and at refresh.
-    let issued = match provider.issue_tokens(grant_id, user_id, client_id, scopes, refresh_scopes) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("[oidc] token store write failed: {e}");
-            return (
-                500,
-                json_error("server_error", "could not store the tokens"),
-            );
         }
     };
     let mut body = serde_json::json!({
@@ -9585,7 +8988,7 @@ fn oidc_refresh_grant(
             user_id: &accepted.user_id,
             scopes: &scopes,
             refresh_scopes: Some(&accepted.scopes),
-            grant_id: Some(&accepted.grant_id),
+            grant: OidcMintGrant::Refresh(&accepted.grant_id),
             nonce: None,
         },
     )
@@ -9605,7 +9008,7 @@ pub(crate) fn revoke_oidc_grants_for_user(user_id: &str) -> usize {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn try_revoke_oidc_grants_for_user(user_id: &str) -> Result<usize, String> {
+pub(super) fn try_revoke_oidc_grants_for_user(user_id: &str) -> Result<usize, String> {
     match pylon_auth::oidc_provider::provider_or_init() {
         Some(provider) => provider.revoke_user(user_id),
         None => Ok(0),
@@ -9670,14 +9073,21 @@ fn oidc_token_exchange(
     let subject = form.get("subject_token").map(String::as_str).unwrap_or("");
     // A session on this IdP. API keys are not sessions, so they never
     // resolve here; guests are refused below.
-    let session = match ctx.session_store.get(subject) {
-        Some(s) => s,
-        None => {
-            return (
-                400,
-                json_error("invalid_grant", "subject_token is not a valid session"),
-            )
-        }
+    let ended = || {
+        (
+            400,
+            json_error("invalid_grant", "subject_token is not a valid session"),
+        )
+    };
+    let used = pylon_auth::SessionUse::Token {
+        host: ctx.request_host(),
+    };
+    let Some(session) = ctx
+        .session_store
+        .get_current(subject)
+        .filter(|s| ctx.session_store.accepts(s, used))
+    else {
+        return ended();
     };
     let auth = session.to_auth_context();
     if !auth.is_authenticated() {
@@ -9685,6 +9095,20 @@ fn oidc_token_exchange(
             400,
             json_error("invalid_grant", "a guest session cannot be exchanged"),
         );
+    }
+    match oidc_second_factor::passed(ctx, &session) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                400,
+                json_error_with_hint(
+                    "invalid_grant",
+                    "the session needs a second factor",
+                    "Send a TOTP code to /api/auth/totp/verify with this session, then try again.",
+                ),
+            )
+        }
+        Err(e) => return store_failure(&e),
     }
     let scopes = match op::exchange_scopes(form.get("scope").map(String::as_str)) {
         Some(s) => s,
@@ -9705,16 +9129,25 @@ fn oidc_token_exchange(
             user_id: &session.user_id,
             scopes: &scopes,
             refresh_scopes: None,
-            grant_id: None,
+            grant: OidcMintGrant::New,
             nonce: None,
         },
     );
     if status != 200 {
         return (status, body);
     }
+    let mut value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    // A sign-out everywhere ends the sessions first and the grants second.
+    // When it missed this grant, the session is gone by now.
+    if ctx.session_store.get_current(subject).is_none() {
+        let token = value["access_token"].as_str().unwrap_or_default();
+        if let Err(e) = provider.revoke_token(&client.client_id, token) {
+            tracing::error!("[oidc] revoking the grant of an ended session failed: {e}");
+        }
+        return ended();
+    }
     // RFC 8693 §2.2.1: say what was issued. The id_token is the token the
     // client app signs in with; access_token reads /oidc/userinfo.
-    let mut value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             "issued_token_type".into(),
@@ -9726,7 +9159,7 @@ fn oidc_token_exchange(
 
 /// The response for a failed store write: 404 or 400 when the request
 /// caused it, 503 when a retry can succeed, 500 otherwise.
-fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
+pub(super) fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
     (
         crate::store_failure_status(&e.code),
         json_error(&e.code, &e.message),

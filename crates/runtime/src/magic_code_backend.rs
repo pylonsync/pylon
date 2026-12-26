@@ -7,11 +7,9 @@
 //!   `DATABASE_URL=postgres://...`. Magic codes are short-lived (10 min)
 //!   so a row-level pkey is sufficient — no GIN/index gymnastics needed.
 //!
-//! Both back the [`pylon_auth::MagicCodeBackend`] trait. The store layer
-//! in pylon-auth keeps an in-memory cache as the authoritative read path;
-//! these backends are write-through + load-on-startup so a server
-//! restart between "send magic code" and "verify" doesn't kill the
-//! user's pending login.
+//! Both back the [`pylon_auth::MagicCodeBackend`] trait. The stored row is
+//! the truth: a code survives a restart, and one server verifies a code that
+//! another one sent.
 
 use std::sync::{Arc, Mutex};
 
@@ -62,9 +60,13 @@ impl SqliteMagicCodeBackend {
 }
 
 impl MagicCodeBackend for SqliteMagicCodeBackend {
-    fn put(&self, email: &str, code: &MagicCode) {
-        if let Ok(guard) = self.conn.lock() {
-            let _ = guard.execute(
+    fn put(&self, email: &str, code: &MagicCode) -> Result<(), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?;
+        guard
+            .execute(
                 &format!(
                     "INSERT INTO {SQLITE_TABLE} (email, code, expires_at, attempts)
                      VALUES (?1, ?2, ?3, ?4)
@@ -79,8 +81,9 @@ impl MagicCodeBackend for SqliteMagicCodeBackend {
                     code.expires_at as i64,
                     code.attempts as i64
                 ],
-            );
-        }
+            )
+            .map(|_| ())
+            .map_err(|e| format!("sqlite magic-code put failed: {e}"))
     }
     fn get(&self, email: &str) -> Option<MagicCode> {
         let guard = self.conn.lock().ok()?;
@@ -108,6 +111,17 @@ impl MagicCodeBackend for SqliteMagicCodeBackend {
                 rusqlite::params![email],
             );
         }
+    }
+    fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?
+            .execute(
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE email = ?1 AND code = ?2"),
+                rusqlite::params![email, code],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite magic-code consume failed: {e}"))
     }
     fn bump_attempts(&self, email: &str) {
         if let Ok(guard) = self.conn.lock() {
@@ -175,8 +189,8 @@ mod pg {
     }
 
     impl MagicCodeBackend for PostgresMagicCodeBackend {
-        fn put(&self, email: &str, code: &MagicCode) {
-            if let Err(e) = self.conn.with_client(|c| {
+        fn put(&self, email: &str, code: &MagicCode) -> Result<(), String> {
+            let stored = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
                         "INSERT INTO {PG_TABLE} (email, code, expires_at, attempts)
@@ -193,9 +207,10 @@ mod pg {
                         &(code.attempts as i32),
                     ],
                 )
-            }) {
-                tracing::warn!("[pg] magic-code put failed: {e}");
-            }
+            });
+            stored
+                .map(|_| ())
+                .map_err(|e| format!("pg magic-code put failed: {e}"))
         }
         fn get(&self, email: &str) -> Option<MagicCode> {
             let row = match self.conn.with_client(|c| {
@@ -228,6 +243,17 @@ mod pg {
             }) {
                 tracing::warn!("[pg] magic-code remove failed: {e}");
             }
+        }
+        fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE email = $1 AND code = $2"),
+                        &[&email, &code],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg magic-code consume failed: {e}"))
         }
         fn bump_attempts(&self, email: &str) {
             if let Err(e) = self.conn.with_client(|c| {
@@ -277,11 +303,15 @@ mod tests {
             expires_at: 9999999999,
             attempts: 0,
         };
-        b.put(&mc.email, &mc);
+        b.put(&mc.email, &mc).unwrap();
         let got = b.get(&mc.email).unwrap();
         assert_eq!(got.code, "123456");
         b.bump_attempts(&mc.email);
         assert_eq!(b.get(&mc.email).unwrap().attempts, 1);
+        assert_eq!(b.consume(&mc.email, "000000"), Ok(false));
+        assert_eq!(b.consume(&mc.email, "123456"), Ok(true));
+        assert_eq!(b.consume(&mc.email, "123456"), Ok(false));
+        b.put(&mc.email, &mc).unwrap();
         b.remove(&mc.email);
         assert!(b.get(&mc.email).is_none());
     }

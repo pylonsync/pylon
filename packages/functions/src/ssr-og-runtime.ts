@@ -26,6 +26,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { serverBundle } from "./server-bundle";
+import { expandComponents, outsideGuard, withGuardedImages } from "./ssr-og-images";
 
 // Satori's font descriptor.
 export interface OgFont {
@@ -130,15 +131,19 @@ export async function renderOgImage(
 	const fonts = options.fonts?.length ? options.fonts : loadDefaultFonts();
 
 	const { default: satori } = await loadSatori();
-	// Satori's types want ReactNode; the element is structurally compatible.
-	const svg = await satori(element as never, {
-		width,
-		height,
-		fonts: fonts as never,
-		// Our public type is friendlier (sync-or-async → string); Satori's exact
-		// signature is stricter but tolerant at runtime.
-		loadAdditionalAsset: options.loadAdditionalAsset as never,
-	});
+	const tree = await expandComponents(element);
+	const loadAsset = options.loadAdditionalAsset && outsideGuard(options.loadAdditionalAsset);
+	const svg = await withGuardedImages(() =>
+		// Satori's types want ReactNode; the element is structurally compatible.
+		satori(tree as never, {
+			width,
+			height,
+			fonts: fonts as never,
+			// Our public type is friendlier (sync-or-async → string); Satori's exact
+			// signature is stricter but tolerant at runtime.
+			loadAdditionalAsset: loadAsset as never,
+		}),
+	);
 
 	const { Resvg } = await loadResvg();
 	const resvg = new Resvg(svg, {

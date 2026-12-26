@@ -134,7 +134,7 @@ fn open_listener(bind_addr: &str, port: u16) -> std::io::Result<TcpListener> {
 ///
 /// Accepts string forms — `"127.0.0.1"`, `"::1"`, `"localhost"` — and
 /// any other 127.0.0.0/8 IPv4 address that parses cleanly.
-fn is_loopback_addr(addr: &str) -> bool {
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
     if addr.eq_ignore_ascii_case("localhost") {
         return true;
     }

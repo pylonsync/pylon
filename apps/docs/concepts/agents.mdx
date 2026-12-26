@@ -88,6 +88,8 @@ The loop drains the queue at its next turn boundary and folds the text into the 
 
 Queued text lives on `run.pendingInput` until it is drained. Render it as pending below the last message. The queue is capped (32 messages, 32KB); past that, `AGENT_INPUT_QUEUE_FULL`.
 
+A generation keeps the rights of the caller who started it: their user, active organization, roles, and admin rights. A caller can steer it only if they have all of those rights now. Otherwise the call fails with `RUN_BUSY`, and the caller can continue the run when it is no longer generating. For example, the owner cannot steer a run that a webhook started with `as: { userId, admin: true }`. An admin can steer any run.
+
 ## Stopping a run
 
 ```tsx
@@ -168,9 +170,27 @@ export default action({
 ```
 
 - `as.userId` owns the run: it shows up in that user's synced `AgentRun`/`AgentMessage` rows, and the agent and its tools run with that user's `ctx.auth`. `as.admin: true` adds admin rights, which an agent declared `auth: "admin"` needs.
-- `context` is JSON the tools receive as `run.context`. It is stored on the run, so later turns of the same run (including ones the owner sends from the UI) see it. The owner can read it, so keep secrets out of it.
-- `runId` continues a run; `title` names a new one.
+- `context` is JSON the tools receive as `run.context`. It is stored on the run, so later turns of the same run see it. The owner can read it, so keep secrets out of it.
+- `runId` continues a run; `title` names a new one. Without a new `context`, the run keeps the stored one.
 - The promise resolves with the same result a `streamFn` call ends with (`{ runId, text, steps, usage }`). The tokens are not streamed to the caller.
+
+### Let the owner continue a run that has a context
+
+A context can name something the owner loses access to later. By default, only server code and admins can continue or steer a run that has one. Everyone else gets `RUN_CONTEXT_DENIED`. To let the owner continue it from the UI, declare `canUseContext` and check their access. It runs each time the run is continued or steered, with the caller's own `ctx`:
+
+```ts
+export default agent({
+  canUseContext: async (ctx, run) =>
+    ctx.runQuery("canReadConversation", {
+      conversationId: String(run.context?.conversationId),
+    }),
+  tools: { /* ... */ },
+});
+```
+
+Return `true` to allow the turn. Any other value refuses it.
+
+### Who can call it
 
 Only server code can do this. The calling action must be `internal: true` (no client can call it; jobs, workflows, and other server code start it) or run with admin rights: an admin session, or a webhook that verified its signature and called `ctx.auth.elevate`. `as.admin` needs an admin caller. Anything else throws `AGENT_RUN_FORBIDDEN`. The target must be an `agent()` (`AGENT_NOT_FOUND` otherwise), and the identity must satisfy the agent's own `auth` mode (`FORBIDDEN` / `UNAUTHENTICATED`), exactly as an HTTP call would.
 

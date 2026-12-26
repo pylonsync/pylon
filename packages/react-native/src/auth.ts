@@ -18,14 +18,20 @@ export interface Session {
   guest?: boolean;
 }
 
+/** How the current user proves that they own the account, see {@link requestEmailChange}. */
+export type ProofMethod = "totp" | "password" | "email_code" | "recent_sign_in";
+
 export class AuthError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(code: string, message: string, status: number) {
+  /** The proof the server asks for, on errors from the email change routes. */
+  readonly method?: ProofMethod;
+  constructor(code: string, message: string, status: number, method?: ProofMethod) {
     super(message);
     this.name = "AuthError";
     this.code = code;
     this.status = status;
+    this.method = method;
   }
 }
 
@@ -48,13 +54,14 @@ async function request<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = (await res.json().catch(() => ({}))) as T & {
-    error?: { code?: string; message?: string };
+    error?: { code?: string; message?: string; method?: ProofMethod };
   };
   if (!res.ok) {
     throw new AuthError(
       data.error?.code ?? `HTTP_${res.status}`,
       data.error?.message ?? "Request failed",
       res.status,
+      data.error?.method,
     );
   }
   return data;
@@ -97,9 +104,19 @@ export function guestSession(): Promise<Session> {
 
 let guestInFlight: Promise<Session> | null = null;
 
-/** Email a 6-digit code. Rate-limited server-side. */
-export function sendEmailCode(email: string): Promise<{ sent: boolean }> {
-  return request<{ sent: boolean }>("POST", "/api/auth/magic/send", { email });
+export interface CodeSent {
+  sent: boolean;
+  /**
+   * Digits in the code that was sent. It is 6 unless the app sets another
+   * length, and 12 while someone is guessing codes for this address. Size the
+   * input with it. Older servers do not send it.
+   */
+  codeLength?: number;
+}
+
+/** Email a sign-in code. Rate-limited server-side. */
+export function sendEmailCode(email: string): Promise<CodeSent> {
+  return request<CodeSent>("POST", "/api/auth/magic/send", { email });
 }
 
 /** Redeem the emailed code for a session. */
@@ -178,6 +195,71 @@ export async function signOut(): Promise<void> {
     await request("POST", "/api/auth/logout", {}).catch(() => undefined);
   }
   clearSession();
+}
+
+/** One proof for {@link requestEmailChange}. Omit it when the method is `recent_sign_in`. */
+export type EmailChangeProof =
+  | { code: string }
+  | { currentPassword: string }
+  | { emailCode: string };
+
+/**
+ * Email a code to the current address of the signed-in user. Use it when the
+ * proof method is `email_code`.
+ */
+export function sendEmailChangeCode(): Promise<CodeSent & { email: string }> {
+  return request("POST", "/api/auth/email/change/send-code", {});
+}
+
+/**
+ * Start an email change. The server mails a link to the new address.
+ *
+ * Call it without a proof to learn which one the account needs: the server
+ * answers with an {@link AuthError} whose `code` is `PROOF_REQUIRED` and whose
+ * `method` names the proof. `recent_sign_in` means the user must sign in again.
+ */
+export function requestEmailChange(
+  newEmail: string,
+  proof?: EmailChangeProof,
+): Promise<{ sent: boolean }> {
+  return request("POST", "/api/auth/email/change/request", { newEmail, ...proof });
+}
+
+/**
+ * Finish an email change with the token from the link. It ends every session
+ * and stores the new one the server returns.
+ */
+export async function confirmEmailChange(token: string): Promise<Session & { email: string }> {
+  const session = await request<Session & { email: string }>(
+    "POST",
+    "/api/auth/email/change/confirm",
+    { token },
+  );
+  persistSession(session);
+  return session;
+}
+
+export interface LinkedAccount {
+  /** Names the link in {@link unlinkAccount}. */
+  id: string;
+  provider: string;
+  /** The user's id at the provider. */
+  account_id: string;
+  created_at: number;
+}
+
+/** The sign-in providers linked to the current user. */
+export async function listLinkedAccounts(): Promise<LinkedAccount[]> {
+  const { accounts } = await request<{ accounts: LinkedAccount[] }>("GET", "/api/auth/accounts");
+  return accounts;
+}
+
+/**
+ * Remove a linked provider, by the `id` from {@link listLinkedAccounts}. Fails
+ * with `LAST_SIGN_IN_METHOD` when the user has no other way to sign in.
+ */
+export async function unlinkAccount(id: string): Promise<void> {
+  await request("DELETE", `/api/auth/accounts/${encodeURIComponent(id)}`);
 }
 
 /**

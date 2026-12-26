@@ -1868,6 +1868,8 @@ export interface AgentRunOptions {
    * argument), for example the conversation a webhook turn belongs to.
    * Stored on the run as `AgentRun.context`, so later turns of the run
    * see it too. The run's owner can read it; do not put secrets in it.
+   * The owner can continue the run only if the agent declares
+   * `canUseContext`.
    */
   context?: Record<string, unknown>;
 }

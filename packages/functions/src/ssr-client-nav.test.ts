@@ -8,6 +8,8 @@ import {
   clientRouteFor,
   declaresClientNavigation,
   isOfflinePath,
+  isPageResponse,
+  pageAddress,
 } from "./ssr-client-nav";
 import { matchRoute } from "./ssr-route-match";
 
@@ -116,4 +118,43 @@ describe("carriedPageProps", () => {
     expect(props.host).toBe("");
     expect(props.session).toBeUndefined();
   });
+});
+
+describe("isPageResponse", () => {
+  const ORIGIN = "https://app.example";
+  const res = (headers: Record<string, string>, over: { ok?: boolean; url?: string } = {}) => ({
+    ok: true,
+    url: ORIGIN + "/x",
+    headers: new Headers(headers),
+    ...over,
+  });
+  const html = { "Content-Type": "text/html; charset=utf-8" };
+  const marked = { ...html, "X-Pylon-Nav": "1" };
+
+  test("takes a marked page of this origin only", () => {
+    expect(isPageResponse(res(marked), ORIGIN, true)).toBe(true);
+    expect(isPageResponse(res(marked, { url: "https://other.example/x" }), ORIGIN, true)).toBe(false);
+    expect(isPageResponse(res(marked, { url: "" }), ORIGIN, true)).toBe(false);
+    expect(isPageResponse(res(marked, { ok: false }), ORIGIN, true)).toBe(false);
+    expect(isPageResponse(res(html), ORIGIN, true)).toBe(false);
+  });
+
+  test("on a server that sends no mark, takes what the browser would open as a page", () => {
+    expect(isPageResponse(res(html), ORIGIN, false)).toBe(true);
+    for (const file of <Record<string, string>[]>[
+      { "Content-Type": "application/octet-stream" },
+      {},
+      { ...html, "Content-Disposition": "attachment" },
+      { ...html, "Content-Security-Policy": "default-src 'none'; sandbox" },
+    ]) {
+      expect(isPageResponse(res(file), ORIGIN, false)).toBe(false);
+    }
+    expect(isPageResponse(res(html, { url: "https://other.example/x" }), ORIGIN, false)).toBe(false);
+  });
+});
+
+test("a page address keeps its origin when the path starts with two slashes", () => {
+  const url = new URL("/.//other.example/x?a=1", "https://app.example/");
+  expect(pageAddress(url)).toBe("https://app.example//other.example/x?a=1");
+  expect(new URL(pageAddress(url), "https://app.example/").origin).toBe("https://app.example");
 });

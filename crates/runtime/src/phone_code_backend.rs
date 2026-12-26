@@ -617,10 +617,17 @@ mod tests {
         let path = dir.path().join("auth.db");
         let path_str = path.to_str().unwrap();
 
+        let open = || {
+            let ledger =
+                crate::code_failure_backend::SqliteCodeFailureLedger::open(path_str).unwrap();
+            PhoneCodeStore::with_backend(Box::new(SqlitePhoneCodeBackend::open(path_str).unwrap()))
+                .with_guard(pylon_auth::code_policy::CodeGuard::new(
+                    pylon_auth::code_policy::CodePolicy::default(),
+                    std::sync::Arc::new(ledger),
+                ))
+        };
         let code = {
-            let store = PhoneCodeStore::with_backend(Box::new(
-                SqlitePhoneCodeBackend::open(path_str).unwrap(),
-            ));
+            let store = open();
             let code = store.try_create("+15551234567").unwrap();
             let wrong = if code == "000000" { "111111" } else { "000000" };
             assert_eq!(
@@ -631,8 +638,7 @@ mod tests {
         };
 
         // Re-open from the same file: resend throttle, attempt count, and code all survive.
-        let reopened =
-            PhoneCodeStore::with_backend(Box::new(SqlitePhoneCodeBackend::open(path_str).unwrap()));
+        let reopened = open();
         assert!(matches!(
             reopened.try_create("+15551234567"),
             Err(PhoneCodeError::Throttled { .. })

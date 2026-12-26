@@ -10,7 +10,7 @@
  * wedge-probe budget.
  */
 
-import type { FnDefinition, MutationCtx, QueryCtx } from "./types";
+import type { AuthInfo, FnDefinition, MutationCtx, QueryCtx } from "./types";
 
 interface RunRow {
   id: string;
@@ -25,6 +25,77 @@ interface RunRow {
  *  replayed into model context, so it is billed. */
 const MAX_PENDING_INPUTS = 32;
 const MAX_PENDING_CHARS = 32 * 1024;
+
+/** The rights a run's current generation executes with, one row per run.
+ *  The runtime adds this entity next to `AgentRun`; no client can read it.
+ *  The loop writes the row when it claims the run and deletes it when the
+ *  run settles, so a live run without a matching row has unknown rights. */
+const GENERATION = "_AgentGeneration";
+
+interface GenerationRow {
+  id: string;
+  streamId: string | null;
+  userId: string | null;
+  /** The org the run acts in. Not `tenantId`: a field of that name makes an
+   *  entity tenant-scoped, and a caller without an org could not write it. */
+  callerTenant: string | null;
+  isAdmin: boolean;
+  roles: unknown;
+}
+
+/** `null` on a server that does not have the entity. */
+async function readGeneration(
+  ctx: QueryCtx | MutationCtx,
+  runId: string,
+): Promise<GenerationRow | null> {
+  try {
+    const rows = await ctx.db.unsafe.query(GENERATION, { runId, $limit: 1 });
+    return (rows[0] as unknown as GenerationRow | undefined) ?? null;
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENTITY_NOT_FOUND") return null;
+    throw err;
+  }
+}
+
+/** Replace the run's row with one for the generation `ctx.auth` starts.
+ *  Returns the row's id, which names the generation. */
+async function writeGeneration(
+  ctx: MutationCtx,
+  runId: string,
+  streamId: string | null,
+  previous: GenerationRow | null,
+): Promise<string | null> {
+  if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
+  try {
+    return await ctx.db.unsafe.insert(GENERATION, {
+      runId,
+      streamId,
+      userId: ctx.auth.userId ?? null,
+      callerTenant: ctx.auth.tenantId ?? null,
+      isAdmin: ctx.auth.isAdmin === true,
+      roles: ctx.auth.roles ?? [],
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENTITY_NOT_FOUND") return null;
+    throw err;
+  }
+}
+
+/** Whether `auth` has every right the generation has. */
+function hasRightsOf(auth: AuthInfo, generation: GenerationRow): boolean {
+  if (auth.isAdmin) return true;
+  if (generation.isAdmin || generation.userId !== auth.userId) return false;
+  const tenant = generation.callerTenant ?? null;
+  if (tenant !== null && tenant !== auth.tenantId) return false;
+  const roles = Array.isArray(generation.roles) ? generation.roles : [];
+  return roles.every((role) => auth.roles.includes(role));
+}
+
+function runBusy(message: string): Error {
+  const err = new Error(message);
+  (err as { code?: string }).code = "RUN_BUSY";
+  return err;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -70,7 +141,8 @@ export function registerAgentInternals(
         runId,
         $order: { seq: "asc" },
       });
-      return { run: owned, messages };
+      const generation = await readGeneration(ctx, runId);
+      return { run: owned, messages, generation: generation?.id ?? null };
     },
   } as unknown as FnDefinition);
 
@@ -177,11 +249,9 @@ export function registerAgentInternals(
             const staleMs = Number(args.staleMs) || 0;
             const updatedAt = Date.parse(String(run.updatedAt ?? "")) || 0;
             if (Date.now() - updatedAt < staleMs) {
-              const err = new Error(
+              throw runBusy(
                 "This run is already generating — wait for it to finish",
               );
-              (err as { code?: string }).code = "RUN_BUSY";
-              throw err;
             }
           }
           const status = String(args.status ?? "idle");
@@ -199,8 +269,30 @@ export function registerAgentInternals(
           if (status === "running" || status === "cancelled") {
             patch.cancelRequested = false;
           }
+          let generation: string | null = null;
+          if (status === "running") {
+            const previous = await readGeneration(ctx, runId);
+            // Text left in the queue by a generation that failed was typed
+            // for that generation's rights. It must not steer one that has
+            // more.
+            if (
+              pendingInputOf(run).length > 0 &&
+              ctx.auth.isAdmin &&
+              previous?.isAdmin !== true
+            ) {
+              patch.pendingInput = [];
+            }
+            const streamId =
+              typeof args.streamId === "string" ? args.streamId : null;
+            generation = await writeGeneration(ctx, runId, streamId, previous);
+          } else if (status !== "failed") {
+            // A failed run can still hold queued text, and the next claim
+            // needs to know whose rights it was typed for.
+            const previous = await readGeneration(ctx, runId);
+            if (previous) await ctx.db.unsafe.delete(GENERATION, previous.id);
+          }
           const updated = await ctx.db.update("AgentRun", runId, patch);
-          return { updated };
+          return { updated, generation };
         }
         case "enqueueInput": {
           // Steering: the caller sent a message while a generation was
@@ -209,6 +301,22 @@ export function registerAgentInternals(
           // boundary, where the message order stays replayable.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
+          // The running loop acts on this text with its own rights, not the
+          // caller's, so the caller must have at least those.
+          const generation = await readGeneration(ctx, runId);
+          if (
+            !ctx.auth.isAdmin &&
+            (!generation ||
+              // The caller was checked against an earlier generation.
+              (typeof args.generation === "string" &&
+                generation.id !== args.generation) ||
+              (generation.streamId ?? null) !== (run.streamId ?? null) ||
+              !hasRightsOf(ctx.auth, generation))
+          ) {
+            throw runBusy(
+              "This run is generating with other access rights. Wait for it to finish",
+            );
+          }
           const input = String(args.input ?? "");
           if (input === "") {
             const err = new Error("Steering input must not be empty");
@@ -242,6 +350,22 @@ export function registerAgentInternals(
           // between the last turn and the completed write.
           const runId = String(args.runId ?? "");
           const run = requireOwnedRun(ctx, await ctx.db.get("AgentRun", runId));
+          // A loop that lost the run to a newer generation gets nothing: the
+          // queue was typed for the newer one.
+          const generation =
+            typeof args.generation === "string"
+              ? await readGeneration(ctx, runId)
+              : null;
+          if (
+            typeof args.generation === "string" &&
+            generation?.id !== args.generation
+          ) {
+            return {
+              input: [],
+              cancelRequested: false,
+              completed: args.completeIfEmpty === true,
+            };
+          }
           const queue = pendingInputOf(run);
           const cancelRequested = run.cancelRequested === true;
           const patch: Record<string, unknown> = { updatedAt: nowIso() };
@@ -255,6 +379,9 @@ export function registerAgentInternals(
           ) {
             patch.status = "completed";
             completed = true;
+            if (generation) {
+              await ctx.db.unsafe.delete(GENERATION, generation.id);
+            }
           }
           await ctx.db.update("AgentRun", runId, patch);
           return { input: queue, cancelRequested, completed };

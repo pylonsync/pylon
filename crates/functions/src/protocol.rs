@@ -171,6 +171,11 @@ pub struct RenderRouteMessage {
     /// client resolves the real (anonymous) session. Default false (back-compat).
     #[serde(default)]
     pub session_present: bool,
+    /// This host puts `X-Pylon-Nav: 1` on the navigation responses of pages.
+    /// The page passes it on, so its client takes page data from marked
+    /// responses only.
+    #[serde(default)]
+    pub nav_marked: bool,
     /// Initial HTTP status the Bun-side response controller starts at.
     /// `None` (default 200) for normal page renders; `Some(404)` when the
     /// host dispatches a `not-found.tsx` render for an unmatched URL so the
@@ -218,6 +223,7 @@ impl RenderRouteMessage {
             cookies,
             auth,
             session_present,
+            nav_marked: true,
             initial_status,
             design,
         }
@@ -807,6 +813,10 @@ pub struct ReadyMessage {
     /// older TS runtimes (which don't emit the field) deserializing.
     #[serde(default)]
     pub workflows: Vec<WorkflowInfo>,
+    /// True when the runtime reports raw responses in
+    /// [`ReturnMessage::raw_response`]. Older runtimes do not send it.
+    #[serde(default)]
+    pub raw_responses: bool,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -1313,6 +1323,10 @@ pub struct ConnectionOpMessage {
 pub struct ReturnMessage {
     pub call_id: String,
     pub value: serde_json::Value,
+    /// True when the runtime's `ctx.response` helper built the value. The
+    /// value itself is app data and cannot say so.
+    #[serde(default)]
+    pub raw_response: bool,
 }
 
 /// SSR — initial response headers emitted before body chunks.

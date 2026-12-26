@@ -369,7 +369,15 @@ import { createPylonBoundary, nearestBoundaryComponent } from "./client-boundary
 import { LOADING_MODULES } from "./loading-registry";
 import { createNavPayloadCache } from "./nav-cache";
 import { matchRoute, prefetchTargets } from "./route-match";
-import { carriedPageProps, clientRouteFor, isOfflinePath } from "./client-nav";
+import {
+  carriedPageProps,
+  clientRouteFor,
+  isMarkedPage,
+  isOfflinePath,
+  isPageResponse,
+  pageAddress,
+  pageDataElement,
+} from "./client-nav";
 import { withMetaSlot } from "./page-tree";
 
 const routeCache = Object.create(null);
@@ -386,6 +394,9 @@ const prefetchedChunks = new Set();
 // The build this page runs (the service worker version from
 // __PYLON_DATA__), or null in an app without \`buildManifest({ offline })\`.
 let pageBuild = null;
+// Whether this page's server marks its navigation responses (see
+// isPageResponse): the page data says so, or a response had the mark.
+let serverMarksPages = false;
 
 function buildTree(Page, Layouts, props, loadingFor) {
   let tree = createElement(Page, props);
@@ -458,7 +469,7 @@ const { withBoundary } = createPylonBoundary({
   navigate,
   buildTree,
   getPageProps: () => currentPageProps,
-  getResetHref: () => location.pathname + location.search,
+  getResetHref: () => pageAddress(location),
 });
 
 // Deterministic stringify — MUST match stableStringify in ssr-runtime.ts so
@@ -600,14 +611,14 @@ function withClientProps(data) {
   props.response = makeNoopResponse();
   if (data.kind === "error") {
     props.reset = function () {
-      navigate(location.pathname + location.search, { replace: true });
+      navigate(pageAddress(location), { replace: true });
     };
   }
   return props;
 }
 
 function readPylonData() {
-  const dataEl = document.getElementById("__PYLON_DATA__");
+  const dataEl = pageDataElement(document);
   if (!dataEl) return null;
   try {
     return JSON.parse(dataEl.textContent || "{}");
@@ -740,6 +751,15 @@ const NAV_REQUEST_HEADERS = { Accept: "text/html", "X-Pylon-Nav": "1" };
 // cache key.
 const PREFETCH_REQUEST_HEADERS = { ...NAV_REQUEST_HEADERS, "X-Pylon-Prefetch": "1" };
 
+// The HTML of a navigation response, or null when it is not a page of this
+// app (an uploaded file, another site after a redirect, an error). Its page
+// data and head tags would run as this page.
+async function readPage(res) {
+  if (!isPageResponse(res, location.origin, serverMarksPages)) return null;
+  if (isMarkedPage(res)) serverMarksPages = true;
+  return res.text();
+}
+
 // Payloads warmed by a hover, consumed by the click that follows. See
 // ./nav-cache for why this is in memory rather than an HTTP-level prefetch.
 const navPayloads = createNavPayloadCache({
@@ -751,8 +771,8 @@ const navPayloads = createNavPayloadCache({
     }).then((res) => {
       // A redirect means the URL navigate() would commit isn't the one that
       // answered; let the real navigation resolve that itself.
-      if (!res.ok || res.redirected) return null;
-      return res.text();
+      if (res.redirected) return null;
+      return readPage(res);
     }),
 });
 
@@ -767,7 +787,7 @@ async function prefetch(href, opts) {
   // costs a full SSR render, so warming a screenful of links on sight would
   // spend a dozen renders per page load to save one.
   if (opts && opts.document && !clientRoute) {
-    navPayloads.prefetch(url.pathname + url.search);
+    navPayloads.prefetch(pageAddress(url));
   }
   if (!manifest) return;
   // Chunk prefetch. The page payload above is the half that was already
@@ -843,6 +863,7 @@ export function hydrate(component, Page, Layouts, metadata) {
       return;
     }
     pageBuild = (data.offline && data.offline.version) || null;
+    serverMarksPages = data.navMarked === true;
     setNavParams(data);
     currentPageProps = withClientProps(data);
     currentComponent = data.component;
@@ -896,7 +917,7 @@ export function hydrate(component, Page, Layouts, metadata) {
       // screen is that URL's; render the address bar's URL from the replica.
       const shellPath = data.props && data.props.pathname;
       if (typeof shellPath === "string" && shellPath !== location.pathname) {
-        navigate(location.pathname + location.search + location.hash, {
+        navigate(pageAddress(location) + location.hash, {
           replace: true,
           shellPath,
         });
@@ -995,7 +1016,7 @@ async function navigate(href, opts) {
     window.location.href = url.href;
     return;
   }
-  const target = url.pathname + url.search;
+  const target = pageAddress(url);
 
   // Claim an epoch for this navigation. A later navigate() bumps navEpoch, so
   // every await below can bail once it's been superseded by a newer nav —
@@ -1133,11 +1154,11 @@ async function navigate(href, opts) {
         credentials: "same-origin",
         headers: NAV_REQUEST_HEADERS,
       });
-      if (!res.ok) {
+      html = await readPage(res);
+      if (html == null) {
         fullLoad();
         return;
       }
-      html = await res.text();
     }
   } catch {
     // No network. An offline route renders from the replica; anything else
@@ -1153,7 +1174,7 @@ async function navigate(href, opts) {
       // offline. Reloading would get the same kept page again; show its URL.
       navState.settled = true;
       if (placeholderTimer) clearTimeout(placeholderTimer);
-      history.replaceState({ component: currentComponent }, "", opts.shellPath);
+      history.replaceState({ component: currentComponent }, "", location.origin + opts.shellPath);
       renderedPath = location.pathname + location.search;
       window.dispatchEvent(new Event("pylon:navigation"));
       return;
@@ -1163,7 +1184,7 @@ async function navigate(href, opts) {
   }
   if (myEpoch !== navEpoch) return;
   const doc = new DOMParser().parseFromString(html, "text/html");
-  const dataEl = doc.getElementById("__PYLON_DATA__");
+  const dataEl = pageDataElement(doc);
   if (!dataEl) {
     fullLoad();
     return;
@@ -1289,7 +1310,7 @@ function renderFromClient(url, matched, route, myEpoch, opts, push) {
     data.component,
     myEpoch,
   );
-  const target = url.pathname + url.search + url.hash;
+  const target = pageAddress(url) + url.hash;
   // See the fetched path: a commit that throws falls back to a page load.
   pendingNav = target;
   currentComponent = data.component;
@@ -1338,7 +1359,7 @@ function installNavHandlers() {
   window.addEventListener("popstate", () => {
     const next = location.pathname + location.search;
     if (next === renderedPath) return;
-    navigate(next, { push: false });
+    navigate(pageAddress(location), { push: false });
   });
   // Progressive-enhancement form submit (#276): intercept <form data-pylon-form>
   // so the page doesn't full-reload. fetch the same route.ts endpoint, follow
@@ -1375,7 +1396,7 @@ function installNavHandlers() {
         // Drive a client navigation to it (re-renders without a full reload).
         const dest = new URL(res.url || action, location.href);
         if (dest.origin === location.origin) {
-          navigate(dest.pathname + dest.search);
+          navigate(pageAddress(dest));
         } else {
           window.location.href = dest.href;
         }

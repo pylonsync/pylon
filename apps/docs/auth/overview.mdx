@@ -68,9 +68,14 @@ All under `/api/auth/`:
 | `/select-org` | POST | Switch active tenant |
 | `/guest` | POST | Mint a guest session with a stable anonymous id |
 | `/upgrade` | POST | Convert a guest session to a real user (admin / dev only) |
-| `/password/change` | POST | Change password (requires current; HIBP-checked; revokes other sessions) |
+| `/password/change` | POST | Change password (requires current; HIBP-checked; revokes other sessions; `revokeCredentials` also removes API keys, passkeys and linked accounts) |
 | `/password/reset/request` | POST | Email a single-use password-reset link (always 200; enumeration-safe) |
-| `/password/reset/complete` | POST | Consume the reset token, set the new password, revoke all sessions |
+| `/password/reset/complete` | POST | Consume the reset token, set the new password, remove all sessions, API keys, passkeys and linked accounts |
+| `/email/change/send-code` | POST | Email a code to the current address, as proof for an email change |
+| `/email/change/request` | POST | Start an email change (requires a TOTP code, the password, or an emailed code) |
+| `/email/change/confirm` | POST | Finish an email change with the token from the new address |
+| `/accounts` | GET | List the linked sign-in providers |
+| `/accounts/<id>` | DELETE | Remove a linked sign-in provider |
 | `/api-keys` | POST | Mint an API key (returns plaintext exactly once) |
 | `/api-keys` | GET | List the current user's API keys (no plaintext) |
 | `/api-keys/:id` | DELETE | Revoke a single API key by id |
@@ -153,7 +158,7 @@ In a policy:
 ## Security guarantees
 
 - **Tokens are CSPRNG-generated** with 256 bits of entropy, prefixed `pylon_`. No JWT signing key to rotate.
-- **Magic codes** are numeric (6 digits by default, 4 to 8 with `PYLON_AUTH_CODE_LENGTH`), expire after 10 minutes, burn after 5 wrong attempts, and use constant-time comparison. Each email and phone number also has a daily wrong-guess limit (`429 CODE_LOCKED`).
+- **Magic codes** are numeric (6 digits by default, 4 to 8 with `PYLON_AUTH_CODE_LENGTH`), expire after 10 minutes, burn after 5 wrong attempts, and use constant-time comparison. Each email and phone number also has a [daily wrong-guess limit](/auth/magic-codes#wrong-guess-limit). After it, codes have 12 digits.
 - **Magic-code create** is throttled to 1 per email per minute.
 - **Passwords** are hashed with Argon2id (the OWASP-recommended default).
 - **OAuth state** is CSRF-protected via single-use tokens (10-minute expiry).
@@ -271,7 +276,7 @@ PYLON_COOKIE_SECURE=true         # forces HTTPS-only cookies
 - **[TOTP / 2FA](/auth/totp)** — RFC 6238 + backup codes
 - **[Trusted devices](/auth/trusted-devices)** — remember-this-browser cookie
 - **[Email verification](/auth/email-verification)** — confirm a user owns their email
-- **[Account deletion](/auth/account)** — GDPR-style hard delete
+- **[Account](/auth/account)** — linked providers and hard delete
 
 ### Hardening + integrations
 

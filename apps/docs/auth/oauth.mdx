@@ -71,7 +71,7 @@ PYLON_OAUTH_APPLE_PRIVATE_KEY=/path/to/AuthKey_KEYID12345.p8
 PYLON_OAUTH_APPLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----..."
 ```
 
-Apple POSTs the callback (`response_mode=form_post`) instead of the usual GET. Pylon's callback handler accepts both. The user's identity comes from the `id_token` JWT in the token response, not a userinfo endpoint.
+Apple POSTs the callback (`response_mode=form_post`) instead of the usual GET. Pylon's callback handler accepts both, and the form post needs no entry in `PYLON_CSRF_ORIGINS`. The user's identity comes from the `id_token` JWT in the token response, not a userinfo endpoint.
 
 > **Note:** Apple sends the user's name only on the first sign-in for an app. Later logins return `sub` and `email` only. Pylon stores what it can and does not overwrite an existing `displayName`.
 

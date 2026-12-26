@@ -116,9 +116,18 @@ namespace Pylon
             return session;
         }
 
-        /// <summary>Email a sign-in code (<c>POST /api/auth/magic/send</c>).</summary>
-        public Task StartMagicCodeAsync(string email, CancellationToken ct = default) =>
-            RequestAsync("POST", "/api/auth/magic/send", PylonValue.Object(("email", email)), ct);
+        /// <summary>
+        /// Email a sign-in code (<c>POST /api/auth/magic/send</c>). Returns the
+        /// number of digits in the code, or null from an older server. It is 6
+        /// unless the app sets another length, and 12 while someone is guessing
+        /// codes for this address. Size the input with it.
+        /// </summary>
+        public async Task<int?> StartMagicCodeAsync(string email, CancellationToken ct = default)
+        {
+            var sent = await RequestAsync("POST", "/api/auth/magic/send", PylonValue.Object(("email", email)), ct).ConfigureAwait(SocketFactory.ContinueOnContext);
+            var length = sent["codeLength"];
+            return length.IsNumber ? (int?)(int)length.AsDouble() : null;
+        }
 
         /// <summary>Exchange an emailed code for a session (<c>POST /api/auth/magic/verify</c>) and store its token.</summary>
         public Task<SessionResponse> VerifyMagicCodeAsync(string email, string code, CancellationToken ct = default) =>

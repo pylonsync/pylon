@@ -63,7 +63,8 @@ export interface AgentToolRun {
   /** The `context` server code passed to `ctx.agents.run`, or the one
    *  stored on the run by an earlier `ctx.agents.run`. `null` when the
    *  run has none (a run a client started with `streamFn`). Set only by
-   *  server code, so a tool can trust it to identify what it acts on. */
+   *  server code, so a tool can trust it to identify what it acts on.
+   *  `canUseContext` decides who may continue a run that has one. */
   context: Record<string, unknown> | null;
 }
 
@@ -92,6 +93,15 @@ export interface AgentDefinition {
    *  per-user prompts. */
   system?: string | ((ctx: ActionCtx, args: AgentCallArgs) => string);
   tools?: Record<string, AgentTool>;
+  /** May the current caller still use the context stored on the run? Runs
+   *  each time a run with a stored `context` is continued or steered, with
+   *  the caller's own ctx. Return false or throw to refuse. Without it,
+   *  only server code (`ctx.agents.run`) and admins can continue such a
+   *  run. */
+  canUseContext?: (
+    ctx: ActionCtx,
+    run: AgentToolRun,
+  ) => boolean | Promise<boolean>;
   /** Model override (subject to the server's allowlist). */
   model?: string;
   /** Max model↔tool round-trips per invocation (default 64). Hitting
@@ -432,11 +442,29 @@ async function runAgentLoop(
         context?: unknown;
       };
       messages: StoredMessage[];
+      generation?: string | null;
     }>("__pylon_agent_read", { runId: args.runId });
     if (loaded.run.agent !== agentName) {
       throw ctx.error(
         "AGENT_MISMATCH",
         `Run ${args.runId} belongs to agent "${loaded.run.agent}"`,
+      );
+    }
+    runUserId = loaded.run.userId ?? runUserId;
+    const storedContext = asContext(loaded.run.context);
+    // Access can end after the context was stored, so every continue and
+    // every steering message checks it again.
+    if (storedContext && !invocationContext) {
+      await checkStoredContext(
+        def,
+        ctx,
+        {
+          runId: loaded.run.id,
+          agent: agentName,
+          userId: runUserId,
+          context: storedContext,
+        },
+        invocation !== null,
       );
     }
     if (loaded.run.status === "running") {
@@ -456,7 +484,12 @@ async function runAgentLoop(
         // turn boundary, which is what lets a user steer mid-run.
         const queued = await ctx.runMutation<{ queued: number }>(
           "__pylon_agent_write",
-          { op: "enqueueInput", runId: loaded.run.id, input },
+          {
+            op: "enqueueInput",
+            runId: loaded.run.id,
+            input,
+            ...(loaded.generation ? { generation: loaded.generation } : {}),
+          },
         );
         ctx.stream.writeEvent(
           "queued",
@@ -474,8 +507,7 @@ async function runAgentLoop(
     runId = loaded.run.id;
     priorSteps = Number(loaded.run.steps) || 0;
     history = loaded.messages.map(storedToLlmMessage);
-    runUserId = loaded.run.userId ?? runUserId;
-    runContext ??= asContext(loaded.run.context);
+    runContext ??= storedContext;
   } else {
     const created = await ctx.runMutation<{ id: string }>(
       "__pylon_agent_write",
@@ -498,7 +530,7 @@ async function runAgentLoop(
   // 2. Claim the run FIRST (guarded inside the mutation's transaction —
   // the pre-flight check above races between concurrent turns), then
   // write. The stream id lets other devices attach mid-generation.
-  await write({
+  const claim = await write({
     op: "setStatus",
     status: "running",
     streamId: ctx.stream.id ?? null,
@@ -554,9 +586,12 @@ async function runAgentLoop(
   let settled = false;
 
   const drain = (extra: Record<string, unknown>) =>
-    write({ op: "drainInput", steps: priorSteps + steps, ...extra }) as Promise<
-      unknown
-    > as Promise<DrainResult>;
+    write({
+      op: "drainInput",
+      steps: priorSteps + steps,
+      ...(claim.generation ? { generation: claim.generation } : {}),
+      ...extra,
+    }) as Promise<unknown> as Promise<DrainResult>;
 
   const watch = watchCancel(ctx, runId);
   const streamSignal = anySignal(ctx.signal, watch.signal);
@@ -706,6 +741,28 @@ async function runAgentLoop(
     });
   }
   return { runId, text: finalText, steps, usage };
+}
+
+/** Refuse a turn whose caller may not use the run's stored context. */
+async function checkStoredContext(
+  def: AgentDefinition,
+  ctx: ActionCtx,
+  run: AgentToolRun,
+  fromServer: boolean,
+): Promise<void> {
+  if (!def.canUseContext) {
+    if (fromServer || ctx.auth.isAdmin) return;
+    throw ctx.error(
+      "RUN_CONTEXT_DENIED",
+      `Run ${run.runId} has a context set by server code. Add canUseContext to the agent to let its owner continue it`,
+    );
+  }
+  if ((await def.canUseContext(ctx, run)) !== true) {
+    throw ctx.error(
+      "RUN_CONTEXT_DENIED",
+      "You no longer have access to what this run is about",
+    );
+  }
 }
 
 /** Run one turn's tool calls. Stops starting new ones once `watch`

@@ -16,7 +16,8 @@ mock.module("@pylonsync/react", () => ({
   storageKey: (k: string) => `pylon:test:${k}`,
 }));
 
-const { guestSession } = await import("./auth");
+const { AuthError, confirmEmailChange, guestSession, requestEmailChange, unlinkAccount } =
+  await import("./auth");
 
 const realFetch = globalThis.fetch;
 let guestRequests = 0;
@@ -55,5 +56,47 @@ describe("guestSession", () => {
     await guestSession();
     await guestSession();
     expect(guestRequests).toBe(2);
+  });
+});
+
+describe("account changes", () => {
+  const calls: { url: string; method?: string; body?: unknown }[] = [];
+  const answer = (status: number, body: unknown) => {
+    calls.length = 0;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(JSON.stringify(body), { status });
+    }) as typeof fetch;
+  };
+
+  test("the error of an email change names the proof the account needs", async () => {
+    answer(401, { error: { code: "PROOF_REQUIRED", message: "Prove it.", method: "totp" } });
+    const err = await requestEmailChange("new@example.com").catch((e) => e);
+    expect(err).toBeInstanceOf(AuthError);
+    expect([err.code, err.method]).toEqual(["PROOF_REQUIRED", "totp"]);
+
+    answer(200, { sent: true });
+    await requestEmailChange("new@example.com", { code: "123456" });
+    expect(calls[0]?.body).toEqual({ newEmail: "new@example.com", code: "123456" });
+  });
+
+  test("a finished email change stores the new session", async () => {
+    stored.set("pylon:test:token", "old");
+    answer(200, { changed: true, email: "new@example.com", token: "new", user_id: "u1" });
+    await confirmEmailChange("link-token");
+    expect(stored.get("pylon:test:token")).toBe("new");
+  });
+
+  test("an account id is escaped in the path", async () => {
+    answer(200, { unlinked: true });
+    await unlinkAccount("a/b");
+    expect(calls[0]).toMatchObject({
+      url: "http://test.invalid/api/auth/accounts/a%2Fb",
+      method: "DELETE",
+    });
   });
 });

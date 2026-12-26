@@ -372,6 +372,7 @@ impl pylon_router::FnOps for FeedFns {
                 stream_bytes: 0,
                 stream_chunks: 0,
                 schedules: vec![],
+                raw_response: Default::default(),
             },
         ))
     }
