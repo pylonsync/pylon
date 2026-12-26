@@ -1774,23 +1774,48 @@ mod tests {
         }
     }
 
+    /// Answer one HTTP request with `reply` and return its header lines and
+    /// body. The whole request is read first: closing a socket that has unread
+    /// data resets the connection, and the client can lose the reply.
+    fn serve_one(listener: &std::net::TcpListener, reply: &str) -> (Vec<String>, String) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut headers = Vec::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            headers.push(line);
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        (headers, String::from_utf8(body).unwrap())
+    }
+
     /// A refresh whose row went away hands out neither the old token nor the
     /// new one.
     #[test]
     fn a_connection_removed_during_a_refresh_stays_removed() {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/refresh", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]);
-            let reply = r#"{"accessToken":"new-access","expiresAt":4000000000}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
+            serve_one(
+                &listener,
+                r#"{"accessToken":"new-access","expiresAt":4000000000}"#,
             )
-            .unwrap();
         });
         let m = manager(
             vec![def(
@@ -2203,36 +2228,13 @@ mod tests {
 
     #[test]
     fn refresh_goes_to_the_broker_for_app_connections() {
-        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut headers = Vec::new();
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                headers.push(line);
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let reply = r#"{"accessToken":"new-access","refreshToken":"new-refresh","expiresAt":4000000000}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                reply.len(),
-                reply
+            serve_one(
+                &listener,
+                r#"{"accessToken":"new-access","refreshToken":"new-refresh","expiresAt":4000000000}"#,
             )
-            .unwrap();
-            (headers, String::from_utf8(body).unwrap())
         });
         let broker = Broker {
             url: format!("http://127.0.0.1:{port}/refresh"),
