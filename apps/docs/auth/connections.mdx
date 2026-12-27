@@ -53,6 +53,8 @@ Boot fails when a declaration is wrong: an unknown `owner` or `kind`, `fields` o
 | `clover` | OAuth | Clover merchant id | North America. Permissions are set on the Clover app. It needs the permission to read merchants. |
 | `calendly` | OAuth with PKCE | Calendly user URI | |
 | `mailchimp` | OAuth | Mailchimp user id | Tokens do not expire. `metadata.dc` is the data center for API calls. |
+| `quickbooks` | OAuth | QuickBooks company id (`realmId`) | One connection holds one company. For a second company, declare a second connection and add its callback URL to the Intuit app. |
+| `quickbooks_sandbox` | OAuth | QuickBooks company id (`realmId`) | Intuit's test companies, with the development keys of the Intuit app. |
 | `stripe` | API key | Stripe account id | Field `secretKey`: a secret (`sk_`) or restricted (`rk_`) key. |
 | `square` | API key | Square merchant id | Field `accessToken`. |
 | `toast` | API key | Restaurant GUID | Fields `clientId`, `clientSecret`, `restaurantGuid` (Standard API access). The credentials need the `restaurants:read` scope for that restaurant. |
