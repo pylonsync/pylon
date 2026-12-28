@@ -7880,6 +7880,61 @@ mod tests {
         assert_eq!(rt.sqlite_change_log_pull_range(150, 10).unwrap().len(), 1);
     }
 
+    // A deploy with an older version pinned ran on the database: that server
+    // moved the old counter and logged changes, and left the head behind. The
+    // next start of this version must save changes again.
+    #[test]
+    fn sqlite_saves_again_after_an_older_server_used_higher_numbers() {
+        use pylon_http::DataStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let save = |rt: &Runtime, id: &str| -> u64 {
+            let mut events = vec![logged_event(id)];
+            rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+                .unwrap();
+            events[0].seq
+        };
+        assert_eq!(
+            save(
+                &Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap(),
+                "u1"
+            ),
+            1
+        );
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _pylon_change_seq (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL);\
+                 INSERT INTO _pylon_change_seq VALUES (1, 1000);\
+                 INSERT INTO _pylon_change_log SELECT 2, entity, 'u2', kind, data, prev_data, timestamp \
+                 FROM _pylon_change_log WHERE seq = 1;",
+            )
+            .unwrap();
+        let rt = Arc::new(Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap());
+        let head = rt.bootstrap_change_log().unwrap();
+        assert_eq!((head.seq, head.gap_floor), (1000, 0));
+        let log = crate::server::build_persistent_change_log(&rt).unwrap();
+        assert_eq!(log.durable_seq(), 1000);
+        let mut events = vec![logged_event("u3")];
+        rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+            .unwrap();
+        assert_eq!(events[0].seq, 1001);
+        log.append_committed(events);
+
+        // A client that took its snapshot after the restart gets the change.
+        let pull = |last_seq| log.pull(&pylon_sync::SyncCursor { last_seq }, 10);
+        let page = pull(1000).unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(page.cursor.last_seq, 1001);
+        // The numbers between 2 and 1001 may be events the older server sent
+        // but did not log, or events retention removed: a client behind them
+        // resyncs.
+        assert!(matches!(
+            pull(2),
+            Err(pylon_sync::PullError::ResyncRequired { .. })
+        ));
+    }
+
     // A failed write takes no number and leaves no log row.
     #[test]
     fn sqlite_rolled_back_write_uses_no_number() {

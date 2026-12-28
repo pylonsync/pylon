@@ -10,12 +10,38 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, ManifestPolicy};
 use pylon_runtime::Runtime;
 use serde_json::Value;
+
+/// The snapshot scan budget is one value for the whole process, and tests run
+/// in parallel. A test that lowers it holds this lock for writing; a test
+/// whose snapshot reads more rows than that holds it for reading.
+static SCAN_BUDGET: RwLock<()> = RwLock::new(());
+
+/// Lowers the snapshot scan budget until it is dropped.
+struct LowScanBudget(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+impl LowScanBudget {
+    fn rows(rows: usize) -> Self {
+        let guard = SCAN_BUDGET.write().unwrap_or_else(|e| e.into_inner());
+        pylon_router::set_snapshot_scan_budget(rows);
+        Self(guard)
+    }
+}
+
+impl Drop for LowScanBudget {
+    fn drop(&mut self) {
+        pylon_router::set_snapshot_scan_budget(0);
+    }
+}
+
+fn default_scan_budget() -> RwLockReadGuard<'static, ()> {
+    SCAN_BUDGET.read().unwrap_or_else(|e| e.into_inner())
+}
 
 fn test_manifest() -> AppManifest {
     AppManifest {
@@ -1120,9 +1146,7 @@ fn snapshot_pull_bounds_rows_scanned_for_sparse_policy() {
     // races every other thread reading the environment (hence unsafe), and on
     // CI that aborted the whole binary — every remaining test in this file then
     // failed on `connect: ConnectionRefused`.
-    pylon_router::set_snapshot_scan_budget(50);
-    // Restored below so a 50-row budget cannot leak into the test that seeds
-    // 1,500 rows and expects a full snapshot.
+    let _budget = LowScanBudget::rows(50);
 
     let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
     // 60 rows owned by someone else — the guest matches none of them.
@@ -1227,10 +1251,6 @@ fn snapshot_pull_bounds_rows_scanned_for_sparse_policy() {
     expected.sort();
     assert_eq!(mine, expected, "every in-scope row, once each");
     assert!(pages > 1, "the walk paged across the budget");
-
-    // Default restored: a leaked 50-row budget would truncate the snapshot in
-    // the test that seeds 1,500 rows.
-    pylon_router::set_snapshot_scan_budget(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1592,6 +1612,7 @@ fn a_direct_read_of_a_capped_entity_is_not_capped() {
 
 #[test]
 fn a_cap_counts_rows_THIS_CALLER_can_see() {
+    let _budget = default_scan_budget();
     // The bug this nearly shipped with: `list_last(cap)` as a single fetch
     // takes the newest `cap` rows across EVERY tenant and only then applies
     // the read policy — so on a busy table a quiet tenant gets nothing. The
@@ -2254,6 +2275,7 @@ fn sync_omit_strips_replication_but_not_direct_reads() {
 /// (found live on reelbear.app).
 #[test]
 fn capped_tail_wider_than_a_batch_pages_instead_of_looping() {
+    let _budget = default_scan_budget();
     let mut manifest = test_manifest();
     manifest.entities.push(ManifestEntity {
         name: "Feed".into(),

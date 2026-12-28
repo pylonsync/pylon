@@ -54,13 +54,14 @@ fn has_head(client: &mut postgres::Client) -> bool {
 }
 
 fn schema_name() -> String {
-    format!(
-        "change_log_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    // Tests that start in the same clock tick need different names.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("change_log_{nanos}_{n}")
 }
 
 fn event(row_id: &str) -> ChangeEvent {
@@ -253,6 +254,165 @@ fn numbers_start_above_a_row_logged_past_the_head() {
     let mut tx = CachedTransaction::new(client.transaction().unwrap());
     assert_eq!(append(&mut tx, &["next"]), vec![4]);
     tx.commit().unwrap();
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// An older server that ran after the head existed left it behind. The next
+/// bootstrap moves the head above the numbers it used and keeps the floor.
+#[test]
+fn the_head_moves_above_numbers_an_older_server_used() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    fresh_schema(&mut client, 12);
+    client
+        .batch_execute(
+            "SELECT setval('pylon_change_seq', 30); \
+             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z')",
+        )
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 30,
+            gap_floor: 12
+        }
+    );
+    let mut tx = CachedTransaction::new(client.transaction().unwrap());
+    assert_eq!(append(&mut tx, &["next"]), vec![31]);
+    tx.commit().unwrap();
+    // The sequence is below the head now, so the head stays.
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 31,
+            gap_floor: 12
+        }
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A role that cannot read the old sequence starts on a database no older
+/// server used. After one did, the start fails until the role can read it.
+#[test]
+fn a_role_without_the_old_sequence_starts_unless_an_older_server_ran() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    let is_superuser: bool = client
+        .query_one(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    if !is_superuser {
+        eprintln!("skipped: the test needs a superuser");
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .unwrap();
+        return;
+    }
+    let started = fresh_schema(&mut client, 12);
+    let role = format!("{schema}_app");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role}; \
+             GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}; \
+             ALTER TABLE pylon_change_log OWNER TO {role}; \
+             ALTER TABLE pylon_change_head OWNER TO {role}; \
+             SET ROLE {role}"
+        ))
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        started
+    );
+
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; SELECT setval('pylon_change_seq', 30); \
+             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z'); \
+             SET ROLE {role}"
+        ))
+        .unwrap();
+    let err = pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap_err();
+    assert_eq!(err.code, "CHANGE_LOG_SEQUENCE_UNREADABLE");
+
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; GRANT SELECT ON SEQUENCE pylon_change_seq TO {role}; SET ROLE {role}"
+        ))
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 30,
+            gap_floor: 12
+        }
+    );
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; DROP SCHEMA {schema} CASCADE; DROP ROLE {role}"
+        ))
+        .unwrap();
+}
+
+/// A writer locks the head, then the log. A bootstrap that moves the head
+/// at the same time waits for the writer and does not deadlock with it.
+#[test]
+fn a_bootstrap_that_moves_the_head_waits_for_a_writer() {
+    let schema = schema_name();
+    let (Some(mut client), Some(mut other)) = (connect(&schema), connect(&schema)) else {
+        return;
+    };
+    fresh_schema(&mut client, 12);
+    client
+        .batch_execute("SELECT setval('pylon_change_seq', 30)")
+        .unwrap();
+    let mut writer = client.transaction().unwrap();
+    writer
+        .batch_execute("UPDATE pylon_change_head SET seq = seq + 1 WHERE id = 1")
+        .unwrap();
+    let pid: i32 = other
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let bootstrap = std::thread::spawn(move || pg_bootstrap(&mut other, PgLegacy::Refuse));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let blocked: bool = writer
+            .query_one("SELECT cardinality(pg_blocking_pids($1)) > 0", &[&pid])
+            .unwrap()
+            .get(0);
+        if blocked {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the bootstrap did not wait");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    writer
+        .batch_execute(
+            "INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (13, 'Todo', 'a', 'insert', '1Z')",
+        )
+        .unwrap();
+    writer.commit().unwrap();
+    assert_eq!(
+        bootstrap.join().unwrap().unwrap(),
+        Head {
+            seq: 30,
+            gap_floor: 12
+        }
+    );
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
