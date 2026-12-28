@@ -260,7 +260,7 @@ fn numbers_start_above_a_row_logged_past_the_head() {
 }
 
 /// An older server that ran after the head existed left it behind. The next
-/// bootstrap moves the head and its floor above the numbers it used.
+/// bootstrap moves the head above the numbers it used and keeps the floor.
 #[test]
 fn the_head_moves_above_numbers_an_older_server_used() {
     let schema = schema_name();
@@ -279,22 +279,58 @@ fn the_head_moves_above_numbers_an_older_server_used() {
         pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
         Head {
             seq: 30,
-            gap_floor: 30
+            gap_floor: 12
         }
     );
     let mut tx = CachedTransaction::new(client.transaction().unwrap());
     assert_eq!(append(&mut tx, &["next"]), vec![31]);
     tx.commit().unwrap();
-    // The sequence is below the head now, so the floor stays.
+    // The sequence is below the head now, so the head stays.
     assert_eq!(
         pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
         Head {
             seq: 31,
-            gap_floor: 30
+            gap_floor: 12
         }
     );
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A database with a head starts for a role that has no access to the old
+/// sequence. The head still moves above the logged numbers.
+#[test]
+fn a_role_without_the_old_sequence_starts_on_an_existing_head() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    fresh_schema(&mut client, 12);
+    let role = format!("{schema}_app");
+    client
+        .batch_execute(&format!(
+            "SELECT setval('pylon_change_seq', 30); \
+             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z'); \
+             CREATE ROLE {role}; \
+             GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}; \
+             ALTER TABLE pylon_change_log OWNER TO {role}; \
+             ALTER TABLE pylon_change_head OWNER TO {role}; \
+             SET ROLE {role}"
+        ))
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 20,
+            gap_floor: 12
+        }
+    );
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; DROP SCHEMA {schema} CASCADE; DROP ROLE {role}"
+        ))
         .unwrap();
 }
 

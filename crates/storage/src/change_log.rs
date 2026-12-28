@@ -17,7 +17,9 @@
 //! A server of an older version can run on the database after the head
 //! exists, for example after a deploy with an older version pinned. It
 //! numbers events with the old allocator and does not move the head. The
-//! next bootstrap moves the head and the gap floor above those numbers.
+//! next bootstrap moves the head above those numbers and keeps the gap
+//! floor. The holes that server left are then above the floor, so a client
+//! with a cursor before one of them resyncs.
 
 use pylon_http::DataError;
 use pylon_sync::ChangeEvent;
@@ -30,6 +32,8 @@ pub struct Head {
     /// The highest number assigned before numbering moved into the write
     /// transaction. The old allocator skipped numbers and its background
     /// writer could drop events, so numbers at or below it may have holes.
+    /// It never moves up: retention can prune events above it, and a raised
+    /// floor would make those look like holes.
     pub gap_floor: u64,
 }
 
@@ -43,7 +47,7 @@ fn data_error(code: &str, message: String) -> DataError {
 /// Create `_pylon_change_log` and its head table if they are missing. A
 /// new head starts at `legacy_high` or the highest logged number, whichever
 /// is larger, and that number becomes the gap floor. A head below that
-/// number moves up to it, with its gap floor.
+/// number moves up to it and keeps its gap floor.
 pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result<Head, DataError> {
     let err = |e: rusqlite::Error| data_error("SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
     conn.execute_batch(
@@ -67,7 +71,7 @@ pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result
         "INSERT INTO _pylon_change_head (id, seq, gap_floor) \
          SELECT 1, m, m FROM (SELECT MAX(?1, COALESCE((SELECT MAX(seq) FROM _pylon_change_log), 0)) AS m) \
          WHERE true \
-         ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, gap_floor = excluded.gap_floor \
+         ON CONFLICT (id) DO UPDATE SET seq = excluded.seq \
          WHERE excluded.seq > _pylon_change_head.seq",
         [legacy_high as i64],
     )
@@ -194,8 +198,8 @@ fn pg_error_detail(e: &postgres::Error) -> String {
 
 /// Create `pylon_change_log` and its head table if they are missing, in one
 /// transaction. A database with a head keeps it, unless an older server used
-/// higher numbers: then the head and its gap floor move up to them. A new
-/// database starts at the highest logged number (0 when empty).
+/// higher numbers: then the head moves up to them and keeps its gap floor.
+/// A new database starts at the highest logged number (0 when empty).
 ///
 /// A database without a head that still has the old `pylon_change_seq`
 /// sequence gets a head only with [`PgLegacy::Cut`]: servers of an older
@@ -250,22 +254,25 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
                 .into(),
         ));
     }
-    let legacy_high: i64 = if has_sequence {
-        tx.query_one(
-            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pylon_change_seq",
-            &[],
-        )
-        .map_err(err)?
-        .get(0)
-    } else {
-        0
-    };
     if has_head {
+        // A role with no access to the sequence could not have run an older
+        // server on it, so the log alone is enough then.
+        let legacy_high: i64 = if has_sequence {
+            tx.query_one(
+                "SELECT COALESCE(CASE WHEN has_sequence_privilege('pylon_change_seq', 'USAGE, SELECT') \
+                 THEN pg_sequence_last_value('pylon_change_seq'::regclass) END, 0)",
+                &[],
+            )
+            .map_err(err)?
+            .get(0)
+        } else {
+            0
+        };
         // One statement reads the head and the log from one snapshot, and a
         // writer commits both together, so a server that is writing now does
         // not make the log look ahead of the head.
         tx.execute(
-            "UPDATE pylon_change_head h SET seq = used.m, gap_floor = used.m \
+            "UPDATE pylon_change_head h SET seq = used.m \
              FROM (SELECT GREATEST($1::bigint, \
              COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) used \
              WHERE h.id = 1 AND used.m > h.seq",
@@ -282,6 +289,16 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
         tx.commit().map_err(err)?;
         return Ok(head(row));
     }
+    let legacy_high: i64 = if has_sequence {
+        tx.query_one(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pylon_change_seq",
+            &[],
+        )
+        .map_err(err)?
+        .get(0)
+    } else {
+        0
+    };
     let row = tx
         .query_one(
             "INSERT INTO pylon_change_head (id, seq, gap_floor) \
@@ -415,7 +432,7 @@ mod tests {
             sqlite_bootstrap(&conn, 2000).unwrap(),
             Head {
                 seq: 2000,
-                gap_floor: 2000
+                gap_floor: 1000
             }
         );
         let mut next = [event("d")];

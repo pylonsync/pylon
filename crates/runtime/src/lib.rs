@@ -7910,18 +7910,29 @@ mod tests {
                  FROM _pylon_change_log WHERE seq = 1;",
             )
             .unwrap();
-        let rt = Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap();
+        let rt = Arc::new(Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap());
         let head = rt.bootstrap_change_log().unwrap();
-        assert_eq!((head.seq, head.gap_floor), (1000, 1000));
-        assert_eq!(save(&rt, "u3"), 1001);
-        // A client that read number 1 gets both later changes.
-        let rows: Vec<_> = rt
-            .sqlite_change_log_pull_range(1, 10)
-            .unwrap()
-            .into_iter()
-            .map(|e| (e.seq, e.row_id))
-            .collect();
-        assert_eq!(rows, vec![(2, "u2".into()), (1001, "u3".into())]);
+        assert_eq!((head.seq, head.gap_floor), (1000, 0));
+        let log = crate::server::build_persistent_change_log(&rt).unwrap();
+        assert_eq!(log.durable_seq(), 1000);
+        let mut events = vec![logged_event("u3")];
+        rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+            .unwrap();
+        assert_eq!(events[0].seq, 1001);
+        log.append_committed(events);
+
+        // A client that took its snapshot after the restart gets the change.
+        let pull = |last_seq| log.pull(&pylon_sync::SyncCursor { last_seq }, 10);
+        let page = pull(1000).unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(page.cursor.last_seq, 1001);
+        // The numbers between 2 and 1001 may be events the older server sent
+        // but did not log, or events retention removed: a client behind them
+        // resyncs.
+        assert!(matches!(
+            pull(2),
+            Err(pylon_sync::PullError::ResyncRequired { .. })
+        ));
     }
 
     // A failed write takes no number and leaves no log row.
