@@ -192,15 +192,15 @@ fn pg_error_detail(e: &postgres::Error) -> String {
     detail
 }
 
-/// Create `pylon_change_log` and its head table if they are missing, in
-/// one transaction. A database with a head keeps it, unless an older server
-/// used higher numbers: then the head and its gap floor move up to them. A
-/// new database starts at the highest logged number (0 when empty). A
-/// database without a head that still has
-/// the old `pylon_change_seq` sequence gets a head only with
-/// [`PgLegacy::Cut`]: servers of an older version number events from that
-/// sequence and write them after commit, so a head started while one of
-/// them runs hands out numbers it also uses.
+/// Create `pylon_change_log` and its head table if they are missing, in one
+/// transaction. A database with a head keeps it, unless an older server used
+/// higher numbers: then the head and its gap floor move up to them. A new
+/// database starts at the highest logged number (0 when empty).
+///
+/// A database without a head that still has the old `pylon_change_seq`
+/// sequence gets a head only with [`PgLegacy::Cut`]: servers of an older
+/// version number events from that sequence and write them after commit, so
+/// a head started while one of them runs hands out numbers it also uses.
 #[cfg(feature = "postgres-live")]
 pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<Head, DataError> {
     let err =
