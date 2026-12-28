@@ -366,6 +366,58 @@ fn a_role_without_the_old_sequence_starts_unless_an_older_server_ran() {
         .unwrap();
 }
 
+/// A writer locks the head, then the log. A bootstrap that moves the head
+/// at the same time waits for the writer and does not deadlock with it.
+#[test]
+fn a_bootstrap_that_moves_the_head_waits_for_a_writer() {
+    let schema = schema_name();
+    let (Some(mut client), Some(mut other)) = (connect(&schema), connect(&schema)) else {
+        return;
+    };
+    fresh_schema(&mut client, 12);
+    client
+        .batch_execute("SELECT setval('pylon_change_seq', 30)")
+        .unwrap();
+    let mut writer = client.transaction().unwrap();
+    writer
+        .batch_execute("UPDATE pylon_change_head SET seq = seq + 1 WHERE id = 1")
+        .unwrap();
+    let pid: i32 = other
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let bootstrap = std::thread::spawn(move || pg_bootstrap(&mut other, PgLegacy::Refuse));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let blocked: bool = writer
+            .query_one("SELECT cardinality(pg_blocking_pids($1)) > 0", &[&pid])
+            .unwrap()
+            .get(0);
+        if blocked {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the bootstrap did not wait");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    writer
+        .batch_execute(
+            "INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (13, 'Todo', 'a', 'insert', '1Z')",
+        )
+        .unwrap();
+    writer.commit().unwrap();
+    assert_eq!(
+        bootstrap.join().unwrap().unwrap(),
+        Head {
+            seq: 30,
+            gap_floor: 12
+        }
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
 /// A bootstrap that finds the head still keeps the log table it had to
 /// recreate.
 #[test]

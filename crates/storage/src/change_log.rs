@@ -197,9 +197,11 @@ fn pg_error_detail(e: &postgres::Error) -> String {
 }
 
 /// Move an existing head above the numbers an older server used: those in
-/// the log, and those it took from the old sequence. Fails when an older
-/// server ran and the role cannot read the sequence: the server may have
-/// sent clients numbers that the log does not show.
+/// the log, and those it took from the old sequence. Fails when the log is
+/// ahead of the head and the role cannot read the sequence: the older server
+/// may have sent clients numbers that the log does not show. An unreadable
+/// sequence alone is allowed, because a role that never ran an older server
+/// has no need for access to it.
 #[cfg(feature = "postgres-live")]
 fn pg_raise_head(tx: &mut postgres::Transaction<'_>, has_sequence: bool) -> Result<(), DataError> {
     let err = |e: postgres::Error| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e));
@@ -272,14 +274,16 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
          data JSONB,\
          prev_data JSONB,\
          ts TEXT NOT NULL);\
-         CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
-         ON pylon_change_log(entity, seq);\
          CREATE TABLE IF NOT EXISTS pylon_change_head (\
          id SMALLINT PRIMARY KEY CHECK (id = 1),\
          seq BIGINT NOT NULL,\
          gap_floor BIGINT NOT NULL);",
     )
     .map_err(err)?;
+    // Last: this locks the log against inserts even when the index exists.
+    // Writers lock the head before the log, so the head comes first here too.
+    let create_index = "CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
+                        ON pylon_change_log(entity, seq)";
     let head = |row: postgres::Row| Head {
         seq: row.get::<_, i64>(0) as u64,
         gap_floor: row.get::<_, i64>(1) as u64,
@@ -311,6 +315,7 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
                 &[],
             )
             .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", pg_error_detail(&e)))?;
+        tx.batch_execute(create_index).map_err(err)?;
         // Commit: the DDL above may have recreated a missing log table.
         tx.commit().map_err(err)?;
         return Ok(head(row));
@@ -335,6 +340,7 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
         )
         .map_err(err)?;
     let started = head(row);
+    tx.batch_execute(create_index).map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(started)
 }
