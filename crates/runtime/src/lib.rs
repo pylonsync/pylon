@@ -7880,6 +7880,50 @@ mod tests {
         assert_eq!(rt.sqlite_change_log_pull_range(150, 10).unwrap().len(), 1);
     }
 
+    // A deploy with an older version pinned ran on the database: that server
+    // moved the old counter and logged changes, and left the head behind. The
+    // next start of this version must save changes again.
+    #[test]
+    fn sqlite_saves_again_after_an_older_server_used_higher_numbers() {
+        use pylon_http::DataStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let save = |rt: &Runtime, id: &str| -> u64 {
+            let mut events = vec![logged_event(id)];
+            rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+                .unwrap();
+            events[0].seq
+        };
+        assert_eq!(
+            save(
+                &Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap(),
+                "u1"
+            ),
+            1
+        );
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _pylon_change_seq (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL);\
+                 INSERT INTO _pylon_change_seq VALUES (1, 1000);\
+                 INSERT INTO _pylon_change_log SELECT 2, entity, 'u2', kind, data, prev_data, timestamp \
+                 FROM _pylon_change_log WHERE seq = 1;",
+            )
+            .unwrap();
+        let rt = Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap();
+        let head = rt.bootstrap_change_log().unwrap();
+        assert_eq!((head.seq, head.gap_floor), (1000, 1000));
+        assert_eq!(save(&rt, "u3"), 1001);
+        // A client that read number 1 gets both later changes.
+        let rows: Vec<_> = rt
+            .sqlite_change_log_pull_range(1, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.row_id))
+            .collect();
+        assert_eq!(rows, vec![(2, "u2".into()), (1001, "u3".into())]);
+    }
+
     // A failed write takes no number and leaves no log row.
     #[test]
     fn sqlite_rolled_back_write_uses_no_number() {

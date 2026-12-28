@@ -13,6 +13,11 @@
 //!
 //! The head starts at the highest number the old allocator assigned (see
 //! [`Head::gap_floor`]). Readers allow holes at or below that number.
+//!
+//! A server of an older version can run on the database after the head
+//! exists, for example after a deploy with an older version pinned. It
+//! numbers events with the old allocator and does not move the head. The
+//! next bootstrap moves the head and the gap floor above those numbers.
 
 use pylon_http::DataError;
 use pylon_sync::ChangeEvent;
@@ -37,7 +42,8 @@ fn data_error(code: &str, message: String) -> DataError {
 
 /// Create `_pylon_change_log` and its head table if they are missing. A
 /// new head starts at `legacy_high` or the highest logged number, whichever
-/// is larger, and that number becomes the gap floor.
+/// is larger, and that number becomes the gap floor. A head below that
+/// number moves up to it, with its gap floor.
 pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result<Head, DataError> {
     let err = |e: rusqlite::Error| data_error("SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
     conn.execute_batch(
@@ -58,8 +64,11 @@ pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result
     )
     .map_err(err)?;
     conn.execute(
-        "INSERT OR IGNORE INTO _pylon_change_head (id, seq, gap_floor) \
-         SELECT 1, m, m FROM (SELECT MAX(?1, COALESCE((SELECT MAX(seq) FROM _pylon_change_log), 0)) AS m)",
+        "INSERT INTO _pylon_change_head (id, seq, gap_floor) \
+         SELECT 1, m, m FROM (SELECT MAX(?1, COALESCE((SELECT MAX(seq) FROM _pylon_change_log), 0)) AS m) \
+         WHERE true \
+         ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, gap_floor = excluded.gap_floor \
+         WHERE excluded.seq > _pylon_change_head.seq",
         [legacy_high as i64],
     )
     .map_err(err)?;
@@ -85,6 +94,9 @@ pub fn sqlite_head(conn: &rusqlite::Connection) -> Result<Head, DataError> {
 /// them in `_pylon_change_log`. For a database that nothing reads the log
 /// back from (an in-memory one: it restarts empty). Call inside an open
 /// write transaction, before COMMIT.
+///
+/// Numbers start above both the head and the highest logged number, as in
+/// [`pg_append`].
 pub fn sqlite_number(
     conn: &rusqlite::Connection,
     events: &mut [ChangeEvent],
@@ -94,7 +106,9 @@ pub fn sqlite_number(
     }
     let last: i64 = conn
         .query_row(
-            "UPDATE _pylon_change_head SET seq = seq + ?1 WHERE id = 1 RETURNING seq",
+            "UPDATE _pylon_change_head SET seq = MAX(seq, \
+             COALESCE((SELECT MAX(seq) FROM _pylon_change_log), 0)) + ?1 \
+             WHERE id = 1 RETURNING seq",
             [events.len() as i64],
             |row| row.get(0),
         )
@@ -165,13 +179,6 @@ pub const CHANGE_LOG_CUTOVER_REQUIRED: &str = "CHANGE_LOG_CUTOVER_REQUIRED";
 #[cfg(feature = "postgres-live")]
 const PG_HEAD_LOCK_KEY: i64 = 7_079_108_111_110_002;
 
-/// Create `pylon_change_log` and its head table if they are missing, in
-/// one transaction. A database with a head keeps it. A new database starts
-/// at the highest logged number (0 when empty). A database that still has
-/// the old `pylon_change_seq` sequence gets a head only with
-/// [`PgLegacy::Cut`]: servers of an older version number events from that
-/// sequence and write them after commit, so a head started while one of
-/// them runs hands out numbers it also uses.
 #[cfg(feature = "postgres-live")]
 fn pg_error_detail(e: &postgres::Error) -> String {
     use std::error::Error;
@@ -185,6 +192,15 @@ fn pg_error_detail(e: &postgres::Error) -> String {
     detail
 }
 
+/// Create `pylon_change_log` and its head table if they are missing, in
+/// one transaction. A database with a head keeps it, unless an older server
+/// used higher numbers: then the head and its gap floor move up to them. A
+/// new database starts at the highest logged number (0 when empty). A
+/// database without a head that still has
+/// the old `pylon_change_seq` sequence gets a head only with
+/// [`PgLegacy::Cut`]: servers of an older version number events from that
+/// sequence and write them after commit, so a head started while one of
+/// them runs hands out numbers it also uses.
 #[cfg(feature = "postgres-live")]
 pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<Head, DataError> {
     let err =
@@ -215,33 +231,26 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
         seq: row.get::<_, i64>(0) as u64,
         gap_floor: row.get::<_, i64>(1) as u64,
     };
-    if let Some(row) = tx
-        .query_opt(
-            "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
-            &[],
-        )
+    let has_head = tx
+        .query_opt("SELECT 1 FROM pylon_change_head WHERE id = 1", &[])
         .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", pg_error_detail(&e)))?
-    {
-        // Commit: the DDL above may have recreated a missing log table.
-        tx.commit().map_err(err)?;
-        return Ok(head(row));
-    }
+        .is_some();
     // Postgres resolves a relation when it plans a statement, so the
     // sequence is read in a second statement only when it exists.
     let has_sequence: bool = tx
         .query_one("SELECT to_regclass('pylon_change_seq') IS NOT NULL", &[])
         .map_err(err)?
         .get(0);
+    if has_sequence && !has_head && legacy == PgLegacy::Refuse {
+        return Err(data_error(
+            CHANGE_LOG_CUTOVER_REQUIRED,
+            "this database numbers changes with the pylon_change_seq sequence of an \
+             older Pylon version. Stop every server that uses the database, run \
+             `pylon migrate change-log` with DATABASE_URL set, then start this version"
+                .into(),
+        ));
+    }
     let legacy_high: i64 = if has_sequence {
-        if legacy == PgLegacy::Refuse {
-            return Err(data_error(
-                CHANGE_LOG_CUTOVER_REQUIRED,
-                "this database numbers changes with the pylon_change_seq sequence of an \
-                 older Pylon version. Stop every server that uses the database, run \
-                 `pylon migrate change-log` with DATABASE_URL set, then start this version"
-                    .into(),
-            ));
-        }
         tx.query_one(
             "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pylon_change_seq",
             &[],
@@ -251,6 +260,28 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
     } else {
         0
     };
+    if has_head {
+        // One statement reads the head and the log from one snapshot, and a
+        // writer commits both together, so a server that is writing now does
+        // not make the log look ahead of the head.
+        tx.execute(
+            "UPDATE pylon_change_head h SET seq = used.m, gap_floor = used.m \
+             FROM (SELECT GREATEST($1::bigint, \
+             COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) used \
+             WHERE h.id = 1 AND used.m > h.seq",
+            &[&legacy_high],
+        )
+        .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e)))?;
+        let row = tx
+            .query_one(
+                "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
+                &[],
+            )
+            .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", pg_error_detail(&e)))?;
+        // Commit: the DDL above may have recreated a missing log table.
+        tx.commit().map_err(err)?;
+        return Ok(head(row));
+    }
     let row = tx
         .query_one(
             "INSERT INTO pylon_change_head (id, seq, gap_floor) \
@@ -355,10 +386,55 @@ mod tests {
                 gap_floor: 40
             }
         );
-        // A second boot keeps the existing head.
+        // A second boot keeps the existing head and its floor.
         conn.execute("UPDATE _pylon_change_head SET seq = 45", [])
             .unwrap();
-        assert_eq!(sqlite_bootstrap(&conn, 99).unwrap().seq, 45);
+        assert_eq!(
+            sqlite_bootstrap(&conn, 25).unwrap(),
+            Head {
+                seq: 45,
+                gap_floor: 40
+            }
+        );
+    }
+
+    #[test]
+    fn sqlite_head_moves_above_numbers_an_older_server_used() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite_bootstrap(&conn, 1000).unwrap();
+        sqlite_append(&conn, &mut [event("a")]).unwrap();
+        // An older server ran here: it logged up to 1500, reserved numbers
+        // up to 2000 and left the head at 1001.
+        conn.execute_batch(
+            "INSERT INTO _pylon_change_log VALUES (1002, 'Todo', 'b', 'insert', NULL, NULL, '1Z');\
+             INSERT INTO _pylon_change_log VALUES (1500, 'Todo', 'c', 'insert', NULL, NULL, '1Z')",
+        )
+        .unwrap();
+        // It may have sent clients a number it did not log.
+        assert_eq!(
+            sqlite_bootstrap(&conn, 2000).unwrap(),
+            Head {
+                seq: 2000,
+                gap_floor: 2000
+            }
+        );
+        let mut next = [event("d")];
+        sqlite_append(&conn, &mut next).unwrap();
+        assert_eq!(next[0].seq, 2001);
+    }
+
+    #[test]
+    fn sqlite_append_skips_numbers_logged_above_the_head() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite_bootstrap(&conn, 10).unwrap();
+        conn.execute(
+            "INSERT INTO _pylon_change_log VALUES (14, 'Todo', 'a', 'insert', NULL, NULL, '1Z')",
+            [],
+        )
+        .unwrap();
+        let mut next = [event("b"), event("c")];
+        sqlite_append(&conn, &mut next).unwrap();
+        assert_eq!([next[0].seq, next[1].seq], [15, 16]);
     }
 
     #[test]

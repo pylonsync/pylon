@@ -54,13 +54,14 @@ fn has_head(client: &mut postgres::Client) -> bool {
 }
 
 fn schema_name() -> String {
-    format!(
-        "change_log_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    // Tests that start in the same clock tick need different names.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("change_log_{nanos}_{n}")
 }
 
 fn event(row_id: &str) -> ChangeEvent {
@@ -253,6 +254,45 @@ fn numbers_start_above_a_row_logged_past_the_head() {
     let mut tx = CachedTransaction::new(client.transaction().unwrap());
     assert_eq!(append(&mut tx, &["next"]), vec![4]);
     tx.commit().unwrap();
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// An older server that ran after the head existed left it behind. The next
+/// bootstrap moves the head and its floor above the numbers it used.
+#[test]
+fn the_head_moves_above_numbers_an_older_server_used() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    fresh_schema(&mut client, 12);
+    client
+        .batch_execute(
+            "SELECT setval('pylon_change_seq', 30); \
+             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z')",
+        )
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 30,
+            gap_floor: 30
+        }
+    );
+    let mut tx = CachedTransaction::new(client.transaction().unwrap());
+    assert_eq!(append(&mut tx, &["next"]), vec![31]);
+    tx.commit().unwrap();
+    // The sequence is below the head now, so the floor stays.
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 31,
+            gap_floor: 30
+        }
+    );
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
