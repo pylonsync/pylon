@@ -298,22 +298,33 @@ fn the_head_moves_above_numbers_an_older_server_used() {
         .unwrap();
 }
 
-/// A database with a head starts for a role that has no access to the old
-/// sequence. The head still moves above the logged numbers.
+/// A role that cannot read the old sequence starts on a database no older
+/// server used. After one did, the start fails until the role can read it.
 #[test]
-fn a_role_without_the_old_sequence_starts_on_an_existing_head() {
+fn a_role_without_the_old_sequence_starts_unless_an_older_server_ran() {
     let schema = schema_name();
     let Some(mut client) = connect(&schema) else {
         return;
     };
-    fresh_schema(&mut client, 12);
+    let is_superuser: bool = client
+        .query_one(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    if !is_superuser {
+        eprintln!("skipped: the test needs a superuser");
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .unwrap();
+        return;
+    }
+    let started = fresh_schema(&mut client, 12);
     let role = format!("{schema}_app");
     client
         .batch_execute(&format!(
-            "SELECT setval('pylon_change_seq', 30); \
-             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
-             VALUES (20, 'Todo', 'old', 'insert', '1Z'); \
-             CREATE ROLE {role}; \
+            "CREATE ROLE {role}; \
              GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}; \
              ALTER TABLE pylon_change_log OWNER TO {role}; \
              ALTER TABLE pylon_change_head OWNER TO {role}; \
@@ -322,8 +333,29 @@ fn a_role_without_the_old_sequence_starts_on_an_existing_head() {
         .unwrap();
     assert_eq!(
         pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        started
+    );
+
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; SELECT setval('pylon_change_seq', 30); \
+             INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z'); \
+             SET ROLE {role}"
+        ))
+        .unwrap();
+    let err = pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap_err();
+    assert_eq!(err.code, "CHANGE_LOG_SEQUENCE_UNREADABLE");
+
+    client
+        .batch_execute(&format!(
+            "RESET ROLE; GRANT SELECT ON SEQUENCE pylon_change_seq TO {role}; SET ROLE {role}"
+        ))
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
         Head {
-            seq: 20,
+            seq: 30,
             gap_floor: 12
         }
     );

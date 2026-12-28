@@ -196,6 +196,55 @@ fn pg_error_detail(e: &postgres::Error) -> String {
     detail
 }
 
+/// Move an existing head above the numbers an older server used: those in
+/// the log, and those it took from the old sequence. Fails when an older
+/// server ran and the role cannot read the sequence: the server may have
+/// sent clients numbers that the log does not show.
+#[cfg(feature = "postgres-live")]
+fn pg_raise_head(tx: &mut postgres::Transaction<'_>, has_sequence: bool) -> Result<(), DataError> {
+    let err = |e: postgres::Error| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e));
+    let sequence_readable = has_sequence
+        && tx
+            .query_one(
+                "SELECT has_sequence_privilege('pylon_change_seq', 'USAGE, SELECT')",
+                &[],
+            )
+            .map_err(err)?
+            .get(0);
+    let legacy_high: i64 = if sequence_readable {
+        tx.query_one(
+            "SELECT COALESCE(pg_sequence_last_value('pylon_change_seq'::regclass), 0)",
+            &[],
+        )
+        .map_err(err)?
+        .get(0)
+    } else {
+        0
+    };
+    // One statement reads the head and the log from one snapshot, and a
+    // writer commits both together, so a server that is writing now does
+    // not make the log look ahead of the head.
+    let raised = tx
+        .execute(
+            "UPDATE pylon_change_head h SET seq = used.m \
+             FROM (SELECT GREATEST($1::bigint, \
+             COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) used \
+             WHERE h.id = 1 AND used.m > h.seq",
+            &[&legacy_high],
+        )
+        .map_err(err)?;
+    if raised > 0 && has_sequence && !sequence_readable {
+        return Err(data_error(
+            "CHANGE_LOG_SEQUENCE_UNREADABLE",
+            "an older Pylon version wrote to this database after the upgrade, and the \
+             database role cannot read the last number it used. Run \
+             `GRANT SELECT ON SEQUENCE pylon_change_seq` for the role, then start again"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Create `pylon_change_log` and its head table if they are missing, in one
 /// transaction. A database with a head keeps it, unless an older server used
 /// higher numbers: then the head moves up to them and keeps its gap floor.
@@ -255,30 +304,7 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
         ));
     }
     if has_head {
-        // A role with no access to the sequence could not have run an older
-        // server on it, so the log alone is enough then.
-        let legacy_high: i64 = if has_sequence {
-            tx.query_one(
-                "SELECT COALESCE(CASE WHEN has_sequence_privilege('pylon_change_seq', 'USAGE, SELECT') \
-                 THEN pg_sequence_last_value('pylon_change_seq'::regclass) END, 0)",
-                &[],
-            )
-            .map_err(err)?
-            .get(0)
-        } else {
-            0
-        };
-        // One statement reads the head and the log from one snapshot, and a
-        // writer commits both together, so a server that is writing now does
-        // not make the log look ahead of the head.
-        tx.execute(
-            "UPDATE pylon_change_head h SET seq = used.m \
-             FROM (SELECT GREATEST($1::bigint, \
-             COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) used \
-             WHERE h.id = 1 AND used.m > h.seq",
-            &[&legacy_high],
-        )
-        .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e)))?;
+        pg_raise_head(&mut tx, has_sequence)?;
         let row = tx
             .query_one(
                 "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
