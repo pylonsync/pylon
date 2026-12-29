@@ -425,7 +425,7 @@ pub(super) fn try_handle(
             let rooms_bridge = Arc::clone(rbr);
             std::thread::Builder::new()
                 .name("ws-upgrade".into())
-                .stack_size(64 * 1024)
+                .stack_size(crate::ws::CONNECTION_STACK_BYTES)
                 .spawn(move || {
                     crate::ws::handle_http_upgrade(
                         request,

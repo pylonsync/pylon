@@ -2441,13 +2441,9 @@ pub fn start_ws_server(
         let fetcher = snapshot_fetcher.clone();
         let reactive_cl = reactive.as_ref().map(Arc::clone);
         let rooms_cl = rooms.as_ref().map(Arc::clone);
-        // 256 KiB, like the server's stream threads. 64 KiB overflowed on
-        // Windows debug builds once connection setup grew (ws_live_fanout:
-        // "thread 'ws-client' has overflowed its stack"). The size is
-        // reserved address space; pages are committed only as used.
         let spawn_result = thread::Builder::new()
             .name("ws-client".into())
-            .stack_size(256 * 1024)
+            .stack_size(CONNECTION_STACK_BYTES)
             .spawn(move || {
                 let _conn_slot = guard;
                 handle_ws_connection(
@@ -3630,6 +3626,12 @@ pub fn inspect_ws_upgrade(
 /// without re-handshaking, and runs the standard per-client loop.
 /// Spawn this on its own thread — the loop blocks on `socket.read()`.
 #[allow(clippy::too_many_arguments)]
+/// Stack of a thread that serves one WebSocket connection. The thread parses
+/// client JSON of up to 128 levels, and runs auth, policy checks and database
+/// reads. The size is reserved address space; pages are committed only as
+/// used.
+pub(crate) const CONNECTION_STACK_BYTES: usize = 512 * 1024;
+
 pub fn handle_http_upgrade(
     request: crate::http_transport::Request,
     upgrade: WsUpgradeRequest,
