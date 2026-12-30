@@ -444,39 +444,39 @@
     },
     "packages/cli": {
       "name": "@pylonsync/cli",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "bin": {
         "pylon": "./bin/pylon.js",
       },
       "optionalDependencies": {
-        "@pylonsync/cli-darwin-arm64": "0.22.110",
-        "@pylonsync/cli-linux-x64": "0.22.110",
-        "@pylonsync/cli-win32-x64": "0.22.110",
+        "@pylonsync/cli-darwin-arm64": "0.22.111",
+        "@pylonsync/cli-linux-x64": "0.22.111",
+        "@pylonsync/cli-win32-x64": "0.22.111",
       },
     },
     "packages/cli-darwin-arm64": {
       "name": "@pylonsync/cli-darwin-arm64",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/cli-darwin-x64": {
       "name": "@pylonsync/cli-darwin-x64",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/cli-linux-arm64": {
       "name": "@pylonsync/cli-linux-arm64",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/cli-linux-x64": {
       "name": "@pylonsync/cli-linux-x64",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/cli-win32-x64": {
       "name": "@pylonsync/cli-win32-x64",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/client": {
       "name": "@pylonsync/client",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/react": "workspace:*",
         "@pylonsync/sync": "workspace:*",
@@ -496,7 +496,7 @@
     },
     "packages/create-pylon": {
       "name": "@pylonsync/create-pylon",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "bin": {
         "create-pylon": "./bin/create-pylon.js",
       },
@@ -507,7 +507,7 @@
     },
     "packages/functions": {
       "name": "@pylonsync/functions",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "bin": {
         "pylon-functions-runtime": "src/runtime.ts",
       },
@@ -536,7 +536,7 @@
     },
     "packages/loro": {
       "name": "@pylonsync/loro",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/react": "workspace:*",
         "@pylonsync/sync": "workspace:*",
@@ -569,7 +569,7 @@
     },
     "packages/next": {
       "name": "@pylonsync/next",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/react": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -589,7 +589,7 @@
     },
     "packages/plugins/feature-flags": {
       "name": "@pylonsync/feature-flags",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/functions": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -603,7 +603,7 @@
     },
     "packages/plugins/revenuecat": {
       "name": "@pylonsync/revenuecat",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/functions": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -617,7 +617,7 @@
     },
     "packages/plugins/stripe": {
       "name": "@pylonsync/stripe",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/functions": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -631,7 +631,7 @@
     },
     "packages/plugins/webhooks": {
       "name": "@pylonsync/webhooks",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/functions": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -645,7 +645,7 @@
     },
     "packages/react": {
       "name": "@pylonsync/react",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/realtime": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -665,7 +665,7 @@
     },
     "packages/react-native": {
       "name": "@pylonsync/react-native",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@pylonsync/react": "workspace:*",
         "@pylonsync/sdk": "workspace:*",
@@ -683,18 +683,18 @@
     },
     "packages/realtime": {
       "name": "@pylonsync/realtime",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@msgpack/msgpack": "^3.1.3",
       },
     },
     "packages/sdk": {
       "name": "@pylonsync/sdk",
-      "version": "0.22.110",
+      "version": "0.22.111",
     },
     "packages/site-ui": {
       "name": "@pylon-site/ui",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "dependencies": {
         "@ui-sdk/core": "0.1.0-beta.25",
         "@ui-sdk/react": "0.1.0-beta.25",
@@ -723,14 +723,14 @@
     },
     "packages/sync": {
       "name": "@pylonsync/sync",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "devDependencies": {
         "fake-indexeddb": "^6.2.5",
       },
     },
     "packages/workflows": {
       "name": "@pylonsync/workflows",
-      "version": "0.22.110",
+      "version": "0.22.111",
       "peerDependencies": {
         "bun-types": ">=1.0.0",
       },
@@ -1040,7 +1040,7 @@
 
     "@react-native-async-storage/async-storage": ["@react-native-async-storage/async-storage@3.2.1", "", { "dependencies": { "idb": "8.0.3" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-ABEpC0ITELBoDXh2Xgam+C9ag/wsAysNbvWglHkTpqSHIn2tTjf1/3z8fVCuTx/HImYdvUOnf5T9ZEVhrHhiXA=="],
 
-    "@react-native-community/netinfo": ["@react-native-community/netinfo@12.1.5", "", { "peerDependencies": { "react": "*", "react-native": ">=0.59" } }, "sha512-qh6L+3q8NFS0qXOw4UB9+YCNjJm2qDJQQ6qGV8FdkZtxluGV+EQQQlkseXj7YoAwBpJXDI53SWv4wtAnjyEkMg=="],
+    "@react-native-community/netinfo": ["@react-native-community/netinfo@12.1.6", "", { "peerDependencies": { "react": "*", "react-native": ">=0.59" } }, "sha512-inv2UEGcmsh5BrOLn0ZexFwJTSAQHomXSWfVcHg9r0W/cJjj5j6wBfsxioKUyk49q4YbZazS09KG8NJwZS5llg=="],
 
     "@react-native/asset-utils": ["@react-native/asset-utils@0.89.1", "", {}, "sha512-AVQuCCxXJm1Z1AflcggZG1AMEEeq/2tM+BMAQ+eodvoBtBpmx6e564cz6AyEwe7TJ+CNYjo0xY5bsMb11+70xw=="],
 
@@ -1358,7 +1358,7 @@
 
     "ee-first": ["ee-first@1.1.1", "", {}, "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow=="],
 
-    "electron-to-chromium": ["electron-to-chromium@1.5.515", "", {}, "sha512-WF3ablRiaduQgpJUG2CaaZE/mE9KoJJoe7vbcZ8SgxD1eo3iSEANlgo7UOl34qFxhsFjxq+/9AISR3ySEnrdqw=="],
+    "electron-to-chromium": ["electron-to-chromium@1.5.516", "", {}, "sha512-qcVQGedSRCTGwKH73iaJeqt8zolKv69/exvw/V3bQrXvsMdlHtN39bQyXd9VbiqnItnpdrpB4Bod6+YSJHIRXg=="],
 
     "emoji-regex": ["emoji-regex@8.0.0", "", {}, "sha512-MSjYzcWNOA0ewAHpz0MxpYFvwg6yjy1NG3xteoqz644VCo/RPgnr1/GGt+ic3iJTzQ8Eu3TdM14SawnVUmGE6A=="],
 
@@ -1422,7 +1422,7 @@
 
     "http-errors": ["http-errors@2.0.1", "", { "dependencies": { "depd": "~2.0.0", "inherits": "~2.0.4", "setprototypeof": "~1.2.0", "statuses": "~2.0.2", "toidentifier": "~1.0.1" } }, "sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ=="],
 
-    "https-proxy-agent": ["https-proxy-agent@7.0.6", "", { "dependencies": { "agent-base": "^7.1.2", "debug": "4" } }, "sha512-vK9P5/iUfdl95AI+JVyUuIcVtd4ofvtrOr3HNtM2yxC9bnMbEdp3x01OhQNnjb8IJYi38VlTE3mBXwcfvywuSw=="],
+    "https-proxy-agent": ["https-proxy-agent@7.0.7", "", { "dependencies": { "agent-base": "^7.1.2", "debug": "4" } }, "sha512-4dSsCwudKOIIbrSiIobseg/r+lweE7/fM6i7pfyi3XfWfESIDDy2J2hPD8WkrYpQdMSUVXoneLItp6yU0+9pLQ=="],
 
     "idb": ["idb@8.0.3", "", {}, "sha512-LtwtVyVYO5BqRvcsKuB2iUMnHwPVByPCXFXOpuU96IZPPoPN6xjOGxZQ74pgSVVLQWtUOYgyeL4GE98BY5D3wg=="],
 
@@ -1494,7 +1494,7 @@
 
     "loose-envify": ["loose-envify@1.4.0", "", { "dependencies": { "js-tokens": "^3.0.0 || ^4.0.0" }, "bin": { "loose-envify": "cli.js" } }, "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q=="],
 
-    "loro-crdt": ["loro-crdt@1.21.3", "", {}, "sha512-GppI89NYw5kRQMMHzm+1hNCipyFbAck3zqnX90mlc3GgbqVBxgDWPVthFXv6U7AwbksjKopakUWs+iyY4yEFcw=="],
+    "loro-crdt": ["loro-crdt@1.21.4", "", {}, "sha512-Lw8oCTtc7wrXLDwAglXf0d33FjMHUvYkotJgBjGMTMeFv/5iLSHVARJtYYBgy9RkbMlV32LT+MUk8iX0JwO5OQ=="],
 
     "loro-prosemirror": ["loro-prosemirror@0.4.4", "", { "dependencies": { "lib0": "^0.2.42", "prosemirror-model": "^1.18.1", "prosemirror-state": "^1.4.1", "prosemirror-view": "^1.28.0" }, "peerDependencies": { "loro-crdt": "^1.10.2" } }, "sha512-9Ttd3yHcb6Y+qxsqiS+fNMy9c9bNeimlLd7FShbVwRUBer8iosI9txWZlegzKnNjUUqIRyV15ybM6w3c2zS+Jg=="],
 
@@ -1504,7 +1504,7 @@
 
     "lz-string": ["lz-string@1.5.0", "", { "bin": { "lz-string": "bin/bin.js" } }, "sha512-h5bgJWpxJNswbU7qCrV0tIKQCaS3blPDrqKWx+QxzuzL1zGUzij9XCWLrSLsJPu5t+eWA/ycetzYAO5IOMcWAQ=="],
 
-    "magic-string": ["magic-string@1.5.3", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.6.0" } }, "sha512-0sEF9Kk18C0lziFk/Dkn8b3q4pCSNp19gNJeWY1FfjMFAjIgq/PgGCq9qzwoTRSVNRkR+lNG0lM7wnsncgmB1w=="],
+    "magic-string": ["magic-string@1.5.4", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.6.0" } }, "sha512-h3hh94s2g376Fvz58EmyQopu6y+lwzlFt16iMSfhm8WY9NMCxbBszS/n6vrFU8HwZZOc+INayL+kqTi6wcOtPw=="],
 
     "market-example": ["market-example@workspace:examples/market"],
 
