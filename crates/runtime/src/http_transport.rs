@@ -899,7 +899,12 @@ impl Body for TransportBody {
 
 impl Drop for TransportBody {
     fn drop(&mut self) {
-        if let TransportBody::Stream { abort_signal, .. } = self {
+        if let TransportBody::Stream {
+            rx, abort_signal, ..
+        } = self
+        {
+            // First, so `is_closed` answers true to whoever `mark_done` wakes.
+            rx.close();
             abort_signal.mark_done();
         }
     }

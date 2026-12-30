@@ -196,7 +196,9 @@ fn send(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (u16,
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return (0, String::new());
     };
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    // The first token request makes an RSA key, which takes long without
+    // optimizations.
+    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n\
          {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
