@@ -166,6 +166,10 @@ public actor SyncEngine {
     private var ws: PylonWebSocket?
     private var reconnectAttempts = 0
     private var consecutive410s = 0
+    /// The one pull waiting after repeated 410s.
+    private var resyncTask: Task<Void, Never>?
+    /// That wait is over: a pull that gets a 410 may take a new snapshot.
+    private var resyncDue = false
     /// Consecutive TRANSIENT push failures (offline / 5xx / 429 / 401)
     /// since the last server response. Drives the exponential backoff on
     /// the retry so an offline client does not hot-loop. Reset to 0 the
@@ -173,6 +177,8 @@ public actor SyncEngine {
     /// `pushFailureCount`.
     private var pushFailureCount = 0
     private var pushRetryScheduled = false
+    /// No push is sent before this time (`holdPushes`).
+    private var pushHeldUntil: Date?
     /// Bumped on every WS / SSE connect. A consume loop that ends only
     /// schedules a reconnect when its generation is still current, so a
     /// deliberate cycle (identity flip) does not spawn a second socket.
@@ -235,6 +241,15 @@ public actor SyncEngine {
     /// token belongs to. Owned writes wait meanwhile, and a push retries
     /// the refresh with backoff. Parity with TS `identityPending`.
     private var identityPending = false
+    /// `/api/auth/me` requests sent so far.
+    private var sessionReads = 0
+    /// The request whose answer is committed.
+    private var answeredRead = 0
+    /// `sessionReads` when this engine last heard that the session changed.
+    /// Only a later request tells who is signed in since then. Parity with
+    /// TS `changedAt`.
+    private var changedAt = -1
+    private var sessionFresh: Bool { answeredRead > changedAt }
     private var identityRetryScheduled = false
     private var identityRetryAttempts = 0
     /// Identifies the pull that owns `pullHold`, so an older overlapping
@@ -245,9 +260,51 @@ public actor SyncEngine {
     /// token differs holds owned writes (TS `sessionToken`).
     private var sessionToken: String? = nil
     private var sessionTokenKnown = false
-    /// Identity the replica was tagged with on disk (`SyncPersistence`).
+    /// Where the client keeps its token, read without a suspension.
+    private let tokenStorage: PylonStorage
+    private let tokenKey: String
+    /// Whose rows the replica holds: the tag stored with it, then the user
+    /// of each session answer.
     private var savedIdentity: String? = nil
     private var savedIdentityKnown = false
+    /// The replica was read from storage without a tag: whose rows it holds
+    /// is not known.
+    private var untaggedReplica = false
+    /// Rows were pulled while it was not known who is signed in. They are
+    /// the next session's only when its answer is for the token they were
+    /// all pulled with (`token`; `nil` = none, or more than one).
+    private var unverifiedRows: PulledWith? = nil
+    private struct PulledWith { var token: String? }
+    /// Stored rows of another user than the one the token was last known to
+    /// belong to. Shown when the server says that their owner is signed in.
+    private var withheld: (rows: [String: [Row]], cursor: SyncCursor?)? = nil
+    /// Rises when the rows this client may read are another user's or
+    /// another organization's.
+    nonisolated let views = ReplicaViews()
+    private var userListeners: [UUID: @Sendable () -> Void] = [:]
+    /// `start()` has not reached its own first pull.
+    private var bootstrapping = false
+    // The stored replica. Rows and the cursor are stored only while the
+    // storage is tagged with the signed-in user and holds no other user's
+    // rows. Only the writer (`runWriter`) changes these stored parts.
+    /// The stored tag names the signed-in user.
+    private var storageTagged = false
+    /// The stored rows are someone else's, or were not read: clear them
+    /// before anything is stored.
+    private var storageStale = true
+    /// The rows in memory are not all stored. The whole replica is stored
+    /// once it is known who is signed in.
+    private var replicaUnsaved = true
+    /// The cursor in storage, as far as this engine knows.
+    private var storedCursor: SyncCursor? = nil
+    /// Work for the writer besides queued rows: settle the storage, and
+    /// (after a reset) clear it, also while nobody is known.
+    private var storageRequested = false
+    private var clearRequested = false
+    /// The guest the signed-in user's sign-in merged into their account.
+    private var mergedGuest: (guest: String, user: String)? = nil
+    /// `SESSION_CHANGED` answers in a row, for the backoff.
+    private var sessionChangedAnswers = 0
     private var lastSeenToken: String? = nil
     private var lastSeenTokenObserved = false
     private var lastSeenTenant: String? = nil
@@ -377,6 +434,8 @@ public actor SyncEngine {
             URLSessionWebSocket(url: url, token: token)
         }
         let storage = await client.storage
+        self.tokenStorage = storage
+        self.tokenKey = StorageKeys.token(appName: await client.config.appName)
         self.clientId = SyncEngine.resolveClientId(storage: storage)
     }
 
@@ -394,6 +453,7 @@ public actor SyncEngine {
     public func start() async {
         guard !running else { return }
         running = true
+        bootstrapping = true
         stopped = false
         persistenceLoaded = false
         // Before the first await: a background notification during the
@@ -412,64 +472,172 @@ public actor SyncEngine {
         if persistence != nil { await mutations.holdSavesForStorage() }
         await mutations.resume()
         if let persistence {
-            do {
-                let cached = try await persistence.loadAllRows()
-                var hydrated = false
-                for (entity, rows) in cached {
-                    for row in rows {
-                        if let id = row["id"]?.stringValue {
-                            store.applyChange(ChangeEvent(
-                                seq: 0,
-                                entity: entity,
-                                row_id: id,
-                                kind: .insert,
-                                data: row,
-                                timestamp: ""
-                            ))
-                            hydrated = true
-                        }
-                    }
+            // A write of an earlier run finishes before the read.
+            await waitForPersistIdle()
+            let tag = await loadStoredReplica(persistence)
+            persistenceLoaded = true
+            await mutations.attachPersistence(persistence)
+            await mutations.hydrate(replicaOwner: tag)
+            // The stored writes follow the owner rule of a session known
+            // already.
+            if lastSeenTenantObserved {
+                if sessionFresh {
+                    await mutations.stampPendingOwner(replicaUserId, token: mark(sessionToken), first: false)
                 }
-                if hydrated { store.notify() }
-                if let saved = try await persistence.loadCursor() {
-                    cursor = saved
-                }
-                if let tag = try? await persistence.loadIdentity(), tag.known {
-                    savedIdentity = tag.userId
-                    savedIdentityKnown = true
-                }
-                let local = persistence
-                store.persistFn = { change in
-                    try? await local.persist(change)
-                }
-                await mutations.attachPersistence(persistence)
-                await mutations.hydrate()
-                // Disk holds server rows only: show the queued writes over
-                // them, in queue order. The stored ones were made before
-                // this run's writes; writes made during the read are not
-                // restored ones.
-                let storedIds = await mutations.storedIds()
-                store.applyPendingWrites(await mutations.pending(), source: { storedIds.contains($0.id) ? .stored : .local })
-                queueStored = true
-                persistenceLoaded = true
-            } catch {
-                // Persistence init failures degrade to memory-only.
+                await mutations.settleOwners(replicaUserId, merged: mergedGuest?.guest)
             }
+            // Disk holds server rows only: show the queued writes over
+            // them, in queue order.
+            await showOwnWrites()
+            queueStored = true
+            requestStorage()
         }
         if !queueStored { await mutations.releaseSaves() }
 
+        // The first answer clears a replica of another user (see
+        // `refreshResolvedSession`); the pull below fills it.
         await refreshResolvedSession()
+        bootstrapping = false
         // Re-enter loading until the FIRST pull lands rows (or the fallback
         // fires). pull()'s success path flips the signal; this arms the safety
         // net so an offline launch (pull errors) still settles within 12s.
         armInitialSyncFallback()
         await pull()
         hydrated = true
-        if let persistence {
-            try? await persistence.saveCursor(cursor)
-        }
+        await saveCursorUnlessDegraded()
 
         await connectTransport()
+        // Rows pulled without a session answer are kept in memory only, and
+        // writes wait for it.
+        if !lastSeenTenantObserved { scheduleIdentityRetry() }
+    }
+
+    /// Read the stored replica, and show it when it can be the signed-in
+    /// user's. Returns its tag. Mirrors the TS `readStoredReplica` and the
+    /// check after it.
+    private func loadStoredReplica(_ persistence: SyncPersistence) async -> (known: Bool, userId: String?) {
+        storageTagged = false
+        storageStale = false
+        replicaUnsaved = false
+        persistDegraded = false
+        untaggedReplica = false
+        storedCursor = nil
+        let epoch = replicaEpoch
+        do {
+            let tag = try await persistence.loadIdentity()
+            let cached = try await persistence.loadAllRows()
+            let saved = try await persistence.loadCursor()
+            // A reset during the read cleared the storage.
+            guard epoch == replicaEpoch else { return tag }
+            installPersistFn()
+            let isEmpty = cached.allSatisfy { $0.value.isEmpty } && (saved?.last_seq ?? 0) == 0
+            // The session may be known already, from a call before this
+            // read. Another user's rows are never shown.
+            let user = replicaUserKnown ? replicaUserId : resolvedSession.userId
+            let theirs = tag.known ? tag.userId != user : !isEmpty
+            if lastSeenTenantObserved, theirs {
+                dropStoredReplica()
+                return tag
+            }
+            if tag.known {
+                savedIdentity = tag.userId
+                savedIdentityKnown = true
+            }
+            untaggedReplica = !tag.known && !isEmpty
+            storedCursor = saved
+            if !lastSeenTenantObserved, !isEmpty {
+                let expected = TokenIdentity.user(
+                    of: await client.currentToken(), in: await client.storage, appName: config.appName)
+                guard epoch == replicaEpoch else { return tag }
+                if expected.known, !tag.known || tag.userId != expected.user, !lastSeenTenantObserved {
+                    withheld = (cached, saved)
+                    return tag
+                }
+            }
+            installStoredRows(cached, cursor: saved)
+            return tag
+        } catch {
+            // Whose rows these are cannot be read: they are replaced.
+            guard epoch == replicaEpoch else { return (false, nil) }
+            installPersistFn()
+            dropStoredReplica()
+            return (false, nil)
+        }
+    }
+
+    private func installStoredRows(_ entities: [String: [Row]], cursor saved: SyncCursor?) {
+        var shown = false
+        for (entity, rows) in entities {
+            for row in rows {
+                guard let id = row["id"]?.stringValue else { continue }
+                store.applyChange(ChangeEvent(
+                    seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: ""))
+                shown = true
+            }
+        }
+        if shown { store.notify() }
+        if let saved { cursor = saved }
+    }
+
+    /// The withheld rows are the signed-in user's: show them. Another
+    /// user's are dropped by the reset that follows. Mirrors the TS
+    /// `showWithheld`.
+    private func showWithheld() {
+        guard let stored = withheld else { return }
+        withheld = nil
+        if cursor.last_seq == 0 { installStoredRows(stored.rows, cursor: stored.cursor) }
+    }
+
+    private func dropStoredReplica() {
+        storageStale = true
+        replicaUnsaved = true
+        persistDegraded = true
+    }
+
+    /// Rows a reconcile wrote reach the disk through the writer. One that
+    /// comes after a reset belongs to the dropped replica.
+    private func installPersistFn() {
+        let epoch = replicaEpoch
+        store.persistFn = { [weak self] change in
+            await self?.persistReconciled(change, epoch: epoch)
+        }
+    }
+
+    private func persistReconciled(_ change: ChangeEvent, epoch: UInt64) async {
+        guard epoch == replicaEpoch else { return }
+        await persistInOrder([change], cursor: nil, wait: true)
+    }
+
+    /// Whether a queued write may be shown to the person at this device:
+    /// its owner (`now`) is signed in, or it was made with the token in use
+    /// (marked `token`), whose user is not known yet. Mirrors the TS
+    /// `writeVisible`.
+    private func writeVisible(_ m: PendingMutation, now: (user: String?, known: Bool), token: String) -> Bool {
+        guard m.ownerKnown == true else {
+            return pendingOwner(made: m.ownerToken, user: nil, answered: token, first: true).known
+        }
+        return now.known && ownerVerdict(m.owner, current: now.user) == .send
+    }
+
+    /// Show the signed-in user's queued writes over the server rows, and
+    /// nobody else's. Mirrors the TS `showOwnWrites`.
+    private func showOwnWrites() async {
+        // Stored writes were made before this run's.
+        let storedIds = await mutations.storedIds()
+        let pending = await mutations.pending()
+        let (now, token) = (currentOwner(), tokenMark())
+        let visible = pending.filter { writeVisible($0, now: now, token: token) }
+        let shown = Set(visible.map(\.id))
+        for m in pending where !shown.contains(m.id) {
+            store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
+        }
+        store.applyPendingWrites(
+            visible, source: { storedIds.contains($0.id) ? .stored : .local })
+        // A write that left the queue meanwhile is not shown again.
+        let left = Set(await mutations.pending().map(\.id))
+        for m in pending where !left.contains(m.id) {
+            store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
+        }
     }
 
     public func stop() {
@@ -482,6 +650,7 @@ public actor SyncEngine {
         initialSyncFallback?.cancel()
         initialSyncFallback = nil
         cancelReconcileRetry()
+        cancelResync()
         // No save retries from a stopped engine. `start()` waits for this.
         let queue = mutations
         queueStop = Task { await queue.stop() }
@@ -505,8 +674,8 @@ public actor SyncEngine {
     /// zero and must not replace it.
     private func saveCursorUnlessDegraded() async {
         await waitForPersistIdle()
-        if let persistence, persistenceLoaded, !persistDegraded {
-            try? await persistence.saveCursor(cursor)
+        if persistenceLoaded, !persistDegraded, !replicaUnsaved, cursor != storedCursor {
+            await persistInOrder([], cursor: cursor, wait: true)
         }
     }
 
@@ -663,7 +832,10 @@ public actor SyncEngine {
             // owned writes wait (see `pushable`). Queued writes stay: each
             // carries its owner, and push drops the ones of another user.
             identityPending = true
+            views.reset()
             await resetReplica(wipeMutations: false)
+            // Writes made with the new token stay on screen.
+            await showOwnWrites()
             // This pull already reset the replica and cycled the socket, so
             // the session refresh must not do either a second time.
             Task { await self.refreshResolvedSession(replicaAlreadyReset: true) }
@@ -717,8 +889,14 @@ public actor SyncEngine {
         // the orphaned apply races the replica wipe and re-writes
         // stale rows into the fresh store.
         var pendingApply: Task<Void, Never>? = nil
+        /// The request in flight asks for the next page of a snapshot.
+        var continuing = false
         do {
             var snapshotAfter: String? = nil
+            // Ids per entity seen in the snapshot. When it completes, local
+            // rows it did not send are deleted: a snapshot has no
+            // tombstones, and an earlier one may have ended halfway.
+            var snapshotIds: [String: Set<String>] = [:]
             var nextSince = sinceParam
             var pages = 0
             // The server said there is nothing more. False when a guard
@@ -727,7 +905,9 @@ public actor SyncEngine {
             while pages < 10_000 {
                 pages += 1
                 let since = snapshotAfter != nil ? sinceParam : nextSince
+                continuing = snapshotAfter != nil
                 let resp = try await client.syncPull(since: since, snapshotAfter: snapshotAfter)
+                continuing = false
                 // A reset ran while this page was in flight: it belongs to
                 // the wiped replica. The pull that follows the reset
                 // starts over.
@@ -739,18 +919,39 @@ public actor SyncEngine {
                 if let pending = pendingApply { await pending.value }
                 let changes = resp.changes
                 let respCursor = resp.cursor
+                var complete: (entities: [String], ids: [String: Set<String>])? = nil
+                if resp.snapshot == true {
+                    for change in changes { snapshotIds[change.entity, default: []].insert(change.row_id) }
+                    if resp.snapshot_after == nil, let entities = resp.snapshot_entities {
+                        complete = (entities, snapshotIds)
+                    }
+                }
                 // Task {} inherits the actor's isolation, so touching
                 // `cursor` / `persistence` here is safe; the pull loop
                 // and this task interleave only at suspension points
                 // (the network await vs. the store await).
-                pendingApply = Task {
+                pendingApply = Task { [complete] in
                     if epoch != self.replicaEpoch { return }
                     // A new log can start at zero with rows already in the database.
                     // LocalStore keeps pending writes overlaid above server rows.
                     let acceptZero = startedFromZero && resp.snapshot == true && self.cursor.last_seq == 0
-                    let fresh = changes.filter { change in
+                    var fresh = changes.filter { change in
                         if change.seq > self.cursor.last_seq { return true }
                         return acceptZero && change.seq == 0
+                    }
+                    if let complete, respCursor.last_seq >= self.cursor.last_seq {
+                        for entity in complete.entities {
+                            let sent = complete.ids[entity] ?? []
+                            for id in self.store.reconcileIds(entity) where !sent.contains(id) {
+                                fresh.append(ChangeEvent(
+                                    seq: respCursor.last_seq, entity: entity, row_id: id, kind: .delete,
+                                    data: nil, timestamp: ""))
+                            }
+                        }
+                    }
+                    if !fresh.isEmpty, self.identityPending || !self.lastSeenTenantObserved {
+                        let one = self.unverifiedRows == nil || self.unverifiedRows?.token == tokenNow
+                        self.unverifiedRows = PulledWith(token: one ? tokenNow : nil)
                     }
                     self.noteTouchedForReconcile(fresh)
                     let rows = fresh.isEmpty ? [] : self.store.applyChangesInMemory(fresh)
@@ -795,6 +996,7 @@ public actor SyncEngine {
             // Only the pull that owns the hold settles it: an older pull that
             // lands after a newer one failed must not lift the newer fence.
             lastSucceededPullStart = max(lastSucceededPullStart, pullStart)
+            cancelResync()
             if pullHoldOwner == holdOwner {
                 pullFailureCount = 0
                 pullRetryTask?.cancel()
@@ -840,8 +1042,22 @@ public actor SyncEngine {
                 if owner { schedulePullRetry() }
             case 410:
                 let attempt = consecutive410s
-                consecutive410s += 1
-                if attempt == 0 {
+                let rebuild = attempt == 0 || resyncDue
+                resyncDue = false
+                if attempt == 0 { consecutive410s = 1 }
+                if continuing {
+                    // Only the user a snapshot started for can continue it,
+                    // so another user may be signed in now. Learn who it is
+                    // before any row is stored.
+                    if attempt == 0 {
+                        pullHold = nil
+                        catchUpRequired = true
+                        identityPending = true
+                        await resetReplica()
+                        return await pullAsCurrentUser()
+                    }
+                    scheduleResync(readSession: true)
+                } else if rebuild {
                     // Discard this failed episode's held frames before the
                     // recursive pull opens its own hold — the from-zero
                     // snapshot it runs covers everything the buffer held.
@@ -849,11 +1065,10 @@ public actor SyncEngine {
                     await resetReplica()
                     return await runPull()
                 } else {
-                    let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
-                    Task {
-                        try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
-                        await self.pullUnlessStopped()
-                    }
+                    // Snapshotted once and still refused. The pull after the
+                    // wait tries the cursor again, and takes a new snapshot
+                    // when the server still refuses it.
+                    scheduleResync()
                 }
             default:
                 break
@@ -865,6 +1080,53 @@ public actor SyncEngine {
             if pullHoldOwner == holdOwner { schedulePullRetry() } else { lostHold = true }
         }
         return PullOutcome(ok: false, lostHold: lostHold)
+    }
+
+    /// One pull after repeated 410s, 1 s to 30 s later. Parity with the TS
+    /// `scheduleResync`.
+    private func scheduleResync(readSession: Bool = false) {
+        guard resyncTask == nil, !stopped else { return }
+        let attempt = consecutive410s
+        consecutive410s += 1
+        let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
+        resyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.runResync(readSession: readSession)
+        }
+    }
+
+    private func runResync(readSession: Bool) async {
+        // Cancelled while this call waited for the actor.
+        guard !Task.isCancelled else { return }
+        resyncTask = nil
+        resyncDue = true
+        // A backgrounded engine pulls on foreground.
+        guard !stopped, !suspended else { return }
+        if readSession { await refreshResolvedSession() }
+        await pullUnlessStopped()
+    }
+
+    private func cancelResync() {
+        resyncDue = false
+        resyncTask?.cancel()
+        resyncTask = nil
+    }
+
+    /// Read who is signed in, then pull. For a replica that was just
+    /// emptied because the caller may be another user. Mirrors the TS
+    /// `pullAsCurrentUser`.
+    private func pullAsCurrentUser() async -> PullOutcome {
+        let before = currentOwner()
+        await refreshResolvedSession(replicaAlreadyReset: true)
+        if identityPending || !lastSeenTenantObserved {
+            scheduleIdentityRetry()
+        } else if !before.known || before.user != replicaUserId {
+            views.reset()
+            // The live socket still has the earlier user's session.
+            if !bootstrapping { cycleTransport() }
+        }
+        return await runPull()
     }
 
     /// Retry a failed pull with exponential backoff from
@@ -1204,6 +1466,11 @@ public actor SyncEngine {
     private var attemptedOps: Set<String> = []
 
     private func pushInner() async {
+        let token = await client.currentToken()
+        // A write queued without an owner is the signed-in user's.
+        if lastSeenTenantObserved, sessionFresh, !identityPending, sessionTokenKnown, token == sessionToken {
+            await mutations.stampPendingOwner(replicaUserId, token: mark(token), first: false)
+        }
         let queued = await mutations.pending()
         let pendingIds = Set(queued.map(\.id))
         attemptedOps = attemptedOps.intersection(pendingIds).union(pendingIds)
@@ -1212,32 +1479,53 @@ public actor SyncEngine {
         // code DISCARDED (their rows went with the old identity's replica,
         // so nothing is rolled back). Held writes stay queued; their callers
         // are released.
-        let token = await client.currentToken()
+        let user = replicaUserId
+        let verdicts = queued.map { ($0, pushable($0, token: token)) }
         var pending: [PendingMutation] = []
         var anyHeld = false
-        for m in queued {
-            switch pushable(m, token: token) {
+        for (m, verdict) in verdicts {
+            switch verdict {
             case .send: pending.append(m)
             case .discard:
-                store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
                 await mutations.discard(m.id)
+                store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
             case .hold:
                 anyHeld = true
                 await mutations.settleQueued(m.id)
             }
         }
-        if anyHeld && (identityPending || !(replicaUserKnown || lastSeenTenantObserved)) {
+        if anyHeld && (identityPending || !lastSeenTenantObserved) {
             scheduleIdentityRetry()
         }
         guard !pending.isEmpty else { return }
-        let req = PushRequest(changes: pending.map(\.change), client_id: clientId)
+        // The session changed during the check: `push()` checks them again.
+        if identityPending || replicaUserId != user {
+            await settleQueued(pending)
+            attemptedOps.subtract(pending.map(\.id))
+            return
+        }
+        // The server asked to wait: nothing is sent before then, whatever
+        // asked for this push. `retryPush` sends it all.
+        if let until = pushHeldUntil, Date() < until {
+            await settleQueued(pending)
+            return
+        }
+        // Every write here belongs to this user. The server applies nothing
+        // when the request is somebody else's.
+        let req = PushRequest(
+            changes: pending.map(\.change), client_id: clientId, expected_user: .init(user))
         do {
             // Sent with the token the owner check ran against.
             let resp = try await client.syncPush(req, token: token)
             // Any server response (success or per-op rejection) ends the
             // transient-failure episode.
+            let failuresBefore = pushFailureCount
             pushFailureCount = 0
+            sessionChangedAnswers = 0
             var inFlightDedupe = false
+            var logUnavailable = false
+            /// The longest wait the server asked for.
+            var retryAfterMs: Int64 = 0
             if let results = resp.results, !results.isEmpty {
                 // Per-op mapping by op_id — correct on a partial batch failure
                 // (e.g. op 1 applied, op 2 rejected, op 3 applied). Positional
@@ -1255,8 +1543,19 @@ public actor SyncEngine {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
                         ackWrite(m, seq: r.seq)
+                    case "error" where r.error?.code == "SYNC_LOG_UNAVAILABLE":
+                        // The server cannot read its log now. The write
+                        // stays queued and is retried (TS parity).
+                        await mutations.settleQueued(m.id)
+                        logUnavailable = true
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
+                    case "pending" where r.retry_after_ms != nil:
+                        // A temporary failure on the server. The write is
+                        // safely queued: release its caller, and send it
+                        // again later.
+                        await mutations.settleQueued(m.id)
+                        retryAfterMs = max(retryAfterMs, r.retry_after_ms ?? 0, 1)
                     case "pending":
                         // A concurrent push with this op_id is still in
                         // flight on the server. Keep it queued and retry
@@ -1290,6 +1589,13 @@ public actor SyncEngine {
             if maxApplied > cursor.last_seq, !syncNowInProgress, !suspended {
                 Task { await self.pull() }
             }
+            if retryAfterMs > 0 {
+                pushFailureCount = failuresBefore
+                holdPushes(baseMs: max(1000, retryAfterMs))
+            } else if logUnavailable {
+                pushFailureCount = failuresBefore
+                scheduleTransientPushRetry(status: nil)
+            }
             // A caller may be waiting on these ops, so this retry runs in
             // the background too.
             if inFlightDedupe {
@@ -1303,7 +1609,13 @@ public actor SyncEngine {
             // Permanent rejection (4xx) → roll back the optimistic ghosts and
             // stop retrying. Transient (5xx/429/offline/no-status) → leave
             // pending; the poll loop / next push retries.
-            if isPermanentPushError(err.httpStatus) {
+            if case .http(status: 409, code: "SESSION_CHANGED", _) = err {
+                // Nothing was applied: the server resolved the request to
+                // another user than the writes are for.
+                pushFailureCount = 0
+                await settleQueued(pending)
+                onSessionChangedAnswer()
+            } else if isPermanentPushError(err.httpStatus) {
                 pushFailureCount = 0
                 var msg = "rejected"
                 var errCode: String? = nil
@@ -1342,6 +1654,26 @@ public actor SyncEngine {
             guard let self else { return }
             await self.retryPush()
         }
+    }
+
+    /// The server asked to send writes later (`retry_after_ms`): send none
+    /// for that time, doubled per attempt up to 60 s, then send them all.
+    private func holdPushes(baseMs: Int64) {
+        let attempt = pushFailureCount
+        pushFailureCount += 1
+        let delayMs = min(60_000, min(60_000, baseMs) * (1 << min(attempt, 6)))
+        let until = Date().addingTimeInterval(Double(delayMs) / 1000)
+        pushHeldUntil = until
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            await self?.endPushHold(until)
+        }
+    }
+
+    private func endPushHold(_ until: Date) async {
+        guard pushHeldUntil == until else { return }
+        pushHeldUntil = nil
+        await pushUnlessStopped()
     }
 
     private func retryPush() async {
@@ -1391,6 +1723,8 @@ public actor SyncEngine {
         // The row goes back to the server row with the other writes on it.
         store.dropWrite(entity, id: rowId, opId: m.id)
         await mutations.markFailed(m.id, error: error, code: code)
+        // `showOwnWrites` may have applied it again before it failed.
+        store.dropWrite(entity, id: rowId, opId: m.id)
         if refetch {
             Task { [weak self] in await self?.reconcile([entity]) }
         }
@@ -1425,10 +1759,11 @@ public actor SyncEngine {
         var withId = data
         withId["id"] = .string(id)
         let change = ClientChange(entity: entity, row_id: id, kind: .insert, data: withId)
+        let owner = newWorkOwner()
         let opId = await mutations.add(
             change, trackOutcome: true,
-            owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known,
+            owner: owner.user, ownerKnown: owner.known,
+            ownerPending: !owner.known, ownerToken: owner.known ? nil : tokenMark(),
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
         return id
@@ -1441,10 +1776,11 @@ public actor SyncEngine {
         // The row before the write (`PendingMutation.prevRow`).
         let prev = store.get(entity, id: id)
         let change = ClientChange(entity: entity, row_id: id, kind: .update, data: data)
+        let owner = newWorkOwner()
         let opId = await mutations.add(
             change, prevRow: prev, trackOutcome: true,
-            owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known,
+            owner: owner.user, ownerKnown: owner.known,
+            ownerPending: !owner.known, ownerToken: owner.known ? nil : tokenMark(),
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
@@ -1455,10 +1791,11 @@ public actor SyncEngine {
     public func delete(_ entity: String, id: String) async throws {
         let prev = store.get(entity, id: id)
         let change = ClientChange(entity: entity, row_id: id, kind: .delete)
+        let owner = newWorkOwner()
         let opId = await mutations.add(
             change, prevRow: prev, trackOutcome: true,
-            owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known,
+            owner: owner.user, ownerKnown: owner.known,
+            ownerPending: !owner.known, ownerToken: owner.known ? nil : tokenMark(),
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
@@ -2028,7 +2365,7 @@ public actor SyncEngine {
         } else if parsed.type == "session-changed" {
             // Session mutated server-side (select-org / clear-org / revoke).
             // Re-read /api/auth/me; a tenant flip resets the replica.
-            await refreshResolvedSession()
+            await notifySessionChanged()
         }
     }
 
@@ -2040,9 +2377,10 @@ public actor SyncEngine {
         // server revoked it. Without this it would put the row back.
         noteTouchedForReconcile(entity: entity, rowId: rowId)
         let removed = store.revokeRow(entity, id: rowId, tombstoneSeq: tombstoneSeq)
-        if removed, let persistence {
-            try? await persistence.persist(ChangeEvent(
-                seq: tombstoneSeq, entity: entity, row_id: rowId, kind: .delete, data: nil, timestamp: ""))
+        if removed {
+            await persistInOrder([ChangeEvent(
+                seq: tombstoneSeq, entity: entity, row_id: rowId, kind: .delete, data: nil, timestamp: "")],
+                cursor: nil, wait: true)
             store.notify()
         }
         // Catch-up pull so any in-flight frame above the revocation seq is
@@ -2086,38 +2424,111 @@ public actor SyncEngine {
         if rows.isEmpty && cursor == nil { return }
         pendingWrites.append(contentsOf: rows)
         if let cursor, !persistDegraded { pendingCursor = cursor }
-        if !writerRunning {
-            writerRunning = true
-            Task { await self.runWriter() }
-        }
+        startWriter()
         if wait {
             await withCheckedContinuation { writeWaiters.append($0) }
         }
     }
 
+    private func startWriter() {
+        guard !writerRunning else { return }
+        writerRunning = true
+        Task { await self.runWriter() }
+    }
+
+    /// Bring the stored replica up to date with who is signed in: its tag,
+    /// and the rows that could not be stored without it. `clear` empties
+    /// it, whoever is signed in.
+    private func requestStorage(clear: Bool = false) {
+        guard persistence != nil else { return }
+        storageRequested = true
+        if clear { clearRequested = true }
+        startWriter()
+    }
+
     private func runWriter() async {
-        while !pendingWrites.isEmpty || pendingCursor != nil {
+        while storageRequested || !pendingWrites.isEmpty || pendingCursor != nil {
             let batch = pendingWrites
             let batchCursor = pendingCursor
             let waiters = writeWaiters
+            storageRequested = false
             pendingWrites = []
             pendingCursor = nil
             writeWaiters = []
-            if let persistence {
-                do {
-                    try await persistence.persistBatch(batch, cursor: persistDegraded ? nil : batchCursor)
-                } catch {
-                    // The transaction rolled back: keep memory authoritative
-                    // and freeze the on-disk cursor so a restart re-pulls.
-                    persistDegraded = true
-                }
-            }
+            if let persistence { await store(batch, cursor: batchCursor, in: persistence) }
             for w in waiters { w.resume() }
         }
         writerRunning = false
         let idle = writeWaiters
         writeWaiters = []
         for w in idle { w.resume() }
+    }
+
+    /// One step of the writer: clear what is not the signed-in user's, tag
+    /// the storage, then store the batch, or the whole replica when parts of
+    /// it could not be stored before. While it is not known who is signed
+    /// in, rows stay in memory only. Mirrors the TS `tagStorage` and
+    /// `storeWholeReplica`.
+    private func store(_ rows: [ChangeEvent], cursor batchCursor: SyncCursor?, in persistence: SyncPersistence) async {
+        let epoch = replicaEpoch
+        func user() -> (known: Bool, id: String?) {
+            identityPending || !lastSeenTenantObserved ? (false, nil) : (true, replicaUserId)
+        }
+        func keepInMemory() {
+            guard epoch == replicaEpoch else { return }
+            replicaUnsaved = true
+            persistDegraded = true
+        }
+        // Without its cursor first, rows lost to a stop in between would
+        // never be pulled again.
+        func clear() async throws {
+            storedCursor = nil
+            try await persistence.saveCursor(SyncCursor())
+            try await persistence.clearRows()
+        }
+        let clearNow = clearRequested
+        clearRequested = false
+        let loading = running && !persistenceLoaded
+        // Before `start()`, the storage may hold a replica to show.
+        if !persistenceLoaded, !clearNow, rows.isEmpty, batchCursor == nil { return }
+        if storageStale, clearNow || (user().known && !loading) {
+            do { try await clear() } catch { return keepInMemory() }
+            // Another reset asked for its own clear.
+            guard epoch == replicaEpoch else { return }
+            storageStale = false
+        }
+        let owner = user()
+        guard owner.known, !loading, !storageStale else {
+            if !rows.isEmpty || batchCursor != nil { keepInMemory() }
+            return
+        }
+        if !storageTagged {
+            do { try await persistence.saveIdentity(owner.id) } catch { return keepInMemory() }
+            guard epoch == replicaEpoch else { return }
+            guard user() == owner else { return keepInMemory() }
+            storageTagged = true
+        }
+        do {
+            if replicaUnsaved {
+                // Memory holds the batch too. What is applied from here on
+                // is queued and stored after this.
+                replicaUnsaved = false
+                persistDegraded = false
+                let (all, at) = (store.serverRows(), cursor)
+                try await clear()
+                try await persistence.persistBatch(all, cursor: at)
+                if epoch == replicaEpoch { storedCursor = at }
+            } else {
+                let at = persistDegraded ? nil : batchCursor
+                if rows.isEmpty, at == nil { return }
+                try await persistence.persistBatch(rows, cursor: at)
+                if let at, epoch == replicaEpoch { storedCursor = at }
+            }
+        } catch {
+            // The transaction rolled back: keep memory authoritative
+            // and freeze the on-disk cursor so a restart re-pulls.
+            if epoch == replicaEpoch { persistDegraded = true }
+        }
     }
 
     /// Wait until every queued write is on disk. Tests and `resetReplica`
@@ -2186,67 +2597,118 @@ public actor SyncEngine {
     private func refreshResolvedSession(replicaAlreadyReset: Bool) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
+            sessionReads += 1
+            let read = sessionReads
             let next = try await client.me()
-            let firstResolution = !lastSeenTenantObserved
-            defer {
-                sessionToken = tokenUsed
-                sessionTokenKnown = true
+            // Another token was stored during the request: this answer can be
+            // for either.
+            guard await client.currentToken() == tokenUsed else {
+                return await refreshResolvedSession(replicaAlreadyReset: replicaAlreadyReset)
             }
-            // Writes made before any session resolved belong to this one.
-            if firstResolution { await mutations.stampPendingOwner(next.userId) }
-            await tagReplicaIdentity(next.userId)
-            // USER flip (sign-in, sign-out, account switch). The rows, the
-            // cursor, and the live socket belong to the previous identity,
-            // and the tenant verdict below misses the common case where
-            // both sides have no tenant (anonymous → signed in). Wipe,
-            // reconnect as the new identity, and pull every entity from
-            // zero. Always wipes, whatever `resetOnTenantFlip` says.
-            // Parity with the TS engine's `applySessionTransition`.
+            // A later request was answered first.
+            guard read >= answeredRead else { return true }
+            let firstResolution = !lastSeenTenantObserved
             let prevUserId = replicaUserKnown ? replicaUserId : resolvedSession.userId
-            if lastSeenTenantObserved && prevUserId != next.userId {
-                // Claim the flip before any await: a refresh that runs
-                // during it (the reconnect's `connectWs`) must not see it
-                // again and reset a second time.
-                replicaUserId = next.userId
-                replicaUserKnown = true
-                lastSeenTenant = next.tenantId
-                lastSeenTenantObserved = true
+            let prevTenant = lastSeenTenant
+            // USER flip (sign-in, sign-out, account switch), or the first
+            // answer of this run over a stored replica that is not this
+            // user's. The rows, the cursor, and the live socket belong to
+            // the previous identity, and the tenant verdict below misses
+            // the common case where both sides have no tenant (anonymous →
+            // signed in). Wipe, reconnect as the new identity, and pull
+            // every entity from zero. Always wipes, whatever
+            // `resetOnTenantFlip` says. Parity with the TS engine's
+            // `applySessionTransition`.
+            let userChanged = firstResolution ? replicaIsForeign(next.userId) : prevUserId != next.userId
+            // Rows received while nobody was known can be another user's,
+            // unless they were pulled with the token of this answer.
+            let unverified = unverifiedRows.map { $0.token == nil || $0.token != tokenUsed } ?? false
+            let flipped = userChanged || unverified
+            let replicaAlreadyReset = replicaAlreadyReset && !unverified
+            // Claim the answer before any await: a refresh that runs during
+            // the steps below (the reconnect's `connectWs`) must not see
+            // the same change again and reset a second time.
+            // Also when a new token names the same user: writes made
+            // meanwhile have no owner yet.
+            let wasPending = !sessionFresh || identityPending || (sessionTokenKnown && sessionToken != tokenUsed)
+            answeredRead = read
+            identityPending = flipped
+            replicaUserId = next.userId
+            replicaUserKnown = true
+            savedIdentity = next.userId
+            savedIdentityKnown = true
+            untaggedReplica = false
+            unverifiedRows = nil
+            if flipped {
+                withheld = nil
+                if !replicaAlreadyReset { views.reset() }
+                for listener in userListeners.values { listener() }
+            }
+            sessionToken = tokenUsed
+            sessionTokenKnown = true
+            lastSeenTenant = next.tenantId
+            lastSeenTenantObserved = true
+            showWithheld()
+            TokenIdentity.remember(
+                next.userId, for: tokenUsed, in: await client.storage, appName: config.appName)
+            let adopted = adoptGuest(next, previous: firstResolution ? nil : prevUserId)
+            // Writes made before this session was known belong to its user.
+            if sessionFresh {
+                await mutations.stampPendingOwner(next.userId, token: mark(tokenUsed), first: firstResolution)
+            }
+            await mutations.settleOwners(next.userId, merged: mergedGuest?.guest)
+            if flipped {
                 // Owned writes wait while the flip runs.
-                identityPending = true
                 defer {
                     identityPending = false
                     identityRetryAttempts = 0
+                    requestStorage()
                 }
-                if !replicaAlreadyReset {
+                if replicaAlreadyReset {
+                    resolvedSession = next
+                    store.notify()
+                    await showOwnWrites()
+                } else {
                     // Mark the current token as seen so the pull below does
                     // not detect the same flip and reset a second time.
                     lastSeenToken = await client.currentToken()
                     lastSeenTokenObserved = true
                     // Close the old identity's socket before the wipe. Queued
                     // writes stay: push drops the ones of another user.
-                    cycleTransport()
+                    if !bootstrapping { cycleTransport() }
                     resolvedSession = next
                     store.notify()
-                    await resetAndPull(wipeMutations: false)
-                } else {
-                    resolvedSession = next
-                    store.notify()
+                    if bootstrapping {
+                        // `start()` pulls next.
+                        await resetReplica(wipeMutations: false)
+                        await showOwnWrites()
+                    } else {
+                        await resetAndPull(wipeMutations: false, showWrites: true)
+                    }
                 }
                 if !(await mutations.pending().isEmpty) { Task { await self.push() } }
                 return true
             }
-            replicaUserId = next.userId
-            replicaUserKnown = true
-            let tenantNow = next.tenantId
+            identityRetryAttempts = 0
+            if next != resolvedSession {
+                resolvedSession = next
+                store.notify()
+            }
+            if wasPending || firstResolution || adopted { await showOwnWrites() }
+            requestStorage()
+            if wasPending || firstResolution || adopted, !(await mutations.pending().isEmpty) {
+                // The owner is known (again): push what waited for it.
+                Task { await self.push() }
+            }
             // Same verdict as the TS SessionResolver.inspectSession:
             //   tenantChanged      — a tenant we had observed moved.
-            //   isFirstResolution  — null → X: the engine started before
+            //   fromNoTenant       — null → X: the engine started before
             //                        select-org landed; the cached rows ARE
             //                        for the new tenant, so no wipe.
             //   replicaInvalidated — a real X → Y (or X → null) flip.
-            let tenantChanged = lastSeenTenantObserved && lastSeenTenant != tenantNow
-            let isFirstResolution = lastSeenTenantObserved && lastSeenTenant == nil && tenantNow != nil
-            let replicaInvalidated = tenantChanged && !isFirstResolution
+            let tenantChanged = !firstResolution && prevTenant != next.tenantId
+            let fromNoTenant = prevTenant == nil && next.tenantId != nil
+            let replicaInvalidated = tenantChanged && !fromNoTenant
             // `resetOnTenantFlip: false` — membership-scoped reads: the
             // replica is valid across all the user's orgs, so keep every
             // row and reconcile to pick up rows of an org the user only
@@ -2254,35 +2716,13 @@ public actor SyncEngine {
             let skipReset = !config.resetOnTenantFlip
             // A token-flip pull already reset and re-pulled under the new
             // credentials, so the tenant it carries is already applied.
-            if identityPending {
-                // A token change for the same user (rotation): the owner is
-                // known again, so push what waited for it.
-                identityPending = false
-                identityRetryAttempts = 0
-                if !(await mutations.pending().isEmpty) { Task { await self.push() } }
-            }
-            if tenantChanged && replicaAlreadyReset {
-                lastSeenTenant = tenantNow
-                lastSeenTenantObserved = true
-                if next != resolvedSession {
-                    resolvedSession = next
-                    store.notify()
-                }
-                return true
-            }
-            // Record the tenant before any await so a refresh that runs
-            // during the reset sees no second flip.
-            lastSeenTenant = tenantNow
-            lastSeenTenantObserved = true
-            if next != resolvedSession {
-                resolvedSession = next
-                store.notify()
-            }
+            if tenantChanged && replicaAlreadyReset { return true }
             if tenantChanged {
                 // Re-pull under the new tenant. After a wipe this is the
                 // from-zero snapshot; without one it is the delta.
                 if replicaInvalidated && !skipReset {
                     // Tenant flip is an identity change → wipe rows + queued writes.
+                    views.reset()
                     await resetAndPull(wipeMutations: true)
                 } else {
                     await pull()
@@ -2301,64 +2741,101 @@ public actor SyncEngine {
     /// Reset, then pull from zero with live frames held in between: a frame
     /// that applied after the reset and before the pull opened its hold
     /// would move the cursor and turn the snapshot into a delta. Parity
-    /// with TS `resetAndPull`.
-    private func resetAndPull(wipeMutations: Bool) async {
+    /// with TS `resetAndPull`. `showWrites`: show the queued writes of the
+    /// user who is signed in now.
+    private func resetAndPull(wipeMutations: Bool, showWrites: Bool = false) async {
         await resetReplica(wipeMutations: wipeMutations)
         pullHold = []
         pullHoldOwner = nil
+        if showWrites { await showOwnWrites() }
         await pull()
     }
 
-    /// The user a write made now belongs to. `known == false` before the
-    /// session resolved this run.
-    /// The user a write made now belongs to: the resolved session, else
-    /// the replica's saved identity tag. `known == false` when neither.
+    /// The token in use, as the client reads it for a request.
+    private func tokenInUse() -> String? { tokenStorage.get(tokenKey) }
+
+    /// See `PendingMutation.ownerToken`.
+    private func mark(_ token: String?) -> String { token.map(TokenIdentity.fingerprint) ?? "" }
+    private func tokenMark() -> String { mark(tokenInUse()) }
+
+    /// The user a write made now belongs to. `known == false`: the server
+    /// has not named the user of the token in use. Mirrors the TS
+    /// `newWorkOwner`.
+    private func newWorkOwner() -> (user: String?, known: Bool) {
+        guard sessionFresh else { return (nil, false) }
+        if lastSeenTenantObserved { return currentOwner() }
+        guard let token = tokenInUse() else { return currentOwner() }
+        let named = TokenIdentity.user(of: token, in: tokenStorage, appName: config.appName)
+        return (named.user, named.known)
+    }
+
+    /// The user whose rows and writes may be shown: the resolved session's,
+    /// else the one the replica is tagged with. `known == false` when
+    /// neither, also from the moment a new token is stored until the server
+    /// names its user.
     private func currentOwner() -> (user: String?, known: Bool) {
+        if sessionTokenKnown, tokenInUse() != sessionToken { return (nil, false) }
         if replicaUserKnown { return (replicaUserId, true) }
         if lastSeenTenantObserved { return (resolvedSession.userId, true) }
+        if withheld != nil { return (nil, false) }
         if savedIdentityKnown { return (savedIdentity, true) }
         return (nil, false)
     }
 
-    private func tagReplicaIdentity(_ userId: String?) async {
-        savedIdentity = userId
-        savedIdentityKnown = true
-        try? await persistence?.saveIdentity(userId)
+    /// Whether the replica can hold rows of someone else than `user`: its
+    /// tag names another user, or it has none and holds rows.
+    private func replicaIsForeign(_ user: String?) -> Bool {
+        savedIdentityKnown ? savedIdentity != user : untaggedReplica || unverifiedRows != nil
     }
 
-    private enum PushVerdict { case send, hold, discard }
+    /// Remember the guest whose writes are the signed-in account's: the one
+    /// the server says the sign-in merged, or, for an older server that does
+    /// not say, the guest whose session this engine saw turn into the
+    /// account's. Returns whether that guest is new. Mirrors the TS
+    /// `settleOwners`.
+    private func adoptGuest(_ next: ResolvedSession, previous: String?) -> Bool {
+        let known = mergedGuest?.user == next.userId ? mergedGuest?.guest : nil
+        if known == nil { mergedGuest = nil }
+        if let user = next.userId, !isGuestUser(user),
+           let guest = next.mergedGuestId ?? (next.reportsMergedGuest ? nil : previous), isGuestUser(guest) {
+            mergedGuest = (guest, user)
+        }
+        return mergedGuest?.guest != known
+    }
 
     /// What push does with a queued write, by its owner. Parity with TS
-    /// `pushable`: send it as its owner (or a guest's write after that
-    /// guest signed in); hold it while nobody is signed in or a token
-    /// change is unresolved; discard it once another user is signed in.
-    private func pushable(_ m: PendingMutation, token: String?) -> PushVerdict {
-        if m.ownerPending == true { return .hold }
-        guard m.ownerKnown == true else { return .send }
-        // Owned writes push only as the session resolved this run.
-        if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { return .hold }
+    /// `pushable`: hold it also while a token change is unresolved, or its
+    /// owner is not known.
+    private func pushable(_ m: PendingMutation, token: String?) -> OwnerVerdict {
         // The token changed since the session was fetched: it may be
         // someone else's. Hold until a refresh says whose it is.
         if sessionTokenKnown && token != sessionToken {
             identityPending = true
             return .hold
         }
-        let nowUser = replicaUserKnown ? replicaUserId : resolvedSession.userId
-        if m.owner == nowUser { return .send }
-        guard let user = nowUser else { return .hold }
-        if (m.owner?.hasPrefix("guest_") ?? false) && !user.hasPrefix("guest_") { return .send }
-        return .discard
+        guard m.ownerKnown == true, !identityPending, lastSeenTenantObserved else { return .hold }
+        return ownerVerdict(m.owner, current: replicaUserId)
+    }
+
+    /// The server resolved a push to another user than the one it was sent
+    /// for. Hold what is owned, and read the session: at once the first
+    /// time, then with backoff until a push is accepted.
+    private func onSessionChangedAnswer() {
+        identityPending = true
+        let attempt = sessionChangedAnswers
+        sessionChangedAnswers += 1
+        scheduleIdentityRetry(afterMs: attempt == 0 ? 0 : min(30_000, 1000 * (1 << min(attempt - 1, 5))))
     }
 
     /// Writes wait on an unresolved token change: retry the session refresh
     /// with backoff (1 s, 2 s, ... 30 s) until it answers; the refresh then
     /// pushes them.
-    private func scheduleIdentityRetry() {
+    private func scheduleIdentityRetry(afterMs: Int? = nil) {
         guard !identityRetryScheduled, running else { return }
         identityRetryScheduled = true
         let attempt = identityRetryAttempts
-        identityRetryAttempts += 1
-        let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
+        if afterMs == nil { identityRetryAttempts += 1 }
+        let delayMs = afterMs ?? min(30_000, 1000 * (1 << min(attempt, 5)))
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
             await self?.runIdentityRetry()
@@ -2370,11 +2847,14 @@ public actor SyncEngine {
         // enterForeground refreshes the session.
         guard !suspended else { return }
         await refreshResolvedSession()
-        if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { scheduleIdentityRetry() }
+        if identityPending || !lastSeenTenantObserved || !sessionFresh { scheduleIdentityRetry() }
     }
 
     public func notifySessionChanged() async {
+        // Work made from here on belongs to the user the next answer names.
+        changedAt = sessionReads
         await refreshResolvedSession()
+        if !sessionFresh { scheduleIdentityRetry() }
     }
 
     /// Drop the local replica and reset the cursor to 0 so the next pull
@@ -2397,14 +2877,26 @@ public actor SyncEngine {
         // finish BEFORE clearing disk, so none of it lands after the wipe.
         pendingWrites = []
         pendingCursor = nil
-        await waitForPersistIdle()
         persistDegraded = false
-        if let persistence {
-            try? await persistence.clearRows()
-            try? await persistence.saveCursor(SyncCursor())
+        replicaUnsaved = false
+        storageTagged = false
+        untaggedReplica = false
+        unverifiedRows = nil
+        withheld = nil
+        if persistence != nil {
+            installPersistFn()
+            // The stored rows are those of the replica dropped here, until
+            // the writer clears them. A clear that fails is tried again
+            // before anything is stored.
+            storageStale = true
+            requestStorage(clear: true)
+            await waitForPersistIdle()
         }
         if wipeMutations {
             await mutations.wipeAll()
+        } else if !identityPending {
+            // Queued writes are not in the rows the next pull brings.
+            await showOwnWrites()
         }
         // Replica wiped + cursor reset to 0 — the next pull re-snapshots from
         // scratch. Re-enter loading so an org switch shows a skeleton (not an
@@ -2496,6 +2988,21 @@ public actor SyncEngine {
         }
     }
 
+    /// Call `listener` when another user is signed in, before anything of
+    /// that user arrives.
+    func onUserChange(_ listener: @escaping @Sendable () -> Void) -> () -> Void {
+        let id = UUID()
+        userListeners[id] = listener
+        return { [weak self] in
+            let engine = self
+            Task { await engine?.removeUserListener(id: id) }
+        }
+    }
+
+    private func removeUserListener(id: UUID) {
+        userListeners.removeValue(forKey: id)
+    }
+
     private func removeBinaryHandler(id: UUID) {
         binaryHandlers.removeValue(forKey: id)
     }
@@ -2522,7 +3029,10 @@ public actor SyncEngine {
         pageSize: Int = 20,
         as type: T.Type = T.self
     ) -> InfiniteQuery<T> {
-        InfiniteQuery(client: client, entity: entity, pageSize: pageSize)
+        InfiniteQuery(client: client, views: views, entity: entity, pageSize: pageSize) { [weak self] in
+            let engine = self
+            Task { await engine?.refreshResolvedSession() }
+        }
     }
 
     // MARK: - Hydration

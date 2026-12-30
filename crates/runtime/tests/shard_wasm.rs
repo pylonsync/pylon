@@ -333,6 +333,7 @@ fn authorization_hooks_run_in_the_module() {
     let spectator = ShardAuth {
         user_id: Some("u9".into()),
         ticket: Some(ShardTicket {
+            origin: Default::default(),
             shard: "a1".into(),
             sid: "watcher".into(),
             user_id: Some("u9".into()),
@@ -438,7 +439,7 @@ fn host_time_in_a_tick_does_not_count_against_the_budget() {
 }
 
 #[test]
-fn the_budget_covers_the_whole_tick_not_each_call() {
+fn one_players_inputs_do_not_use_up_the_ticks_budget() {
     let kind_with = |ms: u64| {
         kind(
             SnapshotFormat::Json,
@@ -474,7 +475,7 @@ fn the_budget_covers_the_whole_tick_not_each_call() {
     let iters = (0.050 / per_iter) as u64;
 
     // 32 inputs of ~50 ms in one tick (~1.6 s) against a 400 ms budget:
-    // each call fits, the tick does not, with a 4x margin for a slow runner.
+    // the player's share stops them after one, and the rest wait.
     let k = kind_with(400);
     let s = Shard::new(
         "a1",
@@ -485,10 +486,14 @@ fn the_budget_covers_the_whole_tick_not_each_call() {
     for _ in 0..32 {
         send(&s, "u1", json!({ "input": { "burn": { "iters": iters } } })).unwrap();
     }
-    s.run_tick();
-    assert!(!s.is_running());
-    let failure = s.with_state(|sim| sim.failure()).unwrap();
-    assert!(failure.contains("time budget"), "{failure}");
+    let mut left = 32;
+    while left > 0 {
+        s.run_tick();
+        assert!(s.is_running(), "{:?}", s.with_state(|sim| sim.failure()));
+        let now = s.input_queue_len();
+        assert!(now < left && left - now < 8, "{left} to {now}");
+        left = now;
+    }
 
     // One such input per tick runs fine, tick after tick (8x margin).
     let s = Shard::new(

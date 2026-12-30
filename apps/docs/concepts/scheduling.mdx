@@ -87,6 +87,22 @@ await ctx.scheduler.runAt(dueDate.getTime(), "expireHold", { holdId });
 const { cancelled } = await ctx.scheduler.cancel(reminderId);
 ```
 
+The function runs as the user who scheduled it. When it runs, Pylon reads
+the account again:
+
+- The job fails when the user is deleted or deactivated, or is no longer a
+  member of the organization that was active.
+- A user who is no longer an admin does not run the job as an admin. A right
+  that your code gave with `ctx.auth.elevate` stays.
+- Jobs of guests, crons and the system have no account to check.
+- A server with `PYLON_JWT_SECRET` accepts users that have no row here, so it
+  runs their jobs without these checks.
+
+For work that must run after a user leaves, such as a clean-up, schedule it
+from a cron or a webhook. A caller that is not an admin cannot schedule a
+function with `auth: "admin"`: check the caller and call `ctx.auth.elevate`,
+or schedule it from an `internal: true` function.
+
 `cancel` resolves `{ cancelled: true }` when the job will not run. It
 resolves `{ cancelled: false }` when the id is unknown or the job already
 started or finished; a running job is not interrupted. It rejects with

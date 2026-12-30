@@ -356,32 +356,38 @@ pub fn compute_now(secret: &[u8]) -> String {
     compute_at(secret, now)
 }
 
-/// Verify a code against the current window ± 1 step (90s of drift
-/// tolerance total). Constant-time comparison so a wrong-byte-at-
-/// position-N attacker can't time-side-channel the right code.
-///
-/// Returns `true` iff the code matches the current, previous, or
-/// next window.
-pub fn verify_now(secret: &[u8], code: &str) -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    verify_at(secret, code, now, 1)
+/// Whether `code` is a TOTP code of `secret` at `unix_seconds`, for `window`
+/// time steps before and after it (typically 1). Each compare is constant
+/// time. A code stays valid for all of that time, so a caller that signs
+/// somebody in also needs [`matched_step`] and
+/// [`crate::code_policy::CodeGuard::use_once`].
+pub fn verify_at(secret: &[u8], code: &str, unix_seconds: u64, window: i64) -> bool {
+    matched_step(secret, code, unix_seconds, window).is_some()
 }
 
-/// Verify with explicit time + window-tolerance for tests / replay
-/// detection. `window` is the number of ±steps to allow (typically 1).
-pub fn verify_at(secret: &[u8], code: &str, unix_seconds: u64, window: i64) -> bool {
+/// The time step whose code is `code`, or `None` for a wrong code. See
+/// [`verify_at`].
+pub fn matched_step(secret: &[u8], code: &str, unix_seconds: u64, window: i64) -> Option<u64> {
     let counter = (unix_seconds / TOTP_PERIOD_SECS) as i64;
-    for delta in -window..=window {
-        let c = (counter + delta).max(0) as u64;
-        let expected = hotp(secret, c, TOTP_DIGITS);
-        if crate::constant_time_eq(expected.as_bytes(), code.as_bytes()) {
-            return true;
-        }
-    }
-    false
+    (-window..=window)
+        .map(|delta| (counter + delta).max(0) as u64)
+        .find(|step| {
+            let expected = hotp(secret, *step, TOTP_DIGITS);
+            crate::constant_time_eq(expected.as_bytes(), code.as_bytes())
+        })
+}
+
+/// The key under which a used code of `secret` is recorded for `user_id`. A
+/// new secret has its own keys, so its first code works in the time step of
+/// the last code of the old secret.
+pub fn used_step_key(user_id: &str, secret: &[u8], step: u64) -> String {
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(b"pylon-totp-used-step");
+    mac.update(&step.to_be_bytes());
+    mac.update(user_id.as_bytes());
+    format!("totp:{}", hex(&mac.finalize().into_bytes()))
 }
 
 /// HOTP (RFC 4226) — the building block TOTP wraps. Public so apps

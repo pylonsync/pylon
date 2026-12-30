@@ -88,11 +88,34 @@ fn check(rt: Runtime) {
 
     // A manager who adds them again decides the role.
     orgs.remove_member(&org, "owner", "ann").unwrap();
-    orgs.add_member(&org, "ann", OrgRole::Admin);
+    orgs.add_member(&org, "ann", OrgRole::Admin).unwrap();
     assert_eq!(join("ann"), OrgRole::Admin);
 
+    // Of syncs that add the same person at once, one does.
+    let barrier = std::sync::Barrier::new(6);
+    let joined = std::thread::scope(|scope| {
+        let tries: Vec<_> = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    orgs.add_member(&org, "bea", OrgRole::Member).unwrap()
+                })
+            })
+            .collect();
+        tries
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|j| *j)
+            .count()
+    });
+    assert_eq!(joined, 1);
+    let rows = store
+        .query_filtered("RejoinMember", &serde_json::json!({ "userId": "bea" }))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+
     // Deleting the org deletes its records.
-    orgs.delete(&org);
+    orgs.delete(&org, "owner").unwrap();
     assert!(store.list("_OrgFormerMember").unwrap().is_empty());
 }
 

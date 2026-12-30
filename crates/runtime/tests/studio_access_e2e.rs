@@ -678,28 +678,17 @@ fn studio_logout_also_ends_an_operator_session_left_in_the_app_cookie() {
         Some(&json!({"username": "ops3", "password": "correct-horse-battery"}).to_string()),
     );
     assert_eq!(created, 201, "{body}");
-    let op_id = serde_json::from_str::<Value>(&body).unwrap()["userId"]
-        .as_str()
-        .expect("operator userId in the create response")
-        .to_string();
+    let sign_in = || {
+        let (_, _, set_cookie) = post_form(
+            port,
+            "/studio/login",
+            "username=ops3&password=correct-horse-battery",
+        );
+        set_cookie.split(';').next().unwrap().to_string()
+    };
     // An operator session in the app cookie, as an older version made them.
-    let (_, minted) = http(
-        port,
-        "POST",
-        "/api/auth/session",
-        None,
-        Some(&json!({ "user_id": op_id }).to_string()),
-    );
-    let legacy = serde_json::from_str::<Value>(&minted).unwrap()["token"]
-        .as_str()
-        .expect("token")
-        .to_string();
-    let (_, _, set_cookie) = post_form(
-        port,
-        "/studio/login",
-        "username=ops3&password=correct-horse-battery",
-    );
-    let studio_pair = set_cookie.split(';').next().unwrap().to_string();
+    let legacy = sign_in().split_once('=').unwrap().1.to_string();
+    let studio_pair = sign_in();
     let app_name = studio_pair
         .split_once('=')
         .unwrap()
@@ -707,7 +696,23 @@ fn studio_logout_also_ends_an_operator_session_left_in_the_app_cookie() {
         .trim_end_matches("_studio")
         .to_string();
     let both = format!("Cookie: {studio_pair}; {app_name}={legacy}\r\n");
-    http_with(port, "GET", "/studio/logout", None, None, &both);
+    // Opening the page signs no one out.
+    let (page, html) = http_with(port, "GET", "/studio/logout", None, None, &both);
+    assert_eq!(page, 200);
+    assert!(
+        html.contains(r#"method="POST" action="/studio/logout""#),
+        "{html}"
+    );
+    let studio_only = format!("Cookie: {studio_pair}\r\nX-Pylon-Studio: 1\r\n");
+    let (_, still) = http_with(port, "GET", "/api/auth/session", None, None, &studio_only);
+    let v: Value = serde_json::from_str(&still).unwrap();
+    assert_eq!(v["session"]["is_admin"], true, "{still}");
+
+    let (out, _) = http_with(port, "POST", "/studio/logout", None, None, &both);
+    assert_eq!(out, 303);
+    let (_, ended) = http_with(port, "GET", "/api/auth/session", None, None, &studio_only);
+    let v: Value = serde_json::from_str(&ended).unwrap();
+    assert_eq!(v["session"]["is_admin"], false, "{ended}");
 
     // The old app-cookie session no longer opens Studio.
     let legacy_only = format!("Cookie: {app_name}={legacy}\r\nX-Pylon-Studio: 1\r\n");

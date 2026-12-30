@@ -258,6 +258,7 @@ mod tests {
         // without calling the provider.
         let store = store_with(&[account("u1", "stack0", "sub-1", Some("live"))]);
         let req = AuthOpMessage {
+            op_id: None,
             call_id: "c".into(),
             op: "provider_token".into(),
             provider: Some("stack0".into()),

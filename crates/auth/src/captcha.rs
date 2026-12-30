@@ -9,7 +9,8 @@
 //!   2. Frontend includes the CAPTCHA widget; user-supplied token
 //!      arrives in the `captchaToken` JSON field on the request.
 //!   3. Pylon endpoints check `CaptchaConfig::from_env()` and call
-//!      `verify()` before processing — failure returns 400.
+//!      `verify()` before processing — failure returns 400. A server with
+//!      only a part of the settings does not start.
 //!
 //! All three providers expose a similar shape: POST a token to a
 //! verify endpoint, get back `{"success": bool, …}`. We collapse them
@@ -60,20 +61,49 @@ pub struct CaptchaConfig {
 
 impl CaptchaConfig {
     /// Pull config from `PYLON_CAPTCHA_PROVIDER` + `PYLON_CAPTCHA_SECRET`.
-    /// Returns `None` when CAPTCHA is not configured (apps treat
-    /// `None` as "skip CAPTCHA check entirely").
-    pub fn from_env() -> Option<Self> {
-        let provider = CaptchaProvider::from_str(&std::env::var("PYLON_CAPTCHA_PROVIDER").ok()?)?;
-        let secret = std::env::var("PYLON_CAPTCHA_SECRET").ok()?;
-        let min_score = std::env::var("PYLON_CAPTCHA_MIN_SCORE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.5);
-        Some(Self {
+    /// `Ok(None)` when none of the settings is there: the app has no CAPTCHA.
+    /// `Err` names the setting that is missing or wrong.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        Self::parse(
+            var("PYLON_CAPTCHA_PROVIDER").trim(),
+            var("PYLON_CAPTCHA_SECRET").trim(),
+            var("PYLON_CAPTCHA_MIN_SCORE").trim(),
+        )
+    }
+
+    fn parse(provider: &str, secret: &str, min_score: &str) -> Result<Option<Self>, String> {
+        if [provider, secret, min_score].iter().all(|v| v.is_empty()) {
+            return Ok(None);
+        }
+        if provider.is_empty() {
+            return Err(
+                "Set PYLON_CAPTCHA_PROVIDER, or remove the other PYLON_CAPTCHA settings".into(),
+            );
+        }
+        let provider = CaptchaProvider::from_str(provider).ok_or_else(|| {
+            format!(
+                "PYLON_CAPTCHA_PROVIDER must be hcaptcha, turnstile or recaptcha, not {provider:?}"
+            )
+        })?;
+        if secret.is_empty() {
+            return Err("Set PYLON_CAPTCHA_SECRET, or remove PYLON_CAPTCHA_PROVIDER".into());
+        }
+        let min_score = match min_score {
+            "" => 0.5,
+            given => given
+                .parse()
+                .ok()
+                .filter(|score| (0.0..=1.0).contains(score))
+                .ok_or_else(|| {
+                    format!("PYLON_CAPTCHA_MIN_SCORE must be a number from 0 to 1, not {given:?}")
+                })?,
+        };
+        Ok(Some(Self {
             provider,
-            secret,
+            secret: secret.to_string(),
             min_score,
-        })
+        }))
     }
 
     /// Verify a user-supplied CAPTCHA token. Returns `Ok(())` on
@@ -203,6 +233,27 @@ mod tests {
             Some(CaptchaProvider::ReCaptcha)
         );
         assert_eq!(CaptchaProvider::from_str("nope"), None);
+    }
+
+    #[test]
+    fn a_part_of_the_settings_is_an_error_that_names_the_rest() {
+        assert!(CaptchaConfig::parse("", "", "").unwrap().is_none());
+        for (provider, secret, score, named) in [
+            ("turnstyle", "s", "", "PYLON_CAPTCHA_PROVIDER"),
+            ("", "s", "", "PYLON_CAPTCHA_PROVIDER"),
+            ("", "", "0.7", "PYLON_CAPTCHA_PROVIDER"),
+            ("turnstile", "", "", "PYLON_CAPTCHA_SECRET"),
+            ("recaptcha", "s", "0,7", "PYLON_CAPTCHA_MIN_SCORE"),
+            ("recaptcha", "s", "7", "PYLON_CAPTCHA_MIN_SCORE"),
+            ("recaptcha", "s", "NaN", "PYLON_CAPTCHA_MIN_SCORE"),
+        ] {
+            let error = CaptchaConfig::parse(provider, secret, score).unwrap_err();
+            assert!(error.contains(named), "{error}");
+        }
+        let cfg = CaptchaConfig::parse("recaptcha", "s", "0.7")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.min_score, 0.7);
     }
 
     #[test]

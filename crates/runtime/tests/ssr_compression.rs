@@ -135,6 +135,15 @@ fn manifest() -> AppManifest {
                 layouts: vec![],
                 kind: None,
             },
+            ManifestRoute {
+                path: "/".into(),
+                mode: "ssr".into(),
+                query: None,
+                auth: None,
+                component: Some("app/not-found".into()),
+                layouts: vec![],
+                kind: Some("not-found".into()),
+            },
         ],
         queries: vec![],
         actions: vec![],
@@ -323,6 +332,11 @@ fn streamed_html_is_compressed_and_still_streams() {
     assert!(String::from_utf8_lossy(&r.all).contains("the resolved boundary"));
     let r = get_streamed(port, "/item/abc", &format!("{GZIP}{AUTH}"));
     assert!(!r.head.contains("content-encoding"), "{}", r.head);
+
+    // The path of a page that does not exist is input too.
+    let r = get_streamed(port, "/missing/guess", &format!("{GZIP}{AUTH}"));
+    assert!(!r.head.contains("content-encoding"), "{}", r.head);
+    assert!(String::from_utf8_lossy(&r.all).contains("the resolved boundary"));
 
     // The same URL without credentials has no secret to leak: compressed.
     let r = get_streamed(port, "/item/abc", GZIP);

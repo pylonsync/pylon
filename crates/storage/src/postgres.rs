@@ -141,7 +141,7 @@ pub fn build_aggregate_sql_pub(
 pub fn aggregate_rows_to_json_pub(
     rows: &[postgres::Row],
     column_names: &[String],
-) -> serde_json::Value {
+) -> Result<serde_json::Value, StorageError> {
     live::aggregate_rows_to_json(rows, column_names)
 }
 
@@ -2066,13 +2066,33 @@ pub mod live {
             filter: &serde_json::Value,
             valid_columns: &[String],
         ) -> Result<Vec<serde_json::Value>, StorageError> {
+            self.query_filtered_while(entity, filter, valid_columns, &mut |_| Ok(()))
+        }
+
+        /// [`query_filtered`](Self::query_filtered), passing each row to
+        /// `take` as it arrives. An error of `take` ends the read.
+        pub fn query_filtered_while(
+            &mut self,
+            entity: &str,
+            filter: &serde_json::Value,
+            valid_columns: &[String],
+            take: &mut dyn FnMut(&serde_json::Value) -> Result<(), StorageError>,
+        ) -> Result<Vec<serde_json::Value>, StorageError> {
             let (sql, params) = Self::build_query_filtered_sql(entity, filter, valid_columns)?;
             let pg_params = as_pg_params(&params);
-            let rows = self
-                .client
-                .query(sql.as_str(), &pg_params)
-                .map_err(pg_err)?;
-            Ok(rows.iter().map(row_to_json).collect())
+            let mut rows = Vec::new();
+            let mut refused = None;
+            crate::pg_exec::PgConn::query_while(&mut self.client, &sql, &pg_params, &mut |row| {
+                let row = row_to_json(&row);
+                refused = take(&row).err();
+                rows.push(row);
+                refused.is_none()
+            })
+            .map_err(pg_err)?;
+            match refused {
+                Some(e) => Err(e),
+                None => Ok(rows),
+            }
         }
 
         pub fn count_filtered(
@@ -2122,7 +2142,16 @@ pub mod live {
             let row = self
                 .client
                 .query_one(sql.as_str(), &pg_params)
-                .map_err(pg_err)?;
+                .map_err(|e| {
+                    // A policy's `exists(...)` needs to know a refused
+                    // query from one that can pass if tried again.
+                    let refused = crate::pg_tx_store::pg_error_code(&e) == "PG_REJECTED";
+                    let mut e = pg_err(e);
+                    if refused {
+                        e.code = "PG_REJECTED".into();
+                    }
+                    e
+                })?;
             Ok(row.get::<_, bool>(0))
         }
 
@@ -2495,7 +2524,7 @@ pub mod live {
                 .client
                 .query(sql.as_str(), &pg_params)
                 .map_err(pg_err)?;
-            Ok(aggregate_rows_to_json(&rows, &column_names))
+            aggregate_rows_to_json(&rows, &column_names)
         }
 
         /// Build the aggregate `SELECT` SQL + bound params + the
@@ -2662,12 +2691,15 @@ pub mod live {
                 format!(" GROUP BY {}", group_by.join(", "))
             };
 
+            // One group over the limit is enough to know that there are too
+            // many. `aggregate_rows_to_json` checks the count.
             let sql = format!(
-                "SELECT {} FROM {}{}{}",
+                "SELECT {} FROM {}{}{} LIMIT {}",
                 full_select.join(", "),
                 quote_ident(entity),
                 where_sql,
                 group_sql,
+                pylon_kernel::util::query_max_limit().saturating_add(1),
             );
 
             let column_names: Vec<String> = group_field_names
@@ -2687,7 +2719,11 @@ pub mod live {
     pub fn aggregate_rows_to_json(
         rows: &[postgres::Row],
         column_names: &[String],
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, StorageError> {
+        pylon_kernel::util::check_group_count(rows.len()).map_err(|message| StorageError {
+            code: "TOO_MANY_GROUPS".into(),
+            message,
+        })?;
         let mut out: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
         for row in rows {
             let row_json = row_to_json(row);
@@ -2703,7 +2739,7 @@ pub mod live {
                 out.push(row_json);
             }
         }
-        serde_json::json!({ "rows": out })
+        Ok(serde_json::json!({ "rows": out }))
     }
 
     /// Atomic operation describing a single mutation inside [`LivePostgresAdapter::transact`].
@@ -2926,7 +2962,10 @@ pub mod live {
         out
     }
 
-    fn pg_err(e: postgres::Error) -> StorageError {
+    /// The error of a failed statement: `QUERY_TIMEOUT` when it ran past the
+    /// statement time limit, as on SQLite, `PG_TX_QUERY_FAILED` when it can
+    /// pass if tried again, else `PG_QUERY_FAILED`.
+    pub(crate) fn pg_err(e: postgres::Error) -> StorageError {
         // postgres::Error's Display is intentionally short ("db error",
         // "connection error" etc.) — the actual SQLSTATE / detail lives
         // on the source chain. Walk the chain so the final message has
@@ -2940,8 +2979,21 @@ pub mod live {
             detail.push_str(&format!("{s}"));
             src = s.source();
         }
+        if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+            return StorageError {
+                code: "QUERY_TIMEOUT".into(),
+                message: format!(
+                    "Postgres stopped the query: {detail}. Add an index or a narrower filter, or \
+                     raise PYLON_PG_STATEMENT_TIMEOUT_MS."
+                ),
+            };
+        }
+        let code = match crate::pg_tx_store::pg_error_code(&e) {
+            "PG_REJECTED" => "PG_QUERY_FAILED",
+            transient => transient,
+        };
         StorageError {
-            code: "PG_QUERY_FAILED".into(),
+            code: code.into(),
             message: format!("Postgres query failed: {detail}"),
         }
     }

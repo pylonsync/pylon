@@ -171,6 +171,29 @@ pub fn verify(store: &AccountStore, username: &str, password: &str) -> Option<Op
     }
 }
 
+/// Name of the cookie from [`mark_browser`]. Apart from the cookie of an app
+/// user, since one browser can hold both.
+pub const KNOWN_BROWSER_COOKIE: &str = "pylon_studio_known_browser";
+
+/// A [`crate::known_browser`] cookie value for a browser that just signed in
+/// as `username`.
+pub fn mark_browser(store: &AccountStore, username: &str) -> Option<String> {
+    let account = store.find_by_provider(OPERATOR_PROVIDER, username)?;
+    let hash = account.password.filter(|h| !h.is_empty())?;
+    Some(crate::known_browser::mint(
+        &hash,
+        &account.user_id,
+        now_secs(),
+    ))
+}
+
+/// The id of the browser, when `cookie` came from an earlier sign-in as
+/// `username`.
+pub fn known_browser(store: &AccountStore, username: &str, cookie: &str) -> Option<String> {
+    let account = store.find_by_provider(OPERATOR_PROVIDER, username)?;
+    crate::known_browser::verify(cookie, &account.password?, &account.user_id, now_secs())
+}
+
 /// Replace an operator's password. Keeps the same `user_id`, so existing
 /// sessions still resolve to the same identity — callers that want to kick
 /// those sessions out should revoke them explicitly.

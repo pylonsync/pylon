@@ -39,6 +39,13 @@ export interface UploadBytesOptions {
   /** Timeout (ms) for the byte PUT request. Defaults to 120_000ms so a
    *  stalled mobile upload cannot wedge UploadQueue indefinitely. */
   timeoutMs?: number;
+  /** The user the upload belongs to (`null` = anonymous). When the server
+   *  resolves the request to another user it stores nothing and answers
+   *  409 `SESSION_CHANGED`. Without it no check is made. */
+  expectedUser?: string | null;
+  /** The organization the upload is made in (`null` = none), checked in the
+   *  same way. */
+  expectedTenant?: string | null;
 }
 
 /**
@@ -89,6 +96,10 @@ export async function uploadBytes(
   filename ??= "upload";
   contentType ??= "application/octet-stream";
 
+  const expected = {
+    ...(options.expectedUser === undefined ? {} : { expected_user: options.expectedUser }),
+    ...(options.expectedTenant === undefined ? {} : { expected_tenant: options.expectedTenant }),
+  };
   const slot = await pylonFetch<{ uploadUrl: string; assetId: string }>(
     transport,
     "/api/files/init",
@@ -99,6 +110,7 @@ export async function uploadBytes(
         mimeType: contentType,
         size,
         visibility: options.visibility ?? "private",
+        ...expected,
       },
     },
   );
@@ -147,6 +159,6 @@ export async function uploadBytes(
 
   return pylonFetch<UploadedFile>(transport, "/api/files/confirm", {
     method: "POST",
-    json: { assetId: slot.assetId },
+    json: { assetId: slot.assetId, ...expected },
   });
 }

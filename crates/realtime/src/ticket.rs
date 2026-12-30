@@ -39,6 +39,30 @@ pub struct ShardTicket {
     /// App claims, for example `{ "character": "c_12", "realm": "north" }`.
     #[serde(default)]
     pub claims: serde_json::Value,
+    /// How the holder got its first ticket. The server copies it when it
+    /// renews a ticket.
+    #[serde(default, skip_serializing_if = "TicketOrigin::is_unknown")]
+    pub origin: TicketOrigin,
+}
+
+/// Where a chain of renewed tickets began.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketOrigin {
+    /// When the app issued the first ticket, in seconds since the Unix
+    /// epoch.
+    pub first_iat: u64,
+    /// The user had a session then. A renewal needs one too.
+    #[serde(default)]
+    pub signed_in: bool,
+    /// The player joined with a session: no app ticket began the chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_session: bool,
+}
+
+impl TicketOrigin {
+    fn is_unknown(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ShardTicket {
@@ -128,6 +152,7 @@ mod tests {
             exp,
             iat: 0,
             claims: serde_json::json!({ "realm": "north" }),
+            origin: Default::default(),
         }
     }
 

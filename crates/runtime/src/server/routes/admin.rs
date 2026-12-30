@@ -8,6 +8,21 @@ use crate::http_transport::{Header, Method, Response};
 use crate::server::context::{RequestMeta, ServerContext};
 use crate::server::*;
 
+/// Every response here is an operator's view of the app, so no browser or
+/// proxy may store it.
+fn with_security_headers<R: std::io::Read>(response: Response<R>) -> Response<R> {
+    let stored = !response
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("Cache-Control"));
+    let response = crate::server::with_security_headers(response);
+    if stored {
+        response.with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+    } else {
+        response
+    }
+}
+
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
@@ -536,18 +551,22 @@ pub(super) fn try_handle(
             }
             (u, Method::Delete) => {
                 let username = u.trim_start_matches("/admin/operators/").to_string();
-                // Keys first, and none may be left: a key outlives the
-                // operator account and its sessions.
-                let keys_removed = pylon_auth::operator::list(account_store)
+                // Keys and the sessions they made for users first, and none
+                // may be left: both outlive the operator account and its
+                // sessions.
+                let access_removed = pylon_auth::operator::list(account_store)
                     .into_iter()
                     .filter(|op| op.username == username)
-                    .try_for_each(|op| ctx.api_keys.delete_for_user(&op.user_id).map(|_| ()));
+                    .try_for_each(|op| {
+                        ctx.api_keys.delete_for_user(&op.user_id)?;
+                        session_store.try_revoke_issued_by(&op.user_id).map(|_| ())
+                    });
                 let deleted =
-                    keys_removed.map(|()| pylon_auth::operator::delete(account_store, &username));
+                    access_removed.map(|()| pylon_auth::operator::delete(account_store, &username));
                 match deleted {
                     Err(e) => {
                         tracing::error!(
-                            "[studio] removing the API keys of operator {username} failed: {e}"
+                            "[studio] removing the API keys and issued sessions of operator {username} failed: {e}"
                         );
                         (
                             503,
@@ -563,6 +582,13 @@ pub(super) fn try_handle(
                         // cookie until it expired, which is not what anyone
                         // means by "remove this person's access".
                         let revoked = session_store.revoke_all_for_user(&op.user_id);
+                        // And the sessions they made for users since the first
+                        // pass.
+                        if let Err(e) = session_store.try_revoke_issued_by(&op.user_id) {
+                            tracing::error!(
+                                "[studio] ending the sessions that operator {username} made for users failed: {e}"
+                            );
+                        }
                         tracing::info!(
                             target: "pylon::auth",
                             "[studio] operator {username} deleted, {revoked} session(s) revoked"
@@ -809,6 +835,16 @@ pub(super) fn try_handle(
             mt.record_request("GET", 401);
             return None;
         }
+        let full_access = dev_admin_open
+            || verify_admin_auth(
+                &request,
+                admin_token.as_deref(),
+                &cookie_config,
+                &session_store,
+                &account_store,
+                runtime.as_ref(),
+            )
+            .is_some();
         let limit: usize = url
             .split_once('?')
             .map(|(_, q)| q)
@@ -827,7 +863,10 @@ pub(super) fn try_handle(
         let traces = match fn_ops_maybe.as_ref() {
             Some(ops) => {
                 use pylon_router::FnOps as _;
-                let traces = ops.recent_traces(limit);
+                let mut traces = ops.recent_traces(limit);
+                if !full_access {
+                    traces = traces.into_iter().map(metrics_view::trace).collect();
+                }
                 serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into())
             }
             None => "[]".into(),
@@ -859,6 +898,8 @@ pub(super) fn try_handle(
     //   GET /admin/jobs/stats             → stats counters
     //   GET /admin/jobs/dead              → dead-letter queue
     //   GET /admin/jobs/<id>              → one job detail
+    //
+    // The metrics token gets the jobs without their data (`metrics_view`).
     if url.starts_with("/admin/jobs") && method == Method::Get {
         if !dev_admin_open
             && !verify_admin_or_metrics_auth(
@@ -883,11 +924,29 @@ pub(super) fn try_handle(
             mt.record_request("GET", 401);
             return None;
         }
+        let full_access = dev_admin_open
+            || verify_admin_auth(
+                &request,
+                admin_token.as_deref(),
+                &cookie_config,
+                &session_store,
+                &account_store,
+                runtime.as_ref(),
+            )
+            .is_some();
+        let list = |jobs: Vec<crate::jobs::Job>| {
+            if full_access {
+                serde_json::to_string(&jobs)
+            } else {
+                serde_json::to_string(&jobs.iter().map(metrics_view::job).collect::<Vec<_>>())
+            }
+            .unwrap_or_else(|_| "[]".into())
+        };
         let path = url.split('?').next().unwrap_or(url.as_str());
         let body: String = if path == "/admin/jobs/stats" {
             serde_json::to_string(&job_queue.stats()).unwrap_or_else(|_| "{}".into())
         } else if path == "/admin/jobs/dead" {
-            serde_json::to_string(&job_queue.dead_letters()).unwrap_or_else(|_| "[]".into())
+            list(job_queue.dead_letters())
         } else if path == "/admin/jobs" {
             let status_filter = url
                 .split("status=")
@@ -901,14 +960,16 @@ pub(super) fn try_handle(
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(100)
                 .min(500);
-            serde_json::to_string(&job_queue.list_jobs(status_filter, queue_filter, limit))
-                .unwrap_or_else(|_| "[]".into())
+            list(job_queue.list_jobs(status_filter, queue_filter, limit))
         } else if let Some(job_id) = path.strip_prefix("/admin/jobs/") {
             if job_id.is_empty() {
                 "{}".into()
             } else {
                 match job_queue.get_job(job_id) {
-                    Some(job) => serde_json::to_string(&job).unwrap_or_else(|_| "{}".into()),
+                    Some(job) if full_access => {
+                        serde_json::to_string(&job).unwrap_or_else(|_| "{}".into())
+                    }
+                    Some(job) => metrics_view::job(&job).to_string(),
                     None => {
                         let nf = json_error("NOT_FOUND", "Job not found");
                         let response = with_security_headers(
@@ -973,6 +1034,16 @@ pub(super) fn try_handle(
             mt.record_request("GET", 401);
             return None;
         }
+        let full_access = dev_admin_open
+            || verify_admin_auth(
+                &request,
+                admin_token.as_deref(),
+                &cookie_config,
+                &session_store,
+                &account_store,
+                runtime.as_ref(),
+            )
+            .is_some();
         let path = url.split('?').next().unwrap_or(url.as_str());
         let body: String = if path == "/admin/workflows/definitions" {
             serde_json::to_string(&workflow_engine.definitions()).unwrap_or_else(|_| "[]".into())
@@ -991,14 +1062,22 @@ pub(super) fn try_handle(
                     "cancelled" => Some(crate::workflows::WorkflowStatus::Cancelled),
                     _ => None,
                 });
-            serde_json::to_string(&workflow_engine.list(status_filter.as_ref()))
-                .unwrap_or_else(|_| "[]".into())
+            let runs = workflow_engine.list(status_filter.as_ref());
+            if full_access {
+                serde_json::to_string(&runs)
+            } else {
+                serde_json::to_string(&runs.iter().map(metrics_view::workflow).collect::<Vec<_>>())
+            }
+            .unwrap_or_else(|_| "[]".into())
         } else if let Some(wf_id) = path.strip_prefix("/admin/workflows/") {
             if wf_id.is_empty() {
                 "{}".into()
             } else {
                 match workflow_engine.get(wf_id) {
-                    Some(wf) => serde_json::to_string(&wf).unwrap_or_else(|_| "{}".into()),
+                    Some(wf) if full_access => {
+                        serde_json::to_string(&wf).unwrap_or_else(|_| "{}".into())
+                    }
+                    Some(wf) => metrics_view::workflow(&wf).to_string(),
                     None => {
                         let nf = json_error("NOT_FOUND", "Workflow instance not found");
                         let response = with_security_headers(

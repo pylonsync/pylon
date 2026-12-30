@@ -141,6 +141,26 @@ export class LoroRegistry {
     this.docs.delete(key);
   }
 
+  /** The rows with a cached doc. */
+  rows(): { entity: string; rowId: string }[] {
+    return [...this.docs.keys()].map((key) => {
+      const at = key.indexOf(":");
+      return { entity: key.slice(0, at), rowId: key.slice(at + 1) };
+    });
+  }
+
+  /** Bring `doc` back as the row's doc. */
+  restore(entity: string, rowId: string, doc: LoroDoc): void {
+    const key = this.key(entity, rowId);
+    const open = this.docs.get(key);
+    this.docs.set(key, {
+      doc,
+      listeners: open?.listeners ?? new Set(),
+      version: open?.version ?? 0,
+    });
+    this.touch(entity, rowId);
+  }
+
   /** Number of cached docs. Diagnostic. */
   cachedRows(): number {
     return this.docs.size;

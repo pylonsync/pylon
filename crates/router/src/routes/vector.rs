@@ -39,12 +39,13 @@ pub(crate) fn handle(
         Err((status, message)) => return Some((status, message)),
     };
     // Aggregate safety requires a policy with no row dependencies.
-    let aggregate_safe = matches!(
-        ctx.policy_engine
-            .check_entity_read_aggregate(entity_name, ctx.auth_ctx),
-        pylon_policy::PolicyResult::Allowed
-    );
-    if !aggregate_safe {
+    let aggregate = ctx
+        .policy_engine
+        .check_entity_read_aggregate(entity_name, ctx.auth_ctx);
+    if aggregate.is_lookup_failure() {
+        return Some(crate::mutate::denied_response(entity_name, &aggregate));
+    }
+    if !aggregate.is_allowed() {
         return Some((
             403,
             json_error(
@@ -64,34 +65,57 @@ pub(crate) fn handle(
             return Some(error);
         }
     }
+    // Exact scores let a caller solve for the stored vector, and vector fields
+    // are never sent to clients. With "dot" the order alone gives as much,
+    // because the caller picks the length of the query vector.
+    let show_scores = ctx.auth_ctx.is_unscoped_admin();
+    if !show_scores && query_json.get("metric").and_then(|m| m.as_str()) == Some("dot") {
+        return Some((
+            400,
+            json_error(
+                "INVALID_QUERY",
+                "The \"dot\" metric is not available to clients. Use \"cosine\" or \"l2\", or \
+                 search from a server function with ctx.db.vectorSearch.",
+            ),
+        ));
+    }
     Some(match ctx.store.vector_search(entity_name, &query_json) {
         Ok(mut result) => {
             // Belt-and-suspenders per-hit filter + wire projection on
-            // each hit's `doc` (hits are `{ id, score, doc }`).
+            // each hit's `doc` (hits are `{ id, score, doc }`; only an
+            // unscoped admin gets `score`).
             if let Some(hits) = result.get_mut("hits").and_then(|v| v.as_array_mut()) {
                 let manifest = ctx.store.manifest();
                 let auth_user = &manifest.auth.user;
+                let mut failed = None;
                 let projected: Vec<serde_json::Value> = std::mem::take(hits)
                     .into_iter()
                     .filter_map(|mut hit| {
                         let doc = hit.get_mut("doc")?.take();
-                        if !matches!(
-                            ctx.policy_engine.check_entity_read(
-                                entity_name,
-                                ctx.auth_ctx,
-                                Some(&doc)
-                            ),
-                            pylon_policy::PolicyResult::Allowed
-                        ) {
+                        let readable = ctx
+                            .policy_engine
+                            .check_entity_read(entity_name, ctx.auth_ctx, Some(&doc))
+                            .decided()
+                            .unwrap_or_else(|denied| {
+                                failed = Some(crate::mutate::denied_response(entity_name, &denied));
+                                false
+                            });
+                        if !readable {
                             return None;
                         }
                         let projected_doc =
                             crate::project_row_for_wire(manifest, auth_user, entity_name, doc);
-                        hit.as_object_mut()?
-                            .insert("doc".to_string(), projected_doc);
+                        let fields = hit.as_object_mut()?;
+                        fields.insert("doc".to_string(), projected_doc);
+                        if !show_scores {
+                            fields.remove("score");
+                        }
                         Some(hit)
                     })
                     .collect();
+                if failed.is_some() {
+                    return failed;
+                }
                 *hits = projected;
             }
             (200, result.to_string())
@@ -101,7 +125,7 @@ pub(crate) fn handle(
                 "ENTITY_NOT_FOUND" => 404,
                 "VECTOR_FIELD_NOT_FOUND" | "INVALID_QUERY" => 400,
                 "NOT_SUPPORTED" => 501,
-                _ => 500,
+                code => crate::store_failure_status(code),
             };
             (status, json_error(&e.code, &e.message))
         }

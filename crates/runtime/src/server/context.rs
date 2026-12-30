@@ -90,12 +90,17 @@ pub(super) struct ServerContext {
     pub(super) ai_rate_limiter: Arc<RateLimiter>,
     pub(super) llm_client_route: Option<crate::llm::LlmClient>,
     pub(super) stream_limiter: Arc<StreamLimiter>,
+    /// The streaming calls that run, with or without a reader, under the same
+    /// caps as the readers.
+    pub(super) call_limiter: Arc<StreamLimiter>,
+    pub(super) stream_readers: Arc<super::limits::StreamReaders>,
+    pub(super) running_calls: Arc<super::fn_calls::RunningCalls>,
     pub(super) stream_hub: Arc<crate::stream_hub::StreamHub>,
     pub(super) frontend_config: Arc<crate::frontend::FrontendConfig>,
     pub(super) base_allow_credentials: bool,
     pub(super) is_dev: bool,
-    pub(super) trust_proxy_hops: usize,
     pub(super) start_time: Instant,
+    pub(super) deep_health: super::deep_health::DeepHealth,
     pub(super) port: u16,
 }
 

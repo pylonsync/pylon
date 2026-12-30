@@ -33,6 +33,9 @@ use pylon_kernel::{AppManifest, ManifestPolicy};
 /// Implementations should bound the lookup at a single row (existence
 /// only), and SHOULD support both top-level fields and one-level nested
 /// paths. Multi-level nesting is YAGNI right now.
+///
+/// `Err` means the store could not answer. The rule is then denied as a
+/// whole, also when the `exists(...)` is under a `!`.
 pub use pylon_kernel::row_filter::ExistsOp;
 
 pub trait PolicyDataResolver: Send + Sync {
@@ -40,8 +43,51 @@ pub trait PolicyDataResolver: Send + Sync {
         &self,
         entity: &str,
         conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
-    ) -> bool;
+    ) -> Result<bool, LookupError>;
 }
+
+/// Why an `exists(...)` could not be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupError {
+    pub message: String,
+    /// The same question fails every time: the rule names an entity or a
+    /// column that does not exist, or the database refuses the query.
+    /// `false` for a failure that can pass if tried again.
+    pub permanent: bool,
+}
+
+impl LookupError {
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: true,
+        }
+    }
+}
+
+impl From<String> for LookupError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            permanent: false,
+        }
+    }
+}
+
+impl From<&str> for LookupError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// The policy name of a denial because an `exists(...)` could not be
+/// answered. The caller may be allowed: the request can be tried again.
+pub const LOOKUP_FAILED: &str = "_lookup_failed";
+
+/// The policy name of a denial because an `exists(...)` can never be
+/// answered (see [`LookupError::permanent`]). It is an ordinary denial:
+/// another try has the same answer.
+pub const LOOKUP_INVALID: &str = "_lookup_invalid";
 
 thread_local! {
     /// Set only inside [`with_scoped_resolver`]: the resolver `exists(...)`
@@ -183,7 +229,7 @@ fn resolve_exists(
     resolver: &dyn PolicyDataResolver,
     entity: &str,
     conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
-) -> bool {
+) -> Result<bool, LookupError> {
     let key = EXISTS_MEMO.with(|m| {
         m.borrow()
             .as_ref()
@@ -194,18 +240,18 @@ fn resolve_exists(
     };
     if let Some(hit) = EXISTS_MEMO.with(|m| m.borrow().as_ref().and_then(|c| c.get(&key).copied()))
     {
-        return hit;
+        return Ok(hit);
     }
     // Resolved OUTSIDE the borrow: `entity_exists` reaches the row store,
     // which can re-enter policy evaluation, and holding the RefCell across
-    // that would panic.
-    let answer = resolver.entity_exists(entity, conditions);
+    // that would panic. A failed lookup is not kept: the next row asks again.
+    let answer = resolver.entity_exists(entity, conditions)?;
     EXISTS_MEMO.with(|m| {
         if let Some(c) = m.borrow_mut().as_mut() {
             c.insert(key, answer);
         }
     });
-    answer
+    Ok(answer)
 }
 
 /// Result of a policy check.
@@ -239,6 +285,31 @@ impl EntityAction {
 impl PolicyResult {
     pub fn is_allowed(&self) -> bool {
         matches!(self, PolicyResult::Allowed)
+    }
+
+    /// Whether the caller is allowed, or the denial of a rule that could
+    /// not be answered this time. A read that skips, removes or hides a row
+    /// uses this, so that a failed lookup is not taken for a denial.
+    pub fn decided(self) -> Result<bool, PolicyResult> {
+        if self.is_lookup_failure() {
+            Err(self)
+        } else {
+            Ok(self.is_allowed())
+        }
+    }
+
+    /// Denied because an `exists(...)` has no answer, now or at all.
+    fn is_unanswered(&self) -> bool {
+        matches!(
+            self,
+            PolicyResult::Denied { policy_name, .. }
+                if policy_name == LOOKUP_FAILED || policy_name == LOOKUP_INVALID
+        )
+    }
+
+    /// Denied because the store could not answer an `exists(...)`.
+    pub fn is_lookup_failure(&self) -> bool {
+        matches!(self, PolicyResult::Denied { policy_name, .. } if policy_name == LOOKUP_FAILED)
     }
 }
 
@@ -278,6 +349,9 @@ pub struct PolicyEngine {
     /// into a row filter a store can run (see
     /// [`PolicyEngine::sync_scope_filter`]).
     field_types: HashMap<String, HashMap<String, String>>,
+    /// Entity name → its CRDT counter fields. A write to one adds to the
+    /// stored number.
+    counter_fields: HashMap<String, Vec<String>>,
     /// Set by the runtime after the row store comes up. None during
     /// boot + in unit tests that don't need `exists(...)` evaluation.
     /// `OnceLock` so set-once semantics are enforced (engine is shared
@@ -355,12 +429,29 @@ impl PolicyEngine {
             })
             .collect();
 
+        let counter_fields = manifest
+            .entities
+            .iter()
+            .filter(|entity| entity.crdt)
+            .map(|entity| {
+                let counters = entity
+                    .fields
+                    .iter()
+                    .filter(|f| f.crdt == Some(pylon_kernel::CrdtAnnotation::Counter))
+                    .map(|f| f.name.clone())
+                    .collect::<Vec<_>>();
+                (entity.name.clone(), counters)
+            })
+            .filter(|(_, counters)| !counters.is_empty())
+            .collect();
+
         Self {
             entity_policies_by_name,
             action_policies,
             compiled,
             sync_scopes,
             field_types,
+            counter_fields,
             resolver: OnceLock::new(),
         }
     }
@@ -386,6 +477,24 @@ impl PolicyEngine {
             None => PolicyResult::Allowed,
             Some(expr) => self.eval_cached(expr, auth, row, None),
         }
+    }
+
+    /// Does `row` belong in this caller's replica: inside the sync scope,
+    /// and readable? `Err` is the denial of a rule that could not be
+    /// answered this time. The caller must then stop or start again: a
+    /// client that is told nothing, or told of a delete, keeps wrong rows.
+    pub fn in_replica(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+        row: Option<&serde_json::Value>,
+    ) -> Result<bool, PolicyResult> {
+        let scope = self.check_sync_scope(entity_name, auth, row).decided();
+        if scope == Ok(false) {
+            return Ok(false);
+        }
+        let read = self.check_entity_read(entity_name, auth, row).decided()?;
+        Ok(read && scope?)
     }
 
     /// Can an update of an `entity_name` row from `pre` to `post` change who
@@ -497,6 +606,7 @@ impl PolicyEngine {
             resolver: self.resolver(),
             now_epoch: pylon_kernel::util::now_epoch_secs(),
             now: std::cell::OnceCell::new(),
+            lookup_error: std::cell::RefCell::new(None),
         };
         let filter = ScopeFilter {
             env: &env,
@@ -558,6 +668,7 @@ impl PolicyEngine {
             resolver: self.resolver(),
             now_epoch: pylon_kernel::util::now_epoch_secs(),
             now: std::cell::OnceCell::new(),
+            lookup_error: std::cell::RefCell::new(None),
         };
         let scope_filter = ScopeFilter {
             env: &env,
@@ -787,6 +898,7 @@ impl PolicyEngine {
             }
             any_rule_for_action = true;
             match self.eval_cached(expr, auth, data, None) {
+                failed if failed.is_unanswered() => return failed,
                 PolicyResult::Denied { .. } => {
                     return PolicyResult::Denied {
                         policy_name: policy.name.clone(),
@@ -894,6 +1006,7 @@ impl PolicyEngine {
                 continue;
             }
             match self.eval_cached(expr, auth, None, None) {
+                failed if failed.is_unanswered() => return failed,
                 PolicyResult::Denied { .. } => {
                     return PolicyResult::Denied {
                         policy_name: policy.name.clone(),
@@ -996,8 +1109,8 @@ impl PolicyEngine {
     /// Check if an entity update is allowed.
     ///
     /// `existing` is the stored row. `patch` is the set of columns the write
-    /// changes (the PATCH body, the sync-push `data`, the FK column a link
-    /// sets, or the changed columns of a CRDT merge).
+    /// changes (the PATCH body, the sync-push `data`, or the FK column a link
+    /// sets). A counter field in it holds the amount to add.
     ///
     /// The update rule must hold for the row before the write AND for the
     /// row after it. This is how a Postgres RLS `USING` clause behaves when
@@ -1024,6 +1137,34 @@ impl PolicyEngine {
         existing: Option<&serde_json::Value>,
         patch: Option<&serde_json::Value>,
     ) -> PolicyResult {
+        let counters = self
+            .counter_fields
+            .get(entity_name)
+            .map_or(&[][..], Vec::as_slice);
+        self.check_update(entity_name, auth, existing, patch, counters)
+    }
+
+    /// [`Self::check_entity_update`] for a CRDT merge. `columns` holds the
+    /// values the changed columns have after the merge, a counter's total
+    /// included.
+    pub fn check_entity_merge(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+        existing: Option<&serde_json::Value>,
+        columns: &serde_json::Value,
+    ) -> PolicyResult {
+        self.check_update(entity_name, auth, existing, Some(columns), &[])
+    }
+
+    fn check_update(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+        existing: Option<&serde_json::Value>,
+        patch: Option<&serde_json::Value>,
+        counters: &[String],
+    ) -> PolicyResult {
         let before = self.check_entity(entity_name, EntityAction::Update, auth, existing);
         if !before.is_allowed() {
             return before;
@@ -1031,7 +1172,7 @@ impl PolicyEngine {
         let Some(patch) = patch else {
             return before;
         };
-        let after = merge_update_row(existing, patch);
+        let after = merge_update_row(existing, patch, counters);
         match self.check_entity(entity_name, EntityAction::Update, auth, Some(&after)) {
             PolicyResult::Allowed => PolicyResult::Allowed,
             PolicyResult::Denied {
@@ -1053,6 +1194,38 @@ impl PolicyEngine {
         data: Option<&serde_json::Value>,
     ) -> PolicyResult {
         self.check_entity(entity_name, EntityAction::Delete, auth, data)
+    }
+
+    /// Whether the update (or, with `delete`, the delete) rules refuse the
+    /// caller for any row: a rule that does not read the row denies, or there
+    /// is no rule. The answer says nothing about one row.
+    pub fn write_denied_for_every_row(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+        delete: bool,
+    ) -> bool {
+        if auth.is_unscoped_admin() {
+            return false;
+        }
+        let action = if delete {
+            EntityAction::Delete
+        } else {
+            EntityAction::Update
+        };
+        let mut any_rule = false;
+        for policy in self.entity_policies_for(entity_name) {
+            let expr = Self::expr_for(policy, action);
+            if expr.is_empty() {
+                continue;
+            }
+            any_rule = true;
+            let uses_row = matches!(self.compiled.get(expr), Some(Ok(ast)) if ast.uses_row());
+            if !uses_row && !self.eval_cached(expr, auth, None, None).is_allowed() {
+                return true;
+            }
+        }
+        !any_rule
     }
 
     /// Check if an action execution is allowed.
@@ -1079,6 +1252,7 @@ impl PolicyEngine {
 
         for policy in &policies {
             match self.eval_cached(&policy.allow, auth, None, input) {
+                failed if failed.is_unanswered() => return failed,
                 PolicyResult::Denied { .. } => {
                     return PolicyResult::Denied {
                         policy_name: policy.name.clone(),
@@ -1169,11 +1343,14 @@ fn evaluate_allow(
 
 /// The row an update produces: `existing` with each top-level key of
 /// `patch` written over it. This matches how every store applies an update
-/// (one column per top-level key, `null` clears the column). A non-object
-/// `patch` is ignored, and a missing `existing` row yields the patch alone.
+/// (one column per top-level key, `null` clears the column). A field named in
+/// `counters` is a CRDT counter: the patch number is added to the stored one,
+/// and `null` sets it to 0. A non-object `patch` is ignored, and a missing
+/// `existing` row yields the patch alone.
 pub fn merge_update_row(
     existing: Option<&serde_json::Value>,
     patch: &serde_json::Value,
+    counters: &[String],
 ) -> serde_json::Value {
     let mut out = match existing {
         Some(serde_json::Value::Object(m)) => m.clone(),
@@ -1185,10 +1362,40 @@ pub fn merge_update_row(
             if k == "id" && out.contains_key("id") {
                 continue;
             }
-            out.insert(k.clone(), v.clone());
+            let value = if counters.contains(k) {
+                add_to_counter(out.get(k), v)
+            } else {
+                v.clone()
+            };
+            out.insert(k.clone(), value);
         }
     }
     serde_json::Value::Object(out)
+}
+
+fn add_to_counter(
+    stored: Option<&serde_json::Value>,
+    delta: &serde_json::Value,
+) -> serde_json::Value {
+    if delta.is_null() {
+        return 0.into();
+    }
+    let stored = stored.filter(|v| !v.is_null());
+    if let Some(sum) = delta
+        .as_i64()
+        .zip(stored.map_or(Some(0), serde_json::Value::as_i64))
+        .and_then(|(a, b)| a.checked_add(b))
+    {
+        return sum.into();
+    }
+    match (
+        delta.as_f64(),
+        stored.map_or(Some(0.0), serde_json::Value::as_f64),
+    ) {
+        (Some(a), Some(b)) => (a + b).into(),
+        // The store refuses a value that is not a number.
+        _ => delta.clone(),
+    }
 }
 
 /// Evaluate a single policy expression against an explicit context —
@@ -1221,7 +1428,7 @@ pub fn evaluate_update_expression(
     if !before.is_allowed() {
         return before;
     }
-    let after = merge_update_row(existing, patch);
+    let after = merge_update_row(existing, patch, &[]);
     match evaluate_allow_inner(expr, auth, Some(&after), input, None) {
         PolicyResult::Allowed => PolicyResult::Allowed,
         PolicyResult::Denied {
@@ -1261,7 +1468,12 @@ impl ScopeFilter<'_> {
             }
         };
         if !ast.uses_row() {
-            return match self.env.eval(ast) {
+            let result = self.env.eval(ast);
+            // The row check decides when a lookup failed.
+            if self.env.lookup_error.take().is_some() {
+                return unknown();
+            }
+            return match result {
                 EvalResult::True => RowFilter::All,
                 EvalResult::False(_) => RowFilter::Nothing,
             };
@@ -1642,8 +1854,21 @@ fn evaluate_ast(
         resolver,
         now_epoch: pylon_kernel::util::now_epoch_secs(),
         now: std::cell::OnceCell::new(),
+        lookup_error: std::cell::RefCell::new(None),
     };
-    match env.eval(ast) {
+    let result = env.eval(ast);
+    if let Some(e) = env.lookup_error.take() {
+        let policy_name = if e.permanent {
+            LOOKUP_INVALID
+        } else {
+            LOOKUP_FAILED
+        };
+        return PolicyResult::Denied {
+            policy_name: policy_name.into(),
+            reason: e.message,
+        };
+    }
+    match result {
         EvalResult::True => PolicyResult::Allowed,
         EvalResult::False(reason) => PolicyResult::Denied {
             policy_name: String::new(),
@@ -2563,6 +2788,10 @@ struct EvalEnv<'a> {
     /// uses time. Every `now` and `ago` still uses the same instant.
     now_epoch: u64,
     now: std::cell::OnceCell<String>,
+    /// Why an `exists(...)` could not be answered. The caller of
+    /// [`EvalEnv::eval`] denies the rule when it is set, whatever `eval`
+    /// returned.
+    lookup_error: std::cell::RefCell<Option<LookupError>>,
 }
 
 #[derive(Debug)]
@@ -2580,6 +2809,15 @@ enum Value {
 }
 
 impl<'a> EvalEnv<'a> {
+    /// Keep a failure that can pass if tried again over one that cannot:
+    /// with that lookup answered, the rule may not reach the other.
+    fn lookup_failed(&self, e: LookupError) {
+        let mut kept = self.lookup_error.borrow_mut();
+        if kept.as_ref().map_or(true, |k| k.permanent) {
+            *kept = Some(e);
+        }
+    }
+
     fn now(&self) -> &str {
         self.now
             .get_or_init(|| pylon_kernel::util::epoch_to_iso(self.now_epoch))
@@ -2645,11 +2883,13 @@ impl<'a> EvalEnv<'a> {
                 let resolver = match self.resolver {
                     Some(r) => r,
                     None => {
-                        return EvalResult::False(format!(
+                        let reason = format!(
                             "exists({entity} ...) not evaluable: no data resolver wired \
                              (this evaluation path doesn't have row-store access — \
                              call check_entity_*_with_resolver from the route handler)"
-                        ));
+                        );
+                        self.lookup_failed(LookupError::permanent(reason.clone()));
+                        return EvalResult::False(reason);
                     }
                 };
                 // Resolve each RHS in the current env, package as
@@ -2677,10 +2917,18 @@ impl<'a> EvalEnv<'a> {
                     };
                     packed.push((path.clone(), *op, json));
                 }
-                if resolve_exists(resolver, entity, &packed) {
-                    EvalResult::True
-                } else {
-                    EvalResult::False(format!("exists({entity} ...) matched no rows"))
+                match resolve_exists(resolver, entity, &packed) {
+                    Ok(true) => EvalResult::True,
+                    Ok(false) => EvalResult::False(format!("exists({entity} ...) matched no rows")),
+                    Err(e) => {
+                        let reason =
+                            format!("exists({entity} ...) could not be read: {}", e.message);
+                        self.lookup_failed(LookupError {
+                            message: reason.clone(),
+                            permanent: e.permanent,
+                        });
+                        EvalResult::False(reason)
+                    }
                 }
             }
             Ast::Path(_)
@@ -3926,12 +4174,12 @@ mod tests {
             &self,
             entity: &str,
             conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
-        ) -> bool {
+        ) -> Result<bool, LookupError> {
             self.calls
                 .lock()
                 .unwrap()
                 .push((entity.to_string(), conditions.to_vec()));
-            self.verdict
+            Ok(self.verdict)
         }
     }
 
@@ -4254,6 +4502,7 @@ mod tests {
             resolver: None,
             now_epoch: 946_684_800,
             now: std::cell::OnceCell::new(),
+            lookup_error: std::cell::RefCell::new(None),
         };
         assert!(matches!(
             env.eval(&compile_expr("true || now == null").unwrap()),
@@ -4616,14 +4865,14 @@ mod exists_memo_tests {
             &self,
             _entity: &str,
             conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
-        ) -> bool {
+        ) -> Result<bool, LookupError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            conditions.iter().any(|(path, op, v)| {
+            Ok(conditions.iter().any(|(path, op, v)| {
                 *op == ExistsOp::Eq
                     && path.join(".") == "referenceId"
                     && v.as_str()
                         .is_some_and(|s| self.active.contains(&s.to_string()))
-            })
+            }))
         }
     }
 
@@ -4967,10 +5216,161 @@ mod update_policy_tests {
     }
 
     #[test]
+    fn an_update_rule_sees_the_new_value_of_a_counter() {
+        let manifest = AppManifest {
+            entities: serde_json::from_value(json!([{
+                "name": "Item", "indexes": [], "crdt": true,
+                "fields": [{ "name": "stock", "type": "int", "optional": false, "unique": false, "crdt": "counter" }],
+            }]))
+            .unwrap(),
+            policies: vec![ManifestPolicy {
+                name: "limit".into(),
+                entity: Some("Item".into()),
+                allow: "data.stock <= 10 && data.stock >= 0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let engine = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+        let row = serde_json::json!({ "id": "i1", "stock": 9 });
+        let update = |value: serde_json::Value| {
+            engine
+                .check_entity_update(
+                    "Item",
+                    &auth,
+                    Some(&row),
+                    Some(&serde_json::json!({ "stock": value })),
+                )
+                .is_allowed()
+        };
+        assert!(update(1.into()));
+        assert!(!update(2.into()));
+        assert!(update((-9).into()));
+        assert!(!update((-10).into()));
+        assert!(update(serde_json::Value::Null));
+
+        let merge = |total: i64| {
+            engine
+                .check_entity_merge(
+                    "Item",
+                    &auth,
+                    Some(&row),
+                    &serde_json::json!({ "stock": total }),
+                )
+                .is_allowed()
+        };
+        assert!(merge(10));
+        assert!(!merge(11));
+        assert!(!merge(-1));
+    }
+
+    #[test]
+    fn a_lookup_that_can_never_be_answered_is_an_ordinary_denial() {
+        /// `Down` is out of reach, `Gone` does not exist, all else matches.
+        struct Partial;
+        impl PolicyDataResolver for Partial {
+            fn entity_exists(
+                &self,
+                entity: &str,
+                _: &[(Vec<String>, ExistsOp, serde_json::Value)],
+            ) -> Result<bool, LookupError> {
+                match entity {
+                    "Down" => Err("the connection closed".into()),
+                    "Gone" => Err(LookupError::permanent("unknown entity")),
+                    _ => Ok(true),
+                }
+            }
+        }
+        let engine = |read: &str, scope: Option<&str>| {
+            let engine = PolicyEngine::from_manifest(&AppManifest {
+                entities: vec![pylon_kernel::ManifestEntity {
+                    name: "Doc".into(),
+                    sync_scope: scope.map(Into::into),
+                    ..Default::default()
+                }],
+                policies: vec![ManifestPolicy {
+                    name: "p".into(),
+                    entity: Some("Doc".into()),
+                    allow: read.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            engine.set_resolver(std::sync::Arc::new(Partial));
+            engine
+        };
+        let auth = AuthContext::authenticated("u1".into());
+        let row = serde_json::json!({ "id": "d1" });
+        let down = "exists(Down where id == auth.userId)";
+        let gone = "exists(Gone where id == auth.userId)";
+        for (read, scope, expected) in [
+            ("true", None, Some(true)),
+            (gone, None, Some(false)),
+            ("!exists(Gone where id == auth.userId)", None, Some(false)),
+            (down, None, None),
+            // With `Down` answered, the rule would not ask about `Gone`.
+            (
+                "exists(Down where id == auth.userId) || exists(Gone where id == auth.userId)",
+                None,
+                None,
+            ),
+            ("true", Some(down), None),
+            ("false", Some(down), Some(false)),
+            (down, Some("false"), Some(false)),
+        ] {
+            let got = engine(read, scope).in_replica("Doc", &auth, Some(&row));
+            assert_eq!(got.ok(), expected, "{read} {scope:?}");
+        }
+        assert!(engine(down, None)
+            .check_entity_scan("Doc", &auth)
+            .is_lookup_failure());
+        let invalid = engine(gone, None).check_entity_scan("Doc", &auth);
+        assert!(!invalid.is_lookup_failure() && !invalid.is_allowed());
+    }
+
+    #[test]
+    fn a_failed_lookup_denies_a_rule_that_negates_it() {
+        struct Broken;
+        impl PolicyDataResolver for Broken {
+            fn entity_exists(
+                &self,
+                _: &str,
+                _: &[(Vec<String>, ExistsOp, serde_json::Value)],
+            ) -> Result<bool, LookupError> {
+                Err("the connection closed".into())
+            }
+        }
+        for expr in [
+            "!exists(Ban where userId == auth.userId)",
+            "!exists(Ban where userId == auth.userId) || data.open == true",
+        ] {
+            let engine = PolicyEngine::from_manifest(&AppManifest {
+                policies: vec![ManifestPolicy {
+                    name: "p".into(),
+                    entity: Some("Doc".into()),
+                    allow: expr.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            engine.set_resolver(std::sync::Arc::new(Broken));
+            let auth = AuthContext::authenticated("u1".into());
+            let row = serde_json::json!({ "id": "d1", "open": true });
+            let _memo = ExistsMemo::scope();
+            for _ in 0..2 {
+                let result = engine.check_entity_read("Doc", &auth, Some(&row));
+                assert!(result.is_lookup_failure(), "{expr}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
     fn merge_update_row_writes_top_level_keys_and_keeps_the_id() {
         let merged = merge_update_row(
             Some(&project("org-a")),
             &json!({ "orgId": "org-b", "name": null, "id": "p2" }),
+            &[],
         );
         assert_eq!(merged["orgId"], "org-b");
         assert_eq!(merged["name"], serde_json::Value::Null);
@@ -5158,15 +5558,15 @@ mod sync_dependency_tests {
                 &self,
                 entity: &str,
                 conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, LookupError> {
                 assert_eq!(entity, "Member");
                 if conditions
                     .iter()
                     .any(|(_, op, v)| *op == ExistsOp::Eq && v.is_null())
                 {
-                    return false;
+                    return Ok(false);
                 }
-                self.0.iter().any(|(user, team)| {
+                Ok(self.0.iter().any(|(user, team)| {
                     conditions.iter().all(|(path, op, value)| {
                         let eq = match path[0].as_str() {
                             "userId" => value == user,
@@ -5179,7 +5579,7 @@ mod sync_dependency_tests {
                             ExistsOp::Ne => !eq,
                         }
                     })
-                })
+                }))
             }
         }
 
@@ -5301,7 +5701,7 @@ mod sync_dependency_tests {
                         };
                         packed.push((vec![field.clone()], *op, value));
                     }
-                    members.entity_exists(entity, &packed)
+                    members.entity_exists(entity, &packed).unwrap()
                 }
             }
         }

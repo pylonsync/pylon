@@ -98,19 +98,21 @@ pub fn is_loopback_host(host: &str) -> bool {
     name.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
-/// Whether a request from `peer` carrying `host` and `origin` gets dev
-/// shortcuts.
+/// Whether a request from `peer` carrying `host`, `origin` and
+/// `fetch_site` (the `Sec-Fetch-Site` header) gets dev shortcuts.
 ///
 /// `peer` must be the TCP peer address, never a forwarded-for header. A
-/// missing `Host` or `Origin` header is accepted: browsers always send Host,
-/// and send Origin on every cross-origin request, so only a local
-/// non-browser client (curl, the CLI, a test) omits them.
+/// request without these headers comes from a local non-browser client
+/// (curl, the CLI, a test) and is accepted. A browser leaves `Origin` out
+/// of a link, an image or a script, but says `cross-site` when another site
+/// started the request.
 pub fn shortcuts_allowed(
     is_dev: bool,
     trust_remote: bool,
     peer: Option<IpAddr>,
     host: Option<&str>,
     origin: Option<&str>,
+    fetch_site: Option<&str>,
 ) -> bool {
     if !is_dev {
         return false;
@@ -120,7 +122,10 @@ pub fn shortcuts_allowed(
     }
     peer.is_some_and(is_loopback_ip)
         && host.is_none_or(is_loopback_host)
-        && origin.is_none_or(pylon_auth::is_localhost_origin)
+        && match origin {
+            Some(origin) => pylon_auth::is_localhost_origin(origin),
+            None => !fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("cross-site")),
+        }
 }
 
 /// [`shortcuts_allowed`] for a live request, reading dev mode and
@@ -142,6 +147,7 @@ pub fn request_shortcuts_allowed(request: &crate::http_transport::Request) -> bo
         request.remote_addr().map(|a| a.ip()),
         header(request, "Host"),
         header(request, "Origin"),
+        header(request, "Sec-Fetch-Site"),
     )
 }
 
@@ -160,6 +166,7 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("localhost:4321"),
+            None,
             None
         ));
         assert!(shortcuts_allowed(
@@ -167,6 +174,7 @@ mod tests {
             false,
             ip("::1"),
             Some("[::1]:4321"),
+            None,
             None
         ));
         assert!(shortcuts_allowed(
@@ -174,6 +182,7 @@ mod tests {
             false,
             ip("::ffff:127.0.0.1"),
             Some("127.0.0.1:4321"),
+            None,
             None
         ));
         assert!(shortcuts_allowed(
@@ -181,15 +190,24 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("app.localhost:4321"),
+            None,
             None
         ));
-        assert!(shortcuts_allowed(true, false, ip("127.0.0.1"), None, None));
+        assert!(shortcuts_allowed(
+            true,
+            false,
+            ip("127.0.0.1"),
+            None,
+            None,
+            None
+        ));
         // Production never gets them, whoever calls.
         assert!(!shortcuts_allowed(
             false,
             false,
             ip("127.0.0.1"),
             Some("localhost"),
+            None,
             None
         ));
         assert!(!shortcuts_allowed(
@@ -197,6 +215,7 @@ mod tests {
             true,
             ip("127.0.0.1"),
             Some("localhost"),
+            None,
             None
         ));
     }
@@ -211,7 +230,7 @@ mod tests {
             "::ffff:192.168.1.40",
         ] {
             assert!(
-                !shortcuts_allowed(true, false, ip(peer), Some("192.168.1.10:4321"), None),
+                !shortcuts_allowed(true, false, ip(peer), Some("192.168.1.10:4321"), None, None),
                 "{peer}"
             );
         }
@@ -221,6 +240,7 @@ mod tests {
             false,
             None,
             Some("localhost"),
+            None,
             None
         ));
     }
@@ -233,6 +253,7 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("evil.example:4321"),
+            None,
             None
         ));
         assert!(!shortcuts_allowed(
@@ -240,6 +261,7 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("abc.ngrok.io"),
+            None,
             None
         ));
         assert!(!shortcuts_allowed(
@@ -247,6 +269,7 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("localhost.evil.example"),
+            None,
             None
         ));
         assert!(!shortcuts_allowed(
@@ -254,6 +277,7 @@ mod tests {
             false,
             ip("127.0.0.1"),
             Some("192.168.1.10:4321"),
+            None,
             None
         ));
     }
@@ -266,22 +290,46 @@ mod tests {
             false,
             local,
             Some("localhost:4321"),
-            Some("https://evil.example")
+            Some("https://evil.example"),
+            None
         ));
         assert!(!shortcuts_allowed(
             true,
             false,
             local,
             Some("localhost:4321"),
-            Some("null")
+            Some("null"),
+            None
         ));
         assert!(shortcuts_allowed(
             true,
             false,
             local,
             Some("localhost:4321"),
-            Some("http://localhost:5173")
+            Some("http://localhost:5173"),
+            None
         ));
+    }
+
+    /// A link, an image or a script on another site sends no `Origin`.
+    #[test]
+    fn a_cross_site_request_without_origin_does_not_get_shortcuts() {
+        let allowed = |origin, site| {
+            shortcuts_allowed(
+                true,
+                false,
+                ip("127.0.0.1"),
+                Some("localhost:4321"),
+                origin,
+                site,
+            )
+        };
+        assert!(!allowed(None, Some("cross-site")));
+        for site in ["none", "same-origin", "same-site"] {
+            assert!(allowed(None, Some(site)), "{site}");
+        }
+        // A dev server on another local host name.
+        assert!(allowed(Some("http://127.0.0.1:5173"), Some("cross-site")));
     }
 
     #[test]
@@ -291,6 +339,7 @@ mod tests {
             true,
             ip("192.168.1.40"),
             Some("192.168.1.10:4321"),
+            None,
             None
         ));
     }

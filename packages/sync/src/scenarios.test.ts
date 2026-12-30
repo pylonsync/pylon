@@ -1169,7 +1169,7 @@ describe("sync scenarios", () => {
       row_id: "n1",
       kind: "insert",
       data: { id: "n1", title: "written offline" },
-    });
+    }, undefined, "u1");
     // Mirror the optimistic row the offline write left in the replica.
     env.engine.store.applyChange({
       seq: 0,

@@ -124,6 +124,17 @@ impl SessionHandoffBackend for SqliteSessionHandoffBackend {
         let _ = tx.commit();
         row.filter(|handoff| handoff.expires_at > now_unix_secs)
     }
+
+    fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.conn
+            .lock()
+            .map_err(|_| "the session hand-off store is not usable".to_string())?
+            .execute(
+                &format!("DELETE FROM {TABLE} WHERE user_id = ?1"),
+                rusqlite::params![user_id],
+            )
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub use pg::PostgresSessionHandoffBackend;
@@ -231,6 +242,18 @@ mod pg {
                 expires_at: expires_at as u64,
             })
         }
+
+        fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {TABLE} WHERE user_id = $1"),
+                        &[&user_id],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -294,6 +317,20 @@ mod tests {
             .query_row(&format!("SELECT COUNT(*) FROM {TABLE}"), [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_users_codes_are_removed() {
+        let b = SqliteSessionHandoffBackend::in_memory().unwrap();
+        b.put("k1", &record(2_000));
+        let other = SessionHandoff {
+            user_id: "u_2".into(),
+            ..record(2_000)
+        };
+        b.put("k2", &other);
+        assert_eq!(b.revoke_for_user("u_1"), Ok(1));
+        assert_eq!(b.take("k1", 1_000), None);
+        assert_eq!(b.take("k2", 1_000), Some(other));
     }
 
     #[test]

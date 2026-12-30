@@ -13,8 +13,65 @@ use pylon_functions::registry::FnAuthMode;
 use pylon_http::HttpMethod;
 
 #[cfg(test)]
+mod rate_identity_tests {
+    use super::rate_identity;
+
+    #[test]
+    fn an_address_never_matches_a_user_and_ipv6_counts_by_its_64() {
+        assert_eq!(
+            rate_identity(Some("203.0.113.7"), false, "1.2.3.4"),
+            "203.0.113.7"
+        );
+        assert_eq!(rate_identity(None, false, "203.0.113.7"), "ip:203.0.113.7");
+        assert_eq!(
+            rate_identity(None, false, "2001:db8:1:2::1"),
+            rate_identity(None, false, "2001:db8:1:2:ffff::9")
+        );
+        assert_eq!(rate_identity(None, false, ""), "anon");
+    }
+
+    #[test]
+    fn a_new_guest_session_does_not_start_a_new_limit() {
+        for guest in ["guest_a", "guest_b"] {
+            assert_eq!(
+                rate_identity(Some(guest), true, "8.8.8.8"),
+                rate_identity(None, false, "8.8.8.8")
+            );
+            // A proxy's address stands for many guests.
+            assert_eq!(rate_identity(Some(guest), true, "10.0.0.1"), guest);
+            assert_eq!(rate_identity(Some(guest), true, "104.16.0.1"), guest);
+            assert_eq!(rate_identity(Some(guest), true, ""), guest);
+        }
+    }
+}
+
+#[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn only_an_admin_with_no_active_org_calls_an_internal_function() {
+        let mut def = pylon_functions::registry::FnDef {
+            name: "helper".into(),
+            fn_type: pylon_functions::protocol::FnType::Action,
+            args_schema: None,
+            internal: true,
+            auth: FnAuthMode::Public,
+            timeout_secs: None,
+        };
+        let mut org_admin = AuthContext::admin();
+        org_admin.tenant_id = Some("org_1".into());
+        assert!(may_call_over_http(&def, &AuthContext::admin()));
+        for auth in [
+            AuthContext::anonymous(),
+            AuthContext::authenticated("u1".into()),
+            org_admin.clone(),
+        ] {
+            assert!(!may_call_over_http(&def, &auth));
+        }
+        def.internal = false;
+        assert!(may_call_over_http(&def, &org_admin));
+    }
 
     #[test]
     fn public_allows_anyone() {
@@ -137,6 +194,31 @@ pub enum FnAuthGate {
     /// Caller is authenticated but not admin; function is admin-gated.
     /// Status 403, code `FORBIDDEN`.
     NeedsAdmin,
+}
+
+/// The rate-limit key of a caller: the user, else the client address (an
+/// IPv6 address by its /64). The prefix keeps an address apart from a user id.
+///
+/// Anyone can get a new guest session, so a guest counts by address too. A
+/// guest behind an address that many clients share (a proxy) counts by its
+/// session: one address there is not one client.
+pub fn rate_identity(user_id: Option<&str>, is_guest: bool, peer_ip: &str) -> String {
+    let by_address = is_guest
+        && peer_ip
+            .parse()
+            .is_ok_and(|ip| !pylon_auth::rate_limit::is_shared_address(ip));
+    match user_id {
+        Some(user) if !by_address => user.to_string(),
+        _ if peer_ip.is_empty() => "anon".to_string(),
+        _ => format!("ip:{}", pylon_auth::rate_limit::ip_key(peer_ip)),
+    }
+}
+
+/// Whether a client may name this function in a request, on any transport.
+/// Only an admin with no active organization may call an `internal` one.
+/// Answer a refusal as if the function did not exist.
+pub fn may_call_over_http(def: &pylon_functions::registry::FnDef, auth_ctx: &AuthContext) -> bool {
+    !def.internal || auth_ctx.is_unscoped_admin()
 }
 
 /// Pure auth-mode gate. Admin context bypasses every mode
@@ -394,16 +476,11 @@ pub(crate) fn handle(
                 tenant_id: caller.tenant_id.clone(),
                 roles: caller.roles.clone(),
                 is_guest: caller.is_guest,
+                elevated: false,
             };
 
-            let identity = auth.user_id.as_deref().unwrap_or_else(|| {
-                if ctx.peer_ip.is_empty() {
-                    "anon"
-                } else {
-                    ctx.peer_ip
-                }
-            });
-            if let Err(retry_after) = fn_ops.check_rate_limit(action_name, identity) {
+            let identity = rate_identity(auth.user_id.as_deref(), auth.is_guest, ctx.peer_ip);
+            if let Err(retry_after) = fn_ops.check_rate_limit(action_name, &identity) {
                 let body = format!(
                     r#"{{"error":{{"code":"RATE_LIMITED","message":"Webhook \"{action_name}\" rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
                 );
@@ -457,7 +534,7 @@ pub(crate) fn handle(
             // operators can manually kick crons + debug helper functions
             // from Studio without round-tripping through the scheduler.
             let fn_def = match fn_ops.get_fn(fn_name) {
-                Some(def) if def.internal && !ctx.auth_ctx.is_unscoped_admin() => {
+                Some(def) if !may_call_over_http(&def, ctx.auth_ctx) => {
                     return Some((
                         404,
                         json_error(
@@ -507,16 +584,11 @@ pub(crate) fn handle(
                 tenant_id: ctx.auth_ctx.tenant_id.clone(),
                 roles: ctx.auth_ctx.roles.clone(),
                 is_guest: ctx.auth_ctx.is_guest,
+                elevated: false,
             };
 
-            let identity = auth.user_id.as_deref().unwrap_or_else(|| {
-                if ctx.peer_ip.is_empty() {
-                    "anon"
-                } else {
-                    ctx.peer_ip
-                }
-            });
-            if let Err(retry_after) = fn_ops.check_rate_limit(fn_name, identity) {
+            let identity = rate_identity(auth.user_id.as_deref(), auth.is_guest, ctx.peer_ip);
+            if let Err(retry_after) = fn_ops.check_rate_limit(fn_name, &identity) {
                 let body = format!(
                     r#"{{"error":{{"code":"RATE_LIMITED","message":"Function \"{fn_name}\" rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
                 );

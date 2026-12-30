@@ -91,6 +91,25 @@ final class ShardTransferTests: XCTestCase {
         XCTAssertEqual(shards, ["east"])
     }
 
+    /// The server can answer that it cannot issue a ticket.
+    func testAnEmptyTransferTicketAsksTheProviderOrSendsNone() async {
+        let notice = Array(#"{"shard":"west","ticket":""}"#.utf8)
+        let provided = ShardClient<Nothing, Nothing>(
+            shardId: "west",
+            config: ShardClientConfig(
+                baseURL: URL(string: "http://h")!, subscriberId: "p1",
+                ticketProvider: { "own-\($0)" }))
+        await provided.handleFrame(ShardBackoffTests.frame(kind: 4, codec: 0, payload: notice))
+        var ticket = await provided.nextTicket()
+        XCTAssertEqual(ticket, "own-west")
+        let session = ShardClient<Nothing, Nothing>(
+            shardId: "west",
+            config: ShardClientConfig(baseURL: URL(string: "http://h")!, subscriberId: "p1"))
+        await session.handleFrame(ShardBackoffTests.frame(kind: 4, codec: 0, payload: notice))
+        ticket = await session.nextTicket()
+        XCTAssertEqual(ticket ?? "", "")
+    }
+
     func testAnExplicitURLFollowsATransfer() async {
         let client = ShardClient<Nothing, Nothing>(
             shardId: "west",

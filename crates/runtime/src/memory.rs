@@ -86,6 +86,32 @@ pub fn snapshot() -> Option<MemorySnapshot> {
     }
 }
 
+/// The memory this process can use: the machine's, or the container's limit
+/// when that is lower. 1 GiB when neither can be read.
+pub fn limit_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let machine = snapshot().map(|m| m.total_bytes);
+        let container = [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| parse_cgroup_limit(&text));
+        [machine, container]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(1 << 30)
+    })
+}
+
+/// The number in a cgroup memory limit file. None for no limit ("max").
+fn parse_cgroup_limit(text: &str) -> Option<u64> {
+    text.trim().parse().ok().filter(|bytes| *bytes > 0)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::MemorySnapshot;
@@ -312,6 +338,13 @@ fn parse_kb(rest: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_limit_is_a_number() {
+        assert_eq!(parse_cgroup_limit("536870912\n"), Some(536_870_912));
+        assert_eq!(parse_cgroup_limit("max\n"), None);
+        assert!(limit_bytes() > 0);
+    }
 
     #[test]
     fn meminfo_reads_total_and_available() {

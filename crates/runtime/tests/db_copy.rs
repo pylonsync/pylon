@@ -15,7 +15,7 @@
 
 use pylon_auth::{Account, AccountBackend, Session, SessionBackend};
 use pylon_kernel::AppManifest;
-use pylon_runtime::db_copy::{self, CopyError, CopyMode, CopyOutcome, SqliteSource};
+use pylon_runtime::db_copy::{self, CopyError, CopyMode, CopyOutcome, NulText, SqliteSource};
 use pylon_runtime::jobs::{Job, JobStatus};
 use pylon_runtime::workflows::{WorkflowInstance, WorkflowStatus};
 use pylon_runtime::Runtime;
@@ -340,7 +340,7 @@ fn sqlite_app_copies_into_postgres() {
         .unwrap();
 
     // A check writes no rows.
-    match db_copy::copy(&pg, &source, CopyMode::Check).expect("check") {
+    match db_copy::copy(&pg, &source, CopyMode::Check, NulText::Refuse).expect("check") {
         CopyOutcome::Checked { tables, .. } => {
             let notes_count = tables.iter().find(|t| t.table == "Note").unwrap().rows;
             assert_eq!(notes_count, 2);
@@ -349,7 +349,8 @@ fn sqlite_app_copies_into_postgres() {
     }
     assert!(pg.list("Note").unwrap().is_empty());
 
-    let report = match db_copy::copy(&pg, &source, CopyMode::Write).expect("copy") {
+    let report = match db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse).expect("copy")
+    {
         CopyOutcome::Copied(r) => r,
         other => panic!("{other:?}"),
     };
@@ -504,7 +505,7 @@ fn sqlite_app_copies_into_postgres() {
 
     // A second copy finds the marker and writes nothing.
     assert!(matches!(
-        db_copy::copy(&pg, &source, CopyMode::Write).unwrap(),
+        db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse).unwrap(),
         CopyOutcome::AlreadyCopied { .. }
     ));
     assert!(db_copy::is_copied(&pg).unwrap());
@@ -531,7 +532,7 @@ fn bad_values_are_reported_before_anything_is_written() {
     let db = TempDb::create(&admin);
     apply_schema(&db.url, &manifest());
     let pg = Runtime::open(&db.url, manifest()).expect("pg runtime");
-    match db_copy::copy(&pg, &source, CopyMode::Write) {
+    match db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse) {
         Err(CopyError::Problems { total, listed }) => {
             assert_eq!(total, 1);
             assert_eq!(listed[0].table, "Note");
@@ -543,7 +544,7 @@ fn bad_values_are_reported_before_anything_is_written() {
     assert!(!db_copy::is_copied(&pg).unwrap());
 
     // The boot path records the failure where the operator can read it.
-    let err = db_copy::copy(&pg, &source, CopyMode::Write).unwrap_err();
+    let err = db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse).unwrap_err();
     db_copy::record_failure(&pg, &err).unwrap();
     let message: String = pg
         .pg_data_store_pub()
@@ -560,6 +561,197 @@ fn bad_values_are_reported_before_anything_is_written() {
     assert!(message.contains("createdAt"), "{message}");
 }
 
+/// The files of an older server, in a directory that takes no writes.
+#[cfg(unix)]
+#[test]
+fn a_check_reads_an_older_read_only_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(admin) = pg_url() else {
+        return;
+    };
+    std::env::set_var("PYLON_ENCRYPTION_KEY", ENCRYPTION_KEY);
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _, _) = build_sqlite_app(dir.path());
+    let older = [
+        (
+            &source.jobs_db,
+            "ALTER TABLE jobs DROP COLUMN interruptions;",
+        ),
+        (
+            &source.workflows_db,
+            "DROP INDEX idx_wf_key; ALTER TABLE workflows DROP COLUMN key; \
+             ALTER TABLE workflows DROP COLUMN cancel_reason; DROP TABLE workflow_events;",
+        ),
+    ];
+    for (path, sql) in older {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.to_string_lossy().into_owned();
+        // SQLite's own files, which a backup does not have.
+        if name.ends_with("-wal") {
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "{name}");
+        }
+        if name.ends_with("-wal") || name.ends_with("-shm") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let before = files();
+    let mode = |mode| {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+
+    let db = TempDb::create(&admin);
+    apply_schema(&db.url, &manifest());
+    let pg = Runtime::open(&db.url, manifest()).expect("pg runtime");
+    let outcome = db_copy::copy(&pg, &source, CopyMode::Check, NulText::Refuse);
+    mode(0o755);
+    outcome.unwrap();
+    assert!(files() == before, "the check changed the source");
+
+    // The copy fills in the missing columns.
+    db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse).unwrap();
+    let after = files();
+    assert!(
+        before.iter().all(|file| after.contains(file)),
+        "the copy changed the source"
+    );
+}
+
+#[test]
+fn text_with_a_nul_is_reported_or_copied_without_it() {
+    let Some(admin) = pg_url() else {
+        return;
+    };
+    std::env::set_var("PYLON_ENCRYPTION_KEY", ENCRYPTION_KEY);
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _, _) = build_sqlite_app(dir.path());
+    // Stored by a server that still accepted the character.
+    let conn = rusqlite::Connection::open(&source.app_db).unwrap();
+    conn.execute(
+        "UPDATE \"Note\" SET body = 'a' || char(0) || 'b', meta = ?1 WHERE title = 'second'",
+        [r#"{"k":"x\u0000y"}"#],
+    )
+    .unwrap();
+    let set_meta = |meta: &str| {
+        conn.execute(
+            "UPDATE \"Note\" SET meta = ?1 WHERE title = 'second'",
+            [meta],
+        )
+        .unwrap();
+    };
+
+    let db = TempDb::create(&admin);
+    apply_schema(&db.url, &manifest());
+    let pg = Runtime::open(&db.url, manifest()).expect("pg runtime");
+    // Two keys that are one key without the character.
+    set_meta(r#"{"l":[{"ab":1,"a\u0000b":2}]}"#);
+    match db_copy::copy(&pg, &source, CopyMode::Check, NulText::Remove) {
+        Err(CopyError::Problems { listed, .. }) => {
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0].column, "meta");
+            assert!(listed[0].message.contains("two keys"), "{listed:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same in the payload of a queued job.
+    let jobs = rusqlite::Connection::open(&source.jobs_db).unwrap();
+    let set_payload = |payload: &str| {
+        jobs.query_row(
+            "UPDATE jobs SET payload = ?1 WHERE id = (SELECT min(id) FROM jobs) RETURNING id",
+            [payload],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    set_meta("{}");
+    conn.execute("UPDATE \"Note\" SET body = 'a' WHERE title = 'second'", [])
+        .unwrap();
+    let id = set_payload(r#"{"ab":1,"a\u0000b":2}"#);
+    match db_copy::copy(&pg, &source, CopyMode::Check, NulText::Remove) {
+        Err(CopyError::Problems { listed, .. }) => {
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            let problem = (listed[0].column.as_str(), listed[0].row.as_str());
+            assert_eq!(problem, ("payload", id.as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+    set_payload("{}");
+    drop(jobs);
+    conn.execute(
+        "UPDATE \"Note\" SET body = 'a' || char(0) || 'b' WHERE title = 'second'",
+        [],
+    )
+    .unwrap();
+    set_meta(r#"{"k":"x\u0000y"}"#);
+    drop(conn);
+    match db_copy::copy(&pg, &source, CopyMode::Check, NulText::Refuse) {
+        Err(CopyError::Problems { listed, .. }) => {
+            let columns: Vec<&str> = listed.iter().map(|p| p.column.as_str()).collect();
+            assert_eq!(columns, ["body", "meta"], "{listed:?}");
+            assert!(listed[0].message.contains("NUL"), "{listed:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match db_copy::copy(&pg, &source, CopyMode::Write, NulText::Remove).unwrap() {
+        CopyOutcome::Copied(report) => assert_eq!(report.nul_removed, 2),
+        other => panic!("{other:?}"),
+    }
+    let notes = pg.list("Note").unwrap();
+    let second = notes.iter().find(|n| n["title"] == "second").unwrap();
+    assert_eq!(second["body"], "ab");
+    assert_eq!(second["meta"], json!({ "k": "xy" }));
+}
+
+#[test]
+fn crdt_history_from_a_file_without_privacy_marks_stays_private() {
+    let Some(admin) = pg_url() else {
+        return;
+    };
+    std::env::set_var("PYLON_ENCRYPTION_KEY", ENCRYPTION_KEY);
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _, _) = build_sqlite_app(dir.path());
+    // An old server wrote this file. `Note` has no private field now.
+    let conn = rusqlite::Connection::open(&source.app_db).unwrap();
+    conn.execute_batch("DROP TABLE _pylon_crdt_private_entities")
+        .unwrap();
+    drop(conn);
+    let mut manifest = manifest();
+    manifest.entities[1].fields.retain(|f| f.name != "secret");
+
+    let db = TempDb::create(&admin);
+    apply_schema(&db.url, &manifest);
+    let pg = Runtime::open(&db.url, manifest).expect("pg runtime");
+    db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse).unwrap();
+    let marked: Vec<String> = pg
+        .pg_data_store_pub()
+        .unwrap()
+        .with_client(|c| -> Result<Vec<String>, pylon_http::DataError> {
+            Ok(
+                c.query("SELECT entity FROM _pylon_crdt_private_entities", &[])
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect(),
+            )
+        })
+        .unwrap();
+    assert!(marked.contains(&"Note".to_string()), "{marked:?}");
+}
+
 #[test]
 fn a_database_with_data_is_refused() {
     let Some(admin) = pg_url() else {
@@ -574,7 +766,7 @@ fn a_database_with_data_is_refused() {
     let pg = Runtime::open(&db.url, manifest()).expect("pg runtime");
     pg.insert("Author", &json!({ "name": "Someone else" }))
         .unwrap();
-    match db_copy::copy(&pg, &source, CopyMode::Write) {
+    match db_copy::copy(&pg, &source, CopyMode::Write, NulText::Refuse) {
         Err(CopyError::NotEmpty { tables }) => assert_eq!(tables, vec!["Author".to_string()]),
         other => panic!("{other:?}"),
     }
@@ -599,7 +791,7 @@ fn an_unknown_internal_table_is_refused() {
     let db = TempDb::create(&admin);
     apply_schema(&db.url, &manifest());
     let pg = Runtime::open(&db.url, manifest()).expect("pg runtime");
-    match db_copy::copy(&pg, &source, CopyMode::Check) {
+    match db_copy::copy(&pg, &source, CopyMode::Check, NulText::Refuse) {
         Err(CopyError::Failed(m)) => assert!(m.contains("_pylon_future"), "{m}"),
         other => panic!("{other:?}"),
     }

@@ -159,6 +159,79 @@ impl RelayFilter {
 }
 
 // ---------------------------------------------------------------------------
+// Ended access
+// ---------------------------------------------------------------------------
+
+/// How long the relay keeps the moment a user's access ended. Longer than
+/// the lifetime of any blob issued before it.
+pub const ENDED_RETENTION_MS: u64 = 60 * 60 * 1000;
+
+/// Storage key prefix of a user's end moment.
+pub const ENDED_KEY_PREFIX: &str = "end:";
+
+pub fn ended_key(user: &str) -> String {
+    format!("{ENDED_KEY_PREFIX}{user}")
+}
+
+/// When the access of each user last changed (`POST /sync/end`). A blob
+/// issued at or before that moment is refused. The DO stores each entry
+/// under [`ended_key`].
+#[derive(Default)]
+pub struct EndedAccess {
+    at_ms: std::collections::HashMap<String, u64>,
+}
+
+impl EndedAccess {
+    pub fn hydrate(entries: Vec<(String, u64)>) -> Self {
+        Self {
+            at_ms: entries.into_iter().collect(),
+        }
+    }
+
+    /// Record an end. Returns the users whose moment moved, which the
+    /// caller stores. A moment in the future (a server clock that runs
+    /// ahead) counts as `now_ms`, or the user could not connect until then.
+    pub fn record(&mut self, users: &[String], at_ms: u64, now_ms: u64) -> Vec<(String, u64)> {
+        let at_ms = at_ms.min(now_ms);
+        let mut moved = Vec::new();
+        for user in users {
+            let known = self.at_ms.get(user).copied();
+            if known.is_none_or(|known| known < at_ms) {
+                self.at_ms.insert(user.clone(), at_ms);
+                moved.push((user.clone(), at_ms));
+            }
+        }
+        moved
+    }
+
+    /// Drop the moments older than [`ENDED_RETENTION_MS`]. Returns their
+    /// users, whose stored entries the caller deletes.
+    pub fn prune(&mut self, now_ms: u64) -> Vec<String> {
+        let oldest = now_ms.saturating_sub(ENDED_RETENTION_MS);
+        let old: Vec<String> = self
+            .at_ms
+            .iter()
+            .filter(|(_, at)| **at < oldest)
+            .map(|(user, _)| user.clone())
+            .collect();
+        for user in &old {
+            self.at_ms.remove(user);
+        }
+        old
+    }
+
+    /// Whether the access `claims` stand for has ended since they were
+    /// issued.
+    pub fn refuses(&self, claims: &pylon_auth::relay_blob::RelayAuthClaims) -> bool {
+        claims
+            .user_id
+            .as_ref()
+            .and_then(|user| self.at_ms.get(user))
+            .is_some_and(|at| claims.issued_ms() <= *at)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Ring
 // ---------------------------------------------------------------------------
 
@@ -426,6 +499,21 @@ impl DeliveryOrder {
         true
     }
 
+    /// Drop the held events and move `through` past them and past
+    /// `expected`. Returns the dropped numbers. The caller ends every client
+    /// connection when there are any.
+    pub fn drop_held(&mut self) -> Vec<u64> {
+        let held: Vec<u64> = std::mem::take(&mut self.pending).into_keys().collect();
+        if let Some(through) = self.through.as_mut() {
+            *through = held
+                .iter()
+                .copied()
+                .fold((*through).max(self.expected), u64::max);
+        }
+        self.deadline = None;
+        held
+    }
+
     pub fn admit(&mut self, event: ChangeEvent) -> Admitted {
         let Some(through) = self.through else {
             return Admitted::Unordered;
@@ -550,6 +638,23 @@ impl ClusterRing {
         (frame, true, evicted)
     }
 
+    /// Replace each frame that carries row data with one that names the row,
+    /// and return the changed frames. A server reads the row from the shared
+    /// database.
+    pub fn drop_row_data(&mut self) -> Vec<RelayFrame> {
+        let mut changed = Vec::new();
+        for frame in &mut self.frames {
+            if !matches!(frame.envelope.kind.as_str(), "change" | "crdt") {
+                continue;
+            }
+            if let Some(notice) = frame.envelope.notice() {
+                frame.envelope = notice;
+                changed.push(frame.clone());
+            }
+        }
+        changed
+    }
+
     pub fn latest_seq(&self) -> u64 {
         self.frames.back().map(|f| f.relay_seq).unwrap_or(0)
     }
@@ -589,6 +694,97 @@ pub fn parse_cluster_event_key(key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claims(user: Option<&str>, iat_ms: u64) -> pylon_auth::relay_blob::RelayAuthClaims {
+        let auth = user.map_or_else(AuthContext::anonymous, |u| {
+            AuthContext::authenticated(u.into())
+        });
+        pylon_auth::relay_blob::RelayAuthClaims::from_auth("app", &auth, iat_ms, u64::MAX)
+    }
+
+    #[test]
+    fn ended_access_refuses_older_blobs_of_that_user_only() {
+        let mut ended = EndedAccess::default();
+        let users = vec!["u1".to_string()];
+        assert_eq!(
+            ended.record(&users, 5_000, 6_000),
+            vec![("u1".to_string(), 5_000)]
+        );
+        assert!(ended.refuses(&claims(Some("u1"), 4_999)));
+        assert!(ended.refuses(&claims(Some("u1"), 5_000)));
+        assert!(!ended.refuses(&claims(Some("u1"), 5_001)));
+        assert!(!ended.refuses(&claims(Some("u2"), 1)));
+        assert!(!ended.refuses(&claims(None, 1)));
+        // A message that arrives late does not move the moment back.
+        assert!(ended.record(&users, 4_000, 7_000).is_empty());
+        assert!(ended.refuses(&claims(Some("u1"), 4_500)));
+        // The state survives a restart.
+        let ended = EndedAccess::hydrate(vec![("u1".into(), 5_000)]);
+        assert!(ended.refuses(&claims(Some("u1"), 5_000)));
+    }
+
+    #[test]
+    fn held_events_are_dropped_with_their_numbers() {
+        let event = |seq| ChangeEvent {
+            seq,
+            entity: "Todo".into(),
+            row_id: "t1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "id": "t1" })),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        let mut order = DeliveryOrder::default();
+        assert!(order.drop_held().is_empty());
+        assert_eq!(order.through(), None);
+        order.start(5);
+        order.admit(event(7));
+        order.release(0);
+        assert_eq!(order.drop_held(), vec![7]);
+        assert_eq!((order.through(), order.deadline()), (Some(7), None));
+        assert_eq!(order.admit(event(6)), Admitted::Ignored);
+        assert_eq!(order.admit(event(8)), Admitted::Held);
+    }
+
+    #[test]
+    fn cluster_frames_lose_their_row_data_and_keep_their_place() {
+        let change = ChangeEvent {
+            seq: 9,
+            entity: "Todo".into(),
+            row_id: "t1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "title": "private" })),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        let mut ring = ClusterRing::default();
+        ring.push(Envelope::change("a", &change), "m1".into());
+        ring.push(Envelope::crdt("a", "Todo", "t1", b"private"), "m2".into());
+        ring.push(Envelope::session_changed("a", "u1", None), "m3".into());
+        assert_eq!(ring.drop_row_data().len(), 2);
+        assert!(ring.drop_row_data().is_empty());
+        let frames = ring.since(0).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].envelope.as_change_notice().unwrap().seq, 9);
+        assert!(frames[1].envelope.as_crdt_notice().is_some());
+    }
+
+    #[test]
+    fn an_end_from_a_fast_clock_counts_as_now() {
+        let mut ended = EndedAccess::default();
+        ended.record(&["u1".to_string()], 90_000, 10_000);
+        assert!(!ended.refuses(&claims(Some("u1"), 10_001)));
+    }
+
+    #[test]
+    fn old_ends_are_pruned() {
+        let mut ended = EndedAccess::default();
+        ended.record(&["old".to_string()], 1_000, 1_000);
+        ended.record(&["new".to_string()], 2_000, 2_000);
+        assert_eq!(ended.prune(1_500 + ENDED_RETENTION_MS), vec!["old"]);
+        assert!(!ended.refuses(&claims(Some("old"), 1)));
+        assert!(ended.refuses(&claims(Some("new"), 1)));
+    }
 
     fn field(name: &str) -> pylon_kernel::ManifestField {
         pylon_kernel::ManifestField {

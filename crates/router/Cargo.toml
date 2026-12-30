@@ -26,6 +26,8 @@ url = { workspace = true }
 # the credentialId / authenticatorData / clientDataJSON / signature
 # bytes the WebAuthn frontend serializes.
 base64 = { workspace = true }
+# Page cursors (sealed_cursor.rs).
+chacha20poly1305 = { workspace = true }
 # /api/auth/totp/verify hashes backup codes for compare; the
 # /backup-codes/regenerate endpoint uses rand to mint them.
 sha2 = { workspace = true }

@@ -124,6 +124,7 @@ test("a wipe after a failed read clears the stored queue", async () => {
   const hydration = queue.hydrate();
   load(new Error("disk read failed"));
   await hydration;
+  store.loadAll = async () => [{ id: "stored", change: change("stored"), status: "pending", owner: "uA" }];
   queue.add(change("old identity"));
   queue.clearAll();
   await queue.saved();
@@ -132,6 +133,64 @@ test("a wipe after a failed read clears the stored queue", async () => {
   queue.add(change("new identity"));
   await queue.saved();
   expect(saves.at(-1)?.map((m) => m.id)).toEqual(["new identity"]);
+});
+
+test("a wipe after a failed read keeps the stored writes of an unknown user", async () => {
+  const stored: PendingMutation[] = [
+    { id: "a", change: change("a"), status: "pending", owner: "uA" },
+    { id: "b", change: change("b"), status: "pending", ownerPending: true },
+  ];
+  const { store, load, saves } = slowStore();
+  const queue = new MutationQueue(store);
+  const hydration = queue.hydrate();
+  load(new Error("disk read failed"));
+  await hydration;
+  // The storage still fails: nothing is replaced.
+  store.loadAll = async () => {
+    throw new Error("disk read failed");
+  };
+  queue.clearAll();
+  await queue.saved();
+  expect(saves).toEqual([]);
+  store.loadAll = async () => structuredClone(stored);
+  queue.clearAll();
+  await queue.saved();
+  expect(saves.at(-1)?.map((m) => m.id)).toEqual(["b"]);
+  queue.add(change("c"));
+  await queue.saved();
+  expect(saves.at(-1)?.map((m) => m.id)).toEqual(["b", "c"]);
+  queue.stampPendingOwner("uB", null, true);
+  expect(queue.get("b")?.owner).toBeUndefined();
+});
+
+test("a read that starts during a wipe does not make the wipe drop the writes of an unknown user", async () => {
+  let stored: PendingMutation[] = [
+    { id: "a", change: change("a"), status: "pending", owner: "uA" },
+    { id: "b", change: change("b"), status: "pending", ownerPending: true },
+  ];
+  let failing = true;
+  const saves: string[][] = [];
+  const queue = new MutationQueue();
+  queue.attachPersistence({
+    loadAll: async () => {
+      if (failing) throw new Error("disk read failed");
+      const rows = structuredClone(stored);
+      await new Promise((r) => setTimeout(r, 10));
+      return rows;
+    },
+    saveAll: async (rows) => {
+      saves.push(rows.map((m) => m.id));
+      stored = structuredClone(rows);
+    },
+  });
+  await queue.hydrate();
+  failing = false;
+  queue.clearAll();
+  await queue.hydrate();
+  await queue.saved();
+  expect(saves.length).toBeGreaterThan(0);
+  expect(saves.every((ids) => ids.join() === "b")).toBe(true);
+  expect(stored.map((m) => m.id)).toEqual(["b"]);
 });
 
 test("a read after a removal sees the removal", async () => {

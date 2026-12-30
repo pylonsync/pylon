@@ -196,7 +196,9 @@ fn send(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (u16,
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return (0, String::new());
     };
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    // The first token request makes an RSA key, which takes long without
+    // optimizations.
+    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n\
          {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -275,6 +277,7 @@ fn socket_gets_a_note(port: u16, token: &str) -> bool {
 
 #[test]
 fn an_unverified_user_and_a_visitor_are_kept_out_on_every_surface() {
+    let keys = tempfile::tempdir().unwrap();
     // SAFETY: set before the server thread starts; this binary has one test.
     unsafe {
         std::env::remove_var("PYLON_DEV_MODE");
@@ -283,6 +286,12 @@ fn an_unverified_user_and_a_visitor_are_kept_out_on_every_surface() {
         std::env::set_var("PYLON_REQUIRE_EMAIL_VERIFICATION", "1");
         std::env::set_var("PYLON_SESSION_IN_MEMORY", "1");
         std::env::set_var("PYLON_DISABLE_HIBP", "1");
+        std::env::set_var("PYLON_OIDC_ISSUER", "https://idp.company.test");
+        std::env::set_var("PYLON_OIDC_KEY_PATH", keys.path().join("oidc.json"));
+        std::env::set_var(
+            "PYLON_OIDC_CLIENTS",
+            r#"[{"client_id":"desk","client_secret":"s","redirect_uris":[],"token_exchange":true}]"#,
+        );
     }
     let (port, rt) = start();
     let new_user = sign_in(port, &rt, "new@company.test", false);
@@ -320,6 +329,20 @@ fn an_unverified_user_and_a_visitor_are_kept_out_on_every_surface() {
         send(port, "GET", "/api/auth/me", &bearer(&new_user), "").0,
         200
     );
+
+    // A token exchange would vouch for the address at another app.
+    let exchange = |token: &str| {
+        let form = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&client_id=desk&client_secret=s&subject_token={token}&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+        );
+        let headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+        send(port, "POST", "/oidc/token", headers, &form)
+    };
+    let (status, reply) = exchange(&new_user);
+    assert_eq!(status, 400, "{reply}");
+    assert!(reply.contains("invalid_grant"), "{reply}");
+    let (status, reply) = exchange(&member);
+    assert_eq!(status, 200, "{reply}");
 
     // The live socket: an unverified user is signed out on it.
     assert!(!socket_gets_a_note(port, &new_user));

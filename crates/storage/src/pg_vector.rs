@@ -18,6 +18,17 @@ use crate::postgres::quote_ident_pub as quote_ident;
 use crate::vector::{decode_candidate, Scorer, TopK, VectorMetric};
 use crate::StorageError;
 
+/// The error of a failed read: `code`, unless Postgres ran out of time or can
+/// answer if asked again.
+fn read_error(code: &str, what: &str, e: postgres::Error) -> StorageError {
+    let mut e = crate::postgres::live::pg_err(e);
+    if e.code == "PG_QUERY_FAILED" {
+        e.code = code.into();
+    }
+    e.message = format!("{what}: {}", e.message);
+    e
+}
+
 /// Fetch vector hit documents in one query without embedding columns.
 pub fn fetch_documents<C: PgConn>(
     conn: &mut C,
@@ -36,10 +47,9 @@ pub fn fetch_documents<C: PgConn>(
         "SELECT {columns} FROM {} WHERE \"id\" = ANY($1)",
         quote_ident(&entity.name)
     );
-    let rows = conn.query(&sql, &[&ids]).map_err(|e| StorageError {
-        code: "VECTOR_FETCH_FAILED".into(),
-        message: e.to_string(),
-    })?;
+    let rows = conn
+        .query(&sql, &[&ids])
+        .map_err(|e| read_error("VECTOR_FETCH_FAILED", "vector documents", e))?;
     Ok(rows.iter().map(crate::postgres::row_to_json_pub).collect())
 }
 
@@ -126,9 +136,9 @@ pub fn scan_topk<C: PgConn>(
             topk.push(id.to_owned(), s);
         }
     })
-    .map_err(|e| StorageError {
-        code: "VECTOR_SCAN_FAILED".into(),
-        message: format!("vector scan on {entity}.{field}: {e}"),
+    .map_err(|e| {
+        let what = format!("vector scan on {entity}.{field}");
+        read_error("VECTOR_SCAN_FAILED", &what, e)
     })?;
     if skipped > 0 {
         tracing::warn!(
@@ -160,5 +170,53 @@ fn stringify(v: &serde_json::Value) -> String {
             n.to_string()
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Env-gated: PYLON_TEST_PG_URL.
+    #[test]
+    fn a_read_that_runs_out_of_time_says_so() {
+        let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+            eprintln!("skipping: PYLON_TEST_PG_URL not set");
+            return;
+        };
+        let connect = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let (mut owner, mut reader) = (connect(), connect());
+        for sql in [
+            "DROP TABLE IF EXISTS \"VectorWait\"; \
+             CREATE TABLE \"VectorWait\" (id text, embedding bytea)",
+            "BEGIN; LOCK TABLE \"VectorWait\" IN ACCESS EXCLUSIVE MODE",
+        ] {
+            owner.batch_execute(sql).unwrap();
+        }
+        reader.batch_execute("SET statement_timeout = 100").unwrap();
+        let entity = pylon_kernel::ManifestEntity {
+            name: "VectorWait".into(),
+            ..Default::default()
+        };
+        let mut codes = || {
+            let filter = HashMap::new();
+            let metric = VectorMetric::Cosine;
+            let scan = scan_topk(
+                &mut reader,
+                "VectorWait",
+                "embedding",
+                &[1.0],
+                metric,
+                1,
+                &filter,
+            );
+            let docs = fetch_documents(&mut reader, &entity, &["a".into()]);
+            [scan.unwrap_err().code, docs.unwrap_err().code]
+        };
+        assert_eq!(codes(), ["QUERY_TIMEOUT", "QUERY_TIMEOUT"]);
+        owner
+            .batch_execute("DROP TABLE \"VectorWait\"; COMMIT")
+            .unwrap();
+        assert_eq!(codes(), ["VECTOR_SCAN_FAILED", "VECTOR_FETCH_FAILED"]);
     }
 }

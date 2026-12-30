@@ -48,7 +48,7 @@
 //! subscription.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -69,6 +69,23 @@ pub type SubKey = (u64, String);
 /// registry slots until disconnect. Beyond this cap, new subscribes
 /// are refused with a REACTIVE_LIMIT error.
 const PER_CLIENT_SUB_CAP: usize = 256;
+
+/// Default cap on the subscriptions of one identity across its connections.
+/// `PYLON_REACTIVE_MAX_SUBSCRIPTIONS` changes it.
+const DEFAULT_IDENTITY_SUBS: usize = 5_000;
+
+/// Default cap on the bytes of the subscriptions of one identity: ids,
+/// function names and args. `PYLON_REACTIVE_MAX_BYTES` changes it.
+const DEFAULT_IDENTITY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default cap on the bytes of one subscription.
+/// `PYLON_REACTIVE_MAX_ARGS_BYTES` changes it.
+const DEFAULT_SUB_BYTES: usize = 64 * 1024;
+
+/// How many times [`DEFAULT_SUBSCRIBES_PER_MIN`] an identity may re-send
+/// subscriptions after reconnects. A page that reconnects every few seconds
+/// stays below it.
+const REPLAYS_PER_SUBSCRIBE: u32 = 10;
 
 /// Cap on the dirty queue length. Prevents an explosive
 /// change-event burst (1k mutations in a tick) from holding
@@ -99,7 +116,8 @@ const REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 const REPLAY_CAP: usize = 100_000;
 
 /// A subscription as the client asked for it, for recognizing a replay.
-type ReplayKey = (String, String, String, u64);
+/// The identity, and a hash of the function, `sub_id` and args.
+type ReplayKey = (String, u64);
 
 /// One reactive subscription. Cheap to clone (Arc'd at the registry
 /// layer, not here) but we keep ownership simple by storing by value.
@@ -112,11 +130,18 @@ struct Subscription {
     /// WsHub client id of the subscriber. Used by the re-runner to
     /// push the new result back to the right socket.
     client_id: u64,
+    /// Whose share this counts toward: the user id, else the client IP.
+    identity: Arc<str>,
+    /// The size of `sub_id`, `fn_name` and `args`.
+    bytes: usize,
     deps: DepSet,
     /// Hash of the last result we sent. `None` means "never sent" —
     /// the next run pushes regardless of hash. Distinguishes "first
     /// push pending" from "value happens to hash to 0".
     last_hash: Option<u64>,
+    /// The client had no room for the last result. The next run sends its
+    /// result, changed or not.
+    unsent: bool,
     /// Monotonic version bumped on every `register_pending` for this
     /// (client_id, sub_id) pair and when its identity changes. The runner
     /// snapshots this with the sub before invoking the handler and re-checks before pushing /
@@ -150,6 +175,11 @@ pub struct ReactiveRegistry {
     /// Cap on new subscriptions per identity. See
     /// [`DEFAULT_SUBSCRIBES_PER_MIN`].
     subscribe_limiter: Mutex<crate::rate_limit::RateLimiter>,
+    /// Counts the re-sends that `subscribe_limiter` does not.
+    replay_limiter: Mutex<crate::rate_limit::RateLimiter>,
+    limits: Limits,
+    /// Handlers that may run at once for one identity: half the workers.
+    runs_per_identity: AtomicUsize,
     /// Subscriptions admitted recently: key → (client id it was admitted
     /// on, when). A client that reconnects re-sends every subscription;
     /// the first re-send of each on a new connection is not counted.
@@ -170,11 +200,13 @@ struct RegistryInner {
     by_entity_read: HashMap<String, HashSet<SubKey>>,
     by_row: HashMap<(String, String), HashSet<SubKey>>,
     by_client: HashMap<u64, HashSet<SubKey>>,
-    /// Sub keys waiting to be run (initial or re-run). VecDeque so
-    /// we drain in insertion order — slightly fairer when one chatty
-    /// entity dominates the bus. Disjoint from `running` so two workers
+    /// Sub keys waiting to be run (initial or re-run). Disjoint from `running` so two workers
     /// never execute the same `(client_id, sub_id)` concurrently.
-    dirty: VecDeque<SubKey>,
+    dirty: FairQueue,
+    /// Handlers that run now, per identity.
+    runs: HashMap<Arc<str>, usize>,
+    /// Subscriptions and their bytes, per identity.
+    usage: HashMap<Arc<str>, Usage>,
     /// Dedup the dirty queue: a sub that's already pending doesn't
     /// get enqueued twice in the same tick.
     pending: HashSet<SubKey>,
@@ -190,6 +222,28 @@ struct RegistryInner {
     /// enqueue when the active worker finishes and releases `running`,
     /// preserving strict per-subscription push ordering.
     rerun_on_finish: HashSet<SubKey>,
+    /// What waits for room in the queue of each client.
+    unsent: HashMap<u64, Unsent>,
+}
+
+#[derive(Default)]
+struct Unsent {
+    /// The `sub_id`s with an unsent result. They run again one at a time as
+    /// the client reads, so no result is kept in memory.
+    results: VecDeque<String>,
+    /// The error frames that wait, by `sub_id`: at most
+    /// [`PER_CLIENT_SUB_CAP`].
+    errors: VecDeque<(String, String)>,
+}
+
+impl RegistryInner {
+    /// Forget the waiting error of a subscription: it has a newer answer, or
+    /// the client no longer asks.
+    fn drop_error(&mut self, client_id: u64, sub_id: &str) {
+        if let Some(unsent) = self.unsent.get_mut(&client_id) {
+            unsent.errors.retain(|(id, _)| id != sub_id);
+        }
+    }
 }
 
 /// Result of running a reactive handler. Captured by the re-runner;
@@ -207,9 +261,84 @@ pub struct ReactiveOutcome {
 pub enum RegisterOutcome {
     /// Sub registered; initial run is queued on the re-runner.
     Queued,
-    /// Per-client cap exceeded. Client should drop the call /
-    /// surface an error in the UI.
-    OverLimit,
+    /// A cap is reached. The text for the client names it.
+    OverLimit(String),
+}
+
+#[derive(Default, Clone, Copy)]
+struct Usage {
+    subs: usize,
+    bytes: usize,
+}
+
+/// The caps on what subscriptions hold in memory.
+struct Limits {
+    identity_subs: usize,
+    identity_bytes: usize,
+    sub_bytes: usize,
+}
+
+impl Limits {
+    fn from_env() -> Self {
+        let read = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            identity_subs: read("PYLON_REACTIVE_MAX_SUBSCRIPTIONS", DEFAULT_IDENTITY_SUBS),
+            identity_bytes: read("PYLON_REACTIVE_MAX_BYTES", DEFAULT_IDENTITY_BYTES),
+            sub_bytes: read("PYLON_REACTIVE_MAX_ARGS_BYTES", DEFAULT_SUB_BYTES),
+        }
+    }
+}
+
+/// Waiting subscriptions. Identities take turns, and the subscriptions of one
+/// identity run in the order they were added.
+#[derive(Default)]
+struct FairQueue {
+    waiting: HashMap<Arc<str>, VecDeque<SubKey>>,
+    /// Every identity with an entry in `waiting`, once.
+    turns: VecDeque<Arc<str>>,
+    len: usize,
+}
+
+impl FairQueue {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, identity: Arc<str>, key: SubKey) {
+        self.len += 1;
+        match self.waiting.get_mut(&identity) {
+            Some(keys) => keys.push_back(key),
+            None => {
+                self.turns.push_back(Arc::clone(&identity));
+                self.waiting.insert(identity, VecDeque::from([key]));
+            }
+        }
+    }
+
+    /// The next subscription of the first identity that `may_run`.
+    fn pop(&mut self, may_run: impl Fn(&str) -> bool) -> Option<SubKey> {
+        let turn = self.turns.iter().position(|identity| may_run(identity))?;
+        let identity = self.turns.remove(turn)?;
+        let keys = self.waiting.get_mut(&identity)?;
+        let key = keys.pop_front()?;
+        self.len -= 1;
+        if keys.is_empty() {
+            self.waiting.remove(&identity);
+        } else {
+            self.turns.push_back(identity);
+        }
+        Some(key)
+    }
 }
 
 impl ReactiveRegistry {
@@ -221,10 +350,13 @@ impl ReactiveRegistry {
                 by_entity_read: HashMap::new(),
                 by_row: HashMap::new(),
                 by_client: HashMap::new(),
-                dirty: VecDeque::new(),
+                dirty: FairQueue::default(),
+                runs: HashMap::new(),
+                usage: HashMap::new(),
                 pending: HashSet::new(),
                 running: HashSet::new(),
                 rerun_on_finish: HashSet::new(),
+                unsent: HashMap::new(),
             }),
             dirty_notify: Condvar::new(),
             fn_ops: Mutex::new(None),
@@ -234,6 +366,12 @@ impl ReactiveRegistry {
                 subscribes_per_min(),
                 60,
             )),
+            replay_limiter: Mutex::new(crate::rate_limit::RateLimiter::new(
+                subscribes_per_min().saturating_mul(REPLAYS_PER_SUBSCRIBE),
+                60,
+            )),
+            limits: Limits::from_env(),
+            runs_per_identity: AtomicUsize::new(1),
             replays: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(std::time::Instant::now()),
             checked_generation: AtomicU64::new(0),
@@ -308,6 +446,8 @@ impl ReactiveRegistry {
             return;
         }
         let workers = workers.clamp(1, MAX_CONFIGURED_WORKERS);
+        self.runs_per_identity
+            .store((workers / 2).max(1), Ordering::SeqCst);
         for i in 0..workers {
             let me = Arc::clone(self);
             thread::Builder::new()
@@ -339,9 +479,9 @@ impl ReactiveRegistry {
     /// Reactive subscriptions re-run on every change, so only `query`
     /// functions qualify. Then the subscription cap for `rate_identity`
     /// (the user id, else the client IP): see
-    /// [`DEFAULT_SUBSCRIBES_PER_MIN`]. A subscription re-sent on a new
-    /// connection (the client reconnected) with the same `sub_id` and
-    /// `args` is not counted. `Err((code, message))` on refusal. With no
+    /// [`DEFAULT_SUBSCRIBES_PER_MIN`]. A subscription re-sent after its
+    /// connection ended (the client reconnected) with the same `sub_id` and
+    /// `args` has a higher cap of its own. `Err((code, message))` on refusal. With no
     /// function runtime wired yet, the check passes and the first run
     /// reports REACTIVE_UNAVAILABLE as before.
     pub fn check_subscribe(
@@ -357,16 +497,35 @@ impl ReactiveRegistry {
             return Ok(());
         };
         fn_gate(fn_ops.as_ref(), fn_name, auth)?;
+        let bytes = subscription_bytes(sub_id, fn_name, args);
+        if bytes > self.limits.sub_bytes {
+            return Err((
+                "REACTIVE_LIMIT".to_string(),
+                format!(
+                    "The arguments of a reactive query can have {} bytes. These have {bytes}. \
+                     PYLON_REACTIVE_MAX_ARGS_BYTES changes the limit.",
+                    self.limits.sub_bytes
+                ),
+            ));
+        }
         let key: ReplayKey = (
             rate_identity.to_string(),
-            fn_name.to_string(),
-            sub_id.to_string(),
-            hash_value(args),
+            hash_value(&serde_json::json!([fn_name, sub_id, args])),
         );
         let now = std::time::Instant::now();
         let mut replays = self.replays.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((admitted_on, at)) = replays.get_mut(&key) {
-            if *admitted_on != client_id && now.duration_since(*at) < REPLAY_TTL {
+            let reconnected = *admitted_on != client_id
+                && now.duration_since(*at) < REPLAY_TTL
+                && self.ws_hub.identity_of(*admitted_on).is_none();
+            let within_cap = || {
+                self.replay_limiter
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .check(rate_identity)
+                    .is_ok()
+            };
+            if reconnected && within_cap() {
                 *admitted_on = client_id;
                 *at = now;
                 return Ok(());
@@ -403,6 +562,11 @@ impl ReactiveRegistry {
             .subscribe_limiter
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = crate::rate_limit::RateLimiter::new(max, 60);
+        *self
+            .replay_limiter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) =
+            crate::rate_limit::RateLimiter::new(max * REPLAYS_PER_SUBSCRIBE, 60);
     }
 
     /// Drop expired limiter windows and remembered subscriptions, at most
@@ -414,10 +578,9 @@ impl ReactiveRegistry {
         }
         *last = std::time::Instant::now();
         drop(last);
-        self.subscribe_limiter
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .cleanup();
+        for limiter in [&self.subscribe_limiter, &self.replay_limiter] {
+            limiter.lock().unwrap_or_else(|p| p.into_inner()).cleanup();
+        }
         let now = std::time::Instant::now();
         self.replays
             .lock()
@@ -430,7 +593,7 @@ impl ReactiveRegistry {
     /// make it internal, or tighten its `auth` mode; a subscription that
     /// no longer passes is removed and its client gets a `reactive-error`.
     /// Returns how many were removed.
-    pub fn revalidate_all(&self) -> usize {
+    pub fn revalidate_all(self: &Arc<Self>) -> usize {
         let Some(fn_ops) = self.current_fn_ops() else {
             return 0;
         };
@@ -484,20 +647,27 @@ impl ReactiveRegistry {
     /// Release `key` from `running` once a worker finishes (including its
     /// outbound WS push) and promote any coalesced `rerun_on_finish` mark
     /// onto `dirty`.
-    fn finish_run(&self, key: &SubKey) {
+    fn finish_run(&self, key: &SubKey, identity: &Arc<str>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.running.remove(key);
-        if inner.rerun_on_finish.remove(key)
-            && inner.subs.contains_key(key)
-            && enqueue_dirty_locked(&mut inner, key.clone())
-        {
+        if let Some(runs) = inner.runs.get_mut(identity) {
+            *runs -= 1;
+            if *runs == 0 {
+                inner.runs.remove(identity);
+            }
+        }
+        if inner.rerun_on_finish.remove(key) {
+            enqueue_dirty_locked(&mut inner, key.clone());
+        }
+        // The identity can run another of its subscriptions now.
+        if !inner.dirty.is_empty() {
             self.dirty_notify.notify_one();
         }
     }
 
     /// Revalidate subscriptions at most once per function-definition reload
     /// across all workers in the pool.
-    fn maybe_revalidate_on_reload(&self) {
+    fn maybe_revalidate_on_reload(self: &Arc<Self>) {
         let Some(ops) = self.current_fn_ops() else {
             return;
         };
@@ -507,11 +677,26 @@ impl ReactiveRegistry {
         }
     }
 
+    #[cfg(test)]
+    fn register_pending(
+        &self,
+        sub_id: String,
+        fn_name: String,
+        args: serde_json::Value,
+        auth: AuthInfo,
+        client_id: u64,
+    ) -> RegisterOutcome {
+        let identity = format!("client:{client_id}");
+        self.register(&identity, sub_id, fn_name, args, auth, client_id)
+    }
+
     /// Add a subscription and queue its first run. It runs as the identity
     /// the connection has now; `auth` is used only when the hub does not
-    /// hold the client.
-    pub fn register_pending(
+    /// hold the client. It counts toward the share of `rate_identity`, as in
+    /// [`Self::check_subscribe`].
+    pub fn register(
         &self,
+        rate_identity: &str,
         sub_id: String,
         fn_name: String,
         args: serde_json::Value,
@@ -537,8 +722,31 @@ impl ReactiveRegistry {
                 .map(|s| s.len())
                 .unwrap_or(0);
             if existing >= PER_CLIENT_SUB_CAP {
-                return RegisterOutcome::OverLimit;
+                return RegisterOutcome::OverLimit(format!(
+                    "One connection can have {PER_CLIENT_SUB_CAP} reactive queries."
+                ));
             }
+        }
+        let identity: Arc<str> = Arc::from(rate_identity);
+        let bytes = subscription_bytes(&sub_id, &fn_name, &args);
+        let mut usage = inner.usage.get(&identity).copied().unwrap_or_default();
+        if let Some(replaced) = inner.subs.get(&key).filter(|s| s.identity == identity) {
+            usage.subs -= 1;
+            usage.bytes -= replaced.bytes;
+        }
+        if usage.subs >= self.limits.identity_subs {
+            return RegisterOutcome::OverLimit(format!(
+                "One user or address can have {} reactive queries. \
+                 PYLON_REACTIVE_MAX_SUBSCRIPTIONS changes the limit.",
+                self.limits.identity_subs
+            ));
+        }
+        if usage.bytes + bytes > self.limits.identity_bytes {
+            return RegisterOutcome::OverLimit(format!(
+                "The reactive queries of one user or address can have {} bytes of arguments. \
+                 PYLON_REACTIVE_MAX_BYTES changes the limit.",
+                self.limits.identity_bytes
+            ));
         }
         // Bump version on every register so any in-flight run for
         // the old logical sub is detected + discarded before its
@@ -555,35 +763,38 @@ impl ReactiveRegistry {
             args,
             auth,
             client_id,
+            identity,
+            bytes,
             deps: DepSet::new(),
             last_hash: None,
+            unsent: false,
             version: prev_version.wrapping_add(1),
         };
-        // Index by_client immediately so disconnect cleanup works
-        // before the first run lands. by_entity / by_row stay empty
-        // until the first run captures deps.
-        inner
-            .by_client
-            .entry(client_id)
-            .or_default()
-            .insert(key.clone());
-        inner.subs.insert(key.clone(), sub);
+        inner.drop_error(client_id, &key.1);
+        // by_entity / by_row stay empty until the first run captures deps.
+        insert_locked(&mut inner, sub);
         if schedule_dirty_locked(&mut inner, key) {
             self.dirty_notify.notify_one();
         }
         RegisterOutcome::Queued
     }
 
-    pub fn unsubscribe(&self, client_id: u64, sub_id: &str) {
+    pub fn unsubscribe(self: &Arc<Self>, client_id: u64, sub_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         remove_locked(&mut inner, &(client_id, sub_id.to_string()));
+        inner.drop_error(client_id, sub_id);
+        drop(inner);
+        // This can have been the run that starts the next one.
+        self.continue_unsent(client_id);
     }
 
     /// Tear down every subscription owned by `client_id`. Called from
     /// the WS handler when the connection closes — without this,
-    /// re-runs would keep firing for a socket nobody reads.
+    /// re-runs would keep firing for a socket nobody reads. Call it after
+    /// the hub has removed the client, so nothing waits for it again.
     pub fn disconnect_client(&self, client_id: u64) {
         let mut inner = self.inner.lock().unwrap();
+        inner.unsent.remove(&client_id);
         let keys: Vec<SubKey> = inner
             .by_client
             .get(&client_id)
@@ -667,8 +878,13 @@ impl ReactiveRegistry {
             // Only active handlers need the concurrent-change guard.
             let sub = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let limit = self.runs_per_identity.load(Ordering::SeqCst);
                 loop {
-                    while inner.dirty.is_empty() {
+                    let next = {
+                        let RegistryInner { dirty, runs, .. } = &mut *inner;
+                        dirty.pop(|identity| runs.get(identity).map_or(true, |n| *n < limit))
+                    };
+                    let Some(key) = next else {
                         if self.shutdown.load(Ordering::SeqCst) {
                             return;
                         }
@@ -686,8 +902,8 @@ impl ReactiveRegistry {
                             self.prune_limits();
                             inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                         }
-                    }
-                    let key = inner.dirty.pop_front().unwrap();
+                        continue;
+                    };
                     // Unsubscribe leaves stale queue entries. A later
                     // registration can reuse the same key, so consume it
                     // only while pending to avoid a duplicate run.
@@ -702,6 +918,7 @@ impl ReactiveRegistry {
                     }
                     if let Some(sub) = inner.subs.get(&key).cloned() {
                         inner.running.insert(key);
+                        *inner.runs.entry(Arc::clone(&sub.identity)).or_default() += 1;
                         break sub;
                     }
                 }
@@ -711,6 +928,7 @@ impl ReactiveRegistry {
             let _run_guard = RunGuard {
                 registry: &self,
                 key: key.clone(),
+                identity: Arc::clone(&sub.identity),
             };
             // Every run passes the subscribe-time gate again: a reload
             // may have removed the function or tightened its `auth`
@@ -737,24 +955,24 @@ impl ReactiveRegistry {
                     // logical sub. Codex P1.2.
                     let should_push = {
                         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                        let still_current = inner
-                            .subs
-                            .get(&key)
-                            .map(|s| s.version == sub.version)
-                            .unwrap_or(false);
-                        if !still_current {
-                            false
-                        } else {
-                            let prev_hash = sub.last_hash;
-                            let changed = prev_hash.map(|h| h != outcome.hash).unwrap_or(true);
+                        let current = inner.subs.get(&key).filter(|s| s.version == sub.version);
+                        if let Some(current) = current {
+                            let changed = current.unsent || sub.last_hash != Some(outcome.hash);
                             // Update state INSIDE the lock so the new
                             // deps are visible to the next on_change.
                             update_deps_and_hash_locked(&mut inner, &key, &outcome);
+                            // An unchanged result sends no frame, so an
+                            // error that waits is still the last answer.
+                            if changed {
+                                inner.drop_error(key.0, &key.1);
+                            }
                             changed
+                        } else {
+                            false
                         }
                     };
                     if should_push {
-                        self.push_result(&sub.sub_id, &outcome.value, sub.client_id);
+                        self.push_result(&key, &outcome.value);
                     }
                 }
                 HandlerResult::Err { code, message } => {
@@ -779,7 +997,7 @@ impl ReactiveRegistry {
                     // logged + dropped — the client keeps showing
                     // the last good value rather than flipping to
                     // an error state on a transient handler glitch.
-                    if sub.last_hash.is_none() {
+                    if sub.last_hash.is_none() || sub.unsent {
                         self.push_error(&sub.sub_id, sub.client_id, &code, &message);
                     }
                 }
@@ -795,7 +1013,7 @@ impl ReactiveRegistry {
                     if !still_current {
                         continue;
                     }
-                    if sub.last_hash.is_none() {
+                    if sub.last_hash.is_none() || sub.unsent {
                         self.push_error(
                             &sub.sub_id,
                             sub.client_id,
@@ -838,12 +1056,80 @@ impl ReactiveRegistry {
         }
     }
 
-    fn push_result(&self, sub_id: &str, value: &serde_json::Value, client_id: u64) {
-        let frame = result_frame(sub_id, value);
-        self.ws_hub.send_text_to(client_id, &frame);
+    fn push_result(&self, key: &SubKey, value: &serde_json::Value) {
+        let (client_id, sub_id) = key;
+        if self
+            .ws_hub
+            .offer_text_to(*client_id, &result_frame(sub_id, value))
+        {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sub) = inner.subs.get_mut(key) else {
+            return;
+        };
+        sub.unsent = true;
+        let results = &mut inner.unsent.entry(*client_id).or_default().results;
+        if !results.contains(sub_id) {
+            results.push_back(sub_id.clone());
+        }
     }
 
-    fn push_error(&self, sub_id: &str, client_id: u64, code: &str, message: &str) {
+    /// When something waits for the client, go on as soon as its queue has
+    /// room. Every finished run and every removed subscription calls this, so
+    /// a scheduled run that never starts does not stop the ones after it.
+    fn continue_unsent(self: &Arc<Self>, client_id: u64) {
+        let waits = |inner: &RegistryInner| inner.unsent.contains_key(&client_id);
+        if !waits(&self.inner.lock().unwrap_or_else(|p| p.into_inner())) {
+            return;
+        }
+        let registry = Arc::downgrade(self);
+        self.ws_hub.when_room(client_id, move || {
+            if let Some(registry) = registry.upgrade() {
+                registry.run_next_unsent(client_id);
+            }
+        });
+    }
+
+    /// Send the errors that wait, then run the next query with an unsent
+    /// result.
+    fn run_next_unsent(self: &Arc<Self>, client_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(unsent) = inner.unsent.get_mut(&client_id) else {
+            return;
+        };
+        while let Some((_, frame)) = unsent.errors.front() {
+            if !self.ws_hub.offer_text_to(client_id, frame) {
+                drop(inner);
+                return self.continue_unsent(client_id);
+            }
+            unsent.errors.pop_front();
+        }
+        while let Some(sub_id) = inner
+            .unsent
+            .get_mut(&client_id)
+            .and_then(|unsent| unsent.results.pop_front())
+        {
+            let key = (client_id, sub_id);
+            // Another run can have sent a result since.
+            if inner.subs.get(&key).is_some_and(|sub| sub.unsent) {
+                if schedule_dirty_locked(&mut inner, key) {
+                    self.dirty_notify.notify_one();
+                }
+                return;
+            }
+        }
+        inner.unsent.remove(&client_id);
+    }
+
+    /// Send a `reactive-error`. It waits when the client has no room.
+    pub(crate) fn push_error(
+        self: &Arc<Self>,
+        sub_id: &str,
+        client_id: u64,
+        code: &str,
+        message: &str,
+    ) {
         let frame = serde_json::json!({
             "type": "reactive-error",
             "sub_id": sub_id,
@@ -851,7 +1137,19 @@ impl ReactiveRegistry {
             "message": message,
         })
         .to_string();
-        self.ws_hub.send_text_to(client_id, &frame);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.drop_error(client_id, sub_id);
+        if !self.ws_hub.offer_text_to(client_id, &frame) {
+            let errors = &mut inner.unsent.entry(client_id).or_default().errors;
+            if errors.len() < PER_CLIENT_SUB_CAP {
+                errors.push_back((sub_id.to_string(), frame));
+            } else {
+                // Ends the client: it asks for more than it reads.
+                self.ws_hub.send_text_to(client_id, &frame);
+            }
+        }
+        drop(inner);
+        self.continue_unsent(client_id);
     }
 
     /// Count subs — diagnostic.
@@ -866,13 +1164,15 @@ impl ReactiveRegistry {
 }
 
 struct RunGuard<'a> {
-    registry: &'a ReactiveRegistry,
+    registry: &'a Arc<ReactiveRegistry>,
     key: SubKey,
+    identity: Arc<str>,
 }
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        self.registry.finish_run(&self.key);
+        self.registry.finish_run(&self.key, &self.identity);
+        self.registry.continue_unsent(self.key.0);
     }
 }
 
@@ -891,7 +1191,7 @@ fn fn_gate(
         )
     };
     let def = match fn_ops.get_fn(fn_name) {
-        Some(d) if d.internal && !auth.is_unscoped_admin() => return Err(not_found()),
+        Some(d) if !pylon_router::may_call_over_http(&d, auth) => return Err(not_found()),
         Some(d) => d,
         None => return Err(not_found()),
     };
@@ -918,6 +1218,7 @@ pub(crate) fn auth_info(auth: &pylon_auth::AuthContext) -> AuthInfo {
         tenant_id: auth.tenant_id.clone(),
         roles: auth.roles.clone(),
         is_guest: auth.is_guest,
+        elevated: false,
     }
 }
 
@@ -978,6 +1279,9 @@ fn schedule_dirty_locked(inner: &mut RegistryInner, key: SubKey) -> bool {
 }
 
 fn enqueue_dirty_locked(inner: &mut RegistryInner, key: SubKey) -> bool {
+    let Some(identity) = inner.subs.get(&key).map(|s| Arc::clone(&s.identity)) else {
+        return false;
+    };
     if !inner.pending.insert(key.clone()) {
         return false;
     }
@@ -997,7 +1301,7 @@ fn enqueue_dirty_locked(inner: &mut RegistryInner, key: SubKey) -> bool {
             "[reactive] dirty queue over soft cap ({DIRTY_QUEUE_CAP}) — accepting anyway to preserve re-run contract; investigate handler-induced write storms"
         );
     }
-    inner.dirty.push_back(key);
+    inner.dirty.push(identity, key);
     true
 }
 
@@ -1024,10 +1328,36 @@ fn update_deps_and_hash_locked(inner: &mut RegistryInner, key: &SubKey, outcome:
     let new_sub = Subscription {
         deps: outcome.deps.clone(),
         last_hash: Some(outcome.hash),
+        unsent: false,
         ..sub_cloned
     };
-    index_locked(inner, &new_sub);
-    inner.subs.insert(key.clone(), new_sub);
+    insert_locked(inner, new_sub);
+}
+
+/// The memory a subscription takes in the registry.
+fn subscription_bytes(sub_id: &str, fn_name: &str, args: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(sub_id.len() + fn_name.len());
+    serde_json::to_writer(&mut count, args).expect("counting JSON bytes cannot fail");
+    count.0
+}
+
+/// Add a subscription that `inner` does not hold.
+fn insert_locked(inner: &mut RegistryInner, sub: Subscription) {
+    index_locked(inner, &sub);
+    let usage = inner.usage.entry(Arc::clone(&sub.identity)).or_default();
+    usage.subs += 1;
+    usage.bytes += sub.bytes;
+    inner.subs.insert(sub.key(), sub);
 }
 
 fn index_locked(inner: &mut RegistryInner, sub: &Subscription) {
@@ -1064,6 +1394,13 @@ fn remove_locked(inner: &mut RegistryInner, key: &SubKey) {
     let Some(sub) = inner.subs.remove(key) else {
         return;
     };
+    if let Some(usage) = inner.usage.get_mut(&sub.identity) {
+        usage.subs -= 1;
+        usage.bytes -= sub.bytes;
+        if usage.subs == 0 {
+            inner.usage.remove(&sub.identity);
+        }
+    }
     for entity in &sub.deps.entities {
         if let Some(subs) = inner.by_entity_read.get_mut(entity) {
             subs.remove(key);
@@ -1196,6 +1533,26 @@ mod tests {
             tenant_id: Some("t1".into()),
             roles: Vec::new(),
             is_guest: false,
+            elevated: false,
+        }
+    }
+
+    fn trace(fn_name: &str) -> pylon_functions::trace::FnTrace {
+        pylon_functions::trace::FnTrace {
+            call_id: "t".into(),
+            fn_name: fn_name.into(),
+            fn_type: pylon_functions::protocol::FnType::Query,
+            user_id: None,
+            started_at: 0,
+            duration_ms: 0.0,
+            outcome: pylon_functions::trace::FnOutcome::Ok { value: None },
+            ops: vec![],
+            ops_omitted: 0,
+            schedules_omitted: 0,
+            stream_bytes: 0,
+            stream_chunks: 0,
+            schedules: vec![],
+            raw_response: Default::default(),
         }
     }
 
@@ -1226,12 +1583,14 @@ mod tests {
             args: serde_json::json!({}),
             auth: make_auth(),
             client_id,
+            identity: Arc::from(format!("client:{client_id}")),
+            bytes: 0,
             deps,
             last_hash: Some(0),
+            unsent: false,
             version: 1,
         };
-        index_locked(&mut inner, &sub);
-        inner.subs.insert(sub.key(), sub);
+        insert_locked(&mut inner, sub);
     }
 
     /// FnOps with fixed definitions; never called by these tests.
@@ -1373,25 +1732,7 @@ mod tests {
             pylon_functions::runner::FnCallError,
         > {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok((
-                serde_json::json!({ "run": n }),
-                pylon_functions::trace::FnTrace {
-                    call_id: "t".into(),
-                    fn_name: fn_name.into(),
-                    fn_type: pylon_functions::protocol::FnType::Query,
-                    user_id: None,
-                    started_at: 0,
-                    duration_ms: 0.0,
-                    outcome: pylon_functions::trace::FnOutcome::Ok { value: None },
-                    ops: vec![],
-                    ops_omitted: 0,
-                    schedules_omitted: 0,
-                    stream_bytes: 0,
-                    stream_chunks: 0,
-                    schedules: vec![],
-                    raw_response: Default::default(),
-                },
-            ))
+            Ok((serde_json::json!({ "run": n }), trace(fn_name)))
         }
         fn recent_traces(&self, _limit: usize) -> Vec<pylon_functions::trace::FnTrace> {
             vec![]
@@ -1415,6 +1756,7 @@ mod tests {
             tenant_id: None,
             roles: Vec::new(),
             is_guest: false,
+            elevated: false,
         }
     }
 
@@ -1786,6 +2128,422 @@ mod tests {
         assert_eq!(page(5), 100);
     }
 
+    /// A second connection that sends the subscriptions of one that is still
+    /// open is not a reconnect.
+    #[test]
+    fn a_second_open_connection_counts_its_subscriptions() {
+        use pylon_functions::protocol::FnType;
+        use pylon_functions::registry::FnAuthMode;
+        let fns = ReloadableFns::new(vec![def("item", FnType::Query, FnAuthMode::Public, false)]);
+        let hub = make_hub();
+        let reg = ReactiveRegistry::new(Arc::clone(&hub));
+        reg.set_fn_ops(fns as Arc<dyn pylon_router::FnOps>);
+        let user = pylon_auth::AuthContext::authenticated("u1".into());
+        let _open = hub.add_test_client(1, user.clone());
+        reg.set_subscribes_per_min(3);
+        let args = serde_json::json!({});
+        let refused = (1..=6u64)
+            .filter(|client| {
+                // Client 1 stays open; the others are open only now.
+                let _ = reg.check_subscribe("item", &user, "u1", 1, "s", &args);
+                reg.check_subscribe("item", &user, "u1", *client, "s", &args)
+                    .is_err()
+            })
+            .count();
+        assert!(refused >= 3, "{refused}");
+    }
+
+    #[test]
+    fn re_sent_subscriptions_have_a_cap() {
+        use pylon_functions::protocol::FnType;
+        use pylon_functions::registry::FnAuthMode;
+        let fns = ReloadableFns::new(vec![def("item", FnType::Query, FnAuthMode::Public, false)]);
+        let reg = ReactiveRegistry::new(make_hub());
+        reg.set_fn_ops(fns as Arc<dyn pylon_router::FnOps>);
+        reg.set_subscribes_per_min(1);
+        let user = pylon_auth::AuthContext::authenticated("u1".into());
+        let allowed = (0..100u64)
+            .filter(|client| {
+                reg.check_subscribe("item", &user, "u1", *client, "s", &serde_json::json!({}))
+                    .is_ok()
+            })
+            .count();
+        assert_eq!(allowed, 1 + REPLAYS_PER_SUBSCRIBE as usize);
+    }
+
+    #[test]
+    fn a_subscription_has_a_size_limit() {
+        use pylon_functions::protocol::FnType;
+        use pylon_functions::registry::FnAuthMode;
+        let fns = ReloadableFns::new(vec![def("item", FnType::Query, FnAuthMode::Public, false)]);
+        let reg = ReactiveRegistry::new(make_hub());
+        reg.set_fn_ops(fns as Arc<dyn pylon_router::FnOps>);
+        let user = pylon_auth::AuthContext::authenticated("u1".into());
+        let check = |bytes: usize| {
+            let args = serde_json::json!({ "a": "x".repeat(bytes) });
+            reg.check_subscribe("item", &user, "u1", 1, "s", &args)
+        };
+        assert!(check(60 * 1024).is_ok());
+        let (code, message) = check(64 * 1024).unwrap_err();
+        assert_eq!(code, "REACTIVE_LIMIT");
+        assert!(message.contains("PYLON_REACTIVE_MAX_ARGS_BYTES"));
+    }
+
+    #[test]
+    fn an_identity_has_a_limit_across_connections() {
+        let hub = make_hub();
+        let mut reg = ReactiveRegistry::new(hub);
+        Arc::get_mut(&mut reg).unwrap().limits = Limits {
+            identity_subs: 3,
+            identity_bytes: 1000,
+            sub_bytes: 1000,
+        };
+        let register = |identity: &str, client: u64, id: &str, bytes: usize| {
+            reg.register(
+                identity,
+                id.into(),
+                "f".into(),
+                serde_json::json!("x".repeat(bytes)),
+                make_auth(),
+                client,
+            )
+        };
+        let over = |outcome: RegisterOutcome, setting: &str| match outcome {
+            RegisterOutcome::OverLimit(text) => assert!(text.contains(setting), "{text}"),
+            RegisterOutcome::Queued => panic!("not refused"),
+        };
+        for client in 1..=3 {
+            assert_eq!(register("u1", client, "s", 10), RegisterOutcome::Queued);
+        }
+        over(
+            register("u1", 4, "s", 10),
+            "PYLON_REACTIVE_MAX_SUBSCRIPTIONS",
+        );
+        // A replacement takes the place of the old one.
+        assert_eq!(register("u1", 3, "s", 20), RegisterOutcome::Queued);
+        over(register("u1", 3, "s", 990), "PYLON_REACTIVE_MAX_BYTES");
+        assert_eq!(register("u2", 4, "s", 10), RegisterOutcome::Queued);
+        for client in 1..=3 {
+            reg.disconnect_client(client);
+        }
+        assert!(!reg.inner.lock().unwrap().usage.contains_key("u1"));
+        assert_eq!(register("u1", 5, "s", 10), RegisterOutcome::Queued);
+    }
+
+    #[test]
+    fn identities_take_turns_in_the_queue() {
+        let mut queue = FairQueue::default();
+        let (a, b): (Arc<str>, Arc<str>) = (Arc::from("a"), Arc::from("b"));
+        for i in 0..3 {
+            queue.push(Arc::clone(&a), (1, format!("a{i}")));
+        }
+        queue.push(Arc::clone(&b), (2, "b0".into()));
+        assert_eq!(queue.pop(|_| true).unwrap().1, "a0");
+        assert_eq!(queue.pop(|_| true).unwrap().1, "b0");
+        assert_eq!(queue.pop(|i| i != "a"), None);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(|_| true).unwrap().1, "a1");
+        assert_eq!(queue.pop(|_| true).unwrap().1, "a2");
+        assert!(queue.is_empty() && queue.turns.is_empty() && queue.waiting.is_empty());
+    }
+
+    /// Each query returns 1.5 MiB and its current text.
+    struct LargeFns(Mutex<String>, AtomicUsize);
+
+    impl pylon_router::FnOps for LargeFns {
+        fn get_fn(&self, name: &str) -> Option<pylon_functions::registry::FnDef> {
+            Some(def(
+                name,
+                pylon_functions::protocol::FnType::Query,
+                pylon_functions::registry::FnAuthMode::Public,
+                false,
+            ))
+        }
+        fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef> {
+            vec![]
+        }
+        fn call(
+            &self,
+            fn_name: &str,
+            _args: serde_json::Value,
+            _auth: AuthInfo,
+            _on_stream: Option<pylon_functions::runner::StreamCallback>,
+            _request: Option<pylon_functions::protocol::RequestInfo>,
+            _stream_id: Option<String>,
+        ) -> Result<
+            (serde_json::Value, pylon_functions::trace::FnTrace),
+            pylon_functions::runner::FnCallError,
+        > {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let text = self.0.lock().unwrap().clone();
+            let value = serde_json::json!({ "text": text, "pad": "x".repeat(3 << 19) });
+            Ok((value, trace(fn_name)))
+        }
+        fn recent_traces(&self, _limit: usize) -> Vec<pylon_functions::trace::FnTrace> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn a_slow_client_gets_every_large_result() {
+        const QUERIES: usize = 20;
+        let hub = make_hub();
+        let client = hub.add_test_client(1, pylon_auth::AuthContext::anonymous());
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let reg = ReactiveRegistry::new(Arc::clone(&hub));
+        let fns = Arc::new(LargeFns(Mutex::new("old".into()), AtomicUsize::new(0)));
+        reg.set_fn_ops(fns.clone());
+        reg.start_runner_with_workers(4);
+        for i in 0..QUERIES {
+            reg.register_pending(
+                format!("s{i}"),
+                "feed".into(),
+                serde_json::json!({}),
+                make_auth(),
+                1,
+            );
+        }
+        wait_until("the queue is full", || {
+            fns.1.load(Ordering::SeqCst) >= QUERIES
+        });
+        wait_for_idle(&reg);
+        *fns.0.lock().unwrap() = "new".into();
+
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while seen.len() < QUERIES {
+            assert!(std::time::Instant::now() < deadline, "got {}", seen.len());
+            assert!(client.outbound_tx.queued_bytes() <= 4 << 20);
+            let Ok(crate::ws::OutboundMessage::Text(frame)) = rx.try_recv() else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            if frame["type"] == "reactive-result" {
+                let text = frame["result"]["text"].as_str().unwrap();
+                seen.insert(frame["sub_id"].as_str().unwrap().into(), text.into());
+            }
+        }
+        // The results that had to wait are the current ones.
+        let old = seen.values().filter(|text| *text == "old").count();
+        assert!(old <= 3, "{old} old results");
+        wait_for_idle(&reg);
+        assert!(rx.try_recv().is_err(), "each result comes once");
+        assert!(reg.inner.lock().unwrap().unsent.is_empty());
+        assert!(
+            fns.1.load(Ordering::SeqCst) <= 2 * QUERIES,
+            "a query that waits runs once more"
+        );
+        assert!(hub.identity_of(1).is_some(), "the client stays connected");
+        reg.shutdown();
+    }
+
+    /// A client whose queue takes no more, not even an error.
+    fn full_client(hub: &Arc<WsHub>) -> crate::ws_limits::OutboundReceiver {
+        let client = hub.add_test_client(1, pylon_auth::AuthContext::anonymous());
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        rx.try_recv().expect("the ready frame");
+        let filler = Arc::from("x".repeat(5 << 20));
+        client
+            .outbound_tx
+            .try_send(crate::ws::OutboundMessage::Text(filler))
+            .unwrap();
+        rx
+    }
+
+    fn next_frame(rx: &crate::ws_limits::OutboundReceiver) -> Option<serde_json::Value> {
+        match rx.try_recv() {
+            Ok(crate::ws::OutboundMessage::Text(text)) => {
+                Some(serde_json::from_str(&text).unwrap())
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    #[test]
+    fn an_error_waits_for_a_full_client() {
+        let hub = make_hub();
+        let rx = full_client(&hub);
+        let reg = ReactiveRegistry::new(Arc::clone(&hub));
+        // No function runtime: the first run of each query is an error.
+        for sub in ["failed", "closed"] {
+            let args = serde_json::json!({});
+            reg.register_pending(sub.into(), "feed".into(), args, make_auth(), 1);
+        }
+        reg.start_runner_with_workers(2);
+        wait_for_idle(&reg);
+        // A refused subscription is not in the registry.
+        reg.push_error("refused", 1, "FN_NOT_FOUND", "no such function");
+        reg.unsubscribe(1, "closed");
+        assert!(hub.identity_of(1).is_some(), "the client stays connected");
+
+        rx.try_recv().expect("the filler");
+        let mut errors = Vec::new();
+        wait_until("both errors arrive", || {
+            errors.extend(next_frame(&rx));
+            errors.len() == 2
+        });
+        let mut errors: Vec<_> = errors
+            .iter()
+            .map(|frame| {
+                assert_eq!(frame["type"], "reactive-error");
+                (
+                    frame["sub_id"].as_str().unwrap(),
+                    frame["code"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        errors.sort_unstable();
+        assert_eq!(
+            errors,
+            [
+                ("failed", "REACTIVE_UNAVAILABLE"),
+                ("refused", "FN_NOT_FOUND")
+            ]
+        );
+        assert!(next_frame(&rx).is_none());
+
+        // Nothing stays after a disconnect.
+        let rx = full_client(&hub);
+        reg.push_error("refused", 1, "FN_NOT_FOUND", "no such function");
+        hub.remove_client(1);
+        reg.disconnect_client(1);
+        drop(rx);
+        assert!(reg.inner.lock().unwrap().unsent.is_empty());
+        reg.shutdown();
+    }
+
+    /// The client replaces a subscription and the server refuses the new one.
+    /// A run of the old one with the same result as before sends nothing.
+    #[test]
+    fn an_unchanged_result_does_not_replace_a_waiting_error() {
+        let hub = make_hub();
+        let rx = full_client(&hub);
+        let reg = ReactiveRegistry::new(Arc::clone(&hub));
+        let fns = ReloadableFns::new(vec![def(
+            "b",
+            pylon_functions::protocol::FnType::Query,
+            pylon_functions::registry::FnAuthMode::Public,
+            false,
+        )]);
+        reg.set_fn_ops(Arc::clone(&fns) as _);
+        rx.try_recv().expect("the filler");
+        let args = serde_json::json!({});
+        reg.register_pending("b".into(), "b".into(), args, make_auth(), 1);
+        reg.start_runner_with_workers(1);
+        wait_for_idle(&reg);
+        assert_eq!(next_frame(&rx).unwrap()["type"], "reactive-result");
+
+        let rx = full_client(&hub);
+        reg.push_error("b", 1, "RATE_LIMITED", "too many");
+        // The next call gives the first result again.
+        fns.calls.store(0, Ordering::SeqCst);
+        schedule_dirty_locked(&mut reg.inner.lock().unwrap(), (1, "b".into()));
+        reg.dirty_notify.notify_one();
+        wait_for_idle(&reg);
+        assert_eq!(fns.calls(), 1);
+
+        rx.try_recv().expect("the filler");
+        let mut error = None;
+        wait_until("the error arrives", || {
+            error = error.take().or_else(|| next_frame(&rx));
+            error.is_some()
+        });
+        assert_eq!(error.unwrap()["code"], "RATE_LIMITED");
+        reg.shutdown();
+    }
+
+    /// Two results wait. The run of the first is cancelled before a worker
+    /// takes it.
+    #[test]
+    fn a_cancelled_run_does_not_stop_the_waiting_results() {
+        for reload in [false, true] {
+            let hub = make_hub();
+            let rx = full_client(&hub);
+            let reg = ReactiveRegistry::new(Arc::clone(&hub));
+            // `a` has no function: a reload removed it.
+            reg.set_fn_ops(ReloadableFns::new(vec![def(
+                "b",
+                pylon_functions::protocol::FnType::Query,
+                pylon_functions::registry::FnAuthMode::Public,
+                false,
+            )]));
+            for sub in ["a", "b"] {
+                let args = serde_json::json!({});
+                reg.register_pending(sub.into(), sub.into(), args, make_auth(), 1);
+            }
+            // As after a run whose result found no room.
+            {
+                let mut inner = reg.inner.lock().unwrap();
+                inner.pending.clear();
+                inner.dirty = FairQueue::default();
+            }
+            for sub in ["a", "b"] {
+                reg.push_result(&(1, sub.into()), &serde_json::json!(1));
+            }
+            reg.continue_unsent(1);
+            let pending = |sub: &str| {
+                let key: SubKey = (1, sub.into());
+                reg.inner.lock().unwrap().pending.contains(&key)
+            };
+            assert!(!pending("a"));
+            rx.try_recv().expect("the filler");
+            assert!(pending("a") && !pending("b"));
+
+            if reload {
+                assert_eq!(reg.revalidate_all(), 1);
+                assert_eq!(next_frame(&rx).unwrap()["type"], "reactive-error");
+            } else {
+                reg.unsubscribe(1, "a");
+            }
+            assert!(pending("b"), "reload: {reload}");
+            reg.start_runner_with_workers(1);
+            wait_for_idle(&reg);
+            let frame = next_frame(&rx).expect("the result of b");
+            assert_eq!(frame["type"], "reactive-result");
+            assert_eq!(frame["sub_id"], "b");
+            reg.shutdown();
+        }
+    }
+
+    /// The first handler blocks. Its identity waits with the rest of its
+    /// subscriptions, and another identity runs.
+    #[test]
+    fn one_identity_does_not_take_every_worker() {
+        let reg = ReactiveRegistry::new(make_hub());
+        let (fns, entered, release) = blocking_fns();
+        reg.set_fn_ops(fns.clone());
+        let register = |identity: &str, client: u64| {
+            reg.register(
+                identity,
+                "s".into(),
+                "feed".into(),
+                serde_json::json!(identity),
+                make_auth(),
+                client,
+            )
+        };
+        for client in 1..=4 {
+            register("busy", client);
+        }
+        reg.start_runner_with_workers(2);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        register("other", 9);
+        wait_until("the other identity ran", || {
+            fns.calls.lock().unwrap().len() == 2
+        });
+        assert_eq!(
+            *fns.calls.lock().unwrap(),
+            vec![serde_json::json!("busy"), serde_json::json!("other")]
+        );
+        release.send(()).unwrap();
+        wait_for_idle(&reg);
+        assert_eq!(fns.calls.lock().unwrap().len(), 5);
+        assert!(reg.inner.lock().unwrap().runs.is_empty());
+        reg.shutdown();
+    }
+
     #[test]
     fn entity_only_sub_matches_any_row_change() {
         let reg = ReactiveRegistry::new(make_hub());
@@ -2054,7 +2812,7 @@ mod tests {
             7,
             // client_id matches the stuffed client
         );
-        assert_eq!(outcome, RegisterOutcome::OverLimit);
+        assert!(matches!(outcome, RegisterOutcome::OverLimit(_)));
         assert!(!reg
             .inner
             .lock()

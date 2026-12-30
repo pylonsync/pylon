@@ -141,6 +141,39 @@ namespace Pylon.Tests
         }
 
         [Fact]
+        public async Task ATransferWithNoTicketAsksTheProviderOrConnectsWithout()
+        {
+            var move = ShardWire.Frame(4, 0, 7, 0, Json("{\"shard\":\"zone-2\",\"ticket\":\"\"}"));
+            var fixedTicket = Make(tweak: o => o.Ticket = "v1.old.shard");
+            fixedTicket.OnFrame(null, move, 0);
+            Assert.True(string.IsNullOrEmpty(await fixedTicket.NextTicketAsync(CancellationToken.None)));
+
+            var asked = Make(tweak: o => o.TicketProvider = (shard, _) => Task.FromResult("v1.for." + shard));
+            asked.OnFrame(null, move, 0);
+            Assert.Equal("v1.for.zone-2", await asked.NextTicketAsync(CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task AnExpiredTransferTicketStopsOnlyAClientWithAFixedTicket()
+        {
+            // {"exp":1}
+            var move = ShardWire.Frame(4, 0, 7, 0, Json("{\"shard\":\"zone-2\",\"ticket\":\"v1.eyJleHAiOjF9.sig\"}"));
+            var session = Make(tweak: o => o.Token = "tok");
+            session.OnFrame(null, move, 0);
+            Assert.Null(await session.NextTicketAsync(CancellationToken.None));
+            Assert.NotEqual(ShardConnectionState.Failed, session.State);
+            Assert.Equal("zone-2", session.ShardId);
+
+            var fixedTicket = Make(tweak: o => o.Ticket = "v1.old.shard");
+            string? reason = null;
+            fixedTicket.StateChanged += (_, r) => reason = r;
+            fixedTicket.OnFrame(null, move, 0);
+            Assert.Null(await fixedTicket.NextTicketAsync(CancellationToken.None));
+            Assert.Equal(ShardConnectionState.Failed, fixedTicket.State);
+            Assert.Contains("the ticket for shard zone-2 expired", reason);
+        }
+
+        [Fact]
         public void OnlyAnUnauthorizedPolicyCloseWithTheSameCredentialsIsFinal()
         {
             Assert.True(ShardConnection.RefusedForGood(1008, "unauthorized: ticket expired", false, false));

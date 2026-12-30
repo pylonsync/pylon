@@ -194,6 +194,19 @@ pub trait FileStorage: Send + Sync {
         Ok(())
     }
 
+    /// Bind the asset that [`Self::init_upload`] made to the user who
+    /// uploads it, before any bytes come. `size` is the declared size. The
+    /// default records the owner. Local disk also refuses the upload when
+    /// the user has too many open uploads or the disk has no room.
+    fn begin_upload(
+        &self,
+        id: &str,
+        owner: &FileOwner,
+        _size: u64,
+    ) -> Result<(), FileStorageError> {
+        self.record_owner(id, owner)
+    }
+
     /// Look up the owner of a stored file. Returns `Ok(None)` for backends
     /// that don't track ownership, or for files predating the ownership
     /// machinery (legacy uploads). Callers that require owner enforcement
@@ -634,6 +647,7 @@ const STACK0_REQUIRED: &[(&str, &str)] = &[
 
 pub fn validate_provider_env() -> Result<(), String> {
     let provider = std::env::var("PYLON_FILES_PROVIDER").unwrap_or_else(|_| "local".into());
+    crate::local_uploads::validate_env(&provider)?;
 
     if provider == "stack0" {
         let missing: Vec<String> = STACK0_REQUIRED
@@ -705,7 +719,7 @@ pub fn local_from_env() -> LocalFileStorage {
 
 /// File storage backed by a local directory.
 pub struct LocalFileStorage {
-    dir: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
     url_prefix: String,
 }
 
@@ -718,6 +732,13 @@ impl LocalFileStorage {
             dir: path,
             url_prefix: url_prefix.to_string(),
         }
+    }
+
+    /// Remove what is stored beside the bytes of a file, best effort, so no
+    /// record outlives its file.
+    pub(crate) fn remove_sidecars(&self, id: &str) {
+        let _ = std::fs::remove_file(self.owner_sidecar_path(id));
+        let _ = std::fs::remove_file(self.content_type_sidecar_path(id));
     }
 
     fn owner_sidecar_path(&self, id: &str) -> std::path::PathBuf {
@@ -748,27 +769,10 @@ impl LocalFileStorage {
         }
         let _ = std::fs::write(self.content_type_sidecar_path(id), content_type);
     }
-
-    /// Receive raw bytes from a client PUT against the `upload_url`
-    /// minted by `init_upload`. Called by the HTTP layer's
-    /// `PUT /api/files/local-put/<id>` handler after it has validated
-    /// auth + the ID against the pending init record.
-    ///
-    /// Writes to `<dir>/<id>` without going through `store()` because
-    /// the ID is already known (was returned from init_upload) and
-    /// the bytes are already on the wire — no need to re-mint.
-    pub fn write_bytes(&self, id: &str, content: &[u8]) -> Result<(), FileStorageError> {
-        validate_local_id(id)?;
-        let path = self.dir.join(id);
-        std::fs::write(&path, content).map_err(|e| FileStorageError {
-            code: "WRITE_FAILED".into(),
-            message: format!("Failed to write file: {e}"),
-        })
-    }
 }
 
 /// Reject IDs that try to escape the storage dir or the ownership sidecar dir.
-fn validate_local_id(id: &str) -> Result<(), FileStorageError> {
+pub(crate) fn validate_local_id(id: &str) -> Result<(), FileStorageError> {
     if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
         return Err(FileStorageError {
             code: "INVALID_ID".into(),
@@ -813,9 +817,8 @@ impl FileStorage for LocalFileStorage {
         // bytes to `<dir>/<id>`, then the client calls confirm_upload
         // to verify + record ownership. We return the ID + the PUT URL.
         //
-        // 1-hour expiry is generous — the PUT URL only works for a
-        // logged-in user anyway, so this is mostly to bound how long
-        // a partially-finished upload sits in pending state.
+        // The bytes must start to arrive within `UPLOAD_START_LIMIT` (see
+        // `crate::local_uploads`).
         let id = local_mint_id(name);
         // Recorded now, while it is known: the PUT that follows carries only
         // bytes, and confirm_upload sees nothing but a path on disk.
@@ -826,7 +829,7 @@ impl FileStorage for LocalFileStorage {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64
-            + 3600;
+            + crate::local_uploads::UPLOAD_START_LIMIT.as_secs() as i64;
         Ok(UploadInit {
             asset_id: id,
             upload_url,
@@ -837,15 +840,11 @@ impl FileStorage for LocalFileStorage {
 
     fn confirm_upload(&self, asset_id: &str) -> Result<StoredFile, FileStorageError> {
         validate_local_id(asset_id)?;
-        let path = self.dir.join(asset_id);
-        let meta = std::fs::metadata(&path).map_err(|_| FileStorageError {
-            code: "NOT_FOUND".into(),
-            message: "Upload did not complete — no bytes at the expected path".into(),
-        })?;
+        let size = self.complete(asset_id)?;
         Ok(StoredFile {
             id: asset_id.to_string(),
             url: format!("{}/{}", self.url_prefix, asset_id),
-            size: meta.len() as usize,
+            size: size as usize,
         })
     }
 
@@ -938,10 +937,13 @@ impl FileStorage for LocalFileStorage {
                 });
             }
         };
-        // Best-effort sidecar cleanup so a record can't outlive its file.
-        let _ = std::fs::remove_file(self.owner_sidecar_path(id));
-        let _ = std::fs::remove_file(self.content_type_sidecar_path(id));
+        self.forget_upload(id);
+        self.remove_sidecars(id);
         Ok(existed)
+    }
+
+    fn begin_upload(&self, id: &str, owner: &FileOwner, size: u64) -> Result<(), FileStorageError> {
+        self.begin(id, owner, size)
     }
 
     fn record_owner(&self, id: &str, owner: &FileOwner) -> Result<(), FileStorageError> {
@@ -960,6 +962,9 @@ impl FileStorage for LocalFileStorage {
             code: "OWNERSHIP_WRITE_FAILED".into(),
             message: format!("Failed to write owner sidecar: {e}"),
         })?;
+        if let Ok(meta) = std::fs::metadata(self.dir.join(id)) {
+            self.note_size(id, &owner.user_id, meta.len());
+        }
         Ok(())
     }
 
@@ -2188,7 +2193,9 @@ mod tests {
         assert!(first.starts_with('"') && first.ends_with('"'), "{first}");
         assert_eq!(storage.entity_tag(&stored.id).unwrap(), first);
 
-        storage.write_bytes(&stored.id, b"second, longer").unwrap();
+        storage
+            .receive(&stored.id, &mut &b"second, longer"[..], None, 100, true)
+            .unwrap();
         assert_ne!(storage.entity_tag(&stored.id).unwrap(), first);
 
         storage.delete(&stored.id).unwrap();
@@ -2561,6 +2568,19 @@ mod tests {
         }
         g.set("PYLON_FILES_PROVIDER", "local");
         assert!(validate_provider_env().is_ok());
+    }
+
+    #[test]
+    fn validate_provider_env_refuses_a_quota_that_has_no_effect() {
+        let g = EnvGuard::new(&["PYLON_FILES_PROVIDER", "PYLON_FILES_MAX_BYTES_PER_USER"]);
+        g.set("PYLON_FILES_MAX_BYTES_PER_USER", "1000000");
+        assert!(validate_provider_env().is_ok());
+        g.set("PYLON_FILES_MAX_BYTES_PER_USER", "1 GB");
+        assert!(validate_provider_env().is_err());
+        g.set("PYLON_FILES_MAX_BYTES_PER_USER", "1000000");
+        g.set("PYLON_FILES_PROVIDER", "s3");
+        let err = validate_provider_env().unwrap_err();
+        assert!(err.contains("PYLON_FILES_MAX_BYTES_PER_USER"), "{err}");
     }
 
     #[test]

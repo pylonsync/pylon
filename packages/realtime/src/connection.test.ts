@@ -278,6 +278,26 @@ test("an expired transfer ticket with a fixed ticket for another shard stops wit
   client.close();
 });
 
+test("an expired transfer ticket with no ticket option: the client connects with its session", async () => {
+  const client = connectShard("west", { subscriberId: "p1", baseUrl: "h", token: "tok" });
+  const errors: string[] = [];
+  client.onError((e) => errors.push(e.message));
+  await settle();
+  const first = sockets[sockets.length - 1];
+  first.readyState = 1;
+  first.onopen?.();
+  const stale = ticketWithExp(Math.floor(Date.now() / 1000) - 60);
+  first.onmessage?.({ data: jsonFrame(4, 1, { shard: "east", ticket: stale }) });
+  first.close();
+  await settle();
+  const second = sockets[sockets.length - 1];
+  expect(second).not.toBe(first);
+  expect(second.url).toContain("shard=east");
+  expect(second.protocols).toEqual(["bearer.tok"]);
+  expect(errors).toEqual([]);
+  client.close();
+});
+
 test("the same shard on another machine: reconnect at once, no transfer reported", async () => {
   const client = connectShard("west", { subscriberId: "p1", baseUrl: "h", ticket: "for-west" });
   const moves: string[] = [];
@@ -296,6 +316,25 @@ test("the same shard on another machine: reconnect at once, no transfer reported
   expect(moves).toEqual([]);
   expect(client.shardId).toBe("west");
   client.close();
+});
+
+test("an empty transfer ticket: a ticket function gives one, else the client sends its token only", async () => {
+  const reconnected = async (options: { ticket?: string | (() => string); token?: string }) => {
+    const client = connectShard("west", { subscriberId: "p1", baseUrl: "h", ...options });
+    await settle();
+    const first = sockets[sockets.length - 1];
+    first.readyState = 1;
+    first.onopen?.();
+    first.onmessage?.({ data: jsonFrame(4, 7, { shard: "west", ticket: "" }) });
+    first.close();
+    await settle();
+    const protocols = sockets[sockets.length - 1].protocols;
+    expect(sockets[sockets.length - 1]).not.toBe(first);
+    client.close();
+    return protocols;
+  };
+  expect(await reconnected({ ticket: () => "own" })).toEqual(["ticket.own"]);
+  expect(await reconnected({ token: "tok" })).toEqual(["bearer.tok"]);
 });
 
 test("a refused fixed ticket stops reconnecting with an error", async () => {

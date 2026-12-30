@@ -1,21 +1,45 @@
 //! Limits of one WebSocket connection: how much may wait in its outbound
 //! queue, and how much work its control messages may ask for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::ws::OutboundMessage;
 
-/// Payload bytes one client's outbound queue may hold. A single larger
-/// frame still goes into an empty queue.
+/// Payload bytes a signed-in client's outbound queue may hold. A single
+/// larger frame still goes into a queue that is at most a quarter full.
 pub(crate) const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Payload bytes that may wait before the server prepares another snapshot
-/// this client asked for. A client on a slow link gets its snapshots at the
-/// speed it reads them.
-pub(crate) const SNAPSHOT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// The same for a client with no user.
+pub(crate) const MAX_QUEUED_BYTES_ANONYMOUS: usize = 4 * 1024 * 1024;
+
+/// Messages one connection may send: enough for two presence streams at 60
+/// frames a second and a page that opens a thousand documents. A connection
+/// over the rate waits.
+const INBOUND_PER_SEC: f64 = 250.0;
+const INBOUND_BURST: f64 = 1_500.0;
+
+/// Message bytes that cost as much as one message.
+const INBOUND_UNIT_BYTES: f64 = 4.0 * 1024.0;
+
+/// The largest message a client may send. `PYLON_WS_MAX_MESSAGE` changes it.
+const MAX_INBOUND_MESSAGE: usize = 256 * 1024;
+
+/// The longest room name, and the longest subscription id, function name and
+/// row id, in a control message.
+pub(crate) const MAX_ROOM_NAME_BYTES: usize = 512;
+pub(crate) const MAX_CONTROL_NAME_BYTES: usize = 256;
+
+/// The largest message a client may send, in bytes.
+pub(crate) fn max_inbound_message() -> usize {
+    std::env::var("PYLON_WS_MAX_MESSAGE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_INBOUND_MESSAGE)
+}
 
 /// The most a snapshot request waits for the client to read what is queued.
 pub(crate) const SNAPSHOT_QUEUE_WAIT: Duration = Duration::from_secs(60);
@@ -50,41 +74,179 @@ const RELAY_UNIT_BYTES: f64 = 4.0 * 1024.0;
 // Outbound queue
 // ---------------------------------------------------------------------------
 
-/// What waits in one client's queue.
+/// Payload bytes that all queues of one server may hold: 1/8 of the memory,
+/// at least 32 MiB.
+fn queue_budget_bytes() -> usize {
+    ((crate::memory::limit_bytes() / 8) as usize).max(MAX_QUEUED_BYTES)
+}
+
+/// The bytes that wait in all queues of one hub. Above `max`, the hub ends
+/// the connection with the most queued bytes.
+#[derive(Debug)]
+pub(crate) struct QueueBudget {
+    used: AtomicUsize,
+    max: usize,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl QueueBudget {
+    /// The budget, and a receiver that gets a message when it is exceeded.
+    pub(crate) fn new() -> (Arc<Self>, mpsc::Receiver<()>) {
+        Self::with_max(queue_budget_bytes())
+    }
+
+    fn with_max(max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let budget = Arc::new(Self {
+            used: AtomicUsize::new(0),
+            max,
+            wake,
+        });
+        (budget, woken)
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.used.load(Ordering::Acquire) > self.max
+    }
+
+    fn charge(&self, bytes: usize) {
+        if self.used.fetch_add(bytes, Ordering::AcqRel) + bytes > self.max {
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// One waiting frame and its share of the [`QueueBudget`].
+#[derive(Debug)]
+struct Waiting {
+    msg: OutboundMessage,
+    charged: usize,
+}
+
 #[derive(Debug, Default)]
-struct Queued {
-    frames: AtomicUsize,
-    bytes: AtomicUsize,
+struct Frames {
+    waiting: VecDeque<Waiting>,
+    bytes: usize,
+    charged: usize,
+    sender_gone: bool,
+    receiver_gone: bool,
+    /// When the client was last heard from.
+    heard: Option<Instant>,
+    ping: Ping,
+    on_room: Option<OnRoom>,
+}
+
+/// Runs once when the queue has room (see [`OutboundSender::when_room`]).
+struct OnRoom(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for OnRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnRoom")
+    }
+}
+
+/// The server's ping to a silent client.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Ping {
+    #[default]
+    None,
+    Queued,
+    /// The writer took it at this time. Everything queued before it is out.
+    Sent(Instant),
+}
+
+#[derive(Debug)]
+struct Queue {
+    frames: Mutex<Frames>,
+    ready: Condvar,
+    max_frames: usize,
+    max_bytes: usize,
+    budget: Arc<QueueBudget>,
+}
+
+impl Queue {
+    fn frames(&self) -> MutexGuard<'_, Frames> {
+        self.frames.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn take(&self, frames: &mut Frames) -> Option<OutboundMessage> {
+        let Waiting { msg, charged } = frames.waiting.pop_front()?;
+        frames.bytes -= msg.payload_bytes();
+        frames.charged -= charged;
+        self.budget.release(charged);
+        if frames.ping == Ping::Queued
+            && matches!(
+                &msg,
+                OutboundMessage::Control(tungstenite::Message::Ping(_))
+            )
+        {
+            frames.ping = Ping::Sent(Instant::now());
+        }
+        Some(msg)
+    }
+
+    /// Whether the next frame fits, whatever its size.
+    fn has_room(&self, frames: &Frames) -> bool {
+        frames.waiting.len() <= self.max_frames / 2 && frames.bytes <= self.max_bytes / 4
+    }
+
+    /// Call after a frame was taken.
+    fn tell_room(&self, mut frames: MutexGuard<'_, Frames>) {
+        if frames.on_room.is_some() && self.has_room(&frames) {
+            let on_room = frames.on_room.take();
+            drop(frames);
+            if let Some(OnRoom(run)) = on_room {
+                run();
+            }
+        }
+    }
+
+    fn clear(&self, frames: &mut Frames) {
+        frames.waiting.clear();
+        frames.on_room = None;
+        frames.bytes = 0;
+        self.budget.release(std::mem::take(&mut frames.charged));
+    }
 }
 
 /// The sending half of a client's outbound queue. It is bounded by frames
 /// and by payload bytes, and never blocks.
 #[derive(Debug)]
-pub struct OutboundSender {
-    tx: mpsc::SyncSender<OutboundMessage>,
-    queued: Arc<Queued>,
-    max_frames: usize,
-}
+pub struct OutboundSender(Arc<Queue>);
 
 /// The receiving half, owned by the connection's writer.
 #[derive(Debug)]
-pub struct OutboundReceiver {
-    rx: mpsc::Receiver<OutboundMessage>,
-    queued: Arc<Queued>,
+pub struct OutboundReceiver(Arc<Queue>);
+
+/// What a silent client needs now (see [`OutboundSender::check_silence`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Silence {
+    Fine,
+    /// The client did not answer the ping.
+    Gone,
 }
 
-/// A queue of at most `max_frames` frames and [`MAX_QUEUED_BYTES`].
-pub fn outbound_queue(max_frames: usize) -> (OutboundSender, OutboundReceiver) {
-    let (tx, rx) = mpsc::sync_channel(max_frames);
-    let queued = Arc::new(Queued::default());
-    (
-        OutboundSender {
-            tx,
-            queued: Arc::clone(&queued),
-            max_frames,
-        },
-        OutboundReceiver { rx, queued },
-    )
+/// A queue of at most `max_frames` frames and `max_bytes`.
+pub(crate) fn outbound_queue(
+    max_frames: usize,
+    max_bytes: usize,
+    budget: Arc<QueueBudget>,
+) -> (OutboundSender, OutboundReceiver) {
+    let queue = Arc::new(Queue {
+        frames: Mutex::new(Frames {
+            heard: Some(Instant::now()),
+            ..Default::default()
+        }),
+        ready: Condvar::new(),
+        max_frames,
+        max_bytes,
+        budget,
+    });
+    (OutboundSender(Arc::clone(&queue)), OutboundReceiver(queue))
 }
 
 impl OutboundSender {
@@ -93,7 +255,22 @@ impl OutboundSender {
         &self,
         msg: OutboundMessage,
     ) -> Result<(), mpsc::TrySendError<OutboundMessage>> {
-        self.send_within(msg, self.max_frames, MAX_QUEUED_BYTES)
+        self.send_within(msg, self.0.max_frames, self.0.max_bytes)
+    }
+
+    /// Call `run` once when the next frame fits, whatever its size: now, or
+    /// on the writer's thread. It replaces a call that still waits.
+    pub(crate) fn when_room(&self, run: impl FnOnce() + Send + 'static) {
+        let mut frames = self.0.frames();
+        if frames.receiver_gone {
+            return;
+        }
+        if self.0.has_room(&frames) {
+            drop(frames);
+            run();
+        } else {
+            frames.on_room = Some(OnRoom(Box::new(run)));
+        }
     }
 
     /// Queue a frame another client caused (presence, a room event, a topic
@@ -104,7 +281,7 @@ impl OutboundSender {
         &self,
         msg: OutboundMessage,
     ) -> Result<(), mpsc::TrySendError<OutboundMessage>> {
-        self.send_within(msg, self.max_frames / 2, MAX_QUEUED_BYTES / 2)
+        self.send_within(msg, self.0.max_frames / 2, self.0.max_bytes / 2)
     }
 
     /// Queue the close frame, whatever the queued bytes.
@@ -112,7 +289,7 @@ impl OutboundSender {
         &self,
         msg: OutboundMessage,
     ) -> Result<(), mpsc::TrySendError<OutboundMessage>> {
-        self.send_within(msg, self.max_frames, usize::MAX)
+        self.send_within(msg, self.0.max_frames, usize::MAX)
     }
 
     fn send_within(
@@ -122,47 +299,121 @@ impl OutboundSender {
         max_bytes: usize,
     ) -> Result<(), mpsc::TrySendError<OutboundMessage>> {
         let bytes = msg.payload_bytes();
-        // Count first, so two senders cannot both take the last place.
-        let frames_before = self.queued.frames.fetch_add(1, Ordering::AcqRel);
-        let bytes_before = self.queued.bytes.fetch_add(bytes, Ordering::AcqRel);
-        let fits = frames_before < max_frames
-            && (bytes_before == 0 || bytes_before.saturating_add(bytes) <= max_bytes);
-        let result = if fits {
-            self.tx.try_send(msg)
-        } else {
-            Err(mpsc::TrySendError::Full(msg))
-        };
-        if result.is_err() {
-            self.queued.release(bytes);
+        // A broadcast shares one allocation between its receivers.
+        let charged = bytes / msg.shared_by();
+        let mut frames = self.0.frames();
+        if frames.receiver_gone {
+            return Err(mpsc::TrySendError::Disconnected(msg));
         }
-        result
+        let fits = frames.waiting.len() < max_frames
+            && (frames.bytes <= max_bytes / 4 || frames.bytes.saturating_add(bytes) <= max_bytes);
+        if !fits {
+            return Err(mpsc::TrySendError::Full(msg));
+        }
+        frames.waiting.push_back(Waiting { msg, charged });
+        frames.bytes += bytes;
+        frames.charged += charged;
+        self.0.budget.charge(charged);
+        drop(frames);
+        self.0.ready.notify_one();
+        Ok(())
     }
 
     /// Payload bytes the client has not read yet.
     pub(crate) fn queued_bytes(&self) -> usize {
-        self.queued.bytes.load(Ordering::Acquire)
+        self.0.frames().bytes
+    }
+
+    /// The queue's part of the [`QueueBudget`].
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.0.frames().charged
+    }
+
+    /// Payload bytes that may wait before the server prepares another
+    /// snapshot. The next snapshot of any size then fits.
+    pub(crate) fn snapshot_threshold(&self) -> usize {
+        self.0.max_bytes / 4
+    }
+
+    /// Drop the frames that wait.
+    pub(crate) fn discard(&self) {
+        self.0.clear(&mut self.0.frames());
+    }
+
+    /// The client sent something.
+    pub(crate) fn heard(&self) {
+        let mut frames = self.0.frames();
+        frames.heard = Some(Instant::now());
+        frames.ping = Ping::None;
+    }
+
+    /// Ping a client that sent nothing for `quiet`, and report one that did
+    /// not answer for `quiet` after the ping went out. A client on a slow
+    /// link that still reads what is queued before the ping is not silent.
+    pub(crate) fn check_silence(&self, now: Instant, quiet: Duration) -> Silence {
+        let mut frames = self.0.frames();
+        match frames.ping {
+            Ping::Queued => Silence::Fine,
+            Ping::Sent(at) if now.saturating_duration_since(at) >= quiet => Silence::Gone,
+            Ping::Sent(_) => Silence::Fine,
+            Ping::None => {
+                let silent = frames
+                    .heard
+                    .is_some_and(|at| now.saturating_duration_since(at) >= quiet);
+                if silent {
+                    frames.ping = Ping::Queued;
+                    drop(frames);
+                    let ping = OutboundMessage::Control(tungstenite::Message::Ping(Vec::new()));
+                    if self.try_send(ping).is_err() {
+                        self.0.frames().ping = Ping::None;
+                    }
+                }
+                Silence::Fine
+            }
+        }
     }
 }
 
-impl Queued {
-    fn release(&self, bytes: usize) {
-        self.frames.fetch_sub(1, Ordering::AcqRel);
-        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+impl Drop for OutboundSender {
+    fn drop(&mut self) {
+        self.0.frames().sender_gone = true;
+        self.0.ready.notify_one();
     }
 }
 
 impl OutboundReceiver {
     pub fn recv(&self) -> Result<OutboundMessage, mpsc::RecvError> {
-        self.rx.recv().map(|msg| self.taken(msg))
+        let mut frames = self.0.frames();
+        loop {
+            if let Some(msg) = self.0.take(&mut frames) {
+                self.0.tell_room(frames);
+                return Ok(msg);
+            }
+            if frames.sender_gone {
+                return Err(mpsc::RecvError);
+            }
+            frames = self.0.ready.wait(frames).unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     pub fn try_recv(&self) -> Result<OutboundMessage, mpsc::TryRecvError> {
-        self.rx.try_recv().map(|msg| self.taken(msg))
+        let mut frames = self.0.frames();
+        match self.0.take(&mut frames) {
+            Some(msg) => {
+                self.0.tell_room(frames);
+                Ok(msg)
+            }
+            None if frames.sender_gone => Err(mpsc::TryRecvError::Disconnected),
+            None => Err(mpsc::TryRecvError::Empty),
+        }
     }
+}
 
-    fn taken(&self, msg: OutboundMessage) -> OutboundMessage {
-        self.queued.release(msg.payload_bytes());
-        msg
+impl Drop for OutboundReceiver {
+    fn drop(&mut self) {
+        let mut frames = self.0.frames();
+        frames.receiver_gone = true;
+        self.0.clear(&mut frames);
     }
 }
 
@@ -221,6 +472,10 @@ impl Rate {
 const SUBSCRIBE_RATE: Rate = Rate {
     per_sec: SUBSCRIBES_PER_SEC,
     burst: SUBSCRIBE_BURST,
+};
+const INBOUND_RATE: Rate = Rate {
+    per_sec: INBOUND_PER_SEC,
+    burst: INBOUND_BURST,
 };
 const RELAY_RATE: Rate = Rate {
     per_sec: RELAY_PER_SEC,
@@ -314,6 +569,22 @@ impl ControlRates {
     }
 }
 
+/// The rate of one connection's messages.
+#[derive(Debug)]
+pub(crate) struct InboundRate(Bucket);
+
+impl InboundRate {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self(INBOUND_RATE.full(now))
+    }
+
+    /// Count a message of `bytes`; returns how long the connection waits
+    /// before the server handles it.
+    pub(crate) fn take(&mut self, bytes: usize, now: Instant) -> Duration {
+        INBOUND_RATE.take(&mut self.0, 1.0 + bytes as f64 / INBOUND_UNIT_BYTES, now)
+    }
+}
+
 /// One connection's relay rate.
 #[derive(Debug)]
 pub(crate) struct RelayRate {
@@ -356,9 +627,87 @@ mod tests {
         OutboundMessage::Binary(Arc::from(vec![0u8; bytes]))
     }
 
+    fn queue(max_frames: usize) -> (OutboundSender, OutboundReceiver) {
+        outbound_queue(
+            max_frames,
+            MAX_QUEUED_BYTES,
+            QueueBudget::with_max(usize::MAX).0,
+        )
+    }
+
+    #[test]
+    fn all_queues_share_a_budget_and_a_broadcast_counts_once() {
+        let (budget, woken) = QueueBudget::with_max(1_000);
+        let open = || outbound_queue(100, MAX_QUEUED_BYTES, Arc::clone(&budget));
+        // One allocation in ten queues.
+        let shared: Arc<[u8]> = Arc::from(vec![0u8; 300]);
+        let queues: Vec<_> = (0..10).map(|_| open()).collect();
+        for (tx, _) in &queues {
+            tx.try_send(OutboundMessage::Binary(Arc::clone(&shared)))
+                .unwrap();
+        }
+        assert!(!budget.exceeded(), "{:?}", budget.used);
+        assert!(woken.try_recv().is_err());
+        let (tx, rx) = open();
+        tx.try_send(binary(900)).unwrap();
+        assert!(budget.exceeded());
+        assert!(woken.try_recv().is_ok());
+        assert_eq!(tx.charged_bytes(), 900);
+        tx.discard();
+        assert!(!budget.exceeded());
+        tx.try_send(binary(900)).unwrap();
+        drop(rx);
+        drop(queues);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_silent_client_gets_a_ping_and_then_is_gone() {
+        let quiet = Duration::from_secs(45);
+        let (tx, rx) = queue(100);
+        let start = Instant::now();
+        assert_eq!(tx.check_silence(start, quiet), Silence::Fine);
+        assert!(rx.try_recv().is_err());
+        tx.try_send(binary(1)).unwrap();
+        let later = start + Duration::from_secs(46);
+        assert_eq!(tx.check_silence(later, quiet), Silence::Fine);
+        // The ping waits behind the data: the client still reads.
+        let much_later = start + Duration::from_secs(4_000);
+        assert_eq!(tx.check_silence(much_later, quiet), Silence::Fine);
+        rx.try_recv().unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutboundMessage::Control(tungstenite::Message::Ping(_)))
+        ));
+        assert_eq!(tx.check_silence(Instant::now(), quiet), Silence::Fine);
+        assert_eq!(tx.check_silence(much_later, quiet), Silence::Gone);
+        tx.heard();
+        assert_eq!(tx.check_silence(Instant::now(), quiet), Silence::Fine);
+    }
+
+    #[test]
+    fn a_client_that_sends_too_fast_waits() {
+        let now = Instant::now();
+        let mut rate = InboundRate::new(now);
+        // A page that opens a thousand documents does not wait.
+        for _ in 0..1_000 {
+            assert_eq!(rate.take(100, now), Duration::ZERO);
+        }
+        for _ in 0..1_000 {
+            rate.take(100, now);
+        }
+        assert!(rate.take(100, now) > Duration::from_secs(1));
+        // Two presence streams at 60 frames a second never wait.
+        let mut rate = InboundRate::new(now);
+        for frame in 0..10_000u32 {
+            let at = now + Duration::from_secs_f64(f64::from(frame) / 120.0);
+            assert_eq!(rate.take(300, at), Duration::ZERO);
+        }
+    }
+
     #[test]
     fn the_queue_is_bounded_by_bytes() {
-        let (tx, rx) = outbound_queue(100);
+        let (tx, rx) = queue(100);
         let quarter = MAX_QUEUED_BYTES / 4;
         for _ in 0..4 {
             tx.try_send(binary(quarter)).unwrap();
@@ -375,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_frame_over_the_budget_goes_into_an_empty_queue() {
-        let (tx, rx) = outbound_queue(100);
+        let (tx, rx) = queue(100);
         tx.try_send(binary(MAX_QUEUED_BYTES + 1)).unwrap();
         assert!(tx.try_send(binary(1)).is_err());
         rx.recv().unwrap();
@@ -385,7 +734,7 @@ mod tests {
 
     #[test]
     fn peer_frames_leave_half_of_the_queue_free() {
-        let (tx, _rx) = outbound_queue(10);
+        let (tx, _rx) = queue(10);
         for _ in 0..5 {
             tx.try_send_peer(binary(1)).unwrap();
         }

@@ -49,7 +49,7 @@ pub struct AuditEvent {
     /// Source IP of the request. Apps with a CDN should ensure this
     /// is the REAL client IP (X-Forwarded-For has been parsed).
     pub ip: Option<String>,
-    /// Truncated User-Agent string. Cap at 256 chars at write time.
+    /// User-Agent string, cut to 256 characters.
     pub user_agent: Option<String>,
     /// True iff `action` succeeded. Failed-login events are still
     /// logged with `success=false` so SIEM can spot brute force.
@@ -231,12 +231,7 @@ impl AuditEventBuilder {
         self
     }
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
-        let s = ua.into();
-        // Cap UA at 256 chars — long UAs are usually a fingerprint
-        // attempt, not real data. Truncating here saves the SQL
-        // backend from oversized rows.
-        let truncated: String = s.chars().take(256).collect();
-        self.user_agent = Some(truncated);
+        self.user_agent = Some(ua.into().chars().take(256).collect());
         self
     }
     pub fn failed(mut self, reason: impl Into<String>) -> Self {
@@ -253,25 +248,100 @@ impl AuditEventBuilder {
         self.metadata.insert(key.into(), value.into());
         self
     }
+    /// The finished event. Values can come from a request, so text longer
+    /// than the limits is cut and metadata entries above the limit are left
+    /// out.
     pub fn build(self) -> AuditEvent {
-        let action = self.action.unwrap_or(AuditAction::Custom("unknown".into()));
+        let action = match self.action {
+            Some(AuditAction::Custom(name)) => AuditAction::Custom(cut(name, MAX_TEXT_BYTES)),
+            Some(action) => action,
+            None => AuditAction::Custom("unknown".into()),
+        };
+        let text = |value: Option<String>| value.map(|v| cut(v, MAX_TEXT_BYTES));
         AuditEvent {
             id: format!("evt_{}", random_token(20)),
             created_at: now_secs(),
             action,
-            user_id: self.user_id,
-            actor_id: self.actor_id,
-            tenant_id: self.tenant_id,
-            ip: self.ip,
+            user_id: text(self.user_id),
+            actor_id: text(self.actor_id),
+            tenant_id: text(self.tenant_id),
+            ip: text(self.ip),
             user_agent: self.user_agent,
             success: self.success,
-            reason: self.reason,
-            metadata: self.metadata,
-            entity: self.entity,
-            entity_id: self.entity_id,
+            reason: text(self.reason),
+            metadata: bounded_metadata(self.metadata),
+            entity: text(self.entity),
+            entity_id: text(self.entity_id),
         }
     }
 }
+
+/// Longest id, name or reason in an event, in bytes.
+const MAX_TEXT_BYTES: usize = 512;
+/// Most metadata entries in an event.
+const MAX_METADATA_ENTRIES: usize = 64;
+/// Longest metadata key, in bytes.
+const MAX_METADATA_KEY_BYTES: usize = 128;
+/// Longest metadata value, in bytes.
+const MAX_METADATA_VALUE_BYTES: usize = 4096;
+
+/// `text`, cut at a character boundary to at most `max` bytes. Text that was
+/// cut ends in an ellipsis.
+fn cut(mut text: String, max: usize) -> String {
+    const ELLIPSIS: char = '\u{2026}';
+    if text.len() > max {
+        let mut end = max - ELLIPSIS.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push(ELLIPSIS);
+    }
+    text
+}
+
+fn bounded_metadata(metadata: HashMap<String, String>) -> HashMap<String, String> {
+    let mut entries: Vec<(String, String)> = metadata.into_iter().collect();
+    entries.sort();
+    entries.truncate(MAX_METADATA_ENTRIES);
+    entries
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                cut(key, MAX_METADATA_KEY_BYTES),
+                cut(value, MAX_METADATA_VALUE_BYTES),
+            )
+        })
+        .collect()
+}
+
+/// Setting with the number of days an event is kept.
+pub const RETENTION_ENV: &str = "PYLON_AUDIT_RETENTION_DAYS";
+
+/// How many days the audit log keeps an event, from [`RETENTION_ENV`]. `None`
+/// (not set) keeps every event.
+pub fn retention_days() -> Result<Option<u32>, String> {
+    parse_retention_days(std::env::var(RETENTION_ENV).ok().as_deref())
+}
+
+fn parse_retention_days(value: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match value.parse::<u32>() {
+        Ok(days) if (1..=36_500).contains(&days) => Ok(Some(days)),
+        _ => Err(format!(
+            "{RETENTION_ENV} must be a whole number of days from 1 to 36500"
+        )),
+    }
+}
+
+/// Events one delete statement removes.
+const PRUNE_BATCH: usize = 1_000;
+/// How long one [`AuditStore::prune_before`] call goes on.
+const PRUNE_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// The wait between two delete statements, for the writes of others.
+const PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 pub trait AuditBackend: Send + Sync {
     /// Write one event. Errors when it could not be stored.
@@ -300,6 +370,9 @@ pub trait AuditBackend: Send + Sync {
     /// User-scoped query. Returns events where the user is the
     /// subject OR the actor.
     fn find_for_user(&self, user_id: &str, limit: usize) -> Vec<AuditEvent>;
+    /// Delete at most `limit` events created before `cutoff` (unix seconds),
+    /// oldest first. Returns how many it deleted.
+    fn prune_before(&self, cutoff: u64, limit: usize) -> Result<usize, String>;
 }
 
 pub struct InMemoryAuditBackend {
@@ -340,6 +413,24 @@ impl AuditBackend for InMemoryAuditBackend {
         out.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         out.truncate(query.bounded_limit());
         Ok(out.into_iter().map(|(_, _, e)| e).collect())
+    }
+    fn prune_before(&self, cutoff: u64, limit: usize) -> Result<usize, String> {
+        let mut g = self.events.lock().unwrap();
+        let mut old: Vec<(u64, usize)> = g
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.created_at < cutoff)
+            .map(|(pos, e)| (e.created_at, pos))
+            .collect();
+        old.sort_unstable();
+        old.truncate(limit);
+        let old: std::collections::HashSet<usize> = old.into_iter().map(|(_, pos)| pos).collect();
+        let mut pos = 0;
+        g.retain(|_| {
+            pos += 1;
+            !old.contains(&(pos - 1))
+        });
+        Ok(old.len())
     }
     fn find_for_tenant(&self, tenant_id: &str, limit: usize) -> Vec<AuditEvent> {
         let g = self.events.lock().unwrap();
@@ -414,6 +505,27 @@ impl AuditStore {
     pub fn find_for_user(&self, user_id: &str, limit: usize) -> Vec<AuditEvent> {
         self.backend.find_for_user(user_id, limit)
     }
+
+    /// Delete events created before `cutoff` (unix seconds). Works in
+    /// batches, so other writes get in between. Stops after a minute; the
+    /// next call deletes the rest. Returns how many it deleted.
+    pub fn prune_before(&self, cutoff: u64) -> Result<usize, String> {
+        let stop = std::time::Instant::now() + PRUNE_TIME;
+        let mut deleted = 0;
+        loop {
+            let n = self.backend.prune_before(cutoff, PRUNE_BATCH)?;
+            deleted += n;
+            if n < PRUNE_BATCH || std::time::Instant::now() >= stop {
+                return Ok(deleted);
+            }
+            std::thread::sleep(PRUNE_PAUSE);
+        }
+    }
+
+    /// Delete events older than `days`.
+    pub fn prune_older_than(&self, days: u32) -> Result<usize, String> {
+        self.prune_before(now_secs().saturating_sub(u64::from(days) * 86_400))
+    }
 }
 
 fn random_token(n_bytes: usize) -> String {
@@ -435,6 +547,97 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_values_are_cut() {
+        let long = "é".repeat(100_000);
+        let mut builder = AuditEventBuilder::new(AuditAction::SignInFailed)
+            .user(long.clone())
+            .actor(long.clone())
+            .tenant(long.clone())
+            .ip(long.clone())
+            .failed(long.clone())
+            .entity(long.clone(), Some(long.clone()))
+            .meta(long.clone(), long.clone());
+        for i in 0..1_000 {
+            builder = builder.meta(format!("k{i}"), long.clone());
+        }
+        let event = builder.build();
+        for value in [
+            &event.user_id,
+            &event.actor_id,
+            &event.tenant_id,
+            &event.ip,
+            &event.reason,
+            &event.entity,
+            &event.entity_id,
+        ] {
+            let value = value.as_ref().unwrap();
+            assert!(value.len() <= MAX_TEXT_BYTES);
+            assert!(value.ends_with('\u{2026}'));
+        }
+        assert_eq!(event.metadata.len(), MAX_METADATA_ENTRIES);
+        for (key, value) in &event.metadata {
+            assert!(key.len() <= MAX_METADATA_KEY_BYTES);
+            assert!(value.len() <= MAX_METADATA_VALUE_BYTES);
+        }
+        assert_eq!(cut("short".into(), 512), "short");
+    }
+
+    #[test]
+    fn retention_is_off_unless_set_and_refuses_a_bad_value() {
+        assert_eq!(parse_retention_days(None), Ok(None));
+        assert_eq!(parse_retention_days(Some(" ")), Ok(None));
+        assert_eq!(parse_retention_days(Some("400")), Ok(Some(400)));
+        for bad in ["0", "-1", "1.5", "a year", "36501"] {
+            let e = parse_retention_days(Some(bad)).unwrap_err();
+            assert!(e.contains(RETENTION_ENV), "{e}");
+        }
+    }
+
+    #[test]
+    fn prune_deletes_old_events_in_batches() {
+        let backend = InMemoryAuditBackend::default();
+        for i in 0..2_500u64 {
+            let mut event = AuditEventBuilder::new(AuditAction::SignIn).build();
+            event.created_at = i;
+            backend.try_append(&event).unwrap();
+        }
+        assert_eq!(backend.prune_before(100, 10).unwrap(), 10);
+        let store = AuditStore::with_backend(Box::new(backend));
+        assert_eq!(store.prune_before(2_499).unwrap(), 2_489);
+        let left = store.find(&AuditQuery::default()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].created_at, 2_499);
+    }
+
+    /// One call keeps up with an app that logs a lot in an hour.
+    #[test]
+    fn one_prune_deletes_more_than_a_hundred_batches() {
+        struct Rows(std::sync::atomic::AtomicUsize);
+        impl AuditBackend for Rows {
+            fn try_append(&self, _: &AuditEvent) -> Result<(), String> {
+                Ok(())
+            }
+            fn find(&self, _: &AuditQuery) -> Result<Vec<AuditEvent>, String> {
+                Ok(Vec::new())
+            }
+            fn find_for_tenant(&self, _: &str, _: usize) -> Vec<AuditEvent> {
+                Vec::new()
+            }
+            fn find_for_user(&self, _: &str, _: usize) -> Vec<AuditEvent> {
+                Vec::new()
+            }
+            fn prune_before(&self, _: u64, limit: usize) -> Result<usize, String> {
+                let left = self.0.load(std::sync::atomic::Ordering::Relaxed);
+                let n = left.min(limit);
+                self.0.store(left - n, std::sync::atomic::Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        let store = AuditStore::with_backend(Box::new(Rows(150_500.into())));
+        assert_eq!(store.prune_before(1), Ok(150_500));
+    }
 
     #[test]
     fn builder_default_success_true() {

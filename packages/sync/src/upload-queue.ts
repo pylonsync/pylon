@@ -40,6 +40,12 @@ export interface QueuedUpload {
   /** Made before this run knew who is signed in; stamped by the first
    *  resolved session. */
   ownerPending?: boolean;
+  /** See `PendingMutation.ownerToken`. */
+  ownerToken?: string | null;
+  /** The organization that was active when the upload was queued. It is
+   *  sent only while that one is active (`null` = while none is). Absent
+   *  = it was not known: sent in any. */
+  tenant?: string | null;
   attach: UploadAttachTarget;
   createdAt: number;
   status: "pending" | "failed";
@@ -179,10 +185,11 @@ export class IndexedDBUploadStore implements UploadStore {
 export type OwnerVerdict = "send" | "hold" | "discard";
 
 /**
- * The owner rule for queued uploads, and for retrying and listing queued
- * writes: send when the owner is signed in (or it was a guest's and that
- * guest signed in to an account), hold while nobody or nobody known is
- * signed in, discard when another user is signed in.
+ * The owner rule for queued writes and uploads: send when the owner is
+ * signed in, hold while nobody or nobody known is signed in, discard when
+ * another user is signed in. A guest's work is held while an account is
+ * signed in: it becomes the account's when the sign-in merged that guest
+ * (see `MutationQueue.settleOwners`).
  */
 export function ownerVerdict(
   owner: string | null,
@@ -191,10 +198,31 @@ export function ownerVerdict(
   if (current === undefined) return "hold";
   if (owner === current) return "send";
   if (current === null) return "hold";
-  if (typeof owner === "string" && owner.startsWith("guest_") && !current.startsWith("guest_")) {
-    return "send";
-  }
+  if (isGuestUser(owner) && !isGuestUser(current)) return "hold";
   return "discard";
+}
+
+/**
+ * The owner of work made before its session was known, when the server names
+ * `user` for the token with fingerprint `answered`; `undefined` = still not
+ * known. `made` is the fingerprint of the token in use when the work was
+ * made. Work made without a token belongs to the first user this run learns
+ * of, and to nobody signed in when a session was known before.
+ */
+export function pendingOwner(
+  made: string | null | undefined,
+  user: string | null,
+  answered: string | null | undefined,
+  first: boolean,
+): string | null | undefined {
+  if (made === undefined || answered === undefined || made === answered) return user;
+  if (made === null) return first ? user : null;
+  return undefined;
+}
+
+/** Whether a user id names a guest session's user. */
+export function isGuestUser(userId: string | null): boolean {
+  return userId !== null && userId.startsWith("guest_");
 }
 
 /** Whether an upload error is worth trying again later: no network, a
@@ -202,9 +230,16 @@ export function ownerVerdict(
  *  size was refused, a policy) is the server's answer. */
 export function isTransientUploadError(err: unknown): boolean {
   const status = (err as { status?: unknown })?.status;
-  if (typeof status !== "number") return true;
+  if (typeof status !== "number" || isSessionChangedError(err)) return true;
   // 401: the session lapsed; the upload waits for the next sign-in.
   return status >= 500 || status === 401 || status === 408 || status === 429;
+}
+
+/** The server resolved a request to another user than the one it was sent
+ *  for, and applied nothing. The work waits for the next session answer. */
+export function isSessionChangedError(err: unknown): boolean {
+  const { status, code } = (err ?? {}) as { status?: unknown; code?: unknown };
+  return status === 409 && code === "SESSION_CHANGED";
 }
 
 /** One queued upload as the outbox shows it. */
@@ -264,8 +299,18 @@ export class UploadRejectedError extends Error {
   }
 }
 
+function discardedError(localId: string): UploadRejectedError {
+  return new UploadRejectedError(
+    "The upload was discarded because the signed-in user changed.",
+    "DISCARDED",
+    localId,
+  );
+}
+
 /** What the upload manager needs from the sync engine. */
 export interface UploadManagerHost {
+  /** A transport that sends every request with the credentials that are
+   *  current now, whatever changes during the upload. */
   transport(): TransportConfig;
   /** The signed-in user (`null` = anonymous), or `undefined` while it is
    *  not known (no answer from the server yet this run, or a token change
@@ -273,6 +318,21 @@ export interface UploadManagerHost {
   currentOwner(): string | null | undefined;
   /** The user a new upload belongs to; `undefined` = not known yet. */
   ownerForNewUpload(): string | null | undefined;
+  /** The user whose files may be shown; `undefined` = not known yet. */
+  shownOwner(): string | null | undefined;
+  /** The `fingerprint` of the token in use (`null` = none). */
+  tokenMark(): string | null;
+  /** The active organization (`null` = none), or `undefined` while the
+   *  session is not known. */
+  tenant(): string | null | undefined;
+  /** The server answered that another user is signed in than the engine
+   *  knows. Read the session again; its answer calls `process`. */
+  sessionChanged(): void;
+  /** An upload of another tab came here. */
+  arrived(localId: string): void;
+  /** Whether the session was read after the upload came here. When not, the
+   *  engine reads it again; its answer calls `process`. */
+  readSince(localId: string): boolean;
   /** Only the leader tab uploads. */
   isLeader(): boolean;
   isRunning(): boolean;
@@ -299,6 +359,10 @@ export class UploadManager {
     Array<{ resolve: (f: UploadedFile) => void; reject: (e: UploadRejectedError) => void }>
   >();
   private running = false;
+  /** `process` was called while it ran: go through the queue again. */
+  private runAgain = false;
+  /** Uploads of this tab and this run whose owner is not known yet. */
+  private own = new Set<string>();
   private failureCount = 0;
   private retryScheduled = false;
   private _version = 0;
@@ -334,8 +398,17 @@ export class UploadManager {
       return;
     }
     const next = new Map(rows.map((r) => [r.localId, r]));
+    // An upload being sent keeps its live record.
+    if (this.sending && next.has(this.sending.localId)) {
+      next.set(this.sending.localId, this.sending);
+    }
+    for (const id of next.keys()) {
+      if (this.host.isLeader() && this.host.isRunning() && !this.records.has(id)) this.host.arrived(id);
+    }
     for (const id of this.records.keys()) {
-      if (!next.has(id)) this.revoke(id);
+      if (next.has(id)) continue;
+      this.revoke(id);
+      this.own.delete(id);
     }
     this.records = next;
     this.changed();
@@ -350,10 +423,13 @@ export class UploadManager {
     return this.records.get(localId);
   }
 
-  /** Bytes waiting on the device. */
+  /** Bytes waiting on the device, without the hidden uploads whose owner
+   *  is not known: nobody at the device can send or delete those. */
   queuedBytes(): number {
     let total = 0;
-    for (const r of this.records.values()) total += r.size;
+    for (const r of this.records.values()) {
+      if (!r.ownerPending || this.visible(r)) total += r.size;
+    }
     return total;
   }
 
@@ -392,10 +468,31 @@ export class UploadManager {
       createdAt: Date.now(),
       status: "pending",
     };
-    if (owner === undefined) record.ownerPending = true;
+    if (owner === undefined) {
+      record.ownerPending = true;
+      record.ownerToken = this.host.tokenMark();
+      this.own.add(localId);
+    } else {
+      record.tenant = this.host.tenant();
+    }
     // Stored before the call returns: a page closed right after this keeps
     // the file.
-    await this.store.put(record);
+    try {
+      await this.store.put(record);
+    } catch (err) {
+      this.own.delete(localId);
+      throw err;
+    }
+    // The session can answer or change during the write.
+    const ownerNow = this.host.ownerForNewUpload();
+    if (record.ownerPending && ownerNow !== undefined) {
+      if (this.settlePending(record, ownerNow, this.host.tokenMark(), true)) {
+        await this.store.put(record);
+      }
+    } else if (!record.ownerPending && ownerNow !== undefined && ownerNow !== record.owner) {
+      await this.store.delete(localId);
+      throw discardedError(localId);
+    }
     this.records.set(localId, record);
     const done = new Promise<UploadedFile>((resolve, reject) => {
       const list = this.waiters.get(localId) ?? [];
@@ -415,11 +512,53 @@ export class UploadManager {
     return { localId, ref, localUrl: this.localUrl(localId), done };
   }
 
+  /** An answer for the session can name the owner: the upload has a token
+   *  mark, or this tab queued it in this run. */
+  private canSettle(record: QueuedUpload): boolean {
+    return typeof record.ownerToken === "string" || this.own.has(record.localId);
+  }
+
+  /** Whether the person at this device may see a queued upload: its owner
+   *  is signed in, or it was queued with the token in use now. */
+  visible(record: QueuedUpload): boolean {
+    if (record.ownerPending) {
+      return (
+        this.canSettle(record) &&
+        pendingOwner(record.ownerToken, null, this.host.tokenMark(), true) !== undefined
+      );
+    }
+    return ownerVerdict(record.owner, this.host.shownOwner()) === "send";
+  }
+
+  /** Give an upload whose owner was pending to the user the server named
+   *  for `token`, when it is theirs. */
+  private settlePending(
+    record: QueuedUpload,
+    user: string | null,
+    token: string | null | undefined,
+    first: boolean,
+  ): boolean {
+    const owner = pendingOwner(record.ownerToken, user, token, first);
+    if (owner === undefined) return false;
+    record.owner = owner;
+    delete record.ownerPending;
+    delete record.ownerToken;
+    if (owner === user) record.tenant = this.host.tenant();
+    this.own.delete(record.localId);
+    return true;
+  }
+
+  /** The upload may be sent in the organization that is active now. */
+  private inItsTenant(record: QueuedUpload): boolean {
+    return record.tenant === undefined || record.tenant === this.host.tenant();
+  }
+
   /** An object URL for a queued file, or null. */
   localUrl(localId: string): string | null {
+    const record = this.records.get(localId);
+    if (record && !this.visible(record)) return null;
     const cached = this.objectUrls.get(localId);
     if (cached) return cached;
-    const record = this.records.get(localId);
     if (!record || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
       return null;
     }
@@ -449,18 +588,62 @@ export class UploadManager {
 
   private async remove(localId: string): Promise<void> {
     this.records.delete(localId);
+    this.own.delete(localId);
     this.revoke(localId);
     await this.store.delete(localId);
   }
 
-  /** Stamp uploads made before anyone was known to be signed in. */
-  async stampPendingOwner(owner: string | null): Promise<void> {
+  /**
+   * `user` is signed in, with the token whose fingerprint is `token`.
+   * Uploads queued with that token before this was known are theirs (see
+   * `pendingOwner`); one that no answer can settle stays stored, hidden and
+   * not sent. Theirs are also those of guest `merged`, which the
+   * sign-in merged into the account. The object URLs of another user's
+   * files stop working at once.
+   */
+  async settleOwners(
+    user: string | null,
+    merged?: string,
+    token?: string | null,
+    first = true,
+  ): Promise<void> {
+    const changed: QueuedUpload[] = [];
     for (const r of this.records.values()) {
-      if (!r.ownerPending) continue;
-      r.owner = owner;
-      delete r.ownerPending;
+      if (r.ownerPending) {
+        // The leader stores the uploads of other tabs and earlier runs.
+        const own = this.own.has(r.localId);
+        if (!this.canSettle(r) || (!own && !this.host.isLeader())) continue;
+        if (!this.settlePending(r, user, token, first)) continue;
+        changed.push(r);
+      } else if (merged !== undefined && r.owner === merged) {
+        // The leader stores it: it may have sent and deleted it by now.
+        if (this.host.isLeader()) changed.push(r);
+        r.owner = user;
+        // The guest's organization is not the account's.
+        delete r.tenant;
+      } else {
+        continue;
+      }
+      this._version += 1;
+    }
+    for (const [localId, url] of [...this.objectUrls]) {
+      const record = this.records.get(localId);
+      if (!record || this.visible(record)) continue;
+      this.objectUrls.delete(localId);
+      URL.revokeObjectURL(url);
+    }
+    if (changed.length === 0) return;
+    this.changed();
+    for (const r of changed) {
+      // The leader settles this tab's uploads too, and can have sent and
+      // deleted one by now.
+      if (!this.host.isLeader()) {
+        const stored = (await this.store.list()).find((s) => s.localId === r.localId);
+        if (!stored?.ownerPending) continue;
+      }
       await this.store.put(r);
     }
+    this.host.broadcast();
   }
 
   /**
@@ -470,35 +653,62 @@ export class UploadManager {
    * refuses is marked failed and not tried again until `retry`.
    */
   async process(): Promise<void> {
-    if (this.running || !this.host.isLeader() || !this.host.isRunning()) return;
+    if (!this.host.isLeader() || !this.host.isRunning()) return;
+    if (this.running) {
+      this.runAgain = true;
+      return;
+    }
     this.running = true;
-    let changed = false;
     try {
-      for (const record of this.list()) {
-        if (!this.records.has(record.localId) || record.status !== "pending") continue;
-        if (record.ownerPending) continue;
+      do {
+        this.runAgain = false;
+        await this.processOnce();
+      } while (this.runAgain && this.host.isLeader() && this.host.isRunning());
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** The upload being sent. */
+  private sending: QueuedUpload | null = null;
+
+  private async processOnce(): Promise<void> {
+    let changed = false;
+    // Loaded, or queued in another tab, after the session answered.
+    const user = this.host.currentOwner();
+    const token = this.host.tokenMark();
+    if (user !== undefined && token !== null) await this.settleOwners(user, undefined, token, false);
+    try {
+      for (const { localId } of this.list()) {
+        const record = this.records.get(localId);
+        if (!record || record.ownerPending) continue;
         const verdict = ownerVerdict(record.owner, this.host.currentOwner());
         if (verdict === "hold") continue;
         if (verdict === "discard") {
+          if (!this.host.readSince(localId)) continue;
           await this.remove(record.localId);
           changed = true;
-          const error = new UploadRejectedError(
-            "The upload was discarded because the signed-in user changed.",
-            "DISCARDED",
-            record.localId,
-          );
-          console.warn(`[sync] ${error.message} (${record.filename})`);
+          const error = discardedError(record.localId);
+          console.warn(`[sync] ${error.message} (${record.localId})`);
           this.settle(record.localId, { error });
           continue;
         }
+        if (record.status !== "pending" || !this.inItsTenant(record)) continue;
         if (!record.uploaded) {
+          this.sending = record;
           try {
             record.uploaded = await uploadBytes(this.host.transport(), record.blob, {
               filename: record.filename,
               contentType: record.contentType,
               visibility: record.visibility,
+              expectedUser: record.owner,
+              expectedTenant: this.host.tenant(),
             });
           } catch (err) {
+            if (isSessionChangedError(err)) {
+              this.host.sessionChanged();
+              break;
+            }
             if (isTransientUploadError(err)) {
               this.scheduleRetry();
               break;
@@ -514,11 +724,18 @@ export class UploadManager {
               error: new UploadRejectedError(message, code, record.localId),
             });
             continue;
+          } finally {
+            this.sending = null;
           }
           this.failureCount = 0;
           // Remember the confirmed file before attaching, so a restart
           // here attaches instead of uploading a second copy.
           await this.store.put(record);
+        }
+        // Another user or organization can be active since the upload began.
+        // The next pass decides what happens to the file.
+        if (ownerVerdict(record.owner, this.host.currentOwner()) !== "send" || !this.inItsTenant(record)) {
+          continue;
         }
         const file = record.uploaded;
         const patch: Record<string, unknown> = { [record.attach.field]: file.id };
@@ -529,7 +746,6 @@ export class UploadManager {
         this.settle(record.localId, { file });
       }
     } finally {
-      this.running = false;
       if (changed) {
         this.changed();
         this.host.broadcast();

@@ -58,7 +58,7 @@ describe("codex round-6: mutations-acked broadcast filters by status", () => {
       broadcastToTabs(payload: unknown): void;
       request<T>(method: string, path: string, body?: unknown): Promise<T>;
       mutations: {
-        add(change: unknown): string;
+        add(change: unknown, prevRow: undefined, owner: string): string;
       };
       push(): Promise<void>;
     };
@@ -111,14 +111,14 @@ describe("codex round-6: mutations-acked broadcast filters by status", () => {
       row_id: "good",
       kind: "insert",
       data: { id: "good", text: "ok" },
-    });
+    }, undefined, "u1");
     engine.mutations.add({
       op_id: "op-bad",
       entity: "Todo",
       row_id: "bad",
       kind: "insert",
       data: { id: "bad", text: "boom" },
-    });
+    }, undefined, "u1");
 
     await engine.push();
     await env.flush();

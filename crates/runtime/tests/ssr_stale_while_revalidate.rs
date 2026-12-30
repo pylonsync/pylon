@@ -56,7 +56,7 @@ impl pylon_router::FnOps for StubFnOps {
         _component: &str,
         _layouts: Vec<String>,
         _route_path: &str,
-        _url: &str,
+        url: &str,
         _host: &str,
         _params: serde_json::Value,
         _search_params: serde_json::Value,
@@ -73,6 +73,9 @@ impl pylon_router::FnOps for StubFnOps {
             cookies.is_empty(),
             "a render reached the cache path with cookies"
         );
+        // Every spelling of the page's path shares its cache entry, so the
+        // page renders for one spelling only.
+        assert_eq!(url, "/");
         let n = RENDERS.fetch_add(1, Ordering::SeqCst) + 1;
         std::thread::sleep(Duration::from_millis(RENDER_MS));
         let gone = GONE.load(Ordering::SeqCst);
@@ -325,4 +328,5 @@ fn an_expired_page_is_served_at_once_and_rendered_again_in_the_background() {
     let (head, body, _) = get(port, "");
     assert!(head.starts_with("http/1.1 404"), "{head}");
     assert!(body.contains("no such page"), "{body}");
+    assert_eq!(get_status(port, "///?utm=1", "localhost"), Some(404));
 }

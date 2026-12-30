@@ -62,6 +62,8 @@ export interface TransportHost {
   readonly baseUrl: string;
   /** Optional explicit WS URL — overrides the derived one. */
   readonly wsUrl?: string;
+  /** Optional explicit SSE URL. Overrides the derived one. */
+  readonly sseUrl?: string;
   /** WS keepalive interval. Default is implementation-defined; the
    *  engine accepts `pingIntervalMs` from config to tune broadcast
    *  latency on single-threaded server fallbacks. */

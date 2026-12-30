@@ -274,9 +274,11 @@ pub fn mirror_external_orgs(
                 let slug = slug_field.zip(external.slug.as_deref().filter(|s| !s.is_empty()));
                 match orgs.create_external(&external.name, field, &external.id, slug, user_id) {
                     Some(org) => {
-                        orgs.add_member(&org.id, user_id, role);
                         report.created += 1;
-                        report.joined += 1;
+                        match orgs.add_member(&org.id, user_id, role) {
+                            Ok(joined) => report.joined += usize::from(joined),
+                            Err(e) => change_failed(&mut report, &org.id, e),
+                        }
                     }
                     None => report.failed += 1,
                 }
@@ -289,10 +291,10 @@ pub fn mirror_external_orgs(
                     report.failed += 1;
                 }
             }
-            MirrorStep::Join { org_id, role } => {
-                orgs.add_member(&org_id, user_id, role);
-                report.joined += 1;
-            }
+            MirrorStep::Join { org_id, role } => match orgs.add_member(&org_id, user_id, role) {
+                Ok(joined) => report.joined += usize::from(joined),
+                Err(e) => change_failed(&mut report, &org_id, e),
+            },
             MirrorStep::SetRole { org_id, role } => {
                 match orgs.mirror_role(&org_id, user_id, role) {
                     Ok(true) => report.role_changed += 1,

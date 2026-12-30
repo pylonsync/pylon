@@ -12,7 +12,7 @@
 //! intercepts both emails).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -215,8 +215,10 @@ impl VerificationBackend for InMemoryVerificationBackend {
     }
 }
 
+/// A clone uses the same stored tokens.
+#[derive(Clone)]
 pub struct VerificationStore {
-    backend: Box<dyn VerificationBackend>,
+    backend: Arc<dyn VerificationBackend>,
 }
 
 impl Default for VerificationStore {
@@ -284,7 +286,9 @@ impl VerificationStore {
     }
 
     pub fn with_backend(backend: Box<dyn VerificationBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend: backend.into(),
+        }
     }
 
     /// Mint + store a token. Returns the plaintext (caller emails it
@@ -303,6 +307,19 @@ impl VerificationStore {
             tracing::error!("[auth] storing a {} token failed: {e}", kind.as_str());
         }
         minted
+    }
+
+    /// [`mint`](Self::mint) that fails when the token could not be stored.
+    pub fn try_mint(
+        &self,
+        kind: TokenKind,
+        email: &str,
+        user_id: Option<String>,
+        payload: Option<String>,
+    ) -> Result<MintedToken, String> {
+        let minted = Self::new_token(kind, email, user_id, payload);
+        self.backend.put(&minted.token)?;
+        Ok(minted)
     }
 
     /// Mint a token for `user_id` that replaces their earlier ones of `kind`.
@@ -362,15 +379,14 @@ impl VerificationStore {
         self.consume_checked(plaintext, expected_kind, None)
     }
 
-    /// Whether [`consume`](Self::consume) would accept the token now. Another
-    /// request can still use it first. For work to skip on a bad token.
+    /// The token, if [`consume`](Self::consume) would accept it now. Another
+    /// request can still use it first. For checks that must not use it up.
     pub fn check(
         &self,
         plaintext: &str,
         expected_kind: TokenKind,
-    ) -> Result<(), VerificationError> {
+    ) -> Result<VerificationToken, VerificationError> {
         self.find_live(plaintext, expected_kind, now_secs())
-            .map(|_| ())
     }
 
     /// [`consume`](Self::consume) a token that must belong to `user_id`.

@@ -51,7 +51,7 @@ curl -X POST https://your-app/api/auth/api-keys \
   }'
 ```
 
-`scopes` is an optional free-form string. `expires_at` is an optional unix timestamp (seconds). API-key auth cannot create keys; a real session is required (`403 API_KEY_AUTH_FORBIDDEN` otherwise). A leaked key cannot create more keys.
+`scopes` is an optional free-form string. `expires_at` is an optional unix timestamp in whole seconds. It must be in the future and less than 10 years ahead; any other value gets `400 INVALID_EXPIRES_AT`. API-key auth cannot create keys; a real session is required (`403 API_KEY_AUTH_FORBIDDEN` otherwise). A leaked key cannot create more keys.
 
 Response (200):
 
@@ -81,6 +81,8 @@ curl -X POST https://your-app/api/fn/processStripeEvent \
 ```
 
 The runtime resolves the key with a constant-time hash comparison. It produces an `AuthContext` with the key owner's `userId`. Pylon does not interpret or enforce the key's `scopes` (see below).
+
+A key that does not exist, has expired or was revoked gets `401`. When Pylon cannot read the key store, the answer is `503 CREDENTIAL_CHECK_FAILED`: the key may still be valid, so send the request again. A key of a user who was deactivated through [SCIM](/auth/scim#deactivated-users) gets `401 ACCOUNT_DEACTIVATED`.
 
 ## Scopes
 

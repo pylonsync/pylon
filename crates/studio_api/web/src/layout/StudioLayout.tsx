@@ -9,6 +9,7 @@ import { ThemeProvider } from "@/layout/ThemeProvider";
 import { resolveNav } from "@/layout/resolve-nav";
 import { loadCounts } from "@/lib/counts";
 import { MANIFEST } from "@/lib/pylon";
+import { signOut } from "@/lib/sign-out";
 import type { StudioConfig } from "@/lib/studio-config";
 import { LockedPage } from "@/pages/Locked";
 
@@ -125,7 +126,7 @@ export function StudioLayout({
 							<LockedPage
 								title="Your session ended"
 								description="Sign in again to continue."
-								action={{ label: "Sign in", href: "/studio/logout" }}
+								action={{ label: "Sign in", onClick: signOut }}
 							/>
 						) : (
 							children

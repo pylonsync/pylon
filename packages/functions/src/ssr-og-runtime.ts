@@ -150,5 +150,14 @@ export async function renderOgImage(
 		fitTo: { mode: "width", value: width },
 		font: { loadSystemFonts: false },
 	});
-	return resvg.render().asPng();
+	try {
+		const image = resvg.render();
+		try {
+			return image.asPng();
+		} finally {
+			image.free();
+		}
+	} finally {
+		resvg.free();
+	}
 }

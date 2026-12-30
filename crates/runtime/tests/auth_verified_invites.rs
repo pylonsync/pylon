@@ -476,3 +476,155 @@ fn accept_works_when_the_invite_entity_has_no_accepted_by_field() {
     let invite = rt.get_by_id("OrgInvite", &invite_id).unwrap().unwrap();
     assert!(invite.get("acceptedByUserId").is_none(), "{invite}");
 }
+
+/// The raw answer to a request a browser would send.
+fn browse(port: u16, method: &str, path: &str, token: Option<&str>) -> String {
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\n{auth}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok();
+    raw
+}
+
+/// An org of a new user, and the token of an invite to `email`.
+fn org_with_invite(port: u16, rt: &Runtime, name: &str, email: &str) -> (String, String, String) {
+    let (_, owner) = session_for(port, rt, &format!("owner-of-{email}"), true);
+    let body = serde_json::json!({ "name": name }).to_string();
+    let (status, org) = call(port, "POST", "/api/auth/orgs", Some(&owner), &body);
+    assert!(status < 300, "{org}");
+    let org_id = org["id"].as_str().unwrap().to_string();
+    let (status, invite) = call(
+        port,
+        "POST",
+        &format!("/api/auth/orgs/{org_id}/invites"),
+        Some(&owner),
+        &serde_json::json!({ "email": email, "role": "member" }).to_string(),
+    );
+    assert!(status < 300, "{invite}");
+    let token = invite["token"].as_str().unwrap().to_string();
+    (org_id, owner, token)
+}
+
+#[test]
+fn opening_an_invite_link_joins_nobody() {
+    let (port, rt) = start();
+    let (org_id, _, token) = org_with_invite(port, &rt, "Smith & <b>Sons</b>", "gail@dealer.test");
+    let path = format!("/api/auth/invites/{token}/accept");
+    let signed_out = browse(port, "GET", &path, None);
+    assert!(
+        signed_out.contains(&format!("/login?next={path}")),
+        "{signed_out}"
+    );
+
+    let (gail, gail_tok) = session_for(port, &rt, "gail@dealer.test", false);
+    let page = browse(port, "GET", &path, Some(&gail_tok));
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.to_lowercase().contains("content-type: text/html"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Join Smith &amp; &lt;b&gt;Sons&lt;/b&gt;"),
+        "{page}"
+    );
+    assert!(page.contains("gail@dealer.test"), "{page}");
+    assert!(!members(&rt, &org_id).contains(&gail));
+
+    // Another account sees nothing of the org.
+    let (_, other) = session_for(port, &rt, "other@dealer.test", true);
+    let refused = browse(port, "GET", &path, Some(&other));
+    assert!(refused.contains("invite_error=WRONG_EMAIL"), "{refused}");
+    assert!(!refused.contains("Smith"), "{refused}");
+
+    // The button of the page.
+    let done = browse(port, "POST", &path, Some(&gail_tok));
+    assert!(done.contains("/?invite=accepted"), "{done}");
+    assert!(members(&rt, &org_id).contains(&gail));
+    // Opened again.
+    let again = browse(port, "GET", &path, Some(&gail_tok));
+    assert!(again.contains("/?invite=already_accepted"), "{again}");
+}
+
+/// A key works with the user's data. Their memberships and their sessions
+/// are for the user.
+#[test]
+fn an_api_key_reads_no_invites_and_ends_no_sessions() {
+    let (port, rt) = start();
+    let (org_id, _, _) = org_with_invite(port, &rt, "Lot 20", "hana@dealer.test");
+    let (hana, session) = session_for(port, &rt, "hana@dealer.test", true);
+    let (status, key) = call(
+        port,
+        "POST",
+        "/api/auth/api-keys",
+        Some(&session),
+        r#"{"name":"k"}"#,
+    );
+    assert_eq!(status, 200, "{key}");
+    let key = key["key"].as_str().unwrap();
+    let (_, mine) = call(port, "GET", "/api/auth/invites/mine", Some(&session), "");
+    let accept = format!(
+        "/api/auth/invites/by-id/{}/accept",
+        mine[0]["id"].as_str().unwrap()
+    );
+    for (method, path) in [
+        ("GET", "/api/auth/invites/mine"),
+        ("POST", accept.as_str()),
+        ("DELETE", "/api/auth/sessions"),
+    ] {
+        let (status, refused) = call(port, method, path, Some(key), "");
+        assert_eq!(status, 403, "{method} {path}: {refused}");
+        assert_eq!(refused["error"]["code"], "API_KEY_AUTH_FORBIDDEN");
+    }
+    assert!(!members(&rt, &org_id).contains(&hana));
+    let (_, me) = call(port, "GET", "/api/auth/me", Some(&session), "");
+    assert_eq!(me["user_id"], hana.as_str());
+}
+
+#[test]
+fn an_api_key_expires_when_it_was_asked_to_or_is_not_made() {
+    let (port, rt) = start();
+    let (_, session) = session_for(port, &rt, "ivan@dealer.test", true);
+    let create = |body: serde_json::Value| {
+        call(
+            port,
+            "POST",
+            "/api/auth/api-keys",
+            Some(&session),
+            &body.to_string(),
+        )
+    };
+    for at in [
+        serde_json::json!("2027-01-01"),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!(1_000),
+        serde_json::json!(1_900_000_000_000u64),
+    ] {
+        let (status, refused) = create(serde_json::json!({ "name": "k", "expires_at": at }));
+        assert_eq!(status, 400, "{at}: {refused}");
+        assert_eq!(refused["error"]["code"], "INVALID_EXPIRES_AT");
+    }
+    assert_eq!(
+        create(serde_json::json!({ "name": "k", "scopes": ["a"] })).0,
+        400
+    );
+    let (_, listed) = call(port, "GET", "/api/auth/api-keys", Some(&session), "");
+    assert_eq!(listed, serde_json::json!([]));
+
+    let (status, key) = create(serde_json::json!({ "name": "k", "expires_at": null }));
+    assert_eq!(status, 200, "{key}");
+    let path = format!("/api/auth/api-keys/{}", key["id"].as_str().unwrap());
+    let (_, other) = session_for(port, &rt, "judy@dealer.test", true);
+    assert_eq!(call(port, "DELETE", &path, Some(&other), "").0, 404);
+    let (status, gone) = call(port, "DELETE", &path, Some(&session), "");
+    assert_eq!((status, &gone["revoked"]), (200, &serde_json::json!(true)));
+    assert_eq!(call(port, "DELETE", &path, Some(&session), "").0, 404);
+}

@@ -829,3 +829,42 @@ fn heartbeat_reports_membership_without_an_event() {
 
     let _ = watcher.close(None);
 }
+
+/// JSON nested as deep as the parser allows is an ordinary message: the
+/// connection's thread has the stack to read it. An overflow would end the
+/// whole process, so this test's failure is an abort.
+#[test]
+fn deeply_nested_messages_do_not_overflow_the_connection_thread() {
+    let (port, _rt) = start_server();
+    let nested = format!("{}{}", "[".repeat(126), "]".repeat(126));
+    // The main port and the dedicated WebSocket port.
+    for url in [
+        format!("ws://127.0.0.1:{port}/api/sync/ws"),
+        format!("ws://127.0.0.1:{}/", port + 1),
+    ] {
+        let stream = TcpStream::connect(
+            url.trim_start_matches("ws://")
+                .split('/')
+                .next()
+                .expect("host"),
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (mut ws, _) = client(url.as_str().into_client_request().unwrap(), stream).unwrap();
+        for kind in ["presence", "topic", "reactive-subscribe", "unknown"] {
+            ws.send(Message::Text(format!(
+                r#"{{"type":"{kind}","sub_id":"s","fn_name":"f","args":{nested},"data":{nested}}}"#
+            )))
+            .unwrap();
+        }
+        ws.send(Message::Text(r#"{"type":"ping"}"#.into())).unwrap();
+        loop {
+            match ws.read().unwrap() {
+                Message::Text(text) if text.contains("pong") => break,
+                _ => {}
+            }
+        }
+    }
+}

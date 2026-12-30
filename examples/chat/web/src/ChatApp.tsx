@@ -1143,7 +1143,7 @@ function CreateChannelModal({
       if (res?.channelId) onCreated(res.channelId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (/UNIQUE constraint/i.test(msg)) {
+      if (/already exists/i.test(msg)) {
         setErr(`#${cleaned} already exists`);
       } else if (/INVALID_NAME|lowercase/i.test(msg)) {
         setErr("Use lowercase letters, numbers, and dashes only.");
@@ -2945,7 +2945,7 @@ function ChannelDetailsModal({
       setEditing(false);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (/UNIQUE constraint/i.test(msg)) {
+      if (/already exists/i.test(msg)) {
         setErr(`#${name} already exists`);
       } else if (/INVALID_NAME|lowercase/i.test(msg)) {
         setErr("Use lowercase letters, numbers, and dashes only.");

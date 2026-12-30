@@ -49,13 +49,15 @@ Response:
 { "nonce": "abc123def456..." }
 ```
 
-The nonce is bound to the address. Using a nonce minted for one address against a different address fails verification. The nonce is single-use and short-lived.
+The nonce is bound to the address. Using a nonce minted for one address against a different address fails verification. The nonce is single-use and valid for 5 minutes. A second request for the same address gets its own nonce, and the first one stays valid. While an update from Pylon 0.22.110 or earlier rolls out, a nonce works only on servers of the version that made it. If the verification fails, request a new nonce and sign again.
 
 Errors:
 
 | Status | Code | Reason |
 | --- | --- | --- |
 | 400 | `INVALID_ADDRESS` | Not `0x` + exactly 40 hex chars |
+| 429 | `RATE_LIMITED` | More than 30 requests a minute from one IP address (`PYLON_AUTH_NONCE_IP_PER_MIN`) |
+| 503 | `SIWE_NONCE_FAILED` | The database could not store the nonce. Try again |
 
 ### 2. Build and sign the message
 
@@ -123,7 +125,7 @@ Errors:
 Pylon validates:
 
 - **Signature recovery:** secp256k1 ECDSA and a Keccak-256 hash of the EIP-191 prefix (`\x19Ethereum Signed Message:\n<len>`) followed by the message recover a 20-byte address. It must match `message.address`, case-insensitive.
-- **Nonce:** the nonce must exist in the nonce store, bind to `message.address`, and be single-use. Pylon consumes it on first verify.
+- **Nonce:** the nonce must exist in the nonce store, bind to `message.address`, and be single-use. Pylon uses it up when a sign-in with it succeeds.
 - **Domain:** `message.domain` must be one of the app's own domains: the host of `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` or `PYLON_TRUSTED_ORIGINS` entry, or a platform domain of the app. Include the port when the site has one. In dev mode, `localhost` on any port is accepted.
 - **Customer domains:** on a [customer domain](/ssr/customer-domains), the message must name the host that receives the request, with the port when it is not 443. A message for one customer domain does not sign in on another domain or on your own hosts. For your own hosts, the sign-in page and the API can be on two of them.
 - **Issued and expiration:** if `message.expirationTime` is set, it must be in the future. If `message.notBefore` is set, it must be in the past.
@@ -134,7 +136,7 @@ Pylon lowercases the recovered address before lookup and storage. This makes che
 
 - **secp256k1 and Keccak-256:** Pylon uses the `k256` crate, the same audited primitives Ethereum uses.
 - **Nonce binding to address:** using `nonce-for-A` to sign in as B fails verification.
-- **Single-use nonces:** Pylon consumes each nonce on first verify, regardless of success.
+- **Single-use nonces:** one nonce signs in once. A message with a bad signature does not use up the nonce.
 - **Domain pinning:** Pylon refuses a message signed for a domain that is not the app's, so a signature made for another site cannot sign in here. It does not stop a phishing page that asks the user to sign a message naming your domain; the wallet's own domain warning covers that.
 - **Expiration enforcement:** Pylon honors `expirationTime` and `notBefore`.
 - **EIP-191 prefix:** Pylon applies it correctly, which defeats signature reuse from any other Ethereum-signed payload.

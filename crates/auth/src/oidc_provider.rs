@@ -293,39 +293,24 @@ impl OidcKeyStore {
     /// hold an Arc<OidcKeyStore> for the lifetime of the runtime
     /// (cached at startup, never re-read).
     pub fn load_or_generate(path: &std::path::Path) -> Result<Self, String> {
-        if path.exists() {
-            let pem = std::fs::read_to_string(path)
-                .map_err(|e| format!("read OIDC key {path:?}: {e}"))?;
-            let private = RsaPrivateKey::from_pkcs8_pem(&pem)
-                .map_err(|e| format!("parse OIDC key {path:?}: {e}"))?;
-            let public = RsaPublicKey::from(&private);
-            let kid = derive_kid(&public);
-            return Ok(Self {
-                private,
-                public,
-                kid,
-            });
+        let stored = pylon_kernel::secret_file::load_or_create(path, || {
+            let private =
+                RsaPrivateKey::new(&mut rand::thread_rng(), 2048).map_err(std::io::Error::other)?;
+            let pem = private
+                .to_pkcs8_pem(LineEnding::LF)
+                .map_err(std::io::Error::other)?;
+            Ok(pem.as_bytes().to_vec())
+        })
+        .map_err(|e| format!("load or create OIDC key {path:?}: {e}"))?;
+        if let Some(e) = &stored.not_private {
+            tracing::warn!(
+                "[oidc] other users of this machine may be able to read the signing key {path:?}: its permissions could not be changed: {e}. Give the file mode 0400 or 0600."
+            );
         }
-        // First start — mint a fresh RSA-2048 key, persist with
-        // owner-only perms, return.
-        let mut rng = rand::thread_rng();
-        let private =
-            RsaPrivateKey::new(&mut rng, 2048).map_err(|e| format!("generate OIDC key: {e}"))?;
-        let pem = private
-            .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|e| format!("encode OIDC key: {e}"))?;
-        // Ensure parent dir exists — `<data_dir>` may be the SQLite
-        // db dir which is already there, but a freshly-configured
-        // PYLON_OIDC_KEY_PATH could point at a nested location.
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create {parent:?}: {e}"))?;
-        }
-        std::fs::write(path, pem.as_str()).map_err(|e| format!("write OIDC key {path:?}: {e}"))?;
-        // Restrict to owner read/write only. Without this, anyone
-        // on the same host with read access to the data dir could
-        // exfiltrate the signing key and mint forged id_tokens.
-        pylon_kernel::secret_file::restrict_to_owner(path)
-            .map_err(|e| format!("restrict {path:?} to owner: {e}"))?;
+        let pem = std::str::from_utf8(&stored.secret)
+            .map_err(|e| format!("parse OIDC key {path:?}: {e}"))?;
+        let private = RsaPrivateKey::from_pkcs8_pem(pem)
+            .map_err(|e| format!("parse OIDC key {path:?}: {e}"))?;
         let public = RsaPublicKey::from(&private);
         let kid = derive_kid(&public);
         Ok(Self {
@@ -548,6 +533,7 @@ pub enum RefreshDenied {
 /// A refresh token that passed every check, with its grant.
 #[derive(Debug, Clone)]
 pub struct AcceptedRefresh {
+    token_hash: String,
     pub grant_id: String,
     pub user_id: String,
     pub client_id: String,
@@ -633,22 +619,30 @@ impl OidcProvider {
     }
 
     /// Issue an access token, plus a refresh token when `refresh_scopes`
-    /// is given and includes `offline_access`. Pass the grant id of the
-    /// refresh token being exchanged, or `None` to start a new grant.
+    /// is given and includes `offline_access`. Pass the refresh token being
+    /// exchanged, or `None` to start a new grant. The refresh token is
+    /// rotated in the step that stores the new ones: a refresh that fails
+    /// before that can be sent again later.
     ///
     /// `access_scopes` may be narrower than `refresh_scopes` (a refresh
     /// that asked for less); the refresh token keeps the grant's full
     /// scopes per RFC 6749 §6.
     pub fn issue_tokens(
         &self,
-        grant_id: Option<&str>,
+        refresh: Option<&AcceptedRefresh>,
         user_id: &str,
         client_id: &str,
         access_scopes: &[String],
         refresh_scopes: Option<&[String]>,
     ) -> Result<IssuedTokens, IssueError> {
-        let (grant_id, requires) = match grant_id {
-            Some(id) => (id.to_string(), IssueRequires::LiveGrant),
+        let (grant_id, requires) = match refresh {
+            Some(token) => (
+                token.grant_id.clone(),
+                IssueRequires::RefreshToken {
+                    hash: &token.token_hash,
+                    rotated_since: now_secs().saturating_sub(REFRESH_REUSE_GRACE_SECS),
+                },
+            ),
             None => (mint_random_token(), IssueRequires::Nothing),
         };
         self.issue(
@@ -728,8 +722,8 @@ impl OidcProvider {
         Ok(found.filter(|r| r.kind == OidcTokenKind::Access))
     }
 
-    /// Check a refresh token presented by `client_id` and rotate it.
-    /// On success the caller issues new tokens under the returned grant.
+    /// Check a refresh token presented by `client_id`. On success the caller
+    /// passes it to [`issue_tokens`](Self::issue_tokens), which rotates it.
     pub fn accept_refresh_token(
         &self,
         client_id: &str,
@@ -748,13 +742,10 @@ impl OidcProvider {
         if record.client_id != client_id {
             return Err(RefreshDenied::WrongClient);
         }
-        let rotated_at = match self.tokens.mark_rotated(&hash, now) {
-            Ok(Some(t)) => t,
-            // Revoked between the find and the update.
-            Ok(None) => return Err(RefreshDenied::Invalid),
-            Err(e) => return Err(RefreshDenied::Storage(e)),
-        };
-        if now > rotated_at + REFRESH_REUSE_GRACE_SECS {
+        if record
+            .rotated_at
+            .is_some_and(|t| now > t + REFRESH_REUSE_GRACE_SECS)
+        {
             let revoked = self
                 .tokens
                 .revoke_grant(&record.grant_id)
@@ -765,6 +756,7 @@ impl OidcProvider {
             });
         }
         Ok(AcceptedRefresh {
+            token_hash: hash,
             grant_id: record.grant_id,
             user_id: record.user_id,
             client_id: record.client_id,
@@ -935,6 +927,19 @@ pub fn verify_pkce(method: &str, code_verifier: &str, stored_challenge: &str) ->
     let hash = Sha256::digest(code_verifier.as_bytes());
     let computed = b64url(&hash);
     crate::constant_time_eq(computed.as_bytes(), stored_challenge.as_bytes())
+}
+
+/// Longest `nonce` or `scope` that an authorize request may have.
+pub const MAX_AUTHORIZE_VALUE_BYTES: usize = 512;
+
+/// Whether `challenge` can be an S256 challenge: a SHA-256 digest as 43
+/// base64url characters without padding (RFC 7636 §4.2).
+pub fn is_s256_challenge(challenge: &str) -> bool {
+    use base64::Engine;
+    challenge.len() == 43
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(challenge)
+            .is_ok_and(|digest| digest.len() == 32)
 }
 
 #[cfg(test)]
@@ -1290,14 +1295,36 @@ mod tests {
         assert_eq!(accepted.grant_id, first.grant_id);
         assert_eq!(accepted.user_id, "u1");
         assert_eq!(accepted.scopes, s);
-        // The same token again, inside the grace window: still accepted.
-        let again = p.accept_refresh_token("c1", &rt).unwrap();
-        assert_eq!(again.grant_id, first.grant_id);
         let second = p
-            .issue_tokens(Some(&accepted.grant_id), "u1", "c1", &s, Some(&s))
+            .issue_tokens(Some(&accepted), "u1", "c1", &s, Some(&s))
             .unwrap();
         assert_eq!(second.grant_id, first.grant_id);
         assert_ne!(second.refresh_token.as_deref(), Some(rt.as_str()));
+        // The same token again, inside the grace window: still accepted.
+        let again = p.accept_refresh_token("c1", &rt).unwrap();
+        assert_eq!(again.grant_id, first.grant_id);
+        p.issue_tokens(Some(&again), "u1", "c1", &s, Some(&s))
+            .unwrap();
+    }
+
+    /// The user or the orgs could not be read, so the client got no tokens.
+    /// It keeps the one it has, and its next try is not a late reuse.
+    #[test]
+    fn a_refresh_that_issues_nothing_leaves_the_token_unrotated() {
+        let store = std::sync::Arc::new(InMemoryOidcTokenStore::new());
+        let p = test_provider(store.clone());
+        let s = scopes("openid offline_access");
+        let first = p.issue_tokens(None, "u1", "c1", &s, Some(&s)).unwrap();
+        let rt = first.refresh_token.unwrap();
+        let rotated_at = || {
+            let row = store.find(&hash_token(&rt), now_secs()).unwrap();
+            row.unwrap().rotated_at
+        };
+        let accepted = p.accept_refresh_token("c1", &rt).unwrap();
+        assert_eq!(rotated_at(), None);
+        p.issue_tokens(Some(&accepted), "u1", "c1", &s, Some(&s))
+            .unwrap();
+        assert!(rotated_at().is_some());
     }
 
     #[test]
@@ -1307,13 +1334,17 @@ mod tests {
         let s = scopes("openid offline_access");
         let first = p.issue_tokens(None, "u1", "c1", &s, Some(&s)).unwrap();
         let rt = first.refresh_token.unwrap();
+        let accepted = p.accept_refresh_token("c1", &rt).unwrap();
         let next = p
-            .issue_tokens(Some(&first.grant_id), "u1", "c1", &s, Some(&s))
+            .issue_tokens(Some(&accepted), "u1", "c1", &s, Some(&s))
             .unwrap();
         // Rotated two minutes ago: past the grace window.
-        store
-            .mark_rotated(&hash_token(&rt), now_secs() - 2 * REFRESH_REUSE_GRACE_SECS)
-            .unwrap();
+        store.rotate_at(&hash_token(&rt), now_secs() - 2 * REFRESH_REUSE_GRACE_SECS);
+        assert_eq!(
+            p.issue_tokens(Some(&accepted), "u1", "c1", &s, Some(&s))
+                .unwrap_err(),
+            IssueError::Revoked
+        );
         match p.accept_refresh_token("c1", &rt) {
             Err(RefreshDenied::Reused { grant_id, revoked }) => {
                 assert_eq!(grant_id, first.grant_id);
@@ -1400,7 +1431,7 @@ mod tests {
                 p.revoke_token("c1", &first.access_token).unwrap();
             }
             assert!(
-                p.issue_tokens(Some(&accepted.grant_id), "u1", "c1", &s, Some(&s))
+                p.issue_tokens(Some(&accepted), "u1", "c1", &s, Some(&s))
                     .is_err(),
                 "an in-flight refresh must not restore a revoked grant"
             );

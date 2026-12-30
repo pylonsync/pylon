@@ -95,6 +95,8 @@ curl -X DELETE https://your-app/api/auth/trusted-devices \
   -H 'Authorization: Bearer pylon_token'
 ```
 
+The trusted devices of a user also end when the user replaces or disables TOTP, changes the password or resets it.
+
 Both responses include `revoked: <count>` for the number of records removed. Pylon also clears the current request's trust cookie with `Set-Cookie`, so the browser drops it immediately.
 
 ## Gating in your policies / handlers

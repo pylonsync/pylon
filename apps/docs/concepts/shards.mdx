@@ -132,6 +132,13 @@ The trait has these methods:
 `auth` carries `user_id`, `is_admin`, `roles`, `tenant_id`, and the verified
 ticket. Read ticket claims with `auth.claim("realm")`.
 
+The calls of one tick share a time budget of 100 ms. The inputs of one player
+use at most a tenth of it, and all inputs half. Inputs over that wait for the
+next tick. Ticket renewal works for 24 hours after the first ticket, while the
+user stays signed in. After that the client asks your function for a new one,
+so pass `ticket` as a function. A client with a fixed ticket stops with an error
+when its player moves to another shard then.
+
 A client that reads a shard over server-sent events sends its inputs with
 `POST /api/shards/<id>/input` and `{ "input": ..., "client_seq"?: ... }`. The
 input goes in as the caller's own subscriber. A client that joined with a
@@ -325,7 +332,8 @@ URL and the hashes, or 404 when WebTransport is off. On an app with
 several machines, each machine lists the hashes of every machine, and a
 session that reaches a machine without the shard is relayed to the
 machine that runs it. WebTransport sessions count against
-`PYLON_SHARD_WS_MAX_PER_IP` together with WebSockets.
+`PYLON_SHARD_WS_MAX_PER_IP` (500) and `PYLON_SHARD_WS_MAX_CONNECTIONS`
+together with WebSockets.
 
 In the client, `transport` picks the connection:
 
@@ -698,7 +706,8 @@ What happens:
 A ticket function (`ticket: (shardId) => ...`) gets the current shard, so a
 later reconnect asks for a ticket to the right one. The clients use the
 transfer frame's ticket until the new shard answers; a fixed `ticket`,
-which names the first shard, is not sent after a move.
+which names the first shard, is not sent after a move. A client with no
+`ticket` connects with its session once the transfer frame's ticket expires.
 
 A module asks for a move once per player: a move that failed is not tried
 again for 5 seconds, and one already in progress is skipped.

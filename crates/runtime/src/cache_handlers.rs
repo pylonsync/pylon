@@ -5,11 +5,26 @@
 //! the standalone cache server (`/cache`, `/pubsub/*`).
 
 use crate::pubsub::PubSubBroker;
-use pylon_plugin::builtin::cache::CachePlugin;
+use pylon_plugin::builtin::cache::{CachePlugin, MAX_TTL_SECS};
 
 // ---------------------------------------------------------------------------
 // Cache command dispatch
 // ---------------------------------------------------------------------------
+
+/// A lifetime in seconds from `field` of a command.
+fn ttl_field(data: &serde_json::Value, field: &str) -> Result<Option<u64>, (u16, String)> {
+    match data.get(field).and_then(|v| v.as_u64()) {
+        Some(seconds) if seconds > MAX_TTL_SECS => Err((
+            400,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("\"{field}\" is {seconds} seconds. The limit is {MAX_TTL_SECS}."),
+            })
+            .to_string(),
+        )),
+        seconds => Ok(seconds),
+    }
+}
 
 /// Handle a `POST /cache` (or `POST /api/cache`) request body.
 ///
@@ -36,7 +51,10 @@ pub fn handle_cache_command(cache: &CachePlugin, body: &str) -> (u16, String) {
     match cmd.as_str() {
         "SET" => {
             let value = data.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let ttl = data.get("ttl").and_then(|v| v.as_u64());
+            let ttl = match ttl_field(&data, "ttl") {
+                Ok(ttl) => ttl,
+                Err(refused) => return refused,
+            };
             cache.set(key, value, ttl);
             (200, serde_json::json!({"ok": true}).to_string())
         }
@@ -99,7 +117,10 @@ pub fn handle_cache_command(cache: &CachePlugin, body: &str) -> (u16, String) {
         }
         "SETNX" => {
             let value = data.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let ttl = data.get("ttl").and_then(|v| v.as_u64());
+            let ttl = match ttl_field(&data, "ttl") {
+                Ok(ttl) => ttl,
+                Err(refused) => return refused,
+            };
             let was_set = cache.setnx(key, value, ttl);
             (
                 200,
@@ -379,7 +400,10 @@ pub fn handle_cache_command(cache: &CachePlugin, body: &str) -> (u16, String) {
             )
         }
         "EXPIRE" => {
-            let seconds = data.get("seconds").and_then(|v| v.as_u64()).unwrap_or(0);
+            let seconds = match ttl_field(&data, "seconds") {
+                Ok(seconds) => seconds.unwrap_or(0),
+                Err(refused) => return refused,
+            };
             let ok = cache.expire(key, seconds);
             (
                 200,

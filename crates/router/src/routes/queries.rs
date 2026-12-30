@@ -2,7 +2,8 @@
 //! aggregate, graph query. All non-admin paths apply read-policy
 //! gates (entity-level + per-row).
 
-use crate::{json_error, json_error_safe, parse_json, RouterContext};
+use crate::mutate::denied_response;
+use crate::{json_error, json_error_safe, parse_json, query_failure_status, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::ChangeKind;
 
@@ -38,8 +39,15 @@ pub(crate) fn handle(
                     // `after_*` plugin hook of every write, as the entity
                     // API and sync push do. An update that left its row as
                     // it was has no event but still runs its hook.
-                    for write in &done.writes {
-                        if matches!(write.kind, ChangeKind::Delete) {
+                    for (at, write) in done.writes.iter().enumerate() {
+                        // A later write of the batch can put the row back.
+                        let gone = matches!(write.kind, ChangeKind::Delete)
+                            && !done.writes[at + 1..].iter().any(|later| {
+                                later.entity == write.entity
+                                    && later.id == write.id
+                                    && matches!(later.kind, ChangeKind::Insert)
+                            });
+                        if gone {
                             ctx.user_row_deleted(&write.entity, &write.id);
                         }
                     }
@@ -77,7 +85,10 @@ pub(crate) fn handle(
                     serde_json::json!({ "committed": false, "results": results }).to_string(),
                 ),
                 Err(crate::TransactError::Invalid(e)) => (400, json_error(&e.code, &e.message)),
-                Err(crate::TransactError::Store(e)) => (500, json_error(&e.code, &e.message)),
+                Err(crate::TransactError::Store(e)) => (
+                    crate::store_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                ),
             },
         );
     }
@@ -91,20 +102,9 @@ pub(crate) fn handle(
             .next()
             .unwrap_or("");
         if !entity.is_empty() && entity != "filtered" {
-            if let pylon_policy::PolicyResult::Denied {
-                policy_name,
-                reason,
-            } = ctx.policy_engine.check_entity_scan(entity, ctx.auth_ctx)
-            {
-                tracing::warn!("[policy] query {entity} denied by \"{policy_name}\": {reason}");
-                return Some((
-                    403,
-                    crate::json_error_with_hint(
-                        "POLICY_DENIED",
-                        "Access denied by policy",
-                        "Check your auth token or the policy rules in your schema",
-                    ),
-                ));
+            let scan = ctx.policy_engine.check_entity_scan(entity, ctx.auth_ctx);
+            if !scan.is_allowed() {
+                return Some(denied_response(&format!("query {entity}"), &scan));
             }
             let filter: serde_json::Value = match serde_json::from_str(body) {
                 Ok(v) => v,
@@ -143,21 +143,15 @@ pub(crate) fn handle(
                     let _exists_memo = pylon_policy::ExistsMemo::scope();
                     let manifest = ctx.store.manifest();
                     let auth_user = &manifest.auth.user;
+                    // Policy check runs against the RAW row so predicates
+                    // referencing `serverOnly` fields evaluate against
+                    // actual values.
+                    let rows = match crate::readable_rows(ctx, entity, rows) {
+                        Ok(rows) => rows,
+                        Err(failed) => return Some(failed),
+                    };
                     let allowed: Vec<serde_json::Value> = rows
                         .into_iter()
-                        .filter(|row| {
-                            // Policy check runs against the RAW row
-                            // so predicates referencing `serverOnly`
-                            // fields evaluate against actual values.
-                            matches!(
-                                ctx.policy_engine.check_entity_read(
-                                    entity,
-                                    ctx.auth_ctx,
-                                    Some(row),
-                                ),
-                                pylon_policy::PolicyResult::Allowed
-                            )
-                        })
                         // Project for the wire AFTER the policy
                         // check — strips User-entity secrets and any
                         // entity's `serverOnly` fields.
@@ -168,7 +162,10 @@ pub(crate) fn handle(
                         serde_json::to_string(&allowed).unwrap_or_else(|_| "[]".into()),
                     )
                 }
-                Err(e) => (400, json_error(&e.code, &e.message)),
+                Err(e) => (
+                    query_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                ),
             });
         }
     }
@@ -178,11 +175,12 @@ pub(crate) fn handle(
         let path = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = path.splitn(3, '/').collect();
         if parts.len() == 3 && method == HttpMethod::Get {
-            // Fetch the row FIRST, then run the policy against the
-            // actual row data. Without this, per-row policies like
-            // `auth.userId == data.createdBy` see `data` as null and
-            // ALWAYS deny — every lookup 403s for non-admin callers.
-            // Same pattern the GET /api/entities/:id/:field path uses.
+            // A caller with no read access to the entity is refused before
+            // the lookup. A rule about the row runs after it.
+            let scan = ctx.policy_engine.check_entity_scan(parts[0], ctx.auth_ctx);
+            if !scan.is_allowed() {
+                return Some(denied_response(&format!("lookup {}", parts[0]), &scan));
+            }
             if let Err(error) =
                 crate::require_public_field(ctx.store.manifest(), parts[0], parts[1])
             {
@@ -190,37 +188,36 @@ pub(crate) fn handle(
             }
             let row = match ctx.store.lookup(parts[0], parts[1], parts[2]) {
                 Ok(r) => r,
-                Err(e) => return Some((400, json_error(&e.code, &e.message))),
-            };
-            // Return 404 BEFORE the policy check when the row is
-            // missing — the existence of a row at this slug isn't
-            // policy-relevant, and the alternative (404 vs 403) leaks
-            // less information about other tenants' rows.
-            let row = match row {
-                Some(r) => r,
-                None => {
+                Err(e) => {
                     return Some((
-                        404,
-                        json_error(
-                            "NOT_FOUND",
-                            &format!("{}.{} = {} not found", parts[0], parts[1], parts[2]),
-                        ),
-                    ));
+                        query_failure_status(&e.code),
+                        json_error(&e.code, &e.message),
+                    ))
                 }
+            };
+            // A row the caller may not read gets the same answer as no row.
+            let not_found = || {
+                (
+                    404,
+                    json_error(
+                        "NOT_FOUND",
+                        &format!("{}.{} = {} not found", parts[0], parts[1], parts[2]),
+                    ),
+                )
+            };
+            let Some(row) = row else {
+                return Some(not_found());
             };
             let check = ctx
                 .policy_engine
                 .check_entity_read(parts[0], ctx.auth_ctx, Some(&row));
-            if let pylon_policy::PolicyResult::Denied {
-                policy_name,
-                reason,
-            } = check
-            {
-                tracing::warn!(
-                    "[policy] lookup on {} denied by \"{policy_name}\": {reason}",
-                    parts[0]
-                );
-                return Some((403, json_error("POLICY_DENIED", "Access denied by policy")));
+            if !check.is_allowed() {
+                let denied = denied_response(&format!("lookup {}", parts[0]), &check);
+                return Some(if check.is_lookup_failure() {
+                    denied
+                } else {
+                    not_found()
+                });
             }
             let manifest = ctx.store.manifest();
             let auth_user = &manifest.auth.user;
@@ -239,15 +236,8 @@ pub(crate) fn handle(
             let check = ctx
                 .policy_engine
                 .check_entity_read_aggregate(entity, ctx.auth_ctx);
-            if let pylon_policy::PolicyResult::Denied {
-                policy_name,
-                reason,
-            } = check
-            {
-                tracing::warn!(
-                    "[policy] aggregate on {entity} denied by \"{policy_name}\": {reason}"
-                );
-                return Some((403, json_error("POLICY_DENIED", "Access denied by policy")));
+            if !check.is_allowed() {
+                return Some(denied_response(&format!("aggregate {entity}"), &check));
             }
             let mut spec = match parse_json(body) {
                 Ok(v) => v,
@@ -287,7 +277,10 @@ pub(crate) fn handle(
                     200,
                     serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()),
                 ),
-                Err(e) => (400, json_error(&e.code, &e.message)),
+                Err(e) => (
+                    query_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                ),
             });
         }
     }
@@ -325,28 +318,35 @@ pub(crate) fn handle(
                 if let Err(error) = validate_public_graph(manifest, entity_name, opts) {
                     return Some(error);
                 }
+                if !ctx.auth_ctx.is_unscoped_admin() {
+                    if let Err(error) = validate_public_includes(manifest, entity_name, opts) {
+                        return Some(error);
+                    }
+                }
                 collect_graph_entities(entity_name, opts, manifest, &mut touched);
             }
             let _exists_memo = pylon_policy::ExistsMemo::scope();
             for entity_name in &touched {
-                if let pylon_policy::PolicyResult::Denied {
-                    policy_name,
-                    reason,
-                } = ctx
+                let check = ctx
                     .policy_engine
-                    .check_entity_read_aggregate(entity_name, ctx.auth_ctx)
-                {
-                    tracing::warn!(
-                        "[policy] graph query on {entity_name} denied by \"{policy_name}\": {reason}"
-                    );
-                    return Some((403, json_error("POLICY_DENIED", "Access denied by policy")));
+                    .check_entity_read_aggregate(entity_name, ctx.auth_ctx);
+                if !check.is_allowed() {
+                    return Some(denied_response(
+                        &format!("graph query {entity_name}"),
+                        &check,
+                    ));
                 }
             }
         }
 
         let mut result = match ctx.store.query_graph(&query) {
             Ok(r) => r,
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => {
+                return Some((
+                    query_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                ))
+            }
         };
         // Project every row for the wire BEFORE serialization — top-level
         // rows AND `include`d relation rows. `query_graph` returns raw
@@ -497,7 +497,7 @@ fn validate_public_aggregate(
     Ok(())
 }
 
-fn validate_public_graph(
+pub(crate) fn validate_public_graph(
     manifest: &pylon_kernel::AppManifest,
     entity: &str,
     options: &serde_json::Value,
@@ -521,6 +521,39 @@ fn validate_public_graph(
                 validate_public_graph(manifest, &relation.target, options)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Refuse an include that joins on a field clients may not read: the result
+/// shows which rows the field connects.
+pub(crate) fn validate_public_includes(
+    manifest: &pylon_kernel::AppManifest,
+    entity: &str,
+    options: &serde_json::Value,
+) -> Result<(), (u16, String)> {
+    let entities = &manifest.entities;
+    let (Some(includes), Some(definition)) = (
+        options.get("include").and_then(|value| value.as_object()),
+        entities.iter().find(|definition| definition.name == entity),
+    ) else {
+        return Ok(());
+    };
+    for (name, options) in includes {
+        let Some(relation) = definition.relations.iter().find(|r| r.name == *name) else {
+            continue;
+        };
+        let holder = if relation.many {
+            entities.iter().find(|e| e.name == relation.target)
+        } else {
+            Some(definition)
+        };
+        if let Some(holder) =
+            holder.filter(|e| e.fields.iter().any(|field| field.name == relation.field))
+        {
+            crate::require_public_field(manifest, &holder.name, &relation.field)?;
+        }
+        validate_public_includes(manifest, &relation.target, options)?;
     }
     Ok(())
 }
@@ -568,6 +601,23 @@ mod public_field_tests {
             result,
             json!({"Doc":[{"id":"a", "title":"root", "children":[{"id":"b", "children":[{"id":"c"}]}]}]})
         );
+    }
+
+    #[test]
+    fn an_include_over_a_hidden_field_is_refused() {
+        let mut manifest = manifest();
+        let nested = json!({"include":{"children":{"include":{"children":{}}}}});
+        assert!(validate_public_includes(&manifest, "Doc", &nested).is_ok());
+        manifest.entities[0].fields.push(ManifestField {
+            name: "parentId".into(),
+            server_only: true,
+            ..Default::default()
+        });
+        assert!(validate_public_includes(&manifest, "Doc", &nested).is_err());
+        manifest.entities[0].relations[0].many = false;
+        assert!(validate_public_includes(&manifest, "Doc", &nested).is_err());
+        manifest.entities[0].fields[2].server_only = false;
+        assert!(validate_public_includes(&manifest, "Doc", &nested).is_ok());
     }
 
     #[test]

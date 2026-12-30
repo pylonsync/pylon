@@ -21,7 +21,7 @@ use worker::{
     RequestInit, Response, Result as WResult,
 };
 
-use crate::d1_store::{D1DataStore, D1Executor};
+use crate::d1_store::{cursor_key, D1DataStore, D1Executor};
 use crate::noop_adapters::NoopAll;
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,22 @@ impl D1Executor for WorkerD1Executor {
             .map_err(|e| e.to_string())?;
         Ok(rows)
     }
+}
+
+/// Run a statement on D1 without blocking, and give its rows.
+async fn d1_rows(
+    db: &D1Database,
+    sql: &str,
+    params: Vec<serde_json::Value>,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
+    let bound = db
+        .prepare(sql)
+        .bind_refs(json_params_to_d1(&params).iter())
+        .map_err(|e| e.to_string())?;
+    let result = bound.all().await.map_err(|e| e.to_string())?;
+    result
+        .results::<serde_json::Value>()
+        .map_err(|e| e.to_string())
 }
 
 /// Map JSON values to worker 0.5's `D1Type` enum. Mirrors the SQL
@@ -184,8 +200,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> WResult<Response> {
     let manifest: pylon_kernel::AppManifest =
         serde_json::from_str(&manifest_json).unwrap_or_else(|_| empty_manifest());
 
-    let d1 = env.d1("PYLON_DB")?;
-    let executor = WorkerD1Executor::new(d1);
+    let executor = WorkerD1Executor::new(env.d1("PYLON_DB")?);
     let store = D1DataStore::new(executor, manifest.clone());
 
     let session_store = pylon_auth::SessionStore::new();
@@ -197,7 +212,21 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> WResult<Response> {
     // change-log store: mark conflict history unsupported so guarded pushes
     // (`base_seq`) fail explicitly instead of silently overwriting intervening
     // writes, while unguarded pushes and multi-page snapshots work normally.
-    let change_log = pylon_sync::ChangeLog::new().without_conflict_history();
+    let mut change_log = pylon_sync::ChangeLog::new().without_conflict_history();
+    // The two reads that hand out page cursors.
+    let path = url.split('?').next().unwrap_or_default();
+    if path == "/api/sync/pull" || path.ends_with("/cursor") {
+        let mut fresh = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+        let db = env.d1("PYLON_DB")?;
+        match cursor_key(|sql, params| d1_rows(&db, sql, params), fresh).await {
+            Ok(key) => change_log = change_log.with_cursor_key(key),
+            Err(e) => {
+                worker::console_error!("cursor key read failed: {e}");
+                return Response::error("The page cursor key could not be read. Retry.", 503);
+            }
+        }
+    }
     let auth_ctx = session_store.resolve(auth_token.as_deref());
     let noop = NoopAll::new(&manifest);
     // EmailSender: HTTP-POST transport. When PYLON_EMAIL_WEBHOOK_URL

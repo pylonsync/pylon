@@ -39,7 +39,7 @@ const begin = await fetch("/api/auth/passkey/register/begin", {
   method: "POST",
   headers: { Authorization: `Bearer ${session}` },
 });
-const { challenge, rpId, userId, userName } = await begin.json();
+const { challenge, rpId, userId, userName, userVerification } = await begin.json();
 
 // 2. Browser calls navigator.credentials.create() with the challenge.
 const credential = await navigator.credentials.create({
@@ -55,7 +55,7 @@ const credential = await navigator.credentials.create({
       { alg: -7,  type: "public-key" }, // ES256
       { alg: -8,  type: "public-key" }, // Ed25519
     ],
-    authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+    authenticatorSelection: { residentKey: "preferred", userVerification },
   },
 });
 
@@ -76,6 +76,10 @@ await fetch("/api/auth/passkey/register/finish", {
 });
 ```
 
+The response is `{ registered: true, id, userVerified }`. `userVerified` says whether the device checked the person, see [User verification](#user-verification).
+
+A name can have 200 bytes. A user can have 100 passkeys; the next one gets `409 TOO_MANY_PASSKEYS`. A user can start 100 registrations an hour and have 5 open at once. `PYLON_AUTH_CHALLENGE_ACCOUNT_PER_HOUR` changes the hourly limit.
+
 The `challenge` is single-use. `verify_registration` consumes the matching record from the PasskeyStore on every call (success or failure), so a replay attempt gets `401 PASSKEY_REGISTER_FAILED`. Pylon accepts only `fmt = "none"` attestation (the passkey default that Touch ID, Face ID, Windows Hello, and 1Password use). It rejects `packed`, `tpm`, and `android-key` because verifying them needs a FIDO MDS trust store that Pylon does not ship.
 
 ## Signing in with a passkey
@@ -83,14 +87,14 @@ The `challenge` is single-use. `verify_registration` consumes the matching recor
 ```javascript
 // 1. Pylon mints an assertion challenge (no session required).
 const begin = await fetch("/api/auth/passkey/login/begin", { method: "POST" });
-const { challenge, rpId } = await begin.json();
+const { challenge, rpId, userVerification } = await begin.json();
 
 // 2. Browser asks the authenticator to sign.
 const assertion = await navigator.credentials.get({
   publicKey: {
     challenge: Uint8Array.from(atob(challenge), c => c.charCodeAt(0)),
     rpId,
-    userVerification: "preferred",
+    userVerification,
   },
 });
 
@@ -106,8 +110,8 @@ const r = await fetch("/api/auth/passkey/login/finish", {
   }),
 });
 
-// Response: { token, user_id, expires_at }
-const { token, user_id, expires_at } = await r.json();
+// Response: { token, user_id, expires_at, userVerified }
+const { token, user_id, expires_at, userVerified } = await r.json();
 ```
 
 Pylon verifies the assertion server-side:
@@ -124,6 +128,19 @@ Failure modes:
 | Status | Code | Reason |
 | --- | --- | --- |
 | 401 | `PASSKEY_VERIFY_FAILED` | bad challenge, bad signature, wrong origin/rpId, counter regression, unknown credential |
+| 401 | `USER_VERIFICATION_REQUIRED` | the device did not check the person, and `PYLON_PASSKEY_REQUIRE_USER_VERIFICATION` is on |
+
+## User verification
+
+An authenticator can check the person with a PIN, a fingerprint or a face. A security key without a PIN only checks that somebody touched it. Both register and sign in by default, and `userVerified` in the answer tells them apart. Only a sign-in with `userVerified: true` counts as a second factor for a user with [TOTP](/auth/totp).
+
+To refuse passkeys that were only touched, set:
+
+```bash
+PYLON_PASSKEY_REQUIRE_USER_VERIFICATION=true
+```
+
+Pylon then answers `401 USER_VERIFICATION_REQUIRED` to a registration and to a sign-in without the check. Users whose security key has no PIN cannot sign in with it. The two `begin` routes return the `userVerification` value to pass to the browser: `"required"` with the setting, `"preferred"` without it.
 
 ## Counter regression
 

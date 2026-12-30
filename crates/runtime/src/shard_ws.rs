@@ -36,8 +36,8 @@ use tokio_tungstenite::tungstenite::{
     Message,
 };
 
-use crate::ip_limit::IpConnCounter;
-pub use crate::ip_limit::IpConnGuard;
+use crate::ip_limit::{ConnSlot, ConnSlots, IpConnCounter, SlotRefused};
+
 use crate::live_connections::{EndsWith, WatchGuard};
 
 /// Bounds on a version 3 connection's datagram size (`?dmax=`). The low end
@@ -102,50 +102,81 @@ pub fn start_shard_ws_server(
         "[shard-ws] listening on ws://{}:{port}",
         scope.display_host()
     );
-    serve_listeners(listener, registry, auth, max_connections_per_ip_from_env());
+    serve_with_slots(listener, registry, auth, Arc::clone(shared_slots()));
 }
 
-/// `PYLON_SHARD_WS_MAX_PER_IP`: concurrent shard connections one IP may
-/// hold (default 64; 0 = no cap). Raise it when players reach the server
-/// through a proxy or a shared NAT that presents one address.
-fn max_connections_per_ip_from_env() -> u32 {
-    std::env::var("PYLON_SHARD_WS_MAX_PER_IP")
+/// Shard connections one client address may hold: an office of 200 people
+/// with two connections each.
+const DEFAULT_MAX_PER_IP: u32 = 500;
+
+/// Memory to count for one shard connection: its tasks, its queue and its
+/// buffers.
+const BYTES_PER_CONNECTION: u64 = 64 * 1024;
+
+/// `PYLON_SHARD_WS_MAX_PER_IP`: concurrent shard connections one address may
+/// hold (0 = no cap). A value applies to every address; the default does
+/// not apply to a proxy's address.
+fn ip_counter_from_env() -> IpConnCounter {
+    match std::env::var("PYLON_SHARD_WS_MAX_PER_IP")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(crate::ip_limit::DEFAULT_MAX_CONNECTIONS_PER_IP)
+    {
+        Some(max_per_ip) => ip_counter(max_per_ip),
+        None => IpConnCounter::for_clients(DEFAULT_MAX_PER_IP),
+    }
+}
+
+/// `PYLON_SHARD_WS_MAX_CONNECTIONS`: concurrent shard connections of the
+/// server. The default uses at most half of the memory.
+fn max_connections_from_env() -> usize {
+    std::env::var("PYLON_SHARD_WS_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            let fit = crate::memory::limit_bytes() / 2 / BYTES_PER_CONNECTION;
+            (fit as usize).clamp(1_000, 50_000)
+        })
 }
 
 pub(crate) use crate::io_runtime::runtime;
 
-fn ip_counter(max_per_ip: u32) -> Arc<IpConnCounter> {
-    Arc::new(IpConnCounter::new(if max_per_ip == 0 {
+fn ip_counter(max_per_ip: u32) -> IpConnCounter {
+    IpConnCounter::new(if max_per_ip == 0 {
         u32::MAX
     } else {
         max_per_ip
-    }))
+    })
 }
 
-/// The per-IP counter for shard connections on the main HTTP port
-/// (`PYLON_SHARD_WS_MAX_PER_IP`).
-fn main_port_ip_counter() -> &'static Arc<IpConnCounter> {
-    static C: std::sync::OnceLock<Arc<IpConnCounter>> = std::sync::OnceLock::new();
-    C.get_or_init(|| ip_counter(max_connections_per_ip_from_env()))
+/// The shard connections of this process, on every port and transport.
+fn shared_slots() -> &'static Arc<ConnSlots> {
+    static SLOTS: std::sync::OnceLock<Arc<ConnSlots>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| ConnSlots::new(max_connections_from_env(), ip_counter_from_env()))
 }
 
 /// Reserve a main-port shard connection slot for `ip` (WebSocket on `/shard`
-/// and WebTransport count together). `None` when the IP is at its cap; the
-/// caller answers 429 before upgrading.
-pub fn admit_main_port(ip: std::net::IpAddr) -> Option<IpConnGuard> {
-    // `::ffff:1.2.3.4` and `1.2.3.4` are one client.
-    main_port_ip_counter().acquire(ip.to_canonical())
+/// and WebTransport count together). An error is the text for the client;
+/// the caller answers 429 before upgrading.
+pub(crate) fn admit_main_port(ip: std::net::IpAddr) -> Result<ConnSlot, &'static str> {
+    shared_slots().acquire(ip).map_err(|refused| match refused {
+        SlotRefused::PerAddress => {
+            "Your network address has too many shard connections. \
+             The server setting PYLON_SHARD_WS_MAX_PER_IP changes the limit."
+        }
+        SlotRefused::Total => {
+            "The server has too many shard connections. \
+             The setting PYLON_SHARD_WS_MAX_CONNECTIONS changes the limit."
+        }
+    })
 }
 
 /// Run a shard connection that arrived on the main HTTP port at `/shard`.
 /// The server has already sent the 101 and handed over `upgrade`; `uri` and
 /// `headers` are the upgrade request's.
-pub fn serve_upgraded(
+pub(crate) fn serve_upgraded(
     upgrade: crate::http_transport::PendingUpgrade,
-    guard: IpConnGuard,
+    guard: ConnSlot,
     uri: String,
     headers: Vec<(String, String)>,
     registry: Arc<dyn DynShardRegistry>,
@@ -235,10 +266,17 @@ pub fn serve_listeners(
     auth: Arc<AuthResolver>,
     max_per_ip: u32,
 ) {
+    let slots = ConnSlots::new(max_connections_from_env(), ip_counter(max_per_ip));
+    serve_with_slots(listener, registry, auth, slots)
+}
+
+fn serve_with_slots(
+    listener: crate::listen::Listeners,
+    registry: Arc<dyn DynShardRegistry>,
+    auth: Arc<AuthResolver>,
+    slots: Arc<ConnSlots>,
+) {
     let Some(runtime) = runtime() else { return };
-    // Per-IP cap so a single client can't open a swarm of shard WS
-    // connections.
-    let ip_counter = ip_counter(max_per_ip);
 
     loop {
         // Panic-proof accept: libstd's accept/peer_addr assert (panic) on a
@@ -255,9 +293,8 @@ pub fn serve_listeners(
         // An unparseable peer (the truncation case) buckets under the
         // unspecified address so the per-IP cap still bounds it.
         let ip = peer_ip.unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
-        let guard = match ip_counter.acquire(ip) {
-            Some(g) => g,
-            None => continue,
+        let Ok(guard) = slots.acquire(ip) else {
+            continue;
         };
         if let Err(e) = stream.set_nonblocking(true) {
             tracing::warn!("[shard-ws] could not make the socket non-blocking: {e}");
@@ -290,21 +327,35 @@ pub fn serve_listeners(
     }
 }
 
-/// The upgrade request's head, read without consuming it, or None when it
-/// does not arrive complete within a few seconds.
-async fn peek_head(stream: &tokio::net::TcpStream) -> Option<Vec<u8>> {
+/// How long a client may take for the WebSocket handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What [`peek_head`] saw.
+enum PeekedHead {
+    Complete(Vec<u8>),
+    /// The head is larger than the peek buffer.
+    TooLong,
+    /// The client closed, or did not send the head in time.
+    Missing,
+}
+
+/// The upgrade request's head, read without consuming it.
+async fn peek_head(stream: &tokio::net::TcpStream) -> PeekedHead {
     let mut buf = vec![0u8; 16 * 1024];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let n = tokio::time::timeout_at(deadline, stream.peek(&mut buf))
-            .await
-            .ok()?
-            .ok()?;
+        let n = match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return PeekedHead::Missing,
+        };
         if let Some(i) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
-            return Some(buf[..i + 4].to_vec());
+            return PeekedHead::Complete(buf[..i + 4].to_vec());
         }
-        if n == buf.len() || tokio::time::Instant::now() >= deadline {
-            return None;
+        if n == buf.len() {
+            return PeekedHead::TooLong;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return PeekedHead::Missing;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -470,21 +521,25 @@ async fn route_to_owner(
     client_ip: std::net::IpAddr,
 ) -> Option<tokio::net::TcpStream> {
     use tokio::io::AsyncReadExt;
-    let Some(head) = peek_head(&stream).await else {
-        return Some(stream);
+    let head = match peek_head(&stream).await {
+        PeekedHead::Complete(head) => head,
+        PeekedHead::TooLong => return Some(stream),
+        PeekedHead::Missing => return None,
     };
     let text = String::from_utf8_lossy(&head).into_owned();
     let mut lines = text.split("\r\n");
     let url = lines.next()?.split_whitespace().nth(1)?.to_string();
-    let Some(shard) = crate::shard_route::shard_of(&url) else {
+    let Some(shard) = crate::shard_route::shard_of_shard_port(&url) else {
         return Some(stream);
     };
     // The lookup reads the shard directory with a blocking Postgres client,
     // which must not run on a tokio worker.
     let lookup = Arc::clone(registry);
-    let location = tokio::task::spawn_blocking(move || lookup.locate(&shard))
-        .await
-        .ok()?;
+    let location = tokio::task::spawn_blocking(move || {
+        crate::shard_route::locate(lookup.as_ref(), &shard, client_ip)
+    })
+    .await
+    .ok()?;
     let pylon_realtime::ShardLocation::Remote {
         machine_id,
         address: Some(address),
@@ -560,7 +615,7 @@ async fn handle_connection(
     let params = Arc::new(Mutex::new(HandshakeParams::default()));
     let params_clone = Arc::clone(&params);
 
-    let ws = tokio_tungstenite::accept_hdr_async_with_config(
+    let accept = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         move |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
             let headers = req
@@ -578,11 +633,11 @@ async fn handle_connection(
             Ok(resp)
         },
         Some(socket_config()),
-    )
-    .await;
-    let ws = match ws {
-        Ok(ws) => ws,
-        Err(e) => return ConnectionEnd::Closed(format!("handshake: {e}")),
+    );
+    let ws = match tokio::time::timeout(HANDSHAKE_TIMEOUT, accept).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(e)) => return ConnectionEnd::Closed(format!("handshake: {e}")),
+        Err(_) => return ConnectionEnd::Closed("the handshake took too long".into()),
     };
 
     let params = params.lock().unwrap().clone();
@@ -710,6 +765,10 @@ where
     };
     let auth_ctx = match resolved {
         Ok(Ok(ctx)) => ctx,
+        Ok(Err(e @ pylon_auth::CREDENTIAL_CHECK_FAILED)) => {
+            close_with(&mut sink, CloseCode::Again, e.to_string()).await;
+            return ConnectionEnd::Closed(e.to_string());
+        }
         Ok(Err(e)) => {
             let reason = format!("unauthorized: {e}");
             close_with(&mut sink, CloseCode::Policy, reason.clone()).await;

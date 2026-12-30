@@ -40,11 +40,11 @@ dependencies = [
 
 [[package]]
 name = "pylon-replication"
-version = "0.22.88"
+version = "0.22.110"
 
 [[package]]
 name = "pylon-shard-guest"
-version = "0.22.88"
+version = "0.22.110"
 dependencies = [
  "pylon-replication",
  "rmp-serde",

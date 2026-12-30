@@ -319,9 +319,18 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     set(&|idp| idp.orgs = json!([{ "id": "up-1", "name": "Acme", "role": "admin" }]));
     assert!(app.resync().is_member(&org, "u3"));
 
+    // Nor is a join it refused counted as one.
+    app.link("u8");
+    sql("CREATE TRIGGER no_members BEFORE INSERT ON \"OrgMember\" \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;");
+    let report = app.resync().run_now("u8").unwrap();
+    assert_eq!((report.joined, report.failed), (0, 1));
+    sql("DROP TRIGGER no_members;");
+    assert_eq!(app.resync().run_now("u8").unwrap().joined, 1);
+
     // The same for a user the provider answers for the first time.
     app.link("u5");
-    app.orgs.add_member(&org, "u5", OrgRole::Admin);
+    app.orgs.add_member(&org, "u5", OrgRole::Admin).unwrap();
     set(&|idp| idp.orgs = json!([]));
     sql(
         "CREATE TRIGGER keep_members BEFORE DELETE ON \"OrgMember\" \
@@ -331,7 +340,7 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     assert!(!resync.is_member(&org, "u5"));
     assert!(!resync.is_member(&org, "u5"), "nor on the next request");
     app.link("u6");
-    app.orgs.add_member(&org, "u6", OrgRole::Admin);
+    app.orgs.add_member(&org, "u6", OrgRole::Admin).unwrap();
     set(&|idp| idp.grant = false);
     let resync = app.resync();
     assert!(
@@ -342,7 +351,7 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     assert_eq!(app.orgs.mirrored_at("u6").unwrap(), Some(0));
     // Not even the failure can be stored.
     app.link("u7");
-    app.orgs.add_member(&org, "u7", OrgRole::Admin);
+    app.orgs.add_member(&org, "u7", OrgRole::Admin).unwrap();
     sql("CREATE TRIGGER no_mirror BEFORE INSERT ON \"_OrgMirror\" \
          BEGIN SELECT RAISE(ABORT, 'refused'); END;");
     for grant in [false, true] {
@@ -360,6 +369,6 @@ fn a_mirrored_membership_ends_when_the_provider_stops_confirming_it() {
     let local = app.orgs.create("Local", "u3").unwrap().id;
     app.age("u3", MAX_MIRROR_AGE_SECS + 60);
     assert!(app.resync().is_member(&local, "u3"));
-    app.orgs.add_member(&org, "u4", OrgRole::Member);
+    app.orgs.add_member(&org, "u4", OrgRole::Member).unwrap();
     assert!(app.resync().is_member(&org, "u4"));
 }

@@ -76,6 +76,33 @@ final class ShardTicketTests: XCTestCase {
         XCTAssertNil(left)
     }
 
+    /// The failures a client reports when the ticket of its move to another
+    /// shard has expired.
+    private func failuresAfterAnExpiredMove(token: String?, ticket: String?) async -> [String] {
+        let client = ShardClient<Nothing, Nothing>(
+            shardId: "west",
+            config: ShardClientConfig(
+                baseURL: URL(string: "http://h")!, subscriberId: "p1", token: token, ticket: ticket))
+        let states = await client.connectionStates()
+        let stale = Self.ticket(exp: Date().timeIntervalSince1970 - 60)
+        await client.handleFrame(Self.transfer(to: "east", ticket: stale))
+        let next = await client.nextTicket()
+        XCTAssertNil(next)
+        await client.close()
+        var failures: [String] = []
+        for await case .failed(let reason) in states { failures.append(reason) }
+        return failures
+    }
+
+    func testAnExpiredTransferTicketStopsOnlyAClientWithAFixedTicket() async {
+        let session = await failuresAfterAnExpiredMove(token: "tok", ticket: nil)
+        XCTAssertEqual(session, [])
+        let fixed = await failuresAfterAnExpiredMove(token: nil, ticket: "for-west")
+        XCTAssertEqual(
+            fixed,
+            ["the ticket for shard east expired before the client reconnected; set ticketProvider to get new ones"])
+    }
+
     func testTheSameShardOnAnotherMachineUsesTheFixedTicketOnceItsOwnExpires() async {
         let client = ShardClient<Nothing, Nothing>(
             shardId: "west",

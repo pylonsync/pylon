@@ -191,11 +191,8 @@ pub(super) fn try_handle_test_reset(
     //   GET  /api/admin/encryption         → current + previous key ids
     //   POST /api/admin/encryption/rotate  → one re-encryption pass
     if url == "/api/admin/encryption" || url == "/api/admin/encryption/rotate" {
-        let (status, body) = if !auth_ctx.is_admin {
-            (
-                403u16,
-                json_error("FORBIDDEN", "this endpoint requires admin auth"),
-            )
+        let (status, body) = if let Some(err) = require_unscoped_admin(&auth_ctx) {
+            err
         } else if url == "/api/admin/encryption" && method == Method::Get {
             match rt.encryption_key_for_test() {
                 Some(key) => (
@@ -341,7 +338,7 @@ pub(super) fn handle_studio_and_router(
             Some(user_id) => {
                 let session = session_store.create_on(host.as_deref(), user_id, None);
                 tracing::info!(target: "pylon::auth", "[studio] ticket sign-in");
-                let response = with_security_headers(
+                let response = studio_response(
                     Response::from_string("")
                         .with_status_code(303u16)
                         .with_header(Header::from_bytes("Location", "/studio").unwrap())
@@ -361,7 +358,7 @@ pub(super) fn handle_studio_and_router(
                 mt.record_request("GET", 303);
             }
             None => {
-                let response = with_security_headers(
+                let response = studio_response(
                     Response::from_string("")
                         .with_status_code(303u16)
                         .with_header(Header::from_bytes("Location", "/studio/login").unwrap()),
@@ -376,7 +373,7 @@ pub(super) fn handle_studio_and_router(
     if url == "/studio/login" && method == Method::Get {
         // Already an admin? Nothing to do here.
         if studio_access(&rt, &account_store, &auth_ctx) == StudioAccess::Granted {
-            let response = with_security_headers(
+            let response = studio_response(
                 Response::from_string("")
                     .with_status_code(303u16)
                     .with_header(Header::from_bytes("Location", "/studio").unwrap()),
@@ -388,7 +385,7 @@ pub(super) fn handle_studio_and_router(
         // Empty store means the form would be a dead end; the page says
         // how to create the first operator instead.
         let any_operators = !pylon_auth::operator::list(&account_store).is_empty();
-        let response = with_security_headers(
+        let response = studio_response(
             Response::from_string(studio_login_html(None, any_operators))
                 .with_status_code(200u16)
                 .with_header(
@@ -418,15 +415,53 @@ pub(super) fn handle_studio_and_router(
         // Rate limit before touching the store. Argon2 is ~50ms by design,
         // so an unthrottled form is both a credential-guessing oracle and a
         // cheap way to saturate the thread pool.
-        let decision = pylon_auth::rate_limit::AuthRateLimiter::shared().check(
-            pylon_auth::rate_limit::AuthBucket::Login,
-            &dispatch_peer_ip_str,
-            Some(&username),
-        );
-        if let pylon_auth::rate_limit::RateLimitDecision::Deny { retry_after_secs } = decision {
-            let response = with_security_headers(
+        // Every attempt counts for the client address, and a wrong password
+        // also counts for the operator.
+        use pylon_auth::rate_limit::{self as limit, AuthRateLimiter};
+        let limits = AuthRateLimiter::shared();
+        let place = match limits.check(limit::AuthBucket::StudioLogin, &dispatch_peer_ip_str, None)
+        {
+            limit::RateLimitDecision::Deny { retry_after_secs } => Err(retry_after_secs),
+            limit::RateLimitDecision::Allow => {
+                let known = request
+                    .headers()
+                    .iter()
+                    .filter(|h| h.field.as_str().eq_ignore_ascii_case("cookie"))
+                    .find_map(|h| {
+                        pylon_auth::extract_session_cookie(
+                            h.value.as_str(),
+                            pylon_auth::operator::KNOWN_BROWSER_COOKIE,
+                        )
+                    })
+                    .and_then(|cookie| {
+                        pylon_auth::operator::known_browser(&account_store, &username, &cookie)
+                    });
+                limits
+                    .reserve_password(limit::PasswordAttempt {
+                        form: limit::PasswordForm::Studio,
+                        ip: &dispatch_peer_ip_str,
+                        account: &username,
+                        known_browser: known.as_deref(),
+                    })
+                    .map_err(|full| {
+                        tracing::warn!(
+                            "[studio] too many wrong passwords for one operator; {} raises the limit",
+                            full.setting
+                        );
+                        full.retry_after_secs
+                    })
+            }
+        };
+        if let Err(retry_after_secs) = place {
+            let response = studio_response(
                 Response::from_string(studio_login_html(
-                    Some("Too many sign-in attempts. Wait a minute and try again."),
+                    Some(&format!(
+                        "Too many sign-in attempts. Try again in {}.",
+                        match retry_after_secs.div_ceil(60) {
+                            1 => "1 minute".to_string(),
+                            minutes => format!("{minutes} minutes"),
+                        }
+                    )),
                     true,
                 ))
                 .with_status_code(429u16)
@@ -444,12 +479,14 @@ pub(super) fn handle_studio_and_router(
 
         match pylon_auth::operator::verify(&account_store, &username, &password) {
             Some(op) => {
+                // The place of a correct password is given back.
+                drop(place);
                 let session = session_store.create_on(host.as_deref(), op.user_id.clone(), None);
                 tracing::info!(
                     target: "pylon::auth",
                     "[studio] operator {} signed in", op.username
                 );
-                let response = with_security_headers(
+                let mut response = studio_response(
                     Response::from_string("")
                         .with_status_code(303u16)
                         .with_header(Header::from_bytes("Location", "/studio").unwrap())
@@ -465,14 +502,27 @@ pub(super) fn handle_studio_and_router(
                             .unwrap(),
                         ),
                 );
+                if let Some(value) =
+                    pylon_auth::operator::mark_browser(&account_store, &op.username)
+                {
+                    let cookie = cookie_config.set_value_for(
+                        pylon_auth::operator::KNOWN_BROWSER_COOKIE,
+                        &value,
+                        Some(pylon_auth::known_browser::LIFETIME_SECS),
+                    );
+                    response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap());
+                }
                 let _ = request.respond(response);
                 mt.record_request("POST", 303);
             }
             None => {
+                if let Ok(place) = place {
+                    place.keep();
+                }
                 // One message for both "no such operator" and "wrong
                 // password" — `verify` already equalizes the timing, and a
                 // distinct message would hand back what the timing doesn't.
-                let response = with_security_headers(
+                let response = studio_response(
                     Response::from_string(studio_login_html(
                         Some("Incorrect username or password."),
                         true,
@@ -488,7 +538,21 @@ pub(super) fn handle_studio_and_router(
         }
         return;
     }
-    if url == "/studio/logout" && (method == Method::Get || method == Method::Post) {
+    if url == "/studio/logout" && method == Method::Get {
+        // A link on another site can open this page. Only the form on it
+        // ends the session.
+        let response = studio_response(
+            Response::from_string(studio_logout_html())
+                .with_status_code(200u16)
+                .with_header(
+                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+                ),
+        );
+        let _ = request.respond(response);
+        mt.record_request("GET", 200);
+        return;
+    }
+    if url == "/studio/logout" && method == Method::Post {
         let cookies = request
             .headers()
             .iter()
@@ -539,9 +603,9 @@ pub(super) fn handle_studio_and_router(
         let response = cleared.into_iter().fold(response, |r, c| {
             r.with_header(Header::from_bytes("Set-Cookie", c).unwrap())
         });
-        let response = with_security_headers(response);
+        let response = studio_response(response);
         let _ = request.respond(response);
-        mt.record_request("GET", 303);
+        mt.record_request("POST", 303);
         return;
     }
 
@@ -552,7 +616,7 @@ pub(super) fn handle_studio_and_router(
     // HTML generation keeps the probe path cheap, and per RFC 7231
     // a HEAD response MUST omit the body anyway.
     if (url == "/studio" || url == "/studio/") && method == Method::Head {
-        let response = with_security_headers(
+        let response = studio_response(
             Response::from_string("")
                 .with_status_code(200u16)
                 .with_header(
@@ -589,7 +653,7 @@ pub(super) fn handle_studio_and_router(
             StudioAccess::Granted => {}
             StudioAccess::NotAdmin => {
                 let html = studio_no_access_html();
-                let response = with_security_headers(
+                let response = studio_response(
                     Response::from_string(html)
                         .with_status_code(403u16)
                         .with_header(
@@ -617,7 +681,7 @@ pub(super) fn handle_studio_and_router(
                 // form, which is the path that works on a deployment whose
                 // operators aren't app users.
                 let target = target.unwrap_or_else(|| "/studio/login".to_string());
-                let response = with_security_headers(
+                let response = studio_response(
                     Response::from_string("")
                         .with_status_code(303u16)
                         .with_header(
@@ -700,7 +764,7 @@ pub(super) fn handle_studio_and_router(
                 "AUTH_REQUIRED",
                 "/studio/extensions.js requires a signed-in admin user",
             );
-            let response = with_security_headers(
+            let response = studio_response(
                 Response::from_string(&body)
                     .with_status_code(401u16)
                     .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
@@ -960,7 +1024,9 @@ pub(super) fn handle_studio_and_router(
             response = response.with_header(h);
         }
     }
-    if !handler_set_cache && (sets_cookie || url.starts_with("/api/")) {
+    if !handler_set_cache
+        && (sets_cookie || url.starts_with("/api/") || is_private_studio_path(&url))
+    {
         response = response
             .with_header(Header::from_bytes("Cache-Control", b"no-store".to_vec()).unwrap());
     }

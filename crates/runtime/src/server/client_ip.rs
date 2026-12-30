@@ -237,6 +237,19 @@ pub(super) fn canonical_ip(ip: String) -> String {
     }
 }
 
+/// The client of `request`. `forwarded` is the address that the machine that
+/// passed the request on signed; the socket and the headers name that machine.
+pub(super) fn request_client_ip(
+    request: &crate::http_transport::Request,
+    forwarded: Option<&str>,
+    trust_proxy_hops: usize,
+) -> String {
+    match forwarded {
+        Some(ip) => canonical_ip(ip.to_string()),
+        None => resolve_client_ip(request, trust_proxy_hops),
+    }
+}
+
 /// [`client_ip_from`] with the Fly check passed in, so tests do not read the
 /// process env.
 ///
@@ -272,6 +285,12 @@ pub(super) fn resolve_client_ip_with(
     // (a direct hit that bypassed that edge) falls through to the next, then
     // to the X-Forwarded-For logic — never trust a missing value.
     for hdr in client_ip_headers {
+        // Cloudflare sets CF-Connecting-IPv6 only with Pseudo IPv4 on.
+        // Otherwise the visitor sent it, and CF-Connecting-IP has the client.
+        let hdr = match header("cf-connecting-ip") {
+            Some(v) if hdr == "cf-connecting-ipv6" && !is_pseudo_ipv4(&v) => "cf-connecting-ip",
+            _ => hdr.as_str(),
+        };
         let Some(v) = header(hdr).map(|v| v.trim().to_string()) else {
             continue;
         };
@@ -284,6 +303,14 @@ pub(super) fn resolve_client_ip_with(
         return canonical_ip(v);
     }
     forwarded.map(canonical_ip).unwrap_or(socket_ip)
+}
+
+/// Whether `ip` is in 240.0.0.0/4, which Cloudflare's Pseudo IPv4 puts in
+/// place of an IPv6 client address.
+fn is_pseudo_ipv4(ip: &str) -> bool {
+    ip.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.octets()[0] >= 240)
 }
 
 /// Headers only Cloudflare's edge sets. Other edge headers carry no
@@ -320,62 +347,7 @@ pub(super) fn forwarded_client_ip(
         .then(|| candidate.to_string())
 }
 
-/// Cloudflare's published edge ranges (https://www.cloudflare.com/ips/,
-/// read 2026-09-28).
-pub(super) const CLOUDFLARE_V4: &[([u8; 4], u8)] = &[
-    ([173, 245, 48, 0], 20),
-    ([103, 21, 244, 0], 22),
-    ([103, 22, 200, 0], 22),
-    ([103, 31, 4, 0], 22),
-    ([141, 101, 64, 0], 18),
-    ([108, 162, 192, 0], 18),
-    ([190, 93, 240, 0], 20),
-    ([188, 114, 96, 0], 20),
-    ([197, 234, 240, 0], 22),
-    ([198, 41, 128, 0], 17),
-    ([162, 158, 0, 0], 15),
-    ([104, 16, 0, 0], 13),
-    ([104, 24, 0, 0], 14),
-    ([172, 64, 0, 0], 13),
-    ([131, 0, 72, 0], 22),
-];
-pub(super) const CLOUDFLARE_V6: &[([u16; 8], u8)] = &[
-    ([0x2400, 0xcb00, 0, 0, 0, 0, 0, 0], 32),
-    ([0x2606, 0x4700, 0, 0, 0, 0, 0, 0], 32),
-    ([0x2803, 0xf800, 0, 0, 0, 0, 0, 0], 32),
-    ([0x2405, 0xb500, 0, 0, 0, 0, 0, 0], 32),
-    ([0x2405, 0x8100, 0, 0, 0, 0, 0, 0], 32),
-    ([0x2a06, 0x98c0, 0, 0, 0, 0, 0, 0], 29),
-    ([0x2c0f, 0xf248, 0, 0, 0, 0, 0, 0], 32),
-];
-
-/// Whether `ip` is in one of Cloudflare's edge ranges. An IPv4-mapped IPv6
-/// address is checked as IPv4.
-pub(super) fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(v6)),
-        v4 => v4,
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let addr = u32::from(v4);
-            CLOUDFLARE_V4.iter().any(|(net, bits)| {
-                let mask = u32::MAX.checked_shl(32 - u32::from(*bits)).unwrap_or(0);
-                addr & mask == u32::from(std::net::Ipv4Addr::from(*net)) & mask
-            })
-        }
-        std::net::IpAddr::V6(v6) => {
-            let addr = u128::from(v6);
-            CLOUDFLARE_V6.iter().any(|(net, bits)| {
-                let mask = u128::MAX.checked_shl(128 - u32::from(*bits)).unwrap_or(0);
-                addr & mask == u128::from(std::net::Ipv6Addr::from(*net)) & mask
-            })
-        }
-    }
-}
+use pylon_auth::rate_limit::is_cloudflare_ip;
 
 #[cfg(test)]
 mod client_ip_resolution_tests {
@@ -470,6 +442,28 @@ mod client_ip_resolution_tests {
     }
 
     #[test]
+    fn cf_connecting_ipv6_counts_only_with_pseudo_ipv4() {
+        let chain = vec!["cf-connecting-ipv6".to_string()];
+        let pseudo = [
+            ("CF-Connecting-IP", "240.16.0.1"),
+            ("CF-Connecting-IPv6", "2001:db8::7"),
+        ];
+        assert_eq!(
+            resolve_client_ip_with("2606:4700::1".into(), headers(&pseudo), &chain, 0, false),
+            "2001:db8::7"
+        );
+        // Pseudo IPv4 is off: the visitor sent the IPv6 header.
+        let sent = [
+            ("CF-Connecting-IP", "203.0.113.7"),
+            ("CF-Connecting-IPv6", "2001:db8::7"),
+        ];
+        assert_eq!(
+            resolve_client_ip_with("2606:4700::1".into(), headers(&sent), &chain, 0, false),
+            "203.0.113.7"
+        );
+    }
+
+    #[test]
     fn ipv4_mapped_addresses_are_written_as_ipv4() {
         assert_eq!(
             resolve_client_ip_with("::ffff:127.0.0.1".into(), headers(&[]), &[], 0, false),
@@ -519,5 +513,39 @@ mod client_ip_resolution_tests {
             resolve_client_ip_with("10.0.0.2".into(), headers(&h), &[], 0, false),
             "10.0.0.2"
         );
+    }
+}
+
+#[cfg(test)]
+mod forwarded_request_tests {
+    use super::request_client_ip;
+    use crate::http_transport::{Header, Request, TestRequest};
+    use crate::shard_cluster::FORWARDED_HEADER;
+    use crate::shard_route::{forwarded_client_ip, forwarded_value};
+
+    fn request(header: &str, url: &str) -> Request {
+        TestRequest::new()
+            .with_path(url)
+            .with_remote_addr("203.0.113.200:4000".parse().unwrap())
+            .with_header(Header::from_bytes(FORWARDED_HEADER, header).unwrap())
+            .into()
+    }
+
+    #[test]
+    fn a_forwarded_request_counts_for_the_client_that_was_signed() {
+        crate::shard_cluster::call_key_for_tests();
+        let url = "/api/shards/zone/input";
+        let client = |header: &str, url: &str| {
+            let request = request(header, url);
+            let forwarded = forwarded_client_ip(&request, Some("b"));
+            request_client_ip(&request, forwarded.as_deref(), 0)
+        };
+        let signed = forwarded_value("198.51.100.7", "GET", url, "b").unwrap();
+        assert_eq!(client(&signed, url), "198.51.100.7");
+
+        // Without a signature for this request, the socket names the client.
+        let signed = forwarded_value("198.51.100.7", "GET", url, "b").unwrap();
+        assert_eq!(client(&signed, "/api/shards/zone/connect"), "203.0.113.200");
+        assert_eq!(client("198.51.100.7;t=1", url), "203.0.113.200");
     }
 }

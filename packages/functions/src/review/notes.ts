@@ -86,10 +86,14 @@ export const LIMITS = {
   shotError: 120,
 } as const;
 
-export const NOTES_KEY = "pylon:review-notes";
+export const NOTES_KEY = "pylon:review";
+/** Where 0.22.110 and older keep the notes: an array, with no review id or pass. */
+export const OLD_NOTES_KEY = "pylon:review-notes";
 export const ERRORS_KEY = "pylon:review-errors";
 
 export interface ReviewState {
+  /** Random, made when a review starts. The screenshots are stored under it. */
+  id: string;
   notes: ReviewNote[];
   consoleErrors: string[];
 }
@@ -109,18 +113,43 @@ function wellFormed(note: unknown): note is ReviewNote {
   return !!n && typeof n.n === "number" && typeof n.comment === "string" && typeof n.kind === "string" && !!n.boundingBox;
 }
 
-export function loadState(storage: Storage): ReviewState {
-  const notes = read<unknown[]>(storage, NOTES_KEY, []);
-  const consoleErrors = read<unknown[]>(storage, ERRORS_KEY, []);
-  return {
-    notes: Array.isArray(notes) ? notes.filter(wellFormed) : [],
-    consoleErrors: Array.isArray(consoleErrors) ? consoleErrors.filter((e): e is string => typeof e === "string") : [],
-  };
+export function newState(): ReviewState {
+  return { id: crypto.randomUUID(), notes: [], consoleErrors: [] };
 }
 
-export function saveState(storage: Storage, state: ReviewState): void {
+/**
+ * The review this tab holds for `pass`. Notes written under another pass are
+ * not returned, so they are never sent under this one. Notes that an older
+ * toolbar left in this tab name no pass: they join this review.
+ */
+export function loadState(storage: Storage, pass: string): ReviewState {
+  const stored = read<{ id?: unknown; pass?: unknown; notes?: unknown } | null>(storage, NOTES_KEY, null);
+  const own = !!stored && typeof stored.id === "string" && stored.pass === pass;
+  const old = read<unknown>(storage, OLD_NOTES_KEY, null);
+  if (!own && !Array.isArray(old)) return newState();
+  const consoleErrors = read<unknown>(storage, ERRORS_KEY, []);
+  const state: ReviewState = {
+    id: own ? (stored.id as string) : newState().id,
+    notes: own && Array.isArray(stored.notes) ? stored.notes.filter(wellFormed) : [],
+    consoleErrors: Array.isArray(consoleErrors) ? consoleErrors.filter((e): e is string => typeof e === "string") : [],
+  };
+  if (Array.isArray(old)) {
+    for (const note of old.filter(wellFormed)) {
+      const taken = state.notes.some((n) => n.n === note.n);
+      // A screenshot is stored under its note's number, so a note that gets
+      // another number goes without one.
+      state.notes.push(taken ? { ...note, n: nextNumber(state.notes), hasShot: false } : note);
+    }
+    saveState(storage, pass, state);
+  }
+  return state;
+}
+
+export function saveState(storage: Storage, pass: string, state: ReviewState): void {
   try {
-    storage.setItem(NOTES_KEY, JSON.stringify(state.notes));
+    storage.setItem(NOTES_KEY, JSON.stringify({ id: state.id, pass, notes: state.notes }));
+    // `loadState` has added these to `state`.
+    storage.removeItem(OLD_NOTES_KEY);
     storage.setItem(ERRORS_KEY, JSON.stringify(state.consoleErrors));
   } catch {
     // Storage full or off: the notes stay in memory for this page.
@@ -130,6 +159,7 @@ export function saveState(storage: Storage, state: ReviewState): void {
 export function clearState(storage: Storage): void {
   try {
     storage.removeItem(NOTES_KEY);
+    storage.removeItem(OLD_NOTES_KEY);
     storage.removeItem(ERRORS_KEY);
   } catch {
     // Nothing to clear.

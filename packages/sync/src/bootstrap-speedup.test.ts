@@ -382,7 +382,7 @@ describe("Fix C: race election || auth/me", () => {
           ok: true,
           status: 200,
           json: async () => ({
-            user_id: request === 1 ? "leader-user" : "stale-follower-user",
+            user_id: request === 2 ? "stale-follower-user" : "leader-user",
             tenant_id: null,
             is_admin: false,
             roles: [],
@@ -457,7 +457,9 @@ describe("Fix C: race election || auth/me", () => {
     const bSession = b.session.signature();
     expect(bSession).toBe(aSession);
     expect(a.session.resolved().userId).toBe("leader-user");
-    expect(authMeHits).toBe(2);
+    // The follower's own answer named someone else, so the leader read the
+    // session once more, and the follower checked that answer once.
+    expect(authMeHits).toBe(4);
 
     a.stop();
     b.stop();

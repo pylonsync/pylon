@@ -18,12 +18,18 @@ fn private_entities(manifest: &AppManifest) -> Vec<&str> {
     entities
 }
 
-pub(crate) fn sqlite_has_private_history(conn: &rusqlite::Connection, entity: &str) -> bool {
+pub(crate) fn sqlite_has_private_history(
+    conn: &rusqlite::Connection,
+    entity: &str,
+) -> Result<bool, pylon_http::DataError> {
     conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM _pylon_crdt_private_entities WHERE entity = ?1)",
     )
     .and_then(|mut statement| statement.query_row([entity], |row| row.get::<_, bool>(0)))
-    .unwrap_or(true)
+    .map_err(|e| pylon_http::DataError {
+        code: crate::sqlite_write_code(&e, "CRDT_PRIVACY_READ_FAILED").into(),
+        message: format!("read whether the documents of {entity} are private: {e}"),
+    })
 }
 
 pub(crate) fn sqlite(
@@ -218,20 +224,20 @@ mod tests {
     }
 
     #[test]
-    fn history_read_errors_deny_replication() {
+    fn a_failed_history_read_is_an_error() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(sqlite_has_private_history(&conn, "Doc"));
+        assert!(sqlite_has_private_history(&conn, "Doc").is_err());
         sqlite(&conn, &AppManifest::default()).unwrap();
-        assert!(!sqlite_has_private_history(&conn, "Doc"));
+        assert!(!sqlite_has_private_history(&conn, "Doc").unwrap());
         conn.execute(
             "INSERT INTO _pylon_crdt_private_entities VALUES ('Doc')",
             [],
         )
         .unwrap();
-        assert!(sqlite_has_private_history(&conn, "Doc"));
+        assert!(sqlite_has_private_history(&conn, "Doc").unwrap());
         conn.execute("DROP TABLE _pylon_crdt_private_entities", [])
             .unwrap();
-        assert!(sqlite_has_private_history(&conn, "Doc"));
+        assert!(sqlite_has_private_history(&conn, "Doc").is_err());
     }
 
     #[test]

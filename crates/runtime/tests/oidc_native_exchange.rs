@@ -362,6 +362,33 @@ fn native_app_signs_in_to_a_federated_app_through_token_exchange() {
         "orgs claim: {claims}"
     );
 
+    // ── Orgs that cannot be read are an error, not an empty claim: the ──
+    // ── client removes the memberships that a claim leaves out. ─────────
+    let rename = |from: &str, to: &str| {
+        rt.lock_conn_pub()
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\""))
+            .unwrap();
+    };
+    let get = |path: &str, token: &str| {
+        let bearer = format!("Bearer {token}");
+        let auth = [("Authorization", bearer.as_str())];
+        let (status, _, _, body) = http_request("GET", &format!("{origin}{path}"), None, &auth);
+        (status, body)
+    };
+    rename("OrgMember", "OrgMemberAway");
+    let (minted, _, _, body) = exchange("self-app", &idp_token, "");
+    let userinfo = get("/oidc/userinfo", &access_token);
+    let orgs = get("/api/auth/orgs", &idp_token);
+    rename("OrgMemberAway", "OrgMember");
+    assert_eq!(minted, 500, "{body}");
+    assert!(body.contains("server_error"), "{body}");
+    assert_eq!(userinfo.0, 500, "{}", userinfo.1);
+    assert!(orgs.0 >= 500, "{} {}", orgs.0, orgs.1);
+    let (status, body) = get("/oidc/userinfo", &access_token);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Native Org"), "{body}");
+
     // ── Federated sign-in on the client. ────────────────────────────────
     let (status, _, _, body) = http_request(
         "POST",

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use pylon_auth::oidc_tokens::{
     split_scopes, validate_token_bundle, IssueRequires, OidcCodeRecord, OidcTokenKind,
-    OidcTokenRecord, OidcTokenStore,
+    OidcTokenRecord, OidcTokenStore, MAX_UNUSED_CODES,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -142,21 +142,29 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
             .map_err(|e| format!("begin OIDC issue: {e}"))?;
         let active = match requires {
             IssueRequires::Nothing => true,
-            IssueRequires::LiveGrant => tx
-                .query_row(
+            IssueRequires::RefreshToken {
+                hash,
+                rotated_since,
+            } => {
+                tx.execute(
                     &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {TABLE} WHERE grant_id = ?1
-                    AND user_id = ?2 AND client_id = ?3 AND kind = 'refresh' AND expires_at > ?4)"
+                        "UPDATE {TABLE} SET rotated_at = COALESCE(rotated_at, ?5)
+                         WHERE token_hash = ?1 AND grant_id = ?2 AND user_id = ?3
+                         AND client_id = ?4 AND kind = 'refresh' AND expires_at > ?5
+                         AND (rotated_at IS NULL OR rotated_at >= ?6)"
                     ),
                     rusqlite::params![
+                        hash,
                         first.grant_id,
                         first.user_id,
                         first.client_id,
-                        first.created_at as i64
+                        first.created_at as i64,
+                        rotated_since as i64
                     ],
-                    |row| row.get(0),
                 )
-                .map_err(|e| format!("check OIDC grant: {e}"))?,
+                .map_err(|e| format!("rotate OIDC token: {e}"))?
+                    > 0
+            }
             IssueRequires::RedeemedCode(hash) => {
                 tx.execute(
                     &format!(
@@ -197,8 +205,21 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
     }
 
     fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
-        self.lock()?
-            .execute(
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin OIDC code: {e}"))?;
+        tx.execute(
+            &format!(
+                "DELETE FROM {CODE_TABLE} WHERE code_hash IN
+                   (SELECT code_hash FROM {CODE_TABLE}
+                    WHERE user_id = ?1 AND used_at IS NULL
+                    ORDER BY expires_at DESC, code_hash LIMIT -1 OFFSET ?2)"
+            ),
+            rusqlite::params![code.user_id, MAX_UNUSED_CODES as i64 - 1],
+        )
+        .and_then(|_| {
+            tx.execute(
                 &format!(
                     "INSERT INTO {CODE_TABLE} ({CODE_COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
@@ -214,8 +235,9 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
                     code.expires_at as i64,
                 ],
             )
-            .map(|_| ())
-            .map_err(|e| format!("insert OIDC code: {e}"))
+        })
+        .and_then(|_| tx.commit())
+        .map_err(|e| format!("insert OIDC code: {e}"))
     }
 
     fn redeem_code(&self, code_hash: &str, now: u64) -> Result<Option<OidcCodeRecord>, String> {
@@ -264,21 +286,6 @@ impl OidcTokenStore for SqliteOidcTokenBackend {
             }
             other => Ok(other),
         }
-    }
-
-    fn mark_rotated(&self, token_hash: &str, now: u64) -> Result<Option<u64>, String> {
-        self.lock()?
-            .query_row(
-                &format!(
-                    "UPDATE {TABLE} SET rotated_at = COALESCE(rotated_at, ?2)
-                     WHERE token_hash = ?1 RETURNING rotated_at"
-                ),
-                rusqlite::params![token_hash, now as i64],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map(|t| t.map(|n| n as u64))
-            .map_err(|e| format!("rotate OIDC token: {e}"))
     }
 
     fn revoke_grant(&self, grant_id: &str) -> Result<usize, String> {
@@ -414,11 +421,14 @@ mod pg {
                 lock_user(&mut tx, &first.user_id)?;
                 let active = match requires {
                     IssueRequires::Nothing => true,
-                    IssueRequires::LiveGrant => tx.query_one(
-                        &format!("SELECT EXISTS(SELECT 1 FROM {TABLE} WHERE grant_id = $1
-                            AND user_id = $2 AND client_id = $3 AND kind = 'refresh' AND expires_at > $4)"),
-                        &[&first.grant_id, &first.user_id, &first.client_id, &(first.created_at as i64)],
-                    )?.get(0),
+                    IssueRequires::RefreshToken { hash, rotated_since } => tx.execute(
+                        &format!("UPDATE {TABLE} SET rotated_at = COALESCE(rotated_at, $5)
+                            WHERE token_hash = $1 AND grant_id = $2 AND user_id = $3
+                            AND client_id = $4 AND kind = 'refresh' AND expires_at > $5
+                            AND (rotated_at IS NULL OR rotated_at >= $6)"),
+                        &[&hash, &first.grant_id, &first.user_id, &first.client_id,
+                            &(first.created_at as i64), &(rotated_since as i64)],
+                    )? > 0,
                     IssueRequires::RedeemedCode(hash) => tx.execute(
                         &format!("DELETE FROM {CODE_TABLE} WHERE code_hash = $1 AND user_id = $2
                             AND client_id = $3 AND used_at IS NOT NULL"),
@@ -442,7 +452,18 @@ mod pg {
         fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
             self.conn
                 .with_client(|c| {
-                    c.execute(
+                    let mut tx = c.transaction()?;
+                    lock_user(&mut tx, &code.user_id)?;
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM {CODE_TABLE} WHERE code_hash IN
+                               (SELECT code_hash FROM {CODE_TABLE}
+                                WHERE user_id = $1 AND used_at IS NULL
+                                ORDER BY expires_at DESC, code_hash OFFSET $2)"
+                        ),
+                        &[&code.user_id, &(MAX_UNUSED_CODES as i64 - 1)],
+                    )?;
+                    tx.execute(
                         // DO NOTHING: the pool can send the statement again
                         // after a lost connection.
                         &format!(
@@ -460,9 +481,9 @@ mod pg {
                             &code.code_challenge,
                             &(code.expires_at as i64),
                         ],
-                    )
+                    )?;
+                    tx.commit()
                 })
-                .map(|_| ())
                 .map_err(|e| format!("insert OIDC code: {e}"))
         }
 
@@ -530,24 +551,6 @@ mod pg {
                 }
                 other => Ok(other),
             }
-        }
-
-        fn mark_rotated(&self, token_hash: &str, now: u64) -> Result<Option<u64>, String> {
-            // One statement under the row lock: of two concurrent refreshes,
-            // exactly one sets the time and both read the same value back.
-            let now = now as i64;
-            self.conn
-                .with_client(|c| {
-                    c.query_opt(
-                        &format!(
-                            "UPDATE {TABLE} SET rotated_at = COALESCE(rotated_at, $2)
-                             WHERE token_hash = $1 RETURNING rotated_at"
-                        ),
-                        &[&token_hash, &now],
-                    )
-                })
-                .map(|row| row.map(|r| r.get::<_, i64>(0) as u64))
-                .map_err(|e| format!("rotate OIDC token: {e}"))
         }
 
         fn revoke_grant(&self, grant_id: &str) -> Result<usize, String> {

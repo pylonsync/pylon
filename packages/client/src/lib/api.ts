@@ -469,8 +469,9 @@ export async function changePassword(input: {
 
 export async function requestPasswordReset(
 	email: string,
+	captchaToken?: string,
 ): Promise<{ sent: true }> {
-	return post("/api/auth/password/reset/request", { email });
+	return post("/api/auth/password/reset/request", { email, captchaToken });
 }
 
 export async function completePasswordReset(input: {
@@ -588,11 +589,13 @@ export interface ApiKeyCreated extends ApiKeySummary {
 	key: string;
 }
 
+/** Empty when nobody is signed in. Throws when the list could not be read. */
 export async function listApiKeys(): Promise<ApiKeySummary[]> {
 	try {
 		return await get<ApiKeySummary[]>("/api/auth/api-keys");
-	} catch {
-		return [];
+	} catch (err) {
+		if (err instanceof ApiError && err.status === 401) return [];
+		throw err;
 	}
 }
 
@@ -608,13 +611,22 @@ export async function createApiKey(input: {
 	});
 }
 
+/** Throws when the server did not remove the key. */
 export async function revokeApiKey(
 	id: string,
 ): Promise<{ revoked: boolean }> {
-	return req<{ revoked: boolean }>(
+	const answer = await req<{ revoked: boolean }>(
 		"DELETE",
 		`/api/auth/api-keys/${encodeURIComponent(id)}`,
 	);
+	if (answer.revoked !== true) {
+		throw new ApiError(
+			"API_KEY_NOT_REVOKED",
+			"The key was not revoked. Try again.",
+			500,
+		);
+	}
+	return answer;
 }
 
 async function req<T>(

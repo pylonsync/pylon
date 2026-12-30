@@ -544,6 +544,7 @@
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "^21.0.4",
+        "@testing-library/react": "^16.3.0",
         "@types/react": "^19.0.0",
         "loro-prosemirror": "^0.4.4",
         "prosemirror-model": "^1.25.0",

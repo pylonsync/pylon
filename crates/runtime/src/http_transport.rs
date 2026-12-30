@@ -11,7 +11,6 @@
 //! while preserving a simple synchronous `Server::recv` / `Request::respond`
 //! boundary for the runtime's request worker pool.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Cursor, Read, Write};
@@ -28,6 +27,10 @@ use http::header::{HeaderName, HeaderValue as HttpHeaderValue};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
+
+use crate::http_conns::{
+    ActiveRequest, BodyPace, Conn, ConnLimits, ConnTable, WRITE_STALL_TIMEOUT,
+};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
@@ -42,25 +45,32 @@ const EAGER_BODY_MAX_BYTES: usize = 1024 * 1024;
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// Fixed-length request bodies up to this size are read asynchronously before
-/// enqueueing the request into the synchronous worker pool, preventing slow
-/// small-body clients from tying up dispatch slots and rejecting truncated
-/// small uploads before routing.
-const SMALL_BODY_PREBUFFER_MAX: usize = 1024;
+/// enqueueing the request into the synchronous worker pool, so a slow client
+/// does not hold a dispatch slot while it sends. Bodies over
+/// [`SMALL_BODY_MAX`] take their bytes from
+/// [`crate::http_conns::body_budget`]; when it is used up, the worker reads
+/// the body.
+const BODY_PREBUFFER_MAX: usize = 1024 * 1024;
 
-/// Deadline for pre-buffering a small (`<= 1 KiB`) fixed-length request body.
+/// Bodies up to this size do not count against the budget.
+const SMALL_BODY_MAX: usize = 1024;
+
+/// Deadline for a body of at most [`SMALL_BODY_MAX`].
 const SMALL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Per-chunk idle timeout while streaming a larger or chunked request body on
-/// a synchronous worker thread.
-const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Maximum total duration allowed to read a single request body on a worker
-/// thread before timing out and releasing the dispatch slot.
-const BODY_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum consecutive accept errors on a listener before exiting the accept
 /// loop and signaling listener failure when no healthy listener remains.
+/// Errors that pass by themselves do not count ([`is_passing_accept_error`]).
 const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 64;
+
+/// The longest wait before the next accept after errors that pass.
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The unsent bytes the kernel holds for one connection. It keeps the time
+/// between two accepted writes short on a slow link, which the write stall
+/// check measures.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_UNSENT_BYTES: libc::c_int = 256 * 1024;
 
 /// Maximum time an aborted streaming response waits for previously queued
 /// frames to make socket write progress before forcing abrupt termination.
@@ -450,6 +460,10 @@ struct WriteTracker {
     /// waiting for socket write capacity and cannot reach `poll_frame`.
     force_abort: AtomicBool,
     io_waker: Mutex<Option<Waker>>,
+    /// When the socket last took no bytes although there were some to write.
+    /// None while it takes them.
+    blocked_since: Mutex<Option<std::time::Instant>>,
+    last_write: Mutex<std::time::Instant>,
 }
 
 impl WriteTracker {
@@ -460,6 +474,8 @@ impl WriteTracker {
             waker: Mutex::new(None),
             force_abort: AtomicBool::new(false),
             io_waker: Mutex::new(None),
+            blocked_since: Mutex::new(None),
+            last_write: Mutex::new(std::time::Instant::now()),
         })
     }
 
@@ -471,6 +487,41 @@ impl WriteTracker {
         if n > 0 {
             self.wrote_since_flush.store(true, Ordering::Release);
         }
+    }
+
+    /// Note whether the socket took bytes.
+    fn record_progress(&self, took_bytes: bool) {
+        let mut since = self.blocked_since.lock().unwrap_or_else(|p| p.into_inner());
+        if took_bytes {
+            *since = None;
+            *self.last_write.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
+        } else if since.is_none() {
+            *since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// How long the client has accepted no bytes.
+    fn blocked_for(&self) -> Duration {
+        self.blocked_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Whether bytes wait for the client to read.
+    fn is_blocked(&self) -> bool {
+        self.blocked_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// How long ago the socket last took bytes.
+    fn since_last_write(&self) -> Duration {
+        self.last_write
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .elapsed()
     }
 
     fn record_flush(&self) {
@@ -539,8 +590,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
         }
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
         match &poll {
-            Poll::Ready(Ok(n)) => self.tracker.record_write(*n),
+            Poll::Ready(Ok(n)) => {
+                self.tracker.record_write(*n);
+                self.tracker.record_progress(true);
+            }
             Poll::Pending => {
+                self.tracker.record_progress(false);
                 self.tracker.register_io_waker(cx.waker());
                 if self.tracker.is_force_aborted() {
                     return Poll::Ready(Err(io::Error::new(
@@ -593,6 +648,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 struct AbortSignal {
     aborted_at: Mutex<Option<std::time::Instant>>,
     done: AtomicBool,
+    /// Runs once when the body ends or its client leaves.
+    on_done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     http1_abort_hook: Option<(tokio::runtime::Handle, Arc<WriteTracker>)>,
 }
 
@@ -601,12 +658,30 @@ impl AbortSignal {
         Arc::new(Self {
             aborted_at: Mutex::new(None),
             done: AtomicBool::new(false),
+            on_done: Mutex::new(None),
             http1_abort_hook,
         })
     }
 
     fn mark_done(&self) {
+        let mut on_done = self.on_done.lock().unwrap_or_else(|p| p.into_inner());
         self.done.store(true, Ordering::Release);
+        let run = on_done.take();
+        drop(on_done);
+        if let Some(run) = run {
+            run();
+        }
+    }
+
+    /// Run `f` when the body ends, or now when it has.
+    fn when_done(&self, f: impl FnOnce() + Send + 'static) {
+        let mut on_done = self.on_done.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_done() {
+            drop(on_done);
+            f();
+        } else {
+            *on_done = Some(Box::new(f));
+        }
     }
 
     fn is_done(&self) -> bool {
@@ -824,9 +899,100 @@ impl Body for TransportBody {
 
 impl Drop for TransportBody {
     fn drop(&mut self) {
-        if let TransportBody::Stream { abort_signal, .. } = self {
+        if let TransportBody::Stream {
+            rx, abort_signal, ..
+        } = self
+        {
+            // First, so `is_closed` answers true to whoever `mark_done` wakes.
+            rx.close();
             abort_signal.mark_done();
         }
+    }
+}
+
+/// Holds one request of a connection after hyper has taken a response in
+/// full. The last bytes can still wait for the client, so the connection
+/// counts as in use until [`Sent::release`]. One is enough for any number of
+/// responses.
+#[derive(Default)]
+struct Sent(Mutex<Option<ActiveRequest>>);
+
+impl Sent {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<ActiveRequest>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Call after hyper has written what the socket takes. Over HTTP/2 a
+    /// response can also wait for the client's window, which does not show on
+    /// the socket: there a time without writes tells that it is sent.
+    fn release(&self, tracker: &WriteTracker, http2: bool) {
+        let waits = || {
+            tracker.is_blocked() || (http2 && tracker.since_last_write() < HTTP2_QUIET_BEFORE_IDLE)
+        };
+        let mut held = self.held();
+        if held.is_some() && !waits() {
+            *held = None;
+        }
+    }
+}
+
+const HTTP2_QUIET_BEFORE_IDLE: Duration = Duration::from_secs(5);
+
+/// A response body that keeps its connection counted as in use until the
+/// response is sent.
+struct CountedBody {
+    body: TransportBody,
+    active: Option<ActiveRequest>,
+    sent: Arc<Sent>,
+}
+
+impl Drop for CountedBody {
+    fn drop(&mut self) {
+        let mut held = self.sent.held();
+        if held.is_none() {
+            *held = self.active.take();
+        }
+    }
+}
+
+impl Body for CountedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Queue one part of a response body. Fails when the client accepts no part
+/// for [`WRITE_STALL_TIMEOUT`], so a client that stops reading does not hold
+/// the calling thread.
+fn send_frame(tx: &tokio_mpsc::Sender<Result<Bytes, io::Error>>, bytes: Bytes) -> io::Result<()> {
+    let gone = || io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected");
+    let frame = match tx.try_send(Ok(bytes)) {
+        Ok(()) => return Ok(()),
+        Err(tokio_mpsc::error::TrySendError::Closed(_)) => return Err(gone()),
+        Err(tokio_mpsc::error::TrySendError::Full(frame)) => frame,
+    };
+    match http_runtime()
+        .block_on(async { tokio::time::timeout(WRITE_STALL_TIMEOUT, tx.send(frame)).await })
+    {
+        Ok(sent) => sent.map_err(|_| gone()),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the client stopped reading the response",
+        )),
     }
 }
 
@@ -854,8 +1020,21 @@ impl ResponseStream {
                 "response stream closed",
             ));
         };
-        tx.blocking_send(Ok(Bytes::copy_from_slice(bytes)))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+        send_frame(tx, Bytes::copy_from_slice(bytes)).inspect_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                self.abort_signal.mark_aborted();
+            }
+        })
+    }
+
+    /// Whether the client has left: nothing sent arrives any more.
+    pub fn is_closed(&self) -> bool {
+        self.tx.as_ref().is_none_or(|tx| tx.is_closed())
+    }
+
+    /// Run `f` once, soon after the client leaves or the response ends.
+    pub fn when_done(&self, f: impl FnOnce() + Send + 'static) {
+        self.abort_signal.when_done(f);
     }
 
     /// Cleanly end the response body (emits HTTP/1.1 terminal chunk, closes
@@ -929,29 +1108,57 @@ impl AsyncWrite for UpgradedStream {
     }
 }
 
+/// How long a client may take to close after the server sent its last frame.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
 struct UpgradedReadBridge {
     rt: tokio::runtime::Handle,
     half: ReadHalf<UpgradedStream>,
+    /// The write half holds the sender; it drops when the server is done.
+    writer: tokio::sync::watch::Receiver<()>,
 }
 
 impl Read for UpgradedReadBridge {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.rt.block_on(self.half.read(buf))
+        let Self { rt, half, writer } = self;
+        rt.block_on(async {
+            tokio::select! {
+                read = half.read(buf) => read,
+                _ = async {
+                    while writer.changed().await.is_ok() {}
+                    tokio::time::sleep(CLOSE_GRACE).await;
+                } => Ok(0),
+            }
+        })
     }
+}
+
+/// Run one socket write. Fails when the client accepts no bytes for
+/// [`WRITE_STALL_TIMEOUT`].
+async fn within_stall_limit<T>(write: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(WRITE_STALL_TIMEOUT, write)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client stopped reading",
+            ))
+        })
 }
 
 struct UpgradedWriteBridge {
     rt: tokio::runtime::Handle,
     half: WriteHalf<UpgradedStream>,
+    _alive: tokio::sync::watch::Sender<()>,
 }
 
 impl Write for UpgradedWriteBridge {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.rt.block_on(self.half.write(buf))
+        self.rt.block_on(within_stall_limit(self.half.write(buf)))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.rt.block_on(self.half.flush())
+        self.rt.block_on(within_stall_limit(self.half.flush()))
     }
 }
 
@@ -969,14 +1176,18 @@ impl Drop for UpgradedWriteBridge {
 
 enum RequestBody {
     Hyper(HyperBodyReader),
-    Memory(Cursor<Vec<u8>>),
+    Memory {
+        bytes: Cursor<Vec<u8>>,
+        /// Its share of the body budget, until the body is dropped.
+        _budget: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
 }
 
 impl Read for RequestBody {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             RequestBody::Hyper(r) => r.read(buf),
-            RequestBody::Memory(c) => Read::read(c, buf),
+            RequestBody::Memory { bytes, .. } => Read::read(bytes, buf),
         }
     }
 }
@@ -986,7 +1197,7 @@ struct HyperBodyReader {
     body: hyper::body::Incoming,
     buf: Bytes,
     eof: bool,
-    deadline: std::time::Instant,
+    pace: BodyPace,
 }
 
 impl Read for HyperBodyReader {
@@ -1004,21 +1215,10 @@ impl Read for HyperBodyReader {
             return Ok(0);
         }
         loop {
-            let now = std::time::Instant::now();
-            if now >= self.deadline {
-                self.eof = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "request body read exceeded deadline",
-                ));
-            }
-            let wait = self
-                .deadline
-                .saturating_duration_since(now)
-                .min(BODY_READ_IDLE_TIMEOUT);
+            let asked = std::time::Instant::now();
             let next = self.rt.block_on(async {
                 tokio::time::timeout(
-                    wait,
+                    BodyPace::PAUSE,
                     std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)),
                 )
                 .await
@@ -1040,6 +1240,13 @@ impl Read for HyperBodyReader {
                 }
                 Some(Ok(frame)) => {
                     if let Ok(mut data) = frame.into_data() {
+                        if !self.pace.received(data.len(), asked.elapsed()) {
+                            self.eof = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "the request body arrives too slowly",
+                            ));
+                        }
                         if data.is_empty() {
                             continue;
                         }
@@ -1080,34 +1287,79 @@ fn normalize_http2_cookies(headers: &mut HeaderMap) {
     }
 }
 
-/// Collect a small fixed-length request body asynchronously before handing the
-/// request to the synchronous worker pool. Returns `Err(408)` on timeout or
-/// `Err(400)` on premature EOF / stream error / size mismatch.
-async fn collect_small_body(
+/// Collect a fixed-length request body asynchronously before handing the
+/// request to the synchronous worker pool. Returns `Err(408)` when it stops or
+/// arrives too slowly, or `Err(400)` on premature EOF / stream error / size
+/// mismatch.
+async fn collect_body(
     mut body: hyper::body::Incoming,
     expected_len: usize,
 ) -> Result<Vec<u8>, http::StatusCode> {
-    let collect = async {
-        let mut out = Vec::with_capacity(expected_len);
-        while let Some(frame_res) =
-            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-        {
-            let frame = frame_res.map_err(|_| http::StatusCode::BAD_REQUEST)?;
-            if let Ok(data) = frame.into_data() {
-                if out.len().saturating_add(data.len()) > expected_len {
-                    return Err(http::StatusCode::BAD_REQUEST);
-                }
-                out.extend_from_slice(&data);
+    // The length is the client's claim: grow as the bytes arrive.
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    let mut pace = BodyPace::default();
+    loop {
+        let asked = std::time::Instant::now();
+        let next = tokio::time::timeout(
+            BodyPace::PAUSE,
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)),
+        )
+        .await
+        .map_err(|_| http::StatusCode::REQUEST_TIMEOUT)?;
+        let Some(frame) = next else { break };
+        let frame = frame.map_err(|_| http::StatusCode::BAD_REQUEST)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > expected_len {
+                return Err(http::StatusCode::BAD_REQUEST);
+            }
+            out.extend_from_slice(&data);
+            if !pace.received(data.len(), asked.elapsed()) {
+                return Err(http::StatusCode::REQUEST_TIMEOUT);
             }
         }
-        if out.len() != expected_len {
-            return Err(http::StatusCode::BAD_REQUEST);
+    }
+    if out.len() != expected_len {
+        return Err(http::StatusCode::BAD_REQUEST);
+    }
+    Ok(out)
+}
+
+/// The body of a request as its worker reads it: in memory when it is small
+/// enough and the budget has room, else from the connection.
+async fn prepare_body(
+    incoming: hyper::body::Incoming,
+    body_length: Option<usize>,
+    rt: &tokio::runtime::Handle,
+) -> Result<RequestBody, http::StatusCode> {
+    match body_length {
+        Some(n) if n > 0 && n <= SMALL_BODY_MAX => {
+            let bytes = tokio::time::timeout(SMALL_BODY_READ_TIMEOUT, collect_body(incoming, n))
+                .await
+                .map_err(|_| http::StatusCode::REQUEST_TIMEOUT)??;
+            return Ok(RequestBody::Memory {
+                bytes: Cursor::new(bytes),
+                _budget: None,
+            });
         }
-        Ok(out)
-    };
-    tokio::time::timeout(SMALL_BODY_READ_TIMEOUT, collect)
-        .await
-        .map_err(|_| http::StatusCode::REQUEST_TIMEOUT)?
+        Some(n) if n > 0 && n <= BODY_PREBUFFER_MAX => {
+            let budget = Arc::clone(crate::http_conns::body_budget());
+            if let Ok(permit) = budget.try_acquire_many_owned(n as u32) {
+                let bytes = collect_body(incoming, n).await?;
+                return Ok(RequestBody::Memory {
+                    bytes: Cursor::new(bytes),
+                    _budget: Some(permit),
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(RequestBody::Hyper(HyperBodyReader {
+        rt: rt.clone(),
+        body: incoming,
+        buf: Bytes::new(),
+        eof: false,
+        pace: BodyPace::default(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,6 +1492,12 @@ impl Request {
         self.0.body_length
     }
 
+    /// Whether the worker reads the body from the connection, at the client's
+    /// speed.
+    pub(crate) fn has_streamed_body(&self) -> bool {
+        matches!(self.0.body, RequestBody::Hyper(_)) && self.0.body_length != Some(0)
+    }
+
     pub fn as_reader(&mut self) -> &mut dyn Read {
         &mut self.0.body
     }
@@ -1364,14 +1622,12 @@ impl Request {
                             if let Some(r) = &mut remaining {
                                 *r -= n;
                             }
-                            if tx
-                                .blocking_send(Ok(Bytes::copy_from_slice(&chunk_buf[..n])))
-                                .is_err()
+                            if let Err(e) = send_frame(&tx, Bytes::copy_from_slice(&chunk_buf[..n]))
                             {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "client disconnected",
-                                ));
+                                if e.kind() == io::ErrorKind::TimedOut {
+                                    abort_signal.mark_aborted();
+                                }
+                                return Err(e);
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1517,14 +1773,17 @@ impl Request {
             })
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP upgrade timed out"))??;
         let (read_half, write_half) = tokio::io::split(stream);
+        let (alive, writer) = tokio::sync::watch::channel(());
         Ok((
             Box::new(UpgradedReadBridge {
                 rt: rt.clone(),
                 half: read_half,
+                writer,
             }),
             Box::new(UpgradedWriteBridge {
                 rt,
                 half: write_half,
+                _alive: alive,
             }),
         ))
     }
@@ -1619,7 +1878,10 @@ impl From<TestRequest> for Request {
             remote_addr: tr.remote_addr,
             http_version: tr.http_version,
             body_length: Some(body_len),
-            body: RequestBody::Memory(Cursor::new(tr.body)),
+            body: RequestBody::Memory {
+                bytes: Cursor::new(tr.body),
+                _budget: None,
+            },
             responder: None,
         }))
     }
@@ -1663,21 +1925,18 @@ pub struct Server {
     addr: ListenAddr,
     rx: Mutex<mpsc::Receiver<QueueItem>>,
     tx: mpsc::Sender<QueueItem>,
+    conns: Arc<ConnTable>,
     accept_group: Mutex<Option<AcceptGroup>>,
 }
 
-impl Server {
-    pub fn from_listeners(listeners: Vec<TcpListener>) -> Result<Self, String> {
-        if listeners.is_empty() {
-            return Err("Failed to start server: no listeners provided".to_string());
-        }
-        let first_addr = listeners[0]
-            .local_addr()
-            .map_err(|e| format!("Failed to read listener address: {e}"))?;
-
-        let rt = http_runtime();
-        let handle = rt.handle().clone();
-        let (tx, rx) = mpsc::channel::<QueueItem>();
+impl AcceptGroup {
+    /// Accept on every listener, one task each.
+    fn start(
+        listeners: Vec<TcpListener>,
+        tx: &mpsc::Sender<QueueItem>,
+        conns: &Arc<ConnTable>,
+    ) -> Result<Self, String> {
+        let handle = http_runtime().handle().clone();
         let (stop_tx, stop_rx) = watch::channel(false);
         let (closed_tx, closed_rx) = mpsc::channel::<()>();
 
@@ -1695,198 +1954,331 @@ impl Server {
         }
 
         let active_listeners = Arc::new(AtomicUsize::new(tokio_listeners.len()));
-        let mut handles = Vec::with_capacity(tokio_listeners.len());
-        for listener in tokio_listeners {
-            let mut task_stop = stop_rx.clone();
-            let task_tx = tx.clone();
-            let task_handle = handle.clone();
-            let task_closed = closed_tx.clone();
-            let task_active = Arc::clone(&active_listeners);
-            let jh = handle.spawn(async move {
-                let _closed_guard = task_closed;
-                let mut consecutive_errors: u32 = 0;
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = task_stop.changed() => break,
-                        res = listener.accept() => res,
-                    };
-                    match accepted {
-                        Ok((stream, peer_addr)) => {
-                            consecutive_errors = 0;
-                            let _ = stream.set_nodelay(true);
-                            let conn_tx = task_tx.clone();
-                            let conn_rt = task_handle.clone();
-                            task_handle.spawn(async move {
-                                // Bound the pre-protocol-detection idle window so a peer that
-                                // connects and sends zero bytes cannot pin a socket and task
-                                // beyond `HTTP1_HEADER_READ_TIMEOUT`. Healthy SSE and WebSocket
-                                // connections pass this gate on their very first byte.
-                                let mut first_byte = [0u8; 1];
-                                match tokio::time::timeout(
-                                    HTTP1_HEADER_READ_TIMEOUT,
-                                    stream.peek(&mut first_byte),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(n)) if n > 0 => {}
-                                    _ => return,
-                                }
-
-                                let tracker = WriteTracker::new();
-                                let io = TokioIo::new(TrackedStream {
-                                    inner: stream,
-                                    tracker: Arc::clone(&tracker),
-                                });
-                                let mut builder = AutoConnBuilder::new(TokioExecutor::new());
-                                builder
-                                    .http1()
-                                    .keep_alive(true)
-                                    .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
-                                    .timer(TokioTimer::new())
-                                    .title_case_headers(true);
-                                builder
-                                    .http2()
-                                    .timer(TokioTimer::new())
-                                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                                    .keep_alive_timeout(Duration::from_secs(10));
-                                let svc = service_fn(
-                                    move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                        let req_tx = conn_tx.clone();
-                                        let req_rt = conn_rt.clone();
-                                        let req_tracker = Arc::clone(&tracker);
-                                        async move {
-                                            let on_upgrade = if req
-                                                .headers()
-                                                .contains_key(http::header::UPGRADE)
-                                            {
-                                                Some(hyper::upgrade::on(&mut req))
-                                            } else {
-                                                None
-                                            };
-                                            let (parts, incoming) = req.into_parts();
-                                            let body_length = if let Some(cl) =
-                                                parts.headers.get(http::header::CONTENT_LENGTH)
-                                            {
-                                                cl.to_str()
-                                                    .ok()
-                                                    .and_then(|s| s.trim().parse::<u64>().ok())
-                                                    .map(|n| {
-                                                        usize::try_from(n).unwrap_or(usize::MAX)
-                                                    })
-                                            } else {
-                                                incoming
-                                                    .size_hint()
-                                                    .exact()
-                                                    .and_then(|n| usize::try_from(n).ok())
-                                            };
-
-                                            // Pre-read small fixed-length bodies asynchronously
-                                            // before admitting the request into the synchronous
-                                            // worker pool so slow/truncated small uploads never
-                                            // consume dispatch slots or reach route handlers.
-                                            let req_body = if on_upgrade.is_none()
-                                                && body_length.is_some_and(|n| {
-                                                    n > 0 && n <= SMALL_BODY_PREBUFFER_MAX
-                                                }) {
-                                                match collect_small_body(
-                                                    incoming,
-                                                    body_length.unwrap(),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(bytes) => {
-                                                        RequestBody::Memory(Cursor::new(bytes))
-                                                    }
-                                                    Err(status) => {
-                                                        let resp = http::Response::builder()
-                                                            .status(status)
-                                                            .body(TransportBody::Empty)
-                                                            .unwrap();
-                                                        return Ok::<_, Infallible>(resp);
-                                                    }
-                                                }
-                                            } else {
-                                                RequestBody::Hyper(HyperBodyReader {
-                                                    rt: req_rt.clone(),
-                                                    body: incoming,
-                                                    buf: Bytes::new(),
-                                                    eof: false,
-                                                    deadline: std::time::Instant::now()
-                                                        + BODY_READ_TOTAL_TIMEOUT,
-                                                })
-                                            };
-
-                                            let (resp_tx, resp_rx) =
-                                                oneshot::channel::<http::Response<TransportBody>>();
-                                            let wrapped = Request::from_parts_and_body(
-                                                parts,
-                                                req_body,
-                                                body_length,
-                                                on_upgrade,
-                                                peer_addr,
-                                                resp_tx,
-                                                req_rt,
-                                                req_tracker,
-                                            );
-                                            if req_tx.send(QueueItem::Request(wrapped)).is_err() {
-                                                let resp = http::Response::builder()
-                                                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                                                    .body(TransportBody::Empty)
-                                                    .unwrap();
-                                                return Ok::<_, Infallible>(resp);
-                                            }
-                                            match resp_rx.await {
-                                                Ok(resp) => Ok(resp),
-                                                Err(_) => {
-                                                    let resp = http::Response::builder()
-                                                        .status(
-                                                            http::StatusCode::INTERNAL_SERVER_ERROR,
-                                                        )
-                                                        .body(TransportBody::Empty)
-                                                        .unwrap();
-                                                    Ok(resp)
-                                                }
-                                            }
-                                        }
-                                    },
-                                );
-                                let _ = builder.serve_connection_with_upgrades(io, svc).await;
-                            });
-                        }
-                        Err(_) => {
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                            if consecutive_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
-                                // Listener appears permanently unusable: exit this accept
-                                // task and notify the receive loop if no healthy listener
-                                // remains so `server.rs` can rebuild the listener.
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    }
-                }
-                drop(listener);
-                if !*task_stop.borrow() && task_active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let _ = task_tx.send(QueueItem::ListenerFailed);
-                }
-            });
-            handles.push(jh);
-        }
-        // Drop the local clone so `closed_rx` disconnects as soon as every
+        let handles = tokio_listeners
+            .into_iter()
+            .map(|listener| {
+                handle.spawn(accept_loop(
+                    listener,
+                    stop_rx.clone(),
+                    tx.clone(),
+                    Arc::clone(conns),
+                    Arc::clone(&active_listeners),
+                    closed_tx.clone(),
+                ))
+            })
+            .collect();
+        // `closed_tx` drops here, so `closed_rx` disconnects as soon as every
         // accept task exits and drops its listener.
-        drop(closed_tx);
+        Ok(Self {
+            stop_tx,
+            handles,
+            closed_rx,
+        })
+    }
+}
 
+/// Whether an accept error passes by itself: the process or the system is out
+/// of descriptors or buffers for now, or the client left before the accept.
+/// The listener still works after one.
+fn is_passing_accept_error(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<QueueItem>,
+    conns: Arc<ConnTable>,
+    active_listeners: Arc<AtomicUsize>,
+    _closed: mpsc::Sender<()>,
+) {
+    let mut consecutive_errors: u32 = 0;
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            res = listener.accept() => res,
+        };
+        match accepted {
+            Ok((stream, peer_addr)) => {
+                consecutive_errors = 0;
+                backoff = Duration::from_millis(5);
+                // With no place left, dropping the stream closes it.
+                if let Some(conn) = conns.admit(peer_addr.ip()) {
+                    tokio::spawn(serve_connection(stream, peer_addr, conn, tx.clone()));
+                }
+            }
+            Err(e) if is_passing_accept_error(&e) => {
+                if backoff == MAX_ACCEPT_BACKOFF {
+                    tracing::warn!("[http] cannot accept connections: {e}");
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_ACCEPT_BACKOFF);
+            }
+            Err(_) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                    // Listener appears permanently unusable: exit this accept
+                    // task and notify the receive loop if no healthy listener
+                    // remains so `server.rs` can replace the listener.
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    drop(listener);
+    if !*stop.borrow() && active_listeners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let _ = tx.send(QueueItem::ListenerFailed);
+    }
+}
+
+/// Serve one connection until it ends, stops moving, stays idle too long, or
+/// loses its place to another.
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    peer_addr: SocketAddr,
+    conn: Conn,
+    tx: mpsc::Sender<QueueItem>,
+) {
+    let _ = stream.set_nodelay(true);
+    limit_unsent_bytes(&stream);
+    tokio::select! {
+        _ = conn.evicted() => {}
+        _ = drive_connection(stream, peer_addr, &conn, tx) => {}
+    }
+}
+
+/// Cap the unsent bytes that the kernel holds for `stream`. A platform with no
+/// such option keeps its default.
+fn limit_unsent_bytes(stream: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "linux")]
+        const TCP_NOTSENT_LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+        // <netinet/tcp.h>; the libc crate does not have it.
+        #[cfg(target_os = "macos")]
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        // SAFETY: the descriptor is open and the value is one c_int.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                (&MAX_UNSENT_BYTES as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = stream;
+}
+
+async fn drive_connection(
+    stream: tokio::net::TcpStream,
+    peer_addr: SocketAddr,
+    conn: &Conn,
+    tx: mpsc::Sender<QueueItem>,
+) {
+    // Bound the pre-protocol-detection idle window so a peer that connects and
+    // sends zero bytes cannot pin a socket and task beyond
+    // `HTTP1_HEADER_READ_TIMEOUT`. Healthy SSE and WebSocket connections pass
+    // this gate on their very first byte.
+    let mut first_byte = [0u8; 1];
+    match tokio::time::timeout(HTTP1_HEADER_READ_TIMEOUT, stream.peek(&mut first_byte)).await {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => return,
+    }
+
+    let tracker = WriteTracker::new();
+    let io = TokioIo::new(TrackedStream {
+        inner: stream,
+        tracker: Arc::clone(&tracker),
+    });
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .keep_alive(true)
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+        .timer(TokioTimer::new())
+        .title_case_headers(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(10));
+    let requests = conn.request();
+    let service_tracker = Arc::clone(&tracker);
+    let sent = Arc::new(Sent::default());
+    let is_http2 = Arc::new(AtomicBool::new(false));
+    let (service_sent, service_http2) = (Arc::clone(&sent), Arc::clone(&is_http2));
+    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        service_http2.store(req.version() == http::Version::HTTP_2, Ordering::Release);
+        let sent = Arc::clone(&service_sent);
+        let started = requests.start().map(|active| {
+            let answer = answer_request(req, peer_addr, tx.clone(), Arc::clone(&service_tracker));
+            (active, answer)
+        });
+        async move {
+            // An error closes the connection with no answer, so the client
+            // knows that the request did not run.
+            let (active, answer) = started.ok_or("the connection is closing")?;
+            let response = answer.await;
+            Ok::<_, &'static str>(response.map(|body| CountedBody {
+                body,
+                active: Some(active),
+                sent,
+            }))
+        }
+    });
+
+    let limits = conn.limits();
+    let serving = builder.serve_connection_with_upgrades(io, service);
+    tokio::pin!(serving);
+    let mut check = tokio::time::interval(limits.check_every);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut closing = false;
+    loop {
+        tokio::select! {
+            _ = std::future::poll_fn(|cx| {
+                let done = serving.as_mut().poll(cx);
+                sent.release(&tracker, is_http2.load(Ordering::Acquire));
+                done.map(|_| ())
+            }) => return,
+            _ = check.tick() => {
+                if tracker.blocked_for() >= limits.write_stall {
+                    return;
+                }
+                if conn.is_idle_too_long() {
+                    if closing {
+                        return;
+                    }
+                    // Tells an HTTP/2 client to open a new connection for its
+                    // next request (GOAWAY).
+                    serving.as_mut().graceful_shutdown();
+                    closing = true;
+                }
+            }
+        }
+    }
+}
+
+/// Hand one request to the workers and wait for its response.
+async fn answer_request(
+    mut req: hyper::Request<hyper::body::Incoming>,
+    peer_addr: SocketAddr,
+    tx: mpsc::Sender<QueueItem>,
+    tracker: Arc<WriteTracker>,
+) -> http::Response<TransportBody> {
+    let bare = |status: http::StatusCode| {
+        let mut response = http::Response::new(TransportBody::Empty);
+        *response.status_mut() = status;
+        response
+    };
+    let on_upgrade = req
+        .headers()
+        .contains_key(http::header::UPGRADE)
+        .then(|| hyper::upgrade::on(&mut req));
+    let (parts, incoming) = req.into_parts();
+    let body_length = match parts.headers.get(http::header::CONTENT_LENGTH) {
+        Some(cl) => cl
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+        None => incoming
+            .size_hint()
+            .exact()
+            .and_then(|n| usize::try_from(n).ok()),
+    };
+    let rt = tokio::runtime::Handle::current();
+    // An upgrade request's connection becomes a raw stream, so its body stays
+    // on the connection.
+    let prebuffered = if on_upgrade.is_none() {
+        body_length
+    } else {
+        None
+    };
+    let body = match prepare_body(incoming, prebuffered, &rt).await {
+        Ok(body) => body,
+        Err(status) => return bare(status),
+    };
+
+    let (resp_tx, resp_rx) = oneshot::channel::<http::Response<TransportBody>>();
+    let request = Request::from_parts_and_body(
+        parts,
+        body,
+        body_length,
+        on_upgrade,
+        peer_addr,
+        resp_tx,
+        rt,
+        tracker,
+    );
+    if tx.send(QueueItem::Request(request)).is_err() {
+        return bare(http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    match resp_rx.await {
+        Ok(resp) => resp,
+        Err(_) => bare(http::StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+impl Server {
+    pub fn from_listeners(listeners: Vec<TcpListener>) -> Result<Self, String> {
+        Self::with_limits(listeners, ConnLimits::default())
+    }
+
+    pub(crate) fn with_limits(
+        listeners: Vec<TcpListener>,
+        limits: ConnLimits,
+    ) -> Result<Self, String> {
+        if listeners.is_empty() {
+            return Err("Failed to start server: no listeners provided".to_string());
+        }
+        let first_addr = listeners[0]
+            .local_addr()
+            .map_err(|e| format!("Failed to read listener address: {e}"))?;
+        let (tx, rx) = mpsc::channel::<QueueItem>();
+        let conns = ConnTable::new(limits);
+        let group = AcceptGroup::start(listeners, &tx, &conns)?;
         Ok(Self {
             addr: ListenAddr::IP(first_addr),
             rx: Mutex::new(rx),
             tx,
-            accept_group: Mutex::new(Some(AcceptGroup {
-                stop_tx,
-                handles,
-                closed_rx,
-            })),
+            conns,
+            accept_group: Mutex::new(Some(group)),
         })
+    }
+
+    /// Accept on `listeners` from now on. Connections that are open continue:
+    /// their requests arrive at this server as before.
+    pub fn replace_listeners(&self, listeners: Vec<TcpListener>) -> Result<(), String> {
+        self.close_listeners();
+        let group = AcceptGroup::start(listeners, &self.tx, &self.conns)?;
+        *self.accept_group.lock().unwrap_or_else(|p| p.into_inner()) = Some(group);
+        Ok(())
     }
 
     pub fn http<A: ToSocketAddrs>(addr: A) -> Result<Self, String> {
@@ -2004,6 +2396,288 @@ mod tests {
             .headers()
             .iter()
             .any(|h| h.field.equiv("X-Custom") && h.value.as_str() == "1"));
+    }
+
+    fn quick_limits() -> ConnLimits {
+        ConnLimits {
+            max: 100,
+            per_peer: 100,
+            idle: Duration::from_secs(60),
+            write_stall: Duration::from_secs(60),
+            check_every: Duration::from_millis(20),
+        }
+    }
+
+    fn serve_with(limits: ConnLimits) -> (Server, SocketAddr) {
+        let server =
+            Server::with_limits(vec![TcpListener::bind("127.0.0.1:0").unwrap()], limits).unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        (server, addr)
+    }
+
+    /// Whether the server closes `socket` within a few seconds.
+    fn closes(socket: &mut std::net::TcpStream) -> bool {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        loop {
+            match socket.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) => return e.kind() == io::ErrorKind::ConnectionReset,
+            }
+        }
+    }
+
+    #[test]
+    fn sent_responses_of_a_busy_connection_hold_one_request() {
+        let conn = ConnTable::new(quick_limits())
+            .admit("127.0.0.1".parse().unwrap())
+            .unwrap();
+        let requests = conn.request();
+        let sent = Arc::new(Sent::default());
+        let tracker = WriteTracker::new();
+        for _ in 0..1000 {
+            drop(CountedBody {
+                body: TransportBody::Empty,
+                active: requests.start(),
+                sent: Arc::clone(&sent),
+            });
+            tracker.record_progress(true);
+            sent.release(&tracker, true);
+            assert_eq!(conn.active(), 1);
+        }
+        sent.release(&tracker, false);
+        assert_eq!(conn.active(), 0);
+    }
+
+    /// Not on Windows: a loopback socket there takes the whole body at once, so
+    /// no response stays unsent.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_connection_with_an_unread_response_does_not_lose_its_place() {
+        let (server, addr) = serve_with(ConnLimits {
+            max: 1,
+            ..quick_limits()
+        });
+        // Hyper takes a body of this size in one part, more than the socket
+        // takes.
+        const SIZE: usize = 1000 << 10;
+        // Set before the connect, so the system does not make it larger.
+        let slow =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        slow.set_recv_buffer_size(1 << 14).unwrap();
+        slow.connect(&addr.into()).unwrap();
+        let mut slow = std::net::TcpStream::from(slow);
+        write!(slow, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let request = server.recv().unwrap();
+        request
+            .respond(Response::from_string("x".repeat(SIZE)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        let mut other = std::net::TcpStream::connect(addr).unwrap();
+        assert!(closes(&mut other), "there is no place for it");
+        let mut read = 0;
+        let mut buf = vec![0u8; 1 << 16];
+        slow.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        while read < SIZE {
+            let n = slow.read(&mut buf).unwrap();
+            assert!(n > 0, "the response ended after {read} bytes");
+            read += n;
+        }
+
+        // Read in full, it makes room.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut other = std::net::TcpStream::connect(addr).unwrap();
+        assert!(closes(&mut slow));
+        write!(other, "GET /2 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(server.recv().unwrap().url(), "/2");
+    }
+
+    #[test]
+    fn a_body_of_a_megabyte_arrives_before_the_request_reaches_a_worker() {
+        let (server, addr) = serve_with(quick_limits());
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let body = vec![b'x'; 200_000];
+        write!(
+            client,
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        client.write_all(&body[..100_000]).unwrap();
+        assert!(server
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap()
+            .is_none());
+        client.write_all(&body[100_000..]).unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("the request");
+        assert!(!request.has_streamed_body());
+        let mut read = Vec::new();
+        request.as_reader().read_to_end(&mut read).unwrap();
+        assert_eq!(read, body);
+    }
+
+    #[test]
+    fn a_large_body_is_read_by_the_worker() {
+        let (server, addr) = serve_with(quick_limits());
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            BODY_PREBUFFER_MAX + 1
+        )
+        .unwrap();
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("the request");
+        assert!(request.has_streamed_body());
+        // It stays open: a connection that ends drops its request.
+        let mut other = std::net::TcpStream::connect(addr).unwrap();
+        write!(other, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let get = server.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!get.expect("the request").has_streamed_body());
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_frees_the_worker() {
+        let (server, addr) = serve_with(ConnLimits {
+            write_stall: Duration::from_millis(300),
+            ..quick_limits()
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        write!(client, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let request = server.recv().unwrap();
+        let started = std::time::Instant::now();
+        let endless = Response::new(StatusCode(200), Vec::new(), io::repeat(b'x'), None, None);
+        assert!(request.respond(endless).is_err());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        drop(client);
+    }
+
+    #[test]
+    fn a_slow_reader_that_moves_gets_the_whole_response() {
+        let (server, addr) = serve_with(ConnLimits {
+            write_stall: Duration::from_millis(800),
+            ..quick_limits()
+        });
+        const LEN: usize = 8 * 1024 * 1024;
+        let worker = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            let body = io::repeat(b'x').take(LEN as u64);
+            let sent = request.respond(Response::new(
+                StatusCode(200),
+                Vec::new(),
+                body,
+                Some(LEN),
+                None,
+            ));
+            (server, sent.is_ok())
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut got = 0;
+        loop {
+            let n = client.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got > LEN, "{got}");
+        assert!(worker.join().unwrap().1);
+    }
+
+    #[test]
+    fn an_idle_connection_closes_and_one_with_a_request_stays() {
+        let (server, addr) = serve_with(ConnLimits {
+            idle: Duration::from_millis(200),
+            ..quick_limits()
+        });
+        let mut idle = std::net::TcpStream::connect(addr).unwrap();
+        write!(idle, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let _ = server.recv().unwrap().respond(Response::from_string("ok"));
+        assert!(closes(&mut idle));
+
+        let mut busy = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            busy,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let request = server.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        request.respond(Response::from_string("late")).unwrap();
+        let mut reply = String::new();
+        busy.read_to_string(&mut reply).unwrap();
+        assert!(reply.ends_with("late"), "{reply}");
+    }
+
+    #[test]
+    fn a_new_connection_takes_the_place_of_an_idle_one() {
+        let (server, addr) = serve_with(ConnLimits {
+            max: 1,
+            ..quick_limits()
+        });
+        let mut idle = std::net::TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut next = std::net::TcpStream::connect(addr).unwrap();
+        write!(next, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let request = server.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.is_some());
+        assert!(closes(&mut idle));
+        // The one place has an open request now.
+        let mut refused = std::net::TcpStream::connect(addr).unwrap();
+        assert!(closes(&mut refused));
+    }
+
+    #[test]
+    fn open_connections_survive_a_new_listener() {
+        let (server, addr) = serve_with(quick_limits());
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        write!(client, "GET /1 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let _ = server.recv().unwrap().respond(Response::from_string("one"));
+        server
+            .replace_listeners(vec![TcpListener::bind("127.0.0.1:0").unwrap()])
+            .unwrap();
+        write!(client, "GET /2 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("the open connection still reaches the server");
+        assert_eq!(request.url(), "/2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_out_of_descriptors_passes_and_a_bad_listener_does_not() {
+        let error = io::Error::from_raw_os_error;
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+            libc::EINTR,
+        ] {
+            assert!(is_passing_accept_error(&error(code)), "{code}");
+        }
+        for code in [libc::EINVAL, libc::EBADF] {
+            assert!(!is_passing_accept_error(&error(code)), "{code}");
+        }
     }
 
     #[test]

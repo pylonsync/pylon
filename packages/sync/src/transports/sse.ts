@@ -1,5 +1,5 @@
 // Server-Sent Events transport. One-way GET stream of change events
-// from a dedicated `/events` endpoint on baseUrl-port+2.
+// from a dedicated `/events` endpoint on baseUrl-port+2, or `sseUrl`.
 //
 // SSE has no uplink, so `send()` is a no-op — the engine continues to
 // dispatch subscribe / presence / topic frames through this method but
@@ -132,9 +132,13 @@ export class SseTransport implements Transport {
     }, delay);
   }
 
+  /** `sseUrl` when the app set one, else `/events` on the base URL's host
+   *  and scheme, two ports up. A base URL without a port is a host behind a
+   *  proxy, which serves `/events` on the same port. */
   private deriveSseUrl(): string {
+    if (this.host.sseUrl) return this.host.sseUrl;
     const url = new URL(this.host.baseUrl);
-    const port = parseInt(url.port || "4321", 10);
-    return `http://${url.hostname}:${port + 2}/events`;
+    const port = url.port ? `:${parseInt(url.port, 10) + 2}` : "";
+    return `${url.protocol}//${url.hostname}${port}/events`;
   }
 }

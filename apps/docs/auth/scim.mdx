@@ -7,7 +7,7 @@ SCIM 2.0 is the standard protocol for an IdP to create and deactivate users in y
 
 ## What's implemented
 
-The implementation covers user provisioning and the `userName eq "..."` filter that identity providers use for lookup. It does not yet cover Groups, Bulk, or the full SCIM filter grammar. It supports the standard Okta and Azure AD provisioning flow for creating and deactivating users.
+The implementation covers user provisioning, paging, and the `eq` filters that identity providers use for lookup. It does not yet cover Groups, Bulk, or the full SCIM filter grammar. It supports the standard Okta and Azure AD provisioning flow for creating and deactivating users.
 
 | Endpoint | Method | Behavior |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ The implementation covers user provisioning and the `userName eq "..."` filter t
 | `/scim/v2/ResourceTypes` | GET | Lists the single supported resource type (`User`) |
 | `/scim/v2/Schemas` | GET | The User schema |
 | `/scim/v2/Users` | POST | Create a User from the SCIM-shaped payload |
-| `/scim/v2/Users` | GET | List all users, optionally filtered by `?filter=userName eq "..."` (case-insensitive per RFC 7643) |
+| `/scim/v2/Users` | GET | One page of users, optionally filtered by `?filter=userName eq "..."` (see [Listing users](#listing-users)) |
 | `/scim/v2/Users/:id` | GET | Get a User by id |
 | `/scim/v2/Users/:id` | PATCH | Partial update; supports paths `userName`, `displayName`, `name.formatted`, `active`, `externalId`. Atomic — any unsupported op fails the whole request (no silent partial application) |
 | `/scim/v2/Users/:id` | PUT | Full-replace |
@@ -36,13 +36,27 @@ export const User = entity("User", {
   email: field.string().unique(),
   displayName: field.string().optional(),
   scimId: field.string().optional(),           // IdP's id for this user
-  scimActive: field.bool().optional(),         // true on create; false on SCIM DELETE
+  scimActive: field.bool().optional(),         // required; false deactivates the user
   scimExternalId: field.string().optional(),   // PATCH `externalId` writes here (Okta/Azure send it)
   createdAt: field.string(),
 });
 ```
 
-`scimActive=false` is the soft-delete signal. Clients cannot write `scimActive`, `scimId` or `scimExternalId` on the User entity. Your app code should refuse sign-in or hide the user when this flag is false. Pylon does not auto-revoke sessions on SCIM deactivate. If you want that behavior, watch the User entity for updates and revoke matching sessions in a plugin or scheduled job.
+Clients cannot write `scimActive`, `scimId` or `scimExternalId` on the User entity. Without the `scimActive` field, Pylon cannot store a deactivation, and every SCIM write gets `501`.
+
+## Deactivated users
+
+A SCIM client deactivates a user with `active: false` (PATCH or PUT) or with DELETE. Pylon then sets `scimActive` to `false` and enforces it on every server of the app:
+
+- All sessions, OIDC grants and sign-in codes of the user end. Open sockets and streams close.
+- Every sign-in method answers `403 ACCOUNT_DEACTIVATED`: password, code, link, passkey, phone, wallet, OAuth, SSO, trusted mint and a session made by an operator.
+- API keys, JWTs, OIDC tokens and [sync relay](/operations/sync-relay) tokens of the user stop working.
+
+Passwords, passkeys, API keys and linked accounts stay stored. After `active: true`, the user can sign in again and the API keys work again. The old sessions do not come back.
+
+A deactivation covers the whole account. `PYLON_SCIM_TOKEN` belongs to the deployment, not to one org, so a user who is a member of several orgs loses access to all of them. To remove a user from one org only, use the [member routes](/auth/organizations#endpoints).
+
+App code can also set `scimActive` to `false`. New requests of the user are refused at once, and the open connections end within 30 seconds.
 
 ## Authentication
 
@@ -112,12 +126,22 @@ Response:
 ```json
 {
   "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-  "totalResults": 42,
+  "totalResults": 142,
+  "startIndex": 1,
+  "itemsPerPage": 100,
   "Resources": [ ...ScimUser... ]
 }
 ```
 
-Only the `?filter=userName eq "..."` probe is supported (case-insensitive per RFC 7643). Pagination (`?startIndex=&count=`) is not yet implemented. An unfiltered list returns every row, bounded by your User table size. If you have 50k+ users provisioned via SCIM, plan accordingly.
+An answer has at most `count` users: 100 by default, 1,000 at most. `startIndex` is the number of the first one, starting at 1. For the next page, add `itemsPerPage` to `startIndex`.
+
+`filter` takes one comparison with `eq`, on `userName` (upper and lower case are the same), `externalId` or `id`. Any other filter gets `400` with `scimType: "invalidFilter"`.
+
+## Updating a user
+
+PATCH takes `add` and `replace` operations, with a `path` or with an object as `value` (Okta sends `{"op": "replace", "value": {"active": false}}`). `active` can be a boolean or the text `"True"` or `"False"`, which Entra ID sends.
+
+PUT replaces the name and the address. A PUT without `active` keeps the current state.
 
 ## Soft delete
 
@@ -126,7 +150,7 @@ curl -X DELETE https://your-app/scim/v2/Users/usr_xyz \
   -H 'Authorization: Bearer <PYLON_SCIM_TOKEN>'
 ```
 
-Returns `204 No Content`. The row stays in the DB with `scimActive: false`. Hard delete is your app's decision, typically a periodic job that hard-deletes rows that have been `scimActive: false` for N days.
+Returns `204 No Content`. The row stays in the DB with `scimActive: false`, and the user is [deactivated](#deactivated-users). When the change cannot be stored, or a session cannot be ended, the answer is `503` and the client must send the request again. Hard delete is your app's decision, typically a periodic job that hard-deletes rows that have been `scimActive: false` for N days.
 
 ## Security guarantees
 

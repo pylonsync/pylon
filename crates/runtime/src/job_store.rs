@@ -8,7 +8,10 @@
 use rusqlite::Connection;
 use std::sync::Mutex;
 
-use crate::jobs::{Job, JobAuth, JobStatus, Priority};
+use crate::jobs::{
+    dead_job_bytes, Job, JobAuth, JobStatus, Priority, DEAD_JOB_KEEP_SECS, MAX_DEAD_BYTES,
+    MAX_DEAD_JOBS,
+};
 
 /// SQLite-backed persistent storage for jobs.
 pub struct JobStore {
@@ -100,6 +103,21 @@ impl JobStore {
             )
             .map_err(|e| format!("Schema migration (add ready_at) failed: {e}"))?;
         }
+        let has_interruptions: bool = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'interruptions'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|_| true)
+            .unwrap_or(false);
+        if !has_interruptions {
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Schema migration (add interruptions) failed: {e}"))?;
+        }
         Ok(())
     }
 
@@ -116,8 +134,8 @@ impl JobStore {
             "INSERT OR REPLACE INTO jobs \
              (id, name, payload, priority, status, max_retries, retry_count, \
               queue, delay_secs, error, created_at, started_at, completed_at, auth, \
-              ready_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+              ready_at, interruptions) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 job.id,
                 job.name,
@@ -134,6 +152,7 @@ impl JobStore {
                 job.completed_at,
                 auth_json,
                 job.ready_at,
+                job.interruptions,
             ],
         )
         .map_err(|e| format!("Save failed: {e}"))?;
@@ -147,7 +166,7 @@ impl JobStore {
             .prepare(
                 "SELECT id, name, payload, priority, status, max_retries, retry_count, \
                  queue, delay_secs, error, created_at, started_at, completed_at, auth, \
-                 ready_at \
+                 ready_at, interruptions \
                  FROM jobs WHERE id = ?1",
             )
             .map_err(|e| format!("Prepare failed: {e}"))?;
@@ -170,7 +189,7 @@ impl JobStore {
             .prepare(
                 "SELECT id, name, payload, priority, status, max_retries, retry_count, \
                  queue, delay_secs, error, created_at, started_at, completed_at, auth, \
-                 ready_at \
+                 ready_at, interruptions \
                  FROM jobs \
                  WHERE status IN ('pending', 'running', 'retrying') \
                  ORDER BY priority DESC, created_at ASC",
@@ -190,50 +209,35 @@ impl JobStore {
         Ok(jobs)
     }
 
-    /// Load dead-letter jobs.
+    /// Load the newest dead-letter jobs, newest first: at most
+    /// [`MAX_DEAD_JOBS`] of them and [`MAX_DEAD_BYTES`] in total.
     pub fn load_dead(&self) -> Result<Vec<Job>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, payload, priority, status, max_retries, retry_count, \
                  queue, delay_secs, error, created_at, started_at, completed_at, auth, \
-                 ready_at \
+                 ready_at, interruptions \
                  FROM jobs \
                  WHERE status = 'dead' \
-                 ORDER BY completed_at DESC",
+                 ORDER BY completed_at DESC LIMIT ?1",
             )
             .map_err(|e| format!("Prepare failed: {e}"))?;
 
         let rows = stmt
-            .query_map([], |row| Ok(row_to_job(row)))
+            .query_map([MAX_DEAD_JOBS as i64], |row| Ok(row_to_job(row)))
             .map_err(|e| format!("Query failed: {e}"))?;
 
         let mut jobs = Vec::new();
-        for row in rows {
-            if let Ok(job) = row {
-                jobs.push(job);
+        let mut bytes = 0;
+        for job in rows.flatten() {
+            bytes += dead_job_bytes(&job);
+            if bytes > MAX_DEAD_BYTES && !jobs.is_empty() {
+                break;
             }
+            jobs.push(job);
         }
         Ok(jobs)
-    }
-
-    /// Load every job in any status. Used to copy the queue to Postgres.
-    pub fn load_all(&self) -> Result<Vec<Job>, String> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, payload, priority, status, max_retries, retry_count, \
-                 queue, delay_secs, error, created_at, started_at, completed_at, auth, \
-                 ready_at \
-                 FROM jobs \
-                 ORDER BY created_at ASC",
-            )
-            .map_err(|e| format!("Prepare failed: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| Ok(row_to_job(row)))
-            .map_err(|e| format!("Query failed: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Query failed: {e}"))
     }
 
     /// Count jobs by status.
@@ -247,24 +251,100 @@ impl JobStore {
         .unwrap_or(0) as usize
     }
 
-    /// Delete old completed/dead jobs older than `max_age_secs`.
+    /// Delete completed and cancelled jobs older than `max_age_secs`, dead
+    /// jobs older than [`DEAD_JOB_KEEP_SECS`], and dead jobs beyond the
+    /// newest [`MAX_DEAD_JOBS`].
     ///
     /// Returns the number of rows deleted.
     pub fn cleanup_completed(&self, max_age_secs: u64) -> usize {
         let conn = self.conn.lock().unwrap();
-        let cutoff = std::time::SystemTime::now()
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
-            .saturating_sub(max_age_secs);
-        let cutoff_str = format!("{cutoff}Z");
-
-        conn.execute(
-            "DELETE FROM jobs WHERE status IN ('completed', 'dead', 'cancelled') AND completed_at < ?1",
-            rusqlite::params![cutoff_str],
-        )
-        .unwrap_or(0)
+            .as_secs();
+        let finished = conn
+            .execute(
+                "DELETE FROM jobs WHERE status IN ('completed', 'cancelled') AND completed_at < ?1",
+                rusqlite::params![format!("{}Z", now.saturating_sub(max_age_secs))],
+            )
+            .unwrap_or(0);
+        let dead = conn
+            .execute(
+                "DELETE FROM jobs WHERE status = 'dead' AND (completed_at < ?1 OR id NOT IN \
+                 (SELECT id FROM jobs WHERE status = 'dead' \
+                  ORDER BY completed_at DESC LIMIT ?2))",
+                rusqlite::params![
+                    format!("{}Z", now.saturating_sub(DEAD_JOB_KEEP_SECS)),
+                    MAX_DEAD_JOBS as i64
+                ],
+            )
+            .unwrap_or(0);
+        finished + dead
     }
+}
+
+/// `columns` as a SELECT list for `table`, with the given default for each
+/// that the table does not have yet: an older server made it, and only
+/// [`JobStore::open`] and its like add columns.
+pub(crate) fn select_list(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<String, String> {
+    let existing = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .and_then(|mut stmt| {
+            stmt.query_map([table], |row| row.get::<_, String>(0))?
+                .collect::<Result<std::collections::HashSet<_>, _>>()
+        })
+        .map_err(|e| format!("Schema inspect failed: {e}"))?;
+    Ok(columns
+        .iter()
+        .map(|(name, default)| {
+            if existing.contains(*name) {
+                name
+            } else {
+                default
+            }
+        })
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// Every job in any status, read without a change to the database. Used to
+/// copy the queue to Postgres.
+pub(crate) fn read_all(conn: &Connection) -> Result<Vec<Job>, String> {
+    let list = select_list(
+        conn,
+        "jobs",
+        &[
+            ("id", "id"),
+            ("name", "name"),
+            ("payload", "payload"),
+            ("priority", "priority"),
+            ("status", "status"),
+            ("max_retries", "max_retries"),
+            ("retry_count", "retry_count"),
+            ("queue", "queue"),
+            ("delay_secs", "delay_secs"),
+            ("error", "error"),
+            ("created_at", "created_at"),
+            ("started_at", "started_at"),
+            ("completed_at", "completed_at"),
+            ("auth", "NULL"),
+            ("ready_at", "0"),
+            ("interruptions", "0"),
+        ],
+    )?;
+    let mut stmt = conn
+        .prepare(&format!("SELECT {list} FROM jobs ORDER BY created_at ASC"))
+        .map_err(|e| format!("Prepare failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_job(row)))
+        .map_err(|e| format!("Query failed: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Query failed: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +374,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> Job {
         completed_at: row.get(12).ok(),
         auth,
         ready_at: row.get(14).unwrap_or(0),
+        interruptions: row.get(15).unwrap_or(0),
     }
 }
 
@@ -343,6 +424,7 @@ mod tests {
             queue: "default".to_string(),
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             error: None,
             created_at: "1000Z".to_string(),
             started_at: None,
@@ -408,6 +490,7 @@ mod tests {
             is_admin: true,
             tenant_id: Some("org_acme".into()),
             is_guest: false,
+            account_admin: true,
         });
         store.save(&job).unwrap();
 
@@ -559,6 +642,29 @@ mod tests {
         assert!(store.load("j_old").unwrap().is_none());
         assert!(store.load("j_recent").unwrap().is_some());
         assert!(store.load("j_pending").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_database_without_the_interruptions_column_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        let path = path.to_str().unwrap();
+        let store = JobStore::open(path).unwrap();
+        store.save(&make_job("j", JobStatus::Running)).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("ALTER TABLE jobs DROP COLUMN interruptions", [])
+            .unwrap();
+        drop(store);
+
+        let store = JobStore::open(path).unwrap();
+        let mut job = store.load("j").unwrap().unwrap();
+        assert_eq!(job.interruptions, 0);
+        job.interruptions = 2;
+        store.save(&job).unwrap();
+        assert_eq!(store.load("j").unwrap().unwrap().interruptions, 2);
     }
 
     #[test]

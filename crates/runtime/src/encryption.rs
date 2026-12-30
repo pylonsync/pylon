@@ -183,6 +183,34 @@ impl EncryptionKey {
         }
     }
 
+    /// True when a rotation pass must seal this stored value again: it is
+    /// not sealed with the current key, or not bound to its row.
+    pub fn needs_reseal(
+        &self,
+        wire: &str,
+        entity: &str,
+        field: &str,
+        row_id: Option<&str>,
+    ) -> bool {
+        self.needs_rotation(wire)
+            || (wire.starts_with(ENC_PREFIX) && !self.is_sealed_for(wire, entity, field, row_id))
+    }
+
+    /// Whether the current key sealed `wire` for exactly this cell.
+    fn is_sealed_for(&self, wire: &str, entity: &str, field: &str, row_id: Option<&str>) -> bool {
+        let Some((id, body)) = wire
+            .strip_prefix(ENC_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            return false;
+        };
+        let current = &self.inner.current;
+        id == current.id
+            && parse_body(body).is_ok_and(|(nonce, ct)| {
+                current.open_bound(nonce, ct, entity, field, row_id).is_ok()
+            })
+    }
+
     /// Encrypt a plaintext string with the current key. Returns the
     /// wire-format value (`enc:v2:<key-id>:<nonce-b64>:<ct-b64>`).
     ///
@@ -194,9 +222,9 @@ impl EncryptionKey {
     /// would otherwise let an attacker swap victim's ciphertext
     /// into their own row.
     ///
-    /// `row_id` is `None` only for legacy callers that don't have
-    /// it in scope (none in the current tree). Decrypt accepts both
-    /// row-bound and non-bound AAD for forward compat.
+    /// `row_id` is `None` only for a logged row that carries no id.
+    /// Decrypt accepts both row-bound and non-bound AAD, because stored
+    /// values without a row id exist until a rotation pass seals them again.
     pub fn encrypt(
         &self,
         plaintext: &str,
@@ -290,23 +318,26 @@ impl KeyEntry {
         field: &str,
         row_id: Option<&str>,
     ) -> Result<String, EncryptionError> {
-        let mut with_row = ct.clone();
+        self.open_bound(nonce, ct.clone(), entity, field, row_id)
+            .or_else(|_| self.open_bound(nonce, ct, entity, field, None))
+    }
+
+    /// Open `ct` with exactly the given binding.
+    fn open_bound(
+        &self,
+        nonce: [u8; NONCE_LEN],
+        mut ct: Vec<u8>,
+        entity: &str,
+        field: &str,
+        row_id: Option<&str>,
+    ) -> Result<String, EncryptionError> {
         let aad = build_aad(entity, field, row_id);
-        if let Ok(plain) = self.key.open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad.as_slice()),
-            &mut with_row,
-        ) {
-            return String::from_utf8(plain.to_vec()).map_err(|_| EncryptionError::CryptoFailed);
-        }
-        let mut legacy = ct;
-        let aad = build_aad(entity, field, None);
         let plain = self
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(aad.as_slice()),
-                &mut legacy,
+                &mut ct,
             )
             .map_err(|_| EncryptionError::CryptoFailed)?;
         String::from_utf8(plain.to_vec()).map_err(|_| EncryptionError::CryptoFailed)
@@ -431,23 +462,25 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, EncryptionError> {
 
 /// Encrypt every field in `row` named in `encrypted_fields`. Strings
 /// and JSON values get encrypted in place; null/missing fields are
-/// skipped. A value this key already encrypted for the same cell passes
+/// skipped. A value the current key already sealed for the same cell passes
 /// through, so a row written again is not wrapped twice. A string that
-/// only looks encrypted is a value like any other and is encrypted: stored
-/// as is, it could never be decrypted.
+/// only looks encrypted is a value like any other and is encrypted, also
+/// when it is the ciphertext of another row.
 ///
-/// AAD binds (entity, field_name) per cell — see `EncryptionKey::encrypt`.
+/// `row_id` is the row the fields are written to. An update passes it,
+/// because its data has no `id`. With `None`, the `id` in `row` is used.
+/// AAD binds (entity, field_name, row_id) per cell — see
+/// `EncryptionKey::encrypt`.
 pub fn encrypt_row_fields(
     key: &EncryptionKey,
     entity: &str,
+    row_id: Option<&str>,
     row: &mut serde_json::Value,
     encrypted_fields: &[&str],
 ) -> Result<(), EncryptionError> {
-    // Extract row id (when present) so AAD binds entity+field+row_id.
-    // Encrypt happens at the runtime layer AFTER resolve_or_generate_id,
-    // so data["id"] is guaranteed for inserts. For partial updates
-    // the id may be absent — fall back to no binding.
-    let row_id = row.get("id").and_then(|v| v.as_str()).map(String::from);
+    let row_id = row_id
+        .or_else(|| row.get("id").and_then(|v| v.as_str()))
+        .map(String::from);
     let obj = match row.as_object_mut() {
         Some(o) => o,
         None => return Ok(()),
@@ -456,7 +489,7 @@ pub fn encrypt_row_fields(
         match obj.get(*field) {
             None | Some(serde_json::Value::Null) => continue,
             Some(serde_json::Value::String(s)) => {
-                if looks_encrypted(s) && key.decrypt(s, entity, field, row_id.as_deref()).is_ok() {
+                if key.is_sealed_for(s, entity, field, row_id.as_deref()) {
                     continue;
                 }
                 let ct = key.encrypt(s, entity, field, row_id.as_deref())?;
@@ -646,7 +679,14 @@ mod tests {
             "phone": null,
             "name": "Alice"
         });
-        encrypt_row_fields(&key, "Customer", &mut row, &["ssn", "phone", "missing"]).unwrap();
+        encrypt_row_fields(
+            &key,
+            "Customer",
+            None,
+            &mut row,
+            &["ssn", "phone", "missing"],
+        )
+        .unwrap();
         let ssn = row["ssn"].as_str().unwrap();
         assert!(ssn.starts_with(ENC_PREFIX));
         assert!(row["phone"].is_null());
@@ -662,17 +702,42 @@ mod tests {
         let key = test_key();
         let original_ct = key.encrypt("9999", "C", "pin", Some("r")).unwrap();
         let mut row = serde_json::json!({ "id": "r", "pin": original_ct.clone() });
-        encrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
+        encrypt_row_fields(&key, "C", None, &mut row, &["pin"]).unwrap();
         assert_eq!(row["pin"], original_ct);
+    }
+
+    #[test]
+    fn an_update_binds_its_values_to_the_row() {
+        let key = test_key();
+        let mut patch = serde_json::json!({ "pin": "1234" });
+        encrypt_row_fields(&key, "C", Some("r1"), &mut patch, &["pin"]).unwrap();
+        let ct = patch["pin"].as_str().unwrap();
+        assert_eq!(key.decrypt(ct, "C", "pin", Some("r1")).unwrap(), "1234");
+        assert!(key.decrypt(ct, "C", "pin", Some("r2")).is_err());
+    }
+
+    #[test]
+    fn a_value_without_a_row_binding_opens_and_needs_a_new_seal() {
+        let key = test_key();
+        let unbound = key.encrypt("1234", "C", "pin", None).unwrap();
+        assert_eq!(
+            key.decrypt(&unbound, "C", "pin", Some("r")).unwrap(),
+            "1234"
+        );
+        assert!(key.needs_reseal(&unbound, "C", "pin", Some("r")));
+        let bound = key.encrypt("1234", "C", "pin", Some("r")).unwrap();
+        assert!(!key.needs_reseal(&bound, "C", "pin", Some("r")));
+        assert!(!key.needs_reseal("plain text", "C", "pin", Some("r")));
     }
 
     #[test]
     fn encrypt_row_encrypts_text_that_only_looks_encrypted() {
         let key = test_key();
         let other_row = key.encrypt("9999", "C", "pin", Some("other")).unwrap();
-        for text in ["enc:v1:abc", "enc:v2:junk", other_row.as_str()] {
+        let unbound = key.encrypt("9999", "C", "pin", None).unwrap();
+        for text in ["enc:v1:abc", "enc:v2:junk", &other_row, &unbound] {
             let mut row = serde_json::json!({ "id": "r", "pin": text });
-            encrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
+            encrypt_row_fields(&key, "C", None, &mut row, &["pin"]).unwrap();
             assert_ne!(row["pin"], text);
             decrypt_row_fields(&key, "C", &mut row, &["pin"]).unwrap();
             assert_eq!(row["pin"], text);
@@ -695,7 +760,7 @@ mod tests {
         // the manifest, not in the value.
         let key = test_key();
         let mut row = serde_json::json!({ "ssn": "12345" });
-        encrypt_row_fields(&key, "C", &mut row, &["ssn"]).unwrap();
+        encrypt_row_fields(&key, "C", None, &mut row, &["ssn"]).unwrap();
         decrypt_row_fields(&key, "C", &mut row, &["ssn"]).unwrap();
         assert_eq!(row["ssn"], serde_json::Value::String("12345".into()));
     }

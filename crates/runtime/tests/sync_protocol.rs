@@ -285,6 +285,14 @@ fn http(
     (status, body)
 }
 
+fn rows_of(rt: &Runtime, entity: &str) -> Vec<String> {
+    rt.list(entity)
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
 fn mint_guest(port: u16) -> String {
     let (status, body) = http(port, "POST", "/api/auth/guest", None, None);
     assert_eq!(status, 201, "guest mint failed: {body}");
@@ -1157,6 +1165,7 @@ fn snapshot_pull_bounds_rows_scanned_for_sparse_policy() {
         )
         .expect("seed shared");
     }
+    let rt_ids = Arc::clone(&rt);
     let port = start_server(rt);
     let token = mint_guest(port); // userId != "someone-else"
 
@@ -1192,6 +1201,57 @@ fn snapshot_pull_bounds_rows_scanned_for_sparse_policy() {
         r2["has_more"], false,
         "snapshot must converge once the table is fully scanned: {b2}"
     );
+
+    // The cursor names the last row read, which this caller may not see, so
+    // the caller cannot read it, change it or use somebody else's.
+    let decoded = [
+        ("%22", "\""),
+        ("%3A", ":"),
+        ("%2C", ","),
+        ("%7B", "{"),
+        ("%7D", "}"),
+    ]
+    .iter()
+    .fold(token_after.clone(), |text, (from, to)| {
+        text.replace(from, to)
+    });
+    let sealed: Value = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(sealed.as_object().unwrap().len(), 2, "{sealed}");
+    let position = sealed["v"].as_str().unwrap();
+    assert!(!position.contains("Shared"), "{position}");
+    let other = mint_guest(port);
+    let cut = token_after.replace(position, &position[..position.len() - 1]);
+    for (caller, cursor) in [(&other, &token_after), (&token, &cut)] {
+        let path = format!("/api/sync/pull?since=0&snapshot_after={cursor}");
+        let (status, body) = http(port, "GET", &path, Some(caller), None);
+        assert_eq!(status, 410, "{body}");
+        assert!(body.contains("RESYNC_REQUIRED"), "{body}");
+    }
+    // A cursor from a server of an older version still works.
+    let plain = "%7B%22e%22%3A%22Shared%22%2C%22a%22%3Anull%2C%22s%22%3A0%2C%22n%22%3A0%7D";
+    let path = format!("/api/sync/pull?since=0&snapshot_after={plain}");
+    assert_eq!(http(port, "GET", &path, Some(&token), None).0, 200);
+
+    // The entity cursor route stops at the budget as well: a short page, and
+    // a cursor that goes on without naming the hidden row.
+    let ids: Vec<String> = rows_of(&rt_ids, "Shared");
+    let mut path = "/api/entities/Shared/cursor?limit=10".to_string();
+    let mut pages = 0;
+    loop {
+        let (status, body) = http(port, "GET", &path, Some(&token), None);
+        assert_eq!(status, 200, "{body}");
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["data"], serde_json::json!([]));
+        assert!(ids.iter().all(|id| !body.contains(id.as_str())), "{body}");
+        pages += 1;
+        if page["has_more"] == false {
+            break;
+        }
+        assert!(pages < 5, "the route does not move on: {body}");
+        let next = page["next_cursor"].as_str().unwrap();
+        path = format!("/api/entities/Shared/cursor?limit=10&after={next}");
+    }
+    assert!(pages > 1, "the route read the whole table in one request");
 
     // A CAPPED entity pages across the budget too. Pre-fix its backward tail
     // walk stopped at the budget and returned what it had with no
@@ -1490,6 +1550,130 @@ fn the_reconcile_fetch_honours_the_cap() {
     let mut fetched = titles.clone();
     fetched.sort();
     assert_eq!(fetched, snapshot);
+}
+
+/// A client ends a fetch after 20 pages and starts at the first row the next
+/// time, so a fetch must get past a long run of hidden rows in fewer pages.
+/// The scope is one that the store cannot run in its query (`len`).
+#[test]
+fn the_reconcile_fetch_gets_past_many_hidden_rows_in_20_pages() {
+    let _budget = LowScanBudget::rows(10);
+    for limit in [None, Some(50)] {
+        let rt = Runtime::in_memory(scoped_manifest("len(data.body) == 4", limit)).unwrap();
+        let mut expected = Vec::new();
+        let mut seed = |title: String, body: &str| {
+            rt.insert("Note", &serde_json::json!({ "title": title, "body": body }))
+                .unwrap();
+            if body.len() == 4 {
+                expected.push(title);
+            }
+        };
+        // The visible rows are at both ends and in the middle, whichever way
+        // the fetch goes.
+        for part in 0..3 {
+            for i in 0..5 {
+                seed(format!("m{part}{i}"), "mine");
+            }
+            if part < 2 {
+                for i in 0..400 {
+                    seed(format!("t{part}{i}"), "theirs");
+                }
+            }
+        }
+        let port = start_server(Arc::new(rt));
+        let token = mint_guest(port);
+        let (mut titles, requests) = replication_fetch_titles(port, &token, 4);
+        titles.sort();
+        assert_eq!(titles, expected, "limit {limit:?}");
+        assert!(requests <= 20, "limit {limit:?}: {requests} pages");
+        // An app read reads as many rows for every page.
+        let mut pages = 0;
+        let mut path = "/api/entities/Note/cursor?limit=100".to_string();
+        loop {
+            let (_, body) = http(port, "GET", &path, Some(&token), None);
+            let page: Value = serde_json::from_str(&body).unwrap();
+            pages += 1;
+            assert!(page["data"].as_array().unwrap().len() <= 10, "{body}");
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            if page["has_more"] == false {
+                break;
+            }
+            path = format!("/api/entities/Note/cursor?limit=100&after={next}");
+        }
+        assert!(pages >= 81, "{pages} pages");
+    }
+}
+
+/// Small logged events whose rows are large now: the page ends near its byte
+/// budget and the next one goes on, with each row once per page.
+#[test]
+fn a_delta_page_of_rows_that_grew_ends_at_the_byte_budget() {
+    let rt = Arc::new(Runtime::in_memory(test_manifest()).unwrap());
+    let port = start_server(rt);
+    let token = mint_guest(port);
+    insert_note(port, &token, "anchor");
+    let since = pull(port, &token, 0).1["cursor"]["last_seq"]
+        .as_u64()
+        .unwrap();
+    let push = |ops: Vec<Value>| {
+        let body = serde_json::json!({ "changes": ops }).to_string();
+        let (status, resp) = http(port, "POST", "/api/sync/push", Some(&token), Some(&body));
+        assert_eq!(status, 200, "{resp}");
+        let resp: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(resp["errors"], serde_json::json!([]));
+    };
+    let ids: Vec<String> = (0..120).map(|i| format!("{i:040}")).collect();
+    let op = |id: &String, kind: &str, data: Value| {
+        serde_json::json!({ "op_id": format!("{kind}{id}"), "entity": "Note", "row_id": id,
+            "kind": kind, "data": data })
+    };
+    push(
+        ids.iter()
+            .map(|id| op(id, "insert", serde_json::json!({ "id": id, "title": "s" })))
+            .collect(),
+    );
+    // The first rows stay small: they say nothing about the next ones.
+    let large = "x".repeat(200_000);
+    for some in ids[32..].chunks(4) {
+        push(
+            some.iter()
+                .map(|id| op(id, "update", serde_json::json!({ "body": large })))
+                .collect(),
+        );
+    }
+
+    let mut cursor = since;
+    let mut got = std::collections::BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        // The inserts fit in one page of the log.
+        let path = format!("/api/sync/pull?since={cursor}&limit=120");
+        let (status, body) = http(port, "GET", &path, Some(&token), None);
+        assert_eq!(status, 200);
+        assert!(body.len() < 12_000_000, "a page of {} bytes", body.len());
+        let page: Value = serde_json::from_str(&body).unwrap();
+        let mut in_page = std::collections::BTreeSet::new();
+        for change in page["changes"].as_array().unwrap() {
+            let id = change["row_id"].as_str().unwrap().to_string();
+            let size = change["data"]["body"].as_str().map_or(0, str::len);
+            assert_eq!(size, if id < ids[32] { 0 } else { 200_000 });
+            assert!(in_page.insert(id.clone()), "{id} twice in a page");
+        }
+        got.append(&mut in_page);
+        let next = page["cursor"]["last_seq"].as_u64().unwrap();
+        assert!(next > cursor, "the cursor did not move");
+        cursor = next;
+        pages += 1;
+        // Past the inserts, before the last of the updates.
+        if cursor >= since + 120 {
+            break;
+        }
+        assert_eq!(page["has_more"], true);
+    }
+    assert!(pages > 2, "{pages} pages");
+    assert_eq!(got.len(), 120);
 }
 
 #[test]

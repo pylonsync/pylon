@@ -346,3 +346,21 @@ fn a_rejected_connection_logs_the_reason() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_client_that_sends_no_request_is_closed() {
+    use std::io::{Read, Write};
+    let server = start();
+    for start_of_request in ["", "GET /?shard=zone HTTP/1.1\r\nHost: a\r\n"] {
+        let mut tcp = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        tcp.write_all(start_of_request.as_bytes()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        let mut byte = [0u8; 1];
+        // End of stream or a reset, before the read times out.
+        match tcp.read(&mut byte) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}

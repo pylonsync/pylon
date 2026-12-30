@@ -103,15 +103,25 @@ pub trait OrgSsoStore: Send + Sync {
     /// configured (the default for every org).
     fn get(&self, org_id: &str) -> Option<OrgSsoConfig>;
 
-    /// Insert or replace. Atomic w.r.t. domain claims — if any domain
-    /// in `config.email_domains` is already claimed by a *different*
-    /// org, the upsert MUST be rejected with `Err(_)` and the existing
-    /// row left untouched (this is the cross-tenant takeover defense
-    /// from review finding "first-come-first-served domain claim").
-    fn upsert(&self, config: OrgSsoConfig) -> Result<(), DomainConflictError>;
+    /// Insert or replace. When another org claims one of
+    /// `config.email_domains`, nothing changes and the answer is
+    /// [`SsoStoreError::DomainClaimed`].
+    fn upsert(&self, config: OrgSsoConfig) -> Result<(), SsoStoreError> {
+        self.upsert_releasing(config, &[])
+    }
 
-    /// Remove. Returns true if a row existed.
-    fn delete(&self, org_id: &str) -> bool;
+    /// [`upsert`](Self::upsert) that takes the domains in `release` from the
+    /// orgs named there. The check, the release and the write are one step:
+    /// of two orgs that save the same domain at once, on any servers, one is
+    /// refused.
+    fn upsert_releasing(
+        &self,
+        config: OrgSsoConfig,
+        release: &[DomainConflictError],
+    ) -> Result<(), SsoStoreError>;
+
+    /// Remove. `Ok(true)` if a row existed.
+    fn delete(&self, org_id: &str) -> Result<bool, String>;
 
     /// Map an email domain back to the org_id with that domain in its
     /// `email_domains` list. None when no org claims the domain.
@@ -125,6 +135,59 @@ pub trait OrgSsoStore: Send + Sync {
     /// org_id matches the URL the callback hit. Removes the row from
     /// storage to defeat replay.
     fn take_state(&self, state: &str, expected_org_id: &str) -> Option<OrgSsoStateRecord>;
+}
+
+/// Why an SSO config was not saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsoStoreError {
+    /// Another org claims one of the domains.
+    DomainClaimed(DomainConflictError),
+    /// The storage failed. The message is for the log.
+    Storage(String),
+}
+
+impl std::fmt::Display for SsoStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DomainClaimed(conflict) => f.write_str(&conflict.message()),
+            Self::Storage(e) => write!(f, "the SSO config was not stored: {e}"),
+        }
+    }
+}
+
+/// Decide a save of `requested` domains for `org_id` against the domains of
+/// every other org. Returns the orgs whose list changes because `release`
+/// names one of their domains, with the domains they keep.
+pub fn settle_domain_claims(
+    org_id: &str,
+    requested: &[String],
+    others: impl IntoIterator<Item = (String, Vec<String>)>,
+    release: &[DomainConflictError],
+) -> Result<Vec<(String, Vec<String>)>, DomainConflictError> {
+    let mut changed = Vec::new();
+    for (other, domains) in others {
+        if other == org_id {
+            continue;
+        }
+        let mut kept = Vec::with_capacity(domains.len());
+        for domain in &domains {
+            if !requested.iter().any(|r| r.eq_ignore_ascii_case(domain)) {
+                kept.push(domain.clone());
+            } else if !release
+                .iter()
+                .any(|r| r.claimed_by == other && r.domain.eq_ignore_ascii_case(domain))
+            {
+                return Err(DomainConflictError {
+                    domain: domain.to_ascii_lowercase(),
+                    claimed_by: other,
+                });
+            }
+        }
+        if kept.len() != domains.len() {
+            changed.push((other, kept));
+        }
+    }
+    Ok(changed)
 }
 
 /// Returned by [`OrgSsoStore::upsert`] when one of the requested
@@ -152,7 +215,6 @@ impl DomainConflictError {
 /// In-memory store (default).
 pub struct InMemoryOrgSsoStore {
     configs: RwLock<HashMap<String, OrgSsoConfig>>,
-    domains: RwLock<HashMap<String, String>>,
     states: RwLock<HashMap<String, OrgSsoStateRecord>>,
 }
 
@@ -166,7 +228,6 @@ impl InMemoryOrgSsoStore {
     pub fn new() -> Self {
         Self {
             configs: RwLock::new(HashMap::new()),
-            domains: RwLock::new(HashMap::new()),
             states: RwLock::new(HashMap::new()),
         }
     }
@@ -177,58 +238,41 @@ impl OrgSsoStore for InMemoryOrgSsoStore {
         self.configs.read().unwrap().get(org_id).cloned()
     }
 
-    fn upsert(&self, config: OrgSsoConfig) -> Result<(), DomainConflictError> {
+    fn upsert_releasing(
+        &self,
+        config: OrgSsoConfig,
+        release: &[DomainConflictError],
+    ) -> Result<(), SsoStoreError> {
         let mut configs = self.configs.write().unwrap();
-        let mut domains = self.domains.write().unwrap();
-        // Conflict check FIRST — fail without mutating anything if a
-        // requested domain is owned by a different org. The org may
-        // re-upsert its own existing domains freely.
-        for d in &config.email_domains {
-            let lower = d.to_ascii_lowercase();
-            if let Some(owner) = domains.get(&lower) {
-                if owner != &config.org_id {
-                    return Err(DomainConflictError {
-                        domain: lower,
-                        claimed_by: owner.clone(),
-                    });
-                }
+        let others = configs
+            .values()
+            .map(|c| (c.org_id.clone(), c.email_domains.clone()));
+        let changed = settle_domain_claims(&config.org_id, &config.email_domains, others, release)
+            .map_err(SsoStoreError::DomainClaimed)?;
+        for (org_id, kept) in changed {
+            if let Some(other) = configs.get_mut(&org_id) {
+                other.email_domains = kept;
             }
-        }
-        // Drop the previous row's domain claims so removed-from-list
-        // domains don't keep routing here.
-        if let Some(prev) = configs.get(&config.org_id) {
-            for d in &prev.email_domains {
-                if domains.get(d).map(|v| v == &config.org_id).unwrap_or(false) {
-                    domains.remove(d);
-                }
-            }
-        }
-        for d in &config.email_domains {
-            domains.insert(d.to_ascii_lowercase(), config.org_id.clone());
         }
         configs.insert(config.org_id.clone(), config);
         Ok(())
     }
 
-    fn delete(&self, org_id: &str) -> bool {
-        let removed = self.configs.write().unwrap().remove(org_id);
-        if let Some(cfg) = &removed {
-            let mut domains = self.domains.write().unwrap();
-            for d in &cfg.email_domains {
-                if domains.get(d).map(|v| v == &cfg.org_id).unwrap_or(false) {
-                    domains.remove(d);
-                }
-            }
-        }
-        removed.is_some()
+    fn delete(&self, org_id: &str) -> Result<bool, String> {
+        Ok(self.configs.write().unwrap().remove(org_id).is_some())
     }
 
     fn find_by_email_domain(&self, domain: &str) -> Option<String> {
-        self.domains
+        self.configs
             .read()
             .unwrap()
-            .get(&domain.to_ascii_lowercase())
-            .cloned()
+            .values()
+            .find(|c| {
+                c.email_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(domain))
+            })
+            .map(|c| c.org_id.clone())
     }
 
     fn save_state(&self, record: OrgSsoStateRecord) {
@@ -1075,6 +1119,9 @@ mod tests {
         let err = store
             .upsert(config("globex", vec!["shared.com"]))
             .unwrap_err();
+        let SsoStoreError::DomainClaimed(err) = err else {
+            panic!("{err}");
+        };
         assert_eq!(err.code(), "DOMAIN_ALREADY_CLAIMED");
         assert_eq!(err.domain, "shared.com");
         assert_eq!(err.claimed_by, "acme");
@@ -1139,7 +1186,7 @@ mod tests {
     fn delete_clears_domain_index_too() {
         let store = InMemoryOrgSsoStore::new();
         store.upsert(config("acme", vec!["acme.com"])).unwrap();
-        assert!(store.delete("acme"));
+        assert_eq!(store.delete("acme"), Ok(true));
         assert!(store.get("acme").is_none());
         assert_eq!(store.find_by_email_domain("acme.com"), None);
     }
@@ -1147,7 +1194,7 @@ mod tests {
     #[test]
     fn delete_returns_false_for_unknown() {
         let store = InMemoryOrgSsoStore::new();
-        assert!(!store.delete("ghost"));
+        assert_eq!(store.delete("ghost"), Ok(false));
     }
 
     #[test]

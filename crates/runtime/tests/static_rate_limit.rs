@@ -38,7 +38,7 @@ fn free_port() -> u16 {
     panic!("no free port block");
 }
 
-fn get_status(port: u16, path: &str) -> u16 {
+fn get(port: u16, path: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -50,7 +50,12 @@ fn get_status(port: u16, path: &str) -> u16 {
     .unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).ok();
-    raw.split_whitespace()
+    raw
+}
+
+fn get_status(port: u16, path: &str) -> u16 {
+    get(port, path)
+        .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
@@ -91,6 +96,17 @@ fn static_files_skip_the_rate_limiter_and_api_requests_do_not() {
     while TcpStream::connect(("127.0.0.1", port)).is_err() || get_status(port, "/health") != 200 {
         assert!(Instant::now() < deadline, "server never came up");
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Another site cannot show the app's HTML in a frame.
+    for path in ["/", "/index.html", "/a/client/route"] {
+        let response = get(port, path).to_ascii_lowercase();
+        assert!(response.contains("<title>t</title>"), "{path}");
+        assert!(
+            response.contains("\r\nx-frame-options: sameorigin\r\n"),
+            "{path}: {response}"
+        );
+        assert!(response.contains("\r\nx-content-type-options: nosniff\r\n"));
     }
 
     for i in 0..30 {

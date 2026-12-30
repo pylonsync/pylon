@@ -43,6 +43,7 @@ use wtransport::endpoint::endpoint_side::Server;
 use wtransport::error::ConnectionError;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
 
+use crate::ip_limit::{ConnSlots, IpConnCounter};
 use crate::shard_ws::{
     frame_v2_of, log_connection_end_as, process_input, ConnectionEnd, SessionEnded, SESSION_ENDED,
 };
@@ -57,6 +58,14 @@ const MAX_HELLO: usize = 16 * 1024;
 const MAX_CLIENT_MESSAGE: usize = 1 << 20;
 /// The client must open its stream and send its hello within this.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to accept [`WRITE_PART`] bytes.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_PART: usize = 16 * 1024;
+/// Handshakes that are not finished: in all, and from one address.
+const MAX_PENDING: usize = 256;
+const MAX_PENDING_PER_IP: u32 = 64;
+/// Above this many, a new client proves its address first.
+const RETRY_ABOVE_PENDING: usize = 64;
 /// Smallest datagram a session must carry: a datagram header and an update.
 const MIN_DATAGRAM: usize = 128;
 
@@ -308,14 +317,29 @@ async fn accept_loop(
     registry: Arc<dyn DynShardRegistry>,
     auth: Arc<AuthResolver>,
 ) {
+    let pending = ConnSlots::new(MAX_PENDING, IpConnCounter::for_clients(MAX_PENDING_PER_IP));
     loop {
         let incoming = endpoint.accept().await;
+        // With many handshakes open, a client proves its address first. A
+        // proof counts on this machine only, so it is not always asked.
+        if pending.open() >= RETRY_ABOVE_PENDING && !incoming.remote_address_validated() {
+            incoming.retry();
+            continue;
+        }
+        let Ok(handshake) = pending.acquire(incoming.remote_address().ip()) else {
+            incoming.refuse();
+            continue;
+        };
         let (registry, auth) = (Arc::clone(&registry), Arc::clone(&auth));
         tokio::spawn(async move {
-            let request = match incoming.await {
-                Ok(r) => r,
-                Err(e) => {
+            let request = match tokio::time::timeout(HELLO_TIMEOUT, incoming).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     tracing::debug!("[shard-wt] handshake: {e}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!("[shard-wt] the handshake took too long");
                     return;
                 }
             };
@@ -327,7 +351,7 @@ async fn accept_loop(
             // (`PYLON_SHARD_WS_MAX_PER_IP`). The address is the client's
             // own: the QUIC handshake has validated it.
             let ip = request.remote_address().ip().to_canonical();
-            let Some(_slot) = crate::shard_ws::admit_main_port(ip) else {
+            let Ok(_slot) = crate::shard_ws::admit_main_port(ip) else {
                 request.too_many_requests().await;
                 return;
             };
@@ -337,15 +361,17 @@ async fn accept_loop(
                 .origin()
                 .and_then(crate::tenant_hosts::authority_of_origin)
                 .unwrap_or_else(|| request.authority().to_string());
-            let conn = match request.accept().await {
-                Ok(c) => c,
-                Err(e) => {
+            let conn = match tokio::time::timeout(HELLO_TIMEOUT, request.accept()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
                     tracing::debug!("[shard-wt] accept: {e}");
                     return;
                 }
+                Err(_) => return,
             };
+            drop(handshake);
             let started = Instant::now();
-            let end = run_session(&conn, registry, auth, host).await;
+            let end = run_session(&conn, registry, auth, host, ip).await;
             log_connection_end_as("WT", started, &end);
         });
     }
@@ -418,12 +444,19 @@ impl Drop for StreamReader {
 
 async fn write_message(send: &mut SendStream, bytes: &[u8]) -> Result<(), String> {
     let len = u32::try_from(bytes.len()).map_err(|_| "a frame over 4 GiB".to_string())?;
-    send.write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| format!("stream write: {e}"))?;
-    send.write_all(bytes)
-        .await
-        .map_err(|e| format!("stream write: {e}"))
+    write_part(send, &len.to_be_bytes()).await?;
+    // Parts, so that a slow client that still reads is not timed out.
+    for part in bytes.chunks(WRITE_PART) {
+        write_part(send, part).await?;
+    }
+    Ok(())
+}
+
+async fn write_part(send: &mut SendStream, part: &[u8]) -> Result<(), String> {
+    match tokio::time::timeout(WRITE_TIMEOUT, send.write_all(part)).await {
+        Ok(written) => written.map_err(|e| format!("stream write: {e}")),
+        Err(_) => Err("the client stopped reading".to_string()),
+    }
 }
 
 /// How a session ended once its connection closed: by the client (it closed
@@ -499,6 +532,7 @@ async fn run_session(
     registry: Arc<dyn DynShardRegistry>,
     auth: Arc<AuthResolver>,
     host: String,
+    client_ip: std::net::IpAddr,
 ) -> ConnectionEnd {
     let opened = tokio::time::timeout(HELLO_TIMEOUT, async {
         let (send, mut recv) = conn
@@ -532,6 +566,9 @@ async fn run_session(
     };
     let auth_ctx = match resolved {
         Ok(Ok(ctx)) => ctx,
+        Ok(Err(e @ pylon_auth::CREDENTIAL_CHECK_FAILED)) => {
+            return close_after_notice(conn, &mut send, close_code::AGAIN, e).await
+        }
         Ok(Err(e)) => {
             return close_after_notice(
                 conn,
@@ -580,7 +617,11 @@ async fn run_session(
         let (registry, id) = (Arc::clone(&registry), hello.shard.clone());
         tokio::task::spawn_blocking(move || match registry.get(&id) {
             Some(shard) => Ok(shard),
-            None => Err(registry.locate(&id)),
+            None => Err(crate::shard_route::locate(
+                registry.as_ref(),
+                &id,
+                client_ip,
+            )),
         })
         .await
     };
@@ -719,6 +760,8 @@ async fn run_session(
     let mut writer = tokio::spawn(writer);
 
     let mut messages = StreamReader::spawn(recv);
+    let mut check = tokio::time::interval(Duration::from_millis(500));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let reader = async {
         loop {
             tokio::select! {
@@ -763,6 +806,19 @@ async fn run_session(
                 _ = session_ended.wait() => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), &mut writer).await;
                     return close(conn, close_code::AGAIN, SESSION_ENDED);
+                }
+                // The queue closed while the writer waits for a client that
+                // stopped reading.
+                _ = check.tick() => {
+                    if !queue.is_closed() {
+                        continue;
+                    }
+                    let why = match tokio::time::timeout(2 * NOTICE_WAIT, &mut writer).await {
+                        Ok(stopped) => stopped.unwrap_or_else(|e| format!("writer task failed: {e}")),
+                        Err(_) if shard.is_running() => "client too slow".to_string(),
+                        Err(_) => "shard stopped".to_string(),
+                    };
+                    return close(conn, close_code::AGAIN, &why);
                 }
                 stopped = &mut writer => {
                     return ConnectionEnd::Closed(

@@ -16,23 +16,34 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 /// Returns `true` if `ip` must NOT be the target of a server-initiated
 /// outbound request. Blocks loopback, private (RFC1918), link-local
 /// (incl. the 169.254.169.254 cloud-metadata range), CGNAT shared space,
-/// "this-network" 0.0.0.0/8, broadcast, documentation, and multicast —
-/// plus the IPv6 equivalents (loopback, unique-local, link-local,
-/// unspecified, multicast). IPv4-mapped / -compatible IPv6 addresses are
-/// re-checked as their embedded IPv4 (so `::ffff:169.254.169.254` is
-/// blocked).
+/// "this-network" 0.0.0.0/8, broadcast, documentation, benchmarking,
+/// protocol assignments, reserved, and multicast, plus the IPv6
+/// equivalents. An IPv6 address that carries an IPv4 one (mapped,
+/// compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is checked as that
+/// IPv4 address, so `::ffff:169.254.169.254` is blocked and a public host
+/// behind NAT64 is not.
 pub fn is_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                // Covers ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible),
-                // including ::1 -> 0.0.0.1 and :: -> 0.0.0.0, all of which
-                // the v4 classifier also rejects.
-                return is_blocked_ipv4(&v4);
-            }
-            is_blocked_ipv6(v6)
-        }
+        IpAddr::V6(v6) => match embedded_ipv4(v6) {
+            Some(v4) => is_blocked_ipv4(&v4),
+            None => is_blocked_ipv6(v6),
+        },
+    }
+}
+
+/// The IPv4 address that a packet to `ip` ends up at.
+fn embedded_ipv4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
+    let v4 = |high: u16, low: u16| {
+        let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+        Ipv4Addr::new(a, b, c, d)
+    };
+    match ip.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => Some(v4(high, low)), // NAT64
+        [0x2002, high, low, ..] => Some(v4(high, low)),               // 6to4
+        // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible), including
+        // ::1 -> 0.0.0.1 and :: -> 0.0.0.0, which the v4 check rejects.
+        _ => ip.to_ipv4(),
     }
 }
 
@@ -46,6 +57,9 @@ fn is_blocked_ipv4(ip: &Ipv4Addr) -> bool {
         || ip.is_multicast()    // 224.0.0.0/4
         || is_shared_v4(ip)     // 100.64.0.0/10 (CGNAT, RFC6598)
         || ip.octets()[0] == 0 // 0.0.0.0/8 "this network" (RFC791)
+        || ip.octets()[0] >= 240 // 240.0.0.0/4 reserved
+        || ip.octets()[..3] == [192, 0, 0] // protocol assignments (RFC6890)
+        || (ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18) // 198.18.0.0/15 benchmarking
 }
 
 /// 100.64.0.0/10 — `Ipv4Addr::is_shared` is unstable, so check by hand.
@@ -55,11 +69,17 @@ fn is_shared_v4(ip: &Ipv4Addr) -> bool {
 }
 
 fn is_blocked_ipv6(ip: &Ipv6Addr) -> bool {
+    let s = ip.segments();
     ip.is_loopback()                  // ::1
         || ip.is_unspecified()        // ::
         || ip.is_multicast()          // ff00::/8
         || (ip.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
         || (ip.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local unicast
+        || (s[0] & 0xffc0) == 0xfec0  // fec0::/10 site-local
+        || s[..3] == [0x64, 0xff9b, 1] // 64:ff9b:1::/48 local NAT64
+        || s[..4] == [0x100, 0, 0, 0] // 100::/64 discard
+        || s[..2] == [0x2001, 0]      // 2001::/32 Teredo
+        || s[..2] == [0x2001, 0xdb8] // 2001:db8::/32 documentation
 }
 
 /// Resolve `netloc` ("host:port") to socket addresses, dropping any that
@@ -106,6 +126,10 @@ mod tests {
             "0.1.2.3",
             "255.255.255.255",
             "224.0.0.1",
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.255",
+            "240.0.0.1",
         ] {
             assert!(blocked(ip), "{ip} must be blocked");
         }
@@ -113,7 +137,14 @@ mod tests {
 
     #[test]
     fn allows_public_ipv4() {
-        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "93.184.216.34"] {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "93.184.216.34",
+            "192.0.1.1",
+            "198.20.0.1",
+        ] {
             assert!(!blocked(ip), "{ip} must be allowed");
         }
     }
@@ -130,6 +161,15 @@ mod tests {
             "::ffff:127.0.0.1",       // mapped loopback
             "::ffff:169.254.169.254", // mapped metadata
             "::ffff:10.0.0.1",        // mapped private
+            "64:ff9b::a9fe:a9fe",     // metadata through NAT64
+            "64:ff9b::7f00:1",        // loopback through NAT64
+            "64:ff9b:1::a00:1",       // local NAT64
+            "2002:a9fe:a9fe::1",      // metadata through 6to4
+            "2002:c0a8:101::",        // private through 6to4
+            "2001:0:4136:e378::1",    // Teredo
+            "2001:db8::1",            // documentation
+            "100::1",                 // discard
+            "fec0::1",                // site-local
         ] {
             assert!(blocked(ip), "{ip} must be blocked");
         }
@@ -141,6 +181,8 @@ mod tests {
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
+            "64:ff9b::808:808", // a public host through NAT64
+            "2002:808:808::1",
         ] {
             assert!(!blocked(ip), "{ip} must be allowed");
         }

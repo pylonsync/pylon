@@ -93,9 +93,10 @@ export function init(config?: Partial<SyncEngineConfig> & { baseUrl?: string }) 
  * (pass `null`).
  *
  * It writes the token where both the request helpers and the sync engine read
- * it, then wipes the local replica — dropping the previous identity's pending
- * offline writes so they can't replay as the new user — and re-snapshots under
- * the new identity.
+ * it, then wipes the local replica and re-snapshots under the new identity.
+ * Writes queued offline stay queued. Each one is sent only as the user who made
+ * it, or as the account that the sign-in merged that guest into. The writes of
+ * another account are dropped when a different account signs in.
  *
  * Why this exists: changing the stored token alone is NOT enough. The engine is
  * already running with the previous identity's replica + cursor; without an
@@ -110,15 +111,11 @@ export async function setSessionToken(token: string | null): Promise<void> {
   const store = getReactStorage();
   if (token) store.set(key, token);
   else store.remove(key);
-  // resetReplica wipes rows + cursor (wipeMutations drops the outgoing
-  // identity's queued writes) so the previous identity's data is gone
-  // immediately. The re-snapshot pull runs in the BACKGROUND (not awaited) — for
-  // a large replica it can take a moment, and blocking login on a full snapshot
-  // is bad UX; live `useQuery`/`useSearch` hooks show loading and populate as the
-  // snapshot lands. Awaiting resetReplica (fast) is enough for callers.
-  const engine = getSync();
-  await engine.resetReplica({ wipeMutations: true });
-  void engine.pull();
+  // The previous identity's rows are gone when this resolves. The session read
+  // and the re-snapshot run in the background: blocking login on a full snapshot
+  // is bad UX, and live `useQuery`/`useSearch` hooks show loading and populate as
+  // the snapshot lands.
+  await getSync().sessionReplaced();
 }
 
 /** Module-internal accessor for the global sync engine. Exported so

@@ -78,13 +78,13 @@ pub use replay::{replay, replay_to, ReplayEntry, ReplayLog};
 pub use replication::{Plane, ReplicatedRef, ReplicationConfig, Replicator};
 pub use rewind::{LagCompensation, Rewind};
 pub use shard::{
-    CallResult, Shard, ShardAuth, ShardConfig, ShardError, ShardMessage, SimState,
+    CallResult, Shard, ShardAuth, ShardConfig, ShardError, ShardMessage, SimState, TickTime,
     MAX_QUEUED_CALL_RESULTS, MAX_QUEUED_MESSAGES,
 };
 pub use snapshot::{encode_snapshot, EncodeSnapshot, SnapshotFormat};
 pub use stats::ShardStats;
 pub use subscriber::{SnapshotSink, Subscriber, SubscriberId};
 pub use tick::TickLoop;
-pub use ticket::{sign_ticket, verify_ticket, ShardTicket, TicketError};
+pub use ticket::{sign_ticket, verify_ticket, ShardTicket, TicketError, TicketOrigin};
 pub use transport::{sse_info, websocket_info, webtransport_info, ShardTransport, TransportInfo};
 pub use wire::{InputEnvelope, InputRejection, ShardInput};

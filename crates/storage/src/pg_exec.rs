@@ -36,8 +36,23 @@ pub trait PgConn {
         params: &[&(dyn ToSql + Sync)],
         visit: &mut dyn FnMut(postgres::Row),
     ) -> Result<(), postgres::Error> {
-        for row in self.query(sql, params)? {
+        self.query_while(sql, params, &mut |row| {
             visit(row);
+            true
+        })
+    }
+
+    /// [`query_each`](Self::query_each) until `visit` returns false.
+    fn query_while(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        visit: &mut dyn FnMut(postgres::Row) -> bool,
+    ) -> Result<(), postgres::Error> {
+        for row in self.query(sql, params)? {
+            if !visit(row) {
+                break;
+            }
         }
         Ok(())
     }
@@ -64,16 +79,18 @@ impl PgConn for postgres::Client {
     ) -> Result<Vec<postgres::Row>, postgres::Error> {
         postgres::Client::query(self, sql, params)
     }
-    fn query_each(
+    fn query_while(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
-        visit: &mut dyn FnMut(postgres::Row),
+        visit: &mut dyn FnMut(postgres::Row) -> bool,
     ) -> Result<(), postgres::Error> {
         use postgres::fallible_iterator::FallibleIterator;
         let mut rows = postgres::Client::query_raw(self, sql, params.iter().copied())?;
         while let Some(row) = rows.next()? {
-            visit(row);
+            if !visit(row) {
+                break;
+            }
         }
         Ok(())
     }
@@ -101,16 +118,18 @@ impl<'a> PgConn for postgres::Transaction<'a> {
     ) -> Result<Vec<postgres::Row>, postgres::Error> {
         postgres::Transaction::query(self, sql, params)
     }
-    fn query_each(
+    fn query_while(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
-        visit: &mut dyn FnMut(postgres::Row),
+        visit: &mut dyn FnMut(postgres::Row) -> bool,
     ) -> Result<(), postgres::Error> {
         use postgres::fallible_iterator::FallibleIterator;
         let mut rows = postgres::Transaction::query_raw(self, sql, params.iter().copied())?;
         while let Some(row) = rows.next()? {
-            visit(row);
+            if !visit(row) {
+                break;
+            }
         }
         Ok(())
     }
@@ -248,11 +267,11 @@ impl PgConn for CachedTransaction<'_> {
     ) -> Result<Vec<postgres::Row>, postgres::Error> {
         CachedTransaction::query(self, sql, params)
     }
-    fn query_each(
+    fn query_while(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
-        visit: &mut dyn FnMut(postgres::Row),
+        visit: &mut dyn FnMut(postgres::Row) -> bool,
     ) -> Result<(), postgres::Error> {
         use postgres::fallible_iterator::FallibleIterator;
         let mut rows = match self.statement(sql)? {
@@ -260,7 +279,9 @@ impl PgConn for CachedTransaction<'_> {
             None => self.tx.query_raw(sql, params.iter().copied())?,
         };
         while let Some(row) = rows.next()? {
-            visit(row);
+            if !visit(row) {
+                break;
+            }
         }
         Ok(())
     }

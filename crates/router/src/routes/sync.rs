@@ -17,7 +17,7 @@ use crate::mutate::{apply_mutation, MutationCtx, MutationError, MutationOp};
 use crate::{gdpr_export, gdpr_purge, json_error, json_error_safe, require_admin, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::{ChangeEvent, ChangeKind, SyncCursor};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Minimal URL percent-decoder for the snapshot cursor query param.
 /// Avoids dragging in a `urlencoding` crate for one usage site.
@@ -157,7 +157,7 @@ pub(crate) fn handle(
     method: HttpMethod,
     url: &str,
     body: &str,
-    _auth_token: Option<&str>,
+    auth_token: Option<&str>,
 ) -> Option<(u16, String)> {
     if url.starts_with("/api/sync/pull") && method == HttpMethod::Get {
         return Some(handle_pull(ctx, url));
@@ -169,7 +169,7 @@ pub(crate) fn handle(
         return Some(handle_push(ctx, body));
     }
     if url.starts_with("/api/sync/relay-token") && method == HttpMethod::Get {
-        return Some(handle_relay_token(ctx));
+        return Some(handle_relay_token(ctx, auth_token));
     }
     None
 }
@@ -189,7 +189,7 @@ pub(crate) fn handle(
 ///
 /// 404 when no relay is configured (opt-in surface, mirrors
 /// trusted-mint): plain installs must not expose a signing oracle.
-fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
+fn handle_relay_token(ctx: &RouterContext, auth_token: Option<&str>) -> (u16, String) {
     let secret = std::env::var("PYLON_SYNC_RELAY_SECRET")
         .ok()
         .filter(|s| !s.is_empty());
@@ -233,24 +233,25 @@ fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(pylon_auth::relay_blob::DEFAULT_TTL_SECS);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let exp = now.saturating_add(ttl);
-    let token = match pylon_auth::relay_blob::mint(&secret, &app, ctx.auth_ctx, exp) {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                500,
-                json_error_safe(
-                    "RELAY_MINT_FAILED",
-                    "Could not mint relay token",
-                    &e.to_string(),
-                ),
-            );
-        }
+    let lifetime = match super::relay_token::lifetime(ctx, auth_token, ttl) {
+        Ok(lifetime) => lifetime,
+        Err(refused) => return refused,
     };
+    let exp = lifetime.expires_at;
+    let token =
+        match pylon_auth::relay_blob::mint(&secret, &app, ctx.auth_ctx, lifetime.issued_ms, exp) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    500,
+                    json_error_safe(
+                        "RELAY_MINT_FAILED",
+                        "Could not mint relay token",
+                        &e.to_string(),
+                    ),
+                );
+            }
+        };
     // The socket endpoint clients should dial. Override for split
     // ingress; default derives ws(s):// from the relay base URL.
     let ws_url = std::env::var("PYLON_SYNC_RELAY_PUBLIC_WS_URL")
@@ -323,7 +324,7 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         .nth(1)
         .and_then(|s| s.split('&').next())
         .map(|s| s.to_string());
-    let snapshot_after_parsed: Option<serde_json::Value> = snapshot_after_raw
+    let mut snapshot_after_parsed: Option<serde_json::Value> = snapshot_after_raw
         .as_deref()
         .map(url_decode)
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
@@ -340,6 +341,27 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                 "snapshot_after present but not urlenc(json)",
             ),
         );
+    }
+    let seal = match crate::sealed_cursor::CursorSeal::new(ctx, "snapshot") {
+        Ok(seal) => seal,
+        Err(refused) => return refused,
+    };
+    // A cursor without `v` is one that a server of an older version handed
+    // out: its position is in the open.
+    if let Some(sealed) = snapshot_after_parsed.as_ref().and_then(|v| v.get("v")) {
+        match sealed.as_str().and_then(|v| seal.open(v)) {
+            Some(position) => snapshot_after_parsed = Some(position),
+            // Made for another user or tenant, or changed on the way.
+            None => {
+                return (
+                    410,
+                    json_error(
+                        "RESYNC_REQUIRED",
+                        "This snapshot cursor is not valid for the caller. Start a new snapshot from since=0.",
+                    ),
+                );
+            }
+        }
     }
     // Validate `log_epoch` on snapshot continuations: if a non-persistent
     // server restarted between pages, continuing with the old `snapshot_seq`
@@ -422,6 +444,9 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         .as_ref()
         .and_then(|v| v.get("n").and_then(|n| n.as_u64()))
         .unwrap_or(0) as usize;
+    // The page ends before a row that could not be read, or whose rule could
+    // not be answered. To leave the row out would hide it for good.
+    let mut failed = false;
     let mut started = resume_entity.is_none();
 
     'outer: for entity in &manifest.entities {
@@ -461,14 +486,30 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         // non-admin caller can't read at all (a failing data-independent auth
         // gate). Data-dependent tenant policies (`exists(...)`, `data.X ==
         // auth.Y`) return Allowed and are still scanned + per-row filtered.
-        if !matches!(
-            ctx.policy_engine
-                .check_entity_scan(&entity.name, ctx.auth_ctx),
-            pylon_policy::PolicyResult::Allowed
-        ) {
-            continue;
-        }
         let resuming_this_entity = Some(&entity.name) == resume_entity.as_ref();
+        match ctx
+            .policy_engine
+            .check_entity_scan(&entity.name, ctx.auth_ctx)
+            .decided()
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                rule_unanswered(&entity.name, &e);
+                failed = true;
+                next_after = Some(if resuming_this_entity {
+                    (
+                        entity.name.clone(),
+                        resume_after_id.clone(),
+                        resume_emitted,
+                        resume_before.clone(),
+                    )
+                } else {
+                    (entity.name.clone(), None, 0, None)
+                });
+                break 'outer;
+            }
+        }
         let initial_after = if resuming_this_entity {
             resume_after_id.clone()
         } else {
@@ -544,26 +585,11 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                         tracing::error!(
                             entity = %entity.name,
                             error = ?e,
-                            "sync_limit tail read failed; returning 503 for client retry"
+                            "sync_limit tail read failed; the client asks again from there"
                         );
-                        let resume_payload = serde_json::json!({
-                            "e": entity.name.clone(),
-                            "a": serde_json::Value::Null,
-                            "b": before.clone(),
-                            "s": snapshot_seq,
-                            "n": emitted_for_entity,
-                        })
-                        .to_string();
-                        let body = serde_json::json!({
-                                "error": {
-                                    "code": "SNAPSHOT_PAGE_FAILED",
-                                    "hint": "transient storage error mid-snapshot — retry with the same snapshot_after",
-                                    "message": format!("snapshot tail read failed for entity `{}` before id={:?}", entity.name, before),
-                                    "snapshot_after": url_encode(&resume_payload),
-                                }
-                            })
-                            .to_string();
-                        return (503, body);
+                        failed = true;
+                        paused = true;
+                        break 'tail;
                     }
                 };
                 if rows.is_empty() {
@@ -575,17 +601,21 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                     else {
                         continue;
                     };
-                    before = Some(row_id.clone());
                     scanned += 1;
-                    let visible = matches!(
-                        ctx.policy_engine
-                            .check_sync_scope(&entity.name, ctx.auth_ctx, Some(&row)),
-                        pylon_policy::PolicyResult::Allowed
-                    ) && matches!(
-                        ctx.policy_engine
-                            .check_entity_read(&entity.name, ctx.auth_ctx, Some(&row)),
-                        pylon_policy::PolicyResult::Allowed
-                    );
+                    let visible =
+                        match ctx
+                            .policy_engine
+                            .in_replica(&entity.name, ctx.auth_ctx, Some(&row))
+                        {
+                            Ok(visible) => visible,
+                            Err(e) => {
+                                rule_unanswered(&entity.name, &e);
+                                failed = true;
+                                paused = true;
+                                break 'tail;
+                            }
+                        };
+                    before = Some(row_id.clone());
                     if visible {
                         let event = ChangeEvent {
                             seq: snapshot_seq,
@@ -664,33 +694,19 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                     // recover them because the cursor was past
                     // the snapshot.
                     //
-                    // Return 503 with the SAME `snapshot_after`
-                    // the client sent (or a freshly-encoded one
-                    // pointing at where we got to in this entity)
-                    // so retry resumes at the same row. Cursor
+                    // End the page here with a `snapshot_after` that
+                    // points at where we got to in this entity. Cursor
                     // MUST NOT advance for a truncated entity.
                     tracing::error!(
                         entity = %entity.name,
                         after = ?entity_after,
                         error = ?e,
-                        "snapshot pagination list_after failed; returning 503 for client retry"
+                        "snapshot pagination list_after failed; the client asks again from there"
                     );
-                    let resume_payload = serde_json::json!({
-                        "e": entity.name.clone(),
-                        "a": entity_after.clone(),
-                        "s": snapshot_seq,
-                    })
-                    .to_string();
-                    let body = serde_json::json!({
-                            "error": {
-                                "code": "SNAPSHOT_PAGE_FAILED",
-                                "hint": "transient storage error mid-snapshot — retry with the same snapshot_after",
-                                "message": format!("snapshot pagination failed for entity `{}` after id={:?}", entity.name, entity_after),
-                                "snapshot_after": url_encode(&resume_payload),
-                            }
-                        })
-                        .to_string();
-                    return (503, body);
+                    failed = true;
+                    next_after =
+                        Some((entity.name.clone(), entity_after, emitted_for_entity, None));
+                    break 'outer;
                 }
             };
             if raw.is_empty() {
@@ -706,21 +722,22 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                 if row_id.is_empty() {
                     continue;
                 }
-                entity_after = Some(row_id.clone());
                 scanned += 1;
-                // Replication scope, layered ON TOP of the read policy and
-                // checked first because it's the cheaper of the two on a
-                // scoped entity (a bare field comparison vs. a policy that may
-                // run an `exists(...)` subquery). It can only ever REMOVE rows
-                // from a replica — the read policy below still decides what
-                // the caller is allowed to see at all.
-                if !matches!(
-                    ctx.policy_engine
-                        .check_sync_scope(&entity.name, ctx.auth_ctx, Some(&row)),
-                    pylon_policy::PolicyResult::Allowed
-                ) {
-                    continue;
-                }
+                let visible =
+                    match ctx
+                        .policy_engine
+                        .in_replica(&entity.name, ctx.auth_ctx, Some(&row))
+                    {
+                        Ok(visible) => visible,
+                        Err(e) => {
+                            rule_unanswered(&entity.name, &e);
+                            failed = true;
+                            next_after =
+                                Some((entity.name.clone(), entity_after, emitted_for_entity, None));
+                            break 'outer;
+                        }
+                    };
+                entity_after = Some(row_id.clone());
                 // Per-entity replication ceiling. Belt to the scope's braces:
                 // a predicate that turns out not to bound growth still can't
                 // flood the replica. Counted per entity, per request-chain,
@@ -733,11 +750,7 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                         break;
                     }
                 }
-                if matches!(
-                    ctx.policy_engine
-                        .check_entity_read(&entity.name, ctx.auth_ctx, Some(&row)),
-                    pylon_policy::PolicyResult::Allowed
-                ) {
+                if visible {
                     // Apply both projections in one pass: User entity
                     // allowlist + `serverOnly` field strip. Without the
                     // second, fields like `Org.stripeCustomerId.serverOnly()`
@@ -797,20 +810,31 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
     // right "as of" point.
     let has_more = next_after.is_some();
     let cursor_seq = if has_more { 0 } else { snapshot_seq };
-    let next_after_str = next_after.map(|(e, a, n, b)| {
-        // `n` carries per-entity emitted count so `sync_limit` survives
-        // pagination — see resume_emitted. `b` is a capped entity's backward
-        // position.
-        let mut payload = serde_json::json!({"e": e, "a": a, "s": snapshot_seq, "n": n});
-        if let Some(b) = b {
-            payload["b"] = serde_json::json!(b);
+    let next_after_str = next_after.map(|(entity, after, emitted, before)| {
+        SnapshotPosition {
+            entity: &entity,
+            after: after.as_deref(),
+            emitted,
+            before: before.as_deref(),
         }
-        if let Some(ep) = ctx.change_log.log_epoch() {
-            payload["ep"] = serde_json::json!(ep);
-        }
-        let payload = payload.to_string();
-        url_encode(&payload)
+        .cursor(&seal, snapshot_seq, ctx.change_log.log_epoch())
     });
+    // Rows read before the failure go out as a page. Without any, the client
+    // retries.
+    if failed && changes.is_empty() {
+        return (
+            503,
+            serde_json::json!({
+                "error": {
+                    "code": "SNAPSHOT_PAGE_FAILED",
+                    "hint": "transient storage error mid-snapshot — retry with the same snapshot_after",
+                    "message": "The next rows of the snapshot could not be read. Retry.",
+                    "snapshot_after": next_after_str,
+                }
+            })
+            .to_string(),
+        );
+    }
     let resp = SnapshotPullResponse {
         changes: &changes,
         cursor: SyncCursor {
@@ -838,6 +862,50 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         200,
         serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
     )
+}
+
+/// Log a rule that could not be answered for a row of `entity`.
+fn rule_unanswered(entity: &str, denied: &pylon_policy::PolicyResult) {
+    tracing::error!(entity = %entity, error = ?denied, "a policy could not be checked");
+}
+
+/// Where a snapshot continues.
+struct SnapshotPosition<'a> {
+    entity: &'a str,
+    /// The last row id read, ascending.
+    after: Option<&'a str>,
+    /// Rows of the entity sent so far, so `sync_limit` counts across pages.
+    emitted: usize,
+    /// The last row id read of a capped entity, which is walked backwards.
+    before: Option<&'a str>,
+}
+
+impl SnapshotPosition<'_> {
+    /// The `snapshot_after` value a client sends back as it is. The row ids
+    /// can belong to rows that the caller may not read, so they are sealed.
+    fn cursor(
+        &self,
+        seal: &crate::sealed_cursor::CursorSeal,
+        snapshot_seq: u64,
+        log_epoch: Option<&str>,
+    ) -> String {
+        let mut position = serde_json::json!({
+            "e": self.entity,
+            "a": self.after,
+            "s": snapshot_seq,
+            "n": self.emitted,
+        });
+        if let Some(before) = self.before {
+            position["b"] = before.into();
+        }
+        if let Some(epoch) = log_epoch {
+            position["ep"] = epoch.into();
+        }
+        // A server of an older version cannot open the cursor. It compares
+        // `ep` with its log's epoch and answers 410, so the client starts a
+        // new snapshot and does not mix pages of two.
+        url_encode(&serde_json::json!({ "v": seal.seal(&position), "ep": "sealed" }).to_string())
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -887,6 +955,13 @@ fn delta_scan_budget() -> usize {
         .filter(|&n| n > 0)
         .unwrap_or(10_000)
 }
+
+/// Logged events one read of a delta pull takes.
+const RAW_DELTA_PAGE: usize = 500;
+
+/// The most event data one delta pull reads from the log, sent or not. The
+/// next request goes on after it.
+const DELTA_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
 /// Test override for [`delta_resync_threshold`]. 0 = no override.
 static DELTA_RESYNC_THRESHOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1061,8 +1136,8 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
     // advances to the last RAW event scanned, so filtered-out spans are
     // never re-scanned on the next request.
     let mut page_budget = PageBudget::new(requested_page_rows(url));
-    // A larger page may scan proportionally more of the log.
-    let scan_budget = delta_scan_budget().max(page_budget.rows * 10);
+    let scan_budget = delta_scan_budget();
+    let mut scanned_bytes: usize = 0;
     let mut changes: Vec<ChangeEvent> = Vec::new();
     let mut cursor_seq = since;
     let mut has_more;
@@ -1072,7 +1147,7 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
             &SyncCursor {
                 last_seq: cursor_seq,
             },
-            page_budget.rows,
+            page_budget.rows.min(RAW_DELTA_PAGE),
         ) {
             Ok(page) => page,
             Err(pylon_sync::PullError::ResyncRequired { oldest_seq, .. }) => {
@@ -1108,12 +1183,18 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
             }
         };
         let raw_events = page.changes.len();
+        scanned_bytes += page
+            .changes
+            .iter()
+            .map(pylon_sync::event_bytes)
+            .sum::<usize>();
         let visible = match project_changes_for_caller(
             ctx,
             page.changes
                 .into_iter()
                 .filter(|ev| crate::is_replicated_entity(manifest, &ev.entity))
                 .collect(),
+            page_budget.bytes.saturating_sub(page_budget.used),
         ) {
             Ok(visible) => visible,
             Err(e) => {
@@ -1138,17 +1219,23 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
             }
         };
         scanned += raw_events;
-        let advanced = page.cursor.last_seq > cursor_seq;
-        cursor_seq = page.cursor.last_seq;
+        let page_end = visible.stopped_at.unwrap_or(page.cursor.last_seq);
+        let advanced = page_end > cursor_seq;
+        cursor_seq = page_end;
         // No forward progress (store-error no-progress page, or any
         // future path that returns an empty page with has_more): break
         // rather than spin the refill loop against the same cursor.
-        has_more = page.has_more && advanced;
-        for ev in visible {
+        has_more = (page.has_more || visible.stopped_at.is_some()) && advanced;
+        for ev in visible.changes {
             page_budget.add(&ev);
             changes.push(ev);
         }
-        if !has_more || page_budget.full(changes.len()) || scanned >= scan_budget {
+        if !has_more
+            || visible.stopped_at.is_some()
+            || page_budget.full(changes.len())
+            || scanned >= scan_budget
+            || scanned_bytes >= DELTA_SCAN_BYTES
+        {
             break;
         }
     }
@@ -1177,9 +1264,30 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
     )
 }
 
-/// Ids per query when a delta page reads its current rows. A lower
+/// The most ids per query when a delta page reads its current rows. A lower
 /// `PYLON_QUERY_MAX_LIMIT` makes the chunks smaller.
-const CURRENT_ROW_CHUNK: usize = 500;
+const CURRENT_ROW_CHUNK: usize = 32;
+
+/// Ids for the next query of a delta page, after `rows` rows of `bytes` bytes.
+/// Rows can be much larger than their logged events, so the first query reads
+/// one row, and each later one at most twice as many as all before it, and no
+/// more than fit the rest of the budget at the average size so far.
+fn next_row_chunk(rows: usize, bytes: usize, max_bytes: usize, most: usize) -> usize {
+    if rows == 0 {
+        return 1;
+    }
+    let average = (bytes / rows).max(1);
+    let fit = max_bytes.saturating_sub(bytes) / average;
+    fit.min(rows * 2).clamp(1, most.max(1))
+}
+
+/// The events of a log page as the caller gets them.
+struct Projected {
+    changes: Vec<ChangeEvent>,
+    /// The number of the last event handled, when the rows reached the byte
+    /// budget before the end of the page.
+    stopped_at: Option<u64>,
+}
 
 /// Apply the read-policy fence to one page of change events. The log
 /// decides which changes concern the caller; the database decides what
@@ -1199,62 +1307,92 @@ const CURRENT_ROW_CHUNK: usize = 500;
 ///
 /// A client that applies the page therefore holds rows at least as new as
 /// its cursor. The current rows are read in one query per entity (and per
-/// [`CURRENT_ROW_CHUNK`] rows), only for the events that concern the caller.
-/// The caller applies the wire projection.
+/// [`CURRENT_ROW_CHUNK`] rows), only for the events that concern the caller,
+/// in the order of the events, until they hold `max_bytes`. The caller
+/// applies the wire projection.
 fn project_changes_for_caller(
     ctx: &RouterContext,
     events: Vec<ChangeEvent>,
-) -> Result<Vec<ChangeEvent>, pylon_http::DataError> {
+    max_bytes: usize,
+) -> Result<Projected, pylon_http::DataError> {
     // "Visible" on the replication path means readable AND inside the
     // caller's sync scope, so a row that leaves the scope becomes a Delete
     // and the client evicts it.
-    let visible = |entity: &str, row: Option<&serde_json::Value>| {
-        matches!(
-            ctx.policy_engine
-                .check_entity_read(entity, ctx.auth_ctx, row),
-            pylon_policy::PolicyResult::Allowed
-        ) && matches!(
-            ctx.policy_engine
-                .check_sync_scope(entity, ctx.auth_ctx, row),
-            pylon_policy::PolicyResult::Allowed
-        )
+    let unanswered = |entity: &str, denied: pylon_policy::PolicyResult| {
+        rule_unanswered(entity, &denied);
+        pylon_http::DataError {
+            code: crate::mutate::POLICY_CHECK_FAILED.into(),
+            message: "The server could not check the access policy.".into(),
+        }
     };
-    let concerned: Vec<ChangeEvent> = events
-        .into_iter()
-        .filter(|ev| {
-            visible(&ev.entity, ev.data.as_ref())
+    let visible = |entity: &str, row: Option<&serde_json::Value>| {
+        ctx.policy_engine
+            .in_replica(entity, ctx.auth_ctx, row)
+            .map_err(|e| unanswered(entity, e))
+    };
+    let mut concerned: Vec<ChangeEvent> = Vec::new();
+    for ev in events {
+        let concerns_caller = if ev.data.is_none() && ev.prev_data.is_none() {
+            // The log no longer holds the row, because its user was purged:
+            // nothing decides who had it. Only its id goes out, or the row
+            // as it is stored now when the caller may read it.
+            ctx.policy_engine
+                .check_entity_scan(&ev.entity, ctx.auth_ctx)
+                .decided()
+                .map_err(|e| unanswered(&ev.entity, e))?
+        } else {
+            visible(&ev.entity, ev.data.as_ref())?
                 || (matches!(ev.kind, ChangeKind::Update)
                     && ev.prev_data.is_some()
-                    && visible(&ev.entity, ev.prev_data.as_ref()))
-        })
-        .collect();
+                    && visible(&ev.entity, ev.prev_data.as_ref())?)
+        };
+        if concerns_caller {
+            concerned.push(ev);
+        }
+    }
 
-    let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Each row once, with the number of its first event.
+    let mut wanted: Vec<(&str, &str, u64)> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for ev in &concerned {
-        if !matches!(ev.kind, ChangeKind::Delete) {
-            wanted.entry(&ev.entity).or_default().insert(&ev.row_id);
+        if !matches!(ev.kind, ChangeKind::Delete) && seen.insert((&ev.entity, &ev.row_id)) {
+            wanted.push((&ev.entity, &ev.row_id, ev.seq));
         }
     }
     // The rows the caller may read now, by entity and id.
     let mut current: HashMap<(String, String), serde_json::Value> = HashMap::new();
     // A query returns at most `query_max_limit` rows, and a row missing from
     // the answer goes out as deleted.
-    let chunk_size = CURRENT_ROW_CHUNK.min(pylon_kernel::util::query_max_limit() as usize);
-    for (entity, ids) in wanted {
-        let ids: Vec<&str> = ids.into_iter().collect();
-        for chunk in ids.chunks(chunk_size) {
+    let chunk = CURRENT_ROW_CHUNK.min(pylon_kernel::util::query_max_limit() as usize);
+    let mut looked_up = 0;
+    let mut bytes = 0;
+    while looked_up < wanted.len() && (looked_up == 0 || bytes < max_bytes) {
+        let ids = next_row_chunk(looked_up, bytes, max_bytes, chunk);
+        let end = wanted.len().min(looked_up + ids);
+        let mut by_entity: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (entity, id, _) in &wanted[looked_up..end] {
+            by_entity.entry(entity).or_default().push(id);
+        }
+        for (entity, ids) in by_entity {
             let rows = ctx
                 .store
-                .query_filtered(entity, &serde_json::json!({ "id": { "$in": chunk } }))?;
+                .query_filtered(entity, &serde_json::json!({ "id": { "$in": ids } }))?;
             for row in rows {
                 let Some(id) = row.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
                     continue;
                 };
-                if visible(entity, Some(&row)) {
+                bytes += pylon_sync::json_bytes(&row);
+                if visible(entity, Some(&row))? {
                     current.insert((entity.to_string(), id), row);
                 }
             }
         }
+        looked_up = end;
+    }
+    // The page ends before the first event whose row was not looked up.
+    let stopped_at = wanted.get(looked_up).map(|(_, _, seq)| seq - 1);
+    if let Some(last) = stopped_at {
+        concerned.retain(|ev| ev.seq <= last);
     }
 
     let mut out: Vec<ChangeEvent> = Vec::with_capacity(concerned.len());
@@ -1277,7 +1415,10 @@ fn project_changes_for_caller(
         out.push(ev);
     }
     out.reverse();
-    Ok(out)
+    Ok(Projected {
+        changes: out,
+        stopped_at,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1481,11 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         }
     };
 
+    let expected = push_req.expected_user.as_ref().map(Option::as_deref);
+    if let Some(refused) = crate::session_changed(expected, ctx.auth_ctx) {
+        return refused;
+    }
+
     let mut applied = 0u32;
     let mut errors: Vec<String> = Vec::new();
     let mut deduped = 0u32;
@@ -1357,10 +1503,9 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     // Because each verified span is keyed by its EXACT `base_seq`, a guarded op
     // with `base_seq = 12` can never extend an older `base_seq = 10` across an
     // external edit at seq 12, and unguarded ops never add a verified span.
-    let mut batch_history: std::collections::HashMap<(String, String), BatchRowHistory> =
-        std::collections::HashMap::new();
-    // Rows where an earlier op in this batch hit transient `SYNC_LOG_UNAVAILABLE`:
-    // defer later ops on the same row in this batch so edit B never commits
+    let mut batch_history = BatchHistory::new();
+    // Rows where an earlier op in this batch met a temporary failure (the
+    // database, the change log or a policy lookup): defer later ops on the same row in this batch so edit B never commits
     // ahead of a transiently blocked edit A.
     let mut transiently_blocked_rows: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
@@ -1464,20 +1609,9 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             }
         }
         if transiently_blocked_rows.contains(&(change.entity.clone(), change.row_id.clone())) {
-            let kind_label = change_kind_label(&change.kind);
-            let message = "Earlier change for this row is temporarily blocked while sync history is unavailable; retry shortly";
-            errors.push(format!(
-                "{kind_label} {}/{}: {message}",
-                change.entity, change.row_id
-            ));
-            op_results.push(serde_json::json!({
-                "op_id": change.op_id,
-                "entity": change.entity,
-                "row_id": change.row_id,
-                "kind": kind_label,
-                "status": "error",
-                "error": { "code": "SYNC_LOG_UNAVAILABLE", "message": message },
-            }));
+            let mut entry = put_off(ctx, &batch_history, change);
+            entry["retry_after_ms"] = PUSH_RETRY_AFTER_MS.into();
+            op_results.push(entry);
             continue;
         }
         // Tristate op-id state machine:
@@ -1582,18 +1716,7 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                             message: "Optimistic concurrency (base_seq) is not supported on ephemeral backends without a persistent change log".into(),
                         });
                     }
-                    let empty_own = std::collections::HashSet::new();
-                    let (effective_base, own_seqs) =
-                        match batch_history.get(&(change.entity.clone(), change.row_id.clone())) {
-                            Some(hist) => (
-                                hist.verified_for_base
-                                    .get(&base_seq)
-                                    .copied()
-                                    .unwrap_or(base_seq),
-                                &hist.own_seqs,
-                            ),
-                            None => (base_seq, &empty_own),
-                        };
+                    let known = known_history(ctx, &batch_history, change, base_seq);
                     // The policy runs before the history is read. A row that
                     // no longer exists has no policy to run yet, so checks of
                     // such rows read only a limited part of the log.
@@ -1617,9 +1740,9 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     let conflict_check = ctx.change_log.check_row_conflict_in(
                         &change.entity,
                         &change.row_id,
-                        effective_base,
+                        known.clean_to,
                         change.base_epoch.as_deref(),
-                        own_seqs,
+                        &known.own_seqs,
                         &mut conflict_history,
                         allowance,
                     );
@@ -1739,8 +1862,45 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             }
             StepOutcome::Error(err) => {
                 let (_status, code, message) = crate::mutate::error_response(&err);
-                if code == "SYNC_LOG_UNAVAILABLE" {
+                // The op did not commit and can pass if tried again: a
+                // COMMIT whose result is unknown has another code. Every
+                // client keeps a pending op queued and sends it again.
+                if crate::store_failure_status(&code) == 503 {
+                    tracing::warn!(
+                        "[sync] {kind_label} {} put off: {code}: {message}",
+                        change.entity
+                    );
                     transiently_blocked_rows.insert((change.entity.clone(), change.row_id.clone()));
+                    // An insert before this op verified no base. Do it now if
+                    // the log can be read, so the result has a `base_seq`
+                    // that every server accepts.
+                    if let Some(base_seq) = change.base_seq {
+                        let known = known_history(ctx, &batch_history, change, base_seq);
+                        if let Some(last) = known.own_seqs.iter().max() {
+                            let check = ctx.change_log.check_row_conflict_in(
+                                &change.entity,
+                                &change.row_id,
+                                known.clean_to,
+                                change.base_epoch.as_deref(),
+                                &known.own_seqs,
+                                &mut conflict_history,
+                                delta_scan_budget(),
+                            );
+                            if matches!(check, pylon_sync::RowConflictCheck::Clean) {
+                                record_batch_row_history(
+                                    &mut batch_history,
+                                    &change.entity,
+                                    &change.row_id,
+                                    Some(base_seq),
+                                    *last,
+                                );
+                            }
+                        }
+                    }
+                    let mut entry = put_off(ctx, &batch_history, change);
+                    entry["retry_after_ms"] = PUSH_RETRY_AFTER_MS.into();
+                    op_results.push(entry);
+                    continue;
                 }
                 let display = format!(
                     "{} {}/{}: {}",
@@ -1754,13 +1914,7 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     }
 
     for change in later {
-        op_results.push(serde_json::json!({
-            "op_id": change.op_id,
-            "entity": change.entity,
-            "row_id": change.row_id,
-            "kind": change_kind_label(&change.kind),
-            "status": "pending",
-        }));
+        op_results.push(put_off(ctx, &batch_history, change));
     }
 
     // `current_seq()` is the authoritative position even when retention
@@ -1788,10 +1942,93 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
 }
 
 /// The most ops one push applies. The rest are answered `pending`, which
-/// clients keep queued and send again. High, because a client does not rebase
-/// a `pending` edit: one that follows another edit of the same row across the
-/// limit is answered with a conflict.
+/// clients keep queued and send again.
 const MAX_PUSH_OPS: usize = 10_000;
+
+/// How long a client waits before it sends an op again that met a temporary
+/// failure (`retry_after_ms`). A `pending` result without this field is for
+/// an op that another push is writing now, or that was over
+/// [`MAX_PUSH_OPS`]: the client sends it again at once.
+const PUSH_RETRY_AFTER_MS: u64 = 1000;
+
+type BatchHistory = std::collections::HashMap<(String, String), BatchRowHistory>;
+
+/// What is not a conflict for `change` with its `base_seq`: the ops that this
+/// push, or the push that put `change` off, committed before it on its row.
+fn known_history(
+    ctx: &RouterContext,
+    batch_history: &BatchHistory,
+    change: &pylon_sync::ClientChange,
+    base_seq: u64,
+) -> pylon_sync::Deferral {
+    let mut known = change
+        .op_id
+        .as_deref()
+        .and_then(|op_id| {
+            ctx.change_log.deferred_op(
+                op_id,
+                &change.entity,
+                &change.row_id,
+                &change.kind,
+                base_seq,
+            )
+        })
+        .unwrap_or_default();
+    known.clean_to = known.clean_to.max(base_seq);
+    if let Some(hist) = batch_history.get(&(change.entity.clone(), change.row_id.clone())) {
+        if let Some(clean_to) = hist.verified_for_base.get(&base_seq) {
+            known.clean_to = known.clean_to.max(*clean_to);
+        }
+        let later = hist.own_seqs.iter().filter(|seq| **seq > known.clean_to);
+        known.own_seqs.extend(later);
+    }
+    known
+}
+
+/// The most earlier ops of its row that are remembered for a put-off op one
+/// by one. With more, the op can conflict with them when it comes again.
+const MAX_DEFERRED_OWN_SEQS: usize = 64;
+
+/// The `pending` result of an op that did not run. A client sends the op
+/// again with the same `base_seq`, which is below the ops of this push that
+/// committed before it on the same row. So that they are not a conflict then,
+/// the server remembers them, and the result has the `base_seq` that is
+/// after them for a client that takes it.
+fn put_off(
+    ctx: &RouterContext,
+    batch_history: &BatchHistory,
+    change: &pylon_sync::ClientChange,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "op_id": change.op_id,
+        "entity": change.entity,
+        "row_id": change.row_id,
+        "kind": change_kind_label(&change.kind),
+        "status": "pending",
+    });
+    if let Some(base_seq) = change.base_seq {
+        let mut known = known_history(ctx, batch_history, change, base_seq);
+        if known.own_seqs.len() > MAX_DEFERRED_OWN_SEQS {
+            known.own_seqs.clear();
+        }
+        if known.clean_to > base_seq {
+            entry["base_seq"] = known.clean_to.into();
+        }
+        if known.clean_to > base_seq || !known.own_seqs.is_empty() {
+            if let Some(op_id) = &change.op_id {
+                ctx.change_log.defer_op(
+                    op_id,
+                    &change.entity,
+                    &change.row_id,
+                    change.kind.clone(),
+                    base_seq,
+                    known,
+                );
+            }
+        }
+    }
+    entry
+}
 
 fn change_kind_label(kind: &ChangeKind) -> &'static str {
     match kind {
@@ -1834,7 +2071,7 @@ struct BatchRowHistory {
 }
 
 fn record_batch_row_history(
-    batch_history: &mut std::collections::HashMap<(String, String), BatchRowHistory>,
+    batch_history: &mut BatchHistory,
     entity: &str,
     row_id: &str,
     base_seq: Option<u64>,
@@ -1866,9 +2103,9 @@ enum PushConflictDisposition {
 /// `run_push_op` (which would risk committing a stale write if a transient
 /// read or time-based policy changed between checks).
 ///
-/// - `StoreUnavailable` -> retryable `SYNC_LOG_UNAVAILABLE` error (no resync).
+/// - `StoreUnavailable` -> `SYNC_LOG_UNAVAILABLE`, answered as `pending` (no resync).
 /// - `PolicyResult::Denied` -> returns `PolicyDenied` (or `NotFound` for a
-///   missing row on `Update`) directly without re-entering the mutation path.
+///   missing or hidden row) directly without re-entering the mutation path.
 /// - `Modified` / `HistoryUnavailable` (authorized) -> returns `CONFLICT` with
 ///   `server_seq`, optional `resync_required: true`, and policy-checked,
 ///   replication-projected `server_row` when visible.
@@ -1962,15 +2199,16 @@ fn evaluate_push_conflict(
     // read policy and syncScope, projected with replication field stripping
     // (`serverOnly` / `sync: false` fields removed).
     if let Some(row) = current_row {
-        let readable = matches!(
-            ctx.policy_engine
-                .check_entity_read(&change.entity, ctx.auth_ctx, Some(&row)),
-            pylon_policy::PolicyResult::Allowed
-        ) && matches!(
-            ctx.policy_engine
-                .check_sync_scope(&change.entity, ctx.auth_ctx, Some(&row)),
-            pylon_policy::PolicyResult::Allowed
-        );
+        let readable = match ctx
+            .policy_engine
+            .in_replica(&change.entity, ctx.auth_ctx, Some(&row))
+        {
+            Ok(readable) => readable,
+            Err(denied) => {
+                rule_unanswered(&change.entity, &denied);
+                return PushConflictDisposition::Error(crate::mutate::policy_unchecked());
+            }
+        };
         if readable {
             let projected = crate::project_row_for_replication(
                 manifest,
@@ -2004,16 +2242,15 @@ fn check_write_policy(
         }
         ChangeKind::Insert => unreachable!("an insert has no conflict check"),
     };
-    match result {
-        pylon_policy::PolicyResult::Allowed => Ok(()),
-        pylon_policy::PolicyResult::Denied {
-            policy_name,
-            reason,
-        } => Err(MutationError::PolicyDenied {
-            policy: policy_name,
-            reason,
-        }),
-    }
+    crate::mutate::row_write_denial(
+        ctx.policy_engine,
+        ctx.auth_ctx,
+        &change.entity,
+        row,
+        change.kind == ChangeKind::Delete,
+        result,
+    )
+    .map_or(Ok(()), Err)
 }
 
 fn run_push_op(
@@ -2170,5 +2407,28 @@ mod page_tests {
             Some(&serde_json::Value::Null)
         );
         assert_eq!(final_obj["changes"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod row_chunk_tests {
+    use super::next_row_chunk;
+
+    #[test]
+    fn a_delta_page_reads_large_rows_one_at_a_time() {
+        const MAX: usize = 4 << 20;
+        assert_eq!(next_row_chunk(0, 0, MAX, 32), 1);
+        assert_eq!(next_row_chunk(1, 3 << 20, MAX, 32), 1);
+        assert_eq!(next_row_chunk(3, 3 << 20, MAX, 32), 1);
+    }
+
+    #[test]
+    fn a_delta_page_reads_small_rows_in_growing_groups() {
+        const MAX: usize = 4 << 20;
+        assert_eq!(next_row_chunk(1, 200, MAX, 32), 2);
+        assert_eq!(next_row_chunk(3, 600, MAX, 32), 6);
+        assert_eq!(next_row_chunk(27, 5400, MAX, 32), 32);
+        assert_eq!(next_row_chunk(27, 5400, MAX, 1), 1);
+        assert_eq!(next_row_chunk(1, 0, 0, 32), 1);
     }
 }

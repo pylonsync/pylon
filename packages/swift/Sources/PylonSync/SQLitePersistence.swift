@@ -91,7 +91,7 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
             defer { sqlite3_finalize(stmt) }
 
             var result: [String: [Row]] = [:]
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try self.stepRow(stmt) {
                 guard let entityCStr = sqlite3_column_text(stmt, 0),
                       let dataCStr = sqlite3_column_text(stmt, 1) else { continue }
                 let entity = String(cString: entityCStr)
@@ -111,7 +111,7 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
                 throw self.lastError()
             }
             defer { sqlite3_finalize(stmt) }
-            if sqlite3_step(stmt) == SQLITE_ROW {
+            if try self.stepRow(stmt) {
                 return SyncCursor(last_seq: sqlite3_column_int64(stmt, 0))
             }
             return nil
@@ -203,7 +203,7 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
                 throw self.lastError()
             }
             defer { sqlite3_finalize(stmt) }
-            guard sqlite3_step(stmt) == SQLITE_ROW else { return (false, nil) }
+            guard try self.stepRow(stmt) else { return (false, nil) }
             guard let c = sqlite3_column_text(stmt, 0) else { return (true, nil) }
             return (true, String(cString: c))
         }
@@ -287,10 +287,7 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
             }
             defer { sqlite3_finalize(stmt) }
             var result: [PendingMutation] = []
-            while true {
-                let step = sqlite3_step(stmt)
-                if step == SQLITE_DONE { break }
-                guard step == SQLITE_ROW else { throw self.lastError() }
+            while try self.stepRow(stmt) {
                 guard let cStr = sqlite3_column_text(stmt, 0) else { continue }
                 let raw = Data(String(cString: cStr).utf8)
                 if let m = try? self.decoder.decode(PendingMutation.self, from: raw) {
@@ -302,6 +299,16 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
     }
 
     // MARK: - Helpers
+
+    /// Read the next row. False after the last one; a read error throws, so
+    /// it is not taken for the end of the data.
+    private func stepRow(_ stmt: OpaquePointer?) throws -> Bool {
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw lastError()
+        }
+    }
 
     private func execStatement(_ sql: String, bind: (OpaquePointer?) -> Void) throws {
         var stmt: OpaquePointer?

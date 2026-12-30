@@ -302,10 +302,10 @@ impl HandleFormMessage {
 
 /// Result of a DB operation, sent back to TypeScript.
 ///
-/// `op_id` is echoed from the incoming `DbOpMessage.op_id` when present.
-/// The TS runtime uses it to demux concurrent DB ops inside a single
-/// function call (e.g. `Promise.all([ctx.db.get(a), ctx.db.get(b)])`).
-/// Absent `op_id` keeps legacy TS runtimes compatible.
+/// `op_id` is echoed from the request. The TS runtime settles only the
+/// operation with that id, so concurrent operations of one call stay apart
+/// and a reply that arrives after its operation timed out is dropped. A TS
+/// runtime that sends no `op_id` gets a reply without one.
 #[derive(Debug, Clone, Serialize)]
 pub struct DbResultMessage {
     #[serde(rename = "type")]
@@ -320,16 +320,6 @@ pub struct DbResultMessage {
 }
 
 impl DbResultMessage {
-    pub fn ok(call_id: String, data: serde_json::Value) -> Self {
-        Self {
-            msg_type: "result",
-            call_id,
-            op_id: None,
-            data: Some(data),
-            error: None,
-        }
-    }
-
     pub fn ok_with_op(call_id: String, op_id: Option<String>, data: serde_json::Value) -> Self {
         Self {
             msg_type: "result",
@@ -337,19 +327,6 @@ impl DbResultMessage {
             op_id,
             data: Some(data),
             error: None,
-        }
-    }
-
-    pub fn err(call_id: String, code: &str, message: &str) -> Self {
-        Self {
-            msg_type: "result",
-            call_id,
-            op_id: None,
-            data: None,
-            error: Some(ErrorInfo {
-                code: code.to_string(),
-                message: message.to_string(),
-            }),
         }
     }
 
@@ -645,6 +622,25 @@ pub enum TsMessage {
     /// One-shot reply to `BundleClientMessage`.
     #[serde(rename = "bundle_client_result")]
     BundleClientResult(BundleClientResultMessage),
+
+    /// A frame the host could not read, made by the reader thread so that the
+    /// call it belongs to fails at once. Never on the wire.
+    #[serde(skip)]
+    Unreadable(UnreadableFrame),
+}
+
+/// See [`TsMessage::Unreadable`].
+#[derive(Debug, Clone)]
+pub struct UnreadableFrame {
+    pub call_id: String,
+    /// The operation the frame asked for. `None` for a frame that is not a
+    /// request, such as the function's result.
+    pub op_id: Option<String>,
+    pub message: String,
+}
+
+impl UnreadableFrame {
+    pub const CODE: &'static str = "VALUE_NOT_READABLE";
 }
 
 impl TsMessage {
@@ -691,6 +687,49 @@ impl TsMessage {
             TsMessage::RenderChunk(m) => Some(&m.call_id),
             TsMessage::RenderDone(m) => Some(&m.call_id),
             TsMessage::BundleClientResult(m) => Some(&m.call_id),
+            TsMessage::Unreadable(m) => Some(&m.call_id),
+        }
+    }
+
+    /// The id of the operation this message asks for. `None` for a message
+    /// that has no reply, and for a request from a TS runtime that sends no
+    /// ids. Exhaustive, so a new request type cannot forget its id.
+    pub fn op_id(&self) -> Option<&str> {
+        match self {
+            TsMessage::Db(m) => m.op_id.as_deref(),
+            TsMessage::Schedule(m) => m.op_id.as_deref(),
+            TsMessage::ElevateAuth(m) => m.op_id.as_deref(),
+            TsMessage::CancelSchedule(m) => m.op_id.as_deref(),
+            TsMessage::RunFn(m) => m.op_id.as_deref(),
+            TsMessage::RunAgent(m) => m.op_id.as_deref(),
+            TsMessage::SignFileUrl(m) => m.op_id.as_deref(),
+            TsMessage::FilesOp(m) => m.op_id.as_deref(),
+            TsMessage::CrdtOp(m) => m.op_id.as_deref(),
+            TsMessage::SignShardTicket(m) => m.op_id.as_deref(),
+            TsMessage::ShardOp(m) => m.op_id.as_deref(),
+            TsMessage::SendEmail(m) => m.op_id.as_deref(),
+            TsMessage::LlmComplete(m) => m.op_id.as_deref(),
+            TsMessage::LlmStream(m) => m.op_id.as_deref(),
+            TsMessage::ServicesOp(m) => m.op_id.as_deref(),
+            TsMessage::LlmEmbed(m) => m.op_id.as_deref(),
+            TsMessage::RoomBroadcast(m) => m.op_id.as_deref(),
+            TsMessage::Connection(m) => m.op_id.as_deref(),
+            TsMessage::WorkflowOp(m) => m.op_id.as_deref(),
+            TsMessage::AuditOp(m) => m.op_id.as_deref(),
+            TsMessage::ApiKeyOp(m) => m.op_id.as_deref(),
+            TsMessage::AuthOp(m) => m.op_id.as_deref(),
+            TsMessage::Unreadable(m) => m.op_id.as_deref(),
+            TsMessage::Stream(_)
+            | TsMessage::LlmCancel(_)
+            | TsMessage::ServicesCancel(_)
+            | TsMessage::Return(_)
+            | TsMessage::Error(_)
+            | TsMessage::Ready(_)
+            | TsMessage::Pong
+            | TsMessage::ResponseStart(_)
+            | TsMessage::RenderChunk(_)
+            | TsMessage::RenderDone(_)
+            | TsMessage::BundleClientResult(_) => None,
         }
     }
 }
@@ -700,6 +739,9 @@ impl TsMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     /// "start" | "send_event" | "cancel" | "get" | "list"
     pub op: String,
     /// start: lookup key. list: key filter.
@@ -731,6 +773,9 @@ pub struct WorkflowOpMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     /// `"provider_token"` or `"verify_oidc_token"`.
     pub op: String,
     /// provider_token: the OAuth/OIDC provider id (`"google"`, or the
@@ -750,6 +795,9 @@ pub struct AuthOpMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiKeyOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub op: String,
     /// The user the key belongs to (create) or is revoked for (revoke).
     pub user_id: String,
@@ -769,6 +817,9 @@ pub struct ApiKeyOpMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuditOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub op: String,
     /// log: the action name. list: action filter.
     #[serde(default)]
@@ -959,6 +1010,9 @@ pub struct StreamChunkMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScheduleMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub fn_name: String,
     pub args: serde_json::Value,
     /// Run after this many milliseconds.
@@ -973,6 +1027,9 @@ pub struct ScheduleMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CancelScheduleMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub schedule_id: String,
 }
 
@@ -980,6 +1037,9 @@ pub struct CancelScheduleMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ElevateAuthMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     /// Flip caller_is_admin to true for the rest of this call. Allows
     /// subsequent `ctx.scheduler.runAfter` calls to enqueue internal:
     /// true targets without bouncing through an HTTP loopback with the
@@ -997,6 +1057,9 @@ pub struct ElevateAuthMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunFnMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub fn_name: String,
     pub fn_type: FnType,
     pub args: serde_json::Value,
@@ -1006,6 +1069,9 @@ pub struct RunFnMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunAgentMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     /// The agent's function name (its file name in `functions/`).
     pub agent: String,
     /// The agent action's args: `{ input, runId?, title? }`.
@@ -1023,6 +1089,9 @@ pub struct RunAgentMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignFileUrlMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     pub file_id: String,
     /// Requested lifetime in seconds. `None` → the host default (300);
     /// the host clamps to its maximum regardless.
@@ -1134,6 +1203,9 @@ impl FilesOp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignShardTicketMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     pub shard: String,
     /// The subscriber id the ticket admits. `None` → the calling user's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1150,6 +1222,9 @@ pub struct SignShardTicketMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     /// "create" | "stop" | "get" | "list" | "transfer" | "publish" | "send"
     pub op: String,
     /// The shard kind (`create`).
@@ -1188,6 +1263,9 @@ pub struct ShardOpMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendEmailMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub to: String,
     pub subject: String,
     pub body: String,
@@ -1209,6 +1287,9 @@ pub struct SendEmailMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct LlmCompleteMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     /// Anthropic Messages-shaped request body. See pylon_runtime::llm
     /// for the canonical Rust type; the TS SDK normalizes provider
     /// differences.
@@ -1311,6 +1392,9 @@ pub struct RoomBroadcastMessage {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConnectionOpMessage {
     pub call_id: String,
+    /// Echoed on the reply. See [`DbResultMessage::op_id`].
+    #[serde(default)]
+    pub op_id: Option<String>,
     pub op: String,
     /// Op-specific payload. For all ops except `list`, must include
     /// `name`. `authorize_url` accepts optional `post_redirect`.
@@ -1469,6 +1553,11 @@ pub struct AuthInfo {
     /// Defaults to false so a runner from before this field still parses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_guest: bool,
+    /// True when server code gave the admin right (`ctx.auth.elevate`), so
+    /// it does not depend on the user's account. A scheduled job keeps such
+    /// a right; it checks a right of the account again when it runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevated: bool,
 }
 
 /// Error info in protocol messages.
@@ -1541,6 +1630,7 @@ mod tests {
             tenant_id: None,
             roles: Vec::new(),
             is_guest: true,
+            elevated: false,
         };
         let json = serde_json::to_string(&guest).expect("serialize");
         assert!(json.contains("\"is_guest\":true"), "{json}");
@@ -1560,6 +1650,7 @@ mod tests {
             tenant_id: None,
             roles: Vec::new(),
             is_guest: false,
+            elevated: false,
         };
         let json = serde_json::to_string(&account).expect("serialize");
         assert!(!json.contains("is_guest"), "{json}");
@@ -1714,6 +1805,7 @@ mod tests {
                 tenant_id: None,
                 roles: Vec::new(),
                 is_guest: false,
+                elevated: false,
             },
         );
         let json = serde_json::to_string(&msg).unwrap();
@@ -1799,7 +1891,7 @@ mod tests {
 
     #[test]
     fn db_result_ok() {
-        let msg = DbResultMessage::ok("c1".into(), serde_json::json!({"id": "x"}));
+        let msg = DbResultMessage::ok_with_op("c1".into(), None, serde_json::json!({"id": "x"}));
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"result\""));
         assert!(!json.contains("\"error\""));
@@ -1807,7 +1899,7 @@ mod tests {
 
     #[test]
     fn db_result_err() {
-        let msg = DbResultMessage::err("c1".into(), "NOT_FOUND", "not found");
+        let msg = DbResultMessage::err_with_op("c1".into(), None, "NOT_FOUND", "not found");
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"error\""));
         assert!(!json.contains("\"data\""));

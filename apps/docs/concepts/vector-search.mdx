@@ -118,6 +118,8 @@ Hits come back best-first as `{ id, score, doc }`. `doc` is the full row with ve
 
 The same query works over HTTP: `POST /api/vector-search/Doc` with the query as the JSON body. The route enforces read policies. Entities whose read policy depends on row data are refused (`SEARCH_REQUIRES_ROW_INDEPENDENT_POLICY`), because top-k ranking over every row would leak the proximity of rows the caller cannot read. This is the same rule faceted search aggregates follow.
 
+Hits over HTTP are `{ id, doc }`, best-first, without `score`. The `"dot"` metric is refused with `INVALID_QUERY`. Exact scores would let a client work out the stored embedding, and vector fields stay on the server. A call with the admin token gets `score` and every metric. To show a score in your app, search from a server function with `ctx.db.vectorSearch` and return the value you want.
+
 ## Scaling limits
 
 The scan is an exact k-NN search, not an approximate index. Every non-NULL embedding is decoded and scored on each search. That is the right trade-off until your table grows large: exact search gives perfect recall, needs no index maintenance, and adds no extra infrastructure.

@@ -328,6 +328,7 @@ fn a_role_without_the_old_sequence_starts_unless_an_older_server_ran() {
              GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}; \
              ALTER TABLE pylon_change_log OWNER TO {role}; \
              ALTER TABLE pylon_change_head OWNER TO {role}; \
+             DROP TABLE pylon_change_state; \
              SET ROLE {role}"
         ))
         .unwrap();

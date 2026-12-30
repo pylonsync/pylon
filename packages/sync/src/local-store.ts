@@ -786,6 +786,17 @@ export class LocalStore {
     return { ...change, data: row };
   }
 
+  /** Every server row, as inserts without a position in the change log. */
+  serverRows(): ChangeEvent[] {
+    const rows: ChangeEvent[] = [];
+    for (const [entity, table] of this.server) {
+      for (const [id, data] of table) {
+        rows.push({ seq: 0, entity, row_id: id, kind: "insert", data, timestamp: "" });
+      }
+    }
+    return rows;
+  }
+
   /** Persistence callback for auto-saving changes. Returns
    *  `Promise<boolean>` (true = durable, false = degraded) so
    *  `applyChangesAsync` can gate the on-disk cursor on durability.

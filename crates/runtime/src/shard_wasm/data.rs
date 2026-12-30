@@ -245,6 +245,7 @@ fn shard_auth() -> pylon_functions::protocol::AuthInfo {
         tenant_id: None,
         roles: Vec::new(),
         is_guest: false,
+        elevated: false,
     }
 }
 

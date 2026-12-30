@@ -390,9 +390,13 @@ pub fn get(route_path: &str, pathname: &str, vary: &[(String, String)]) -> Optio
 
 /// Remove a stored render, from memory and from disk. For a page that a new
 /// render showed is gone or no longer cacheable. Removing an entry that does
-/// not exist does nothing.
-pub fn remove(route_path: &str, pathname: &str, vary: &[(String, String)]) {
+/// not exist does nothing, and so does a render that started before the one
+/// that last stored or removed the entry.
+pub fn remove(start: &RenderStart, route_path: &str, pathname: &str, vary: &[(String, String)]) {
     let key = cache_key(route_path, pathname, vary);
+    let Some(_claim) = claim_write(&key, start) else {
+        return;
+    };
     let dir = cache_dir();
     // Most pages have no entry (every render of a page that is not cached
     // asks). Those return here and do not disturb reads in progress.
@@ -416,7 +420,14 @@ pub fn remove(route_path: &str, pathname: &str, vary: &[(String, String)]) {
 /// half-written file). `headers` are the FINAL response headers minus the
 /// internal proof. Best-effort — a write failure is logged + ignored (the page
 /// already streamed to the client).
+///
+/// The entry's age counts from the start of the render, when its data was
+/// read: a visitor can take a long time to read the response before this
+/// runs. A render that started before the one that last stored or removed the
+/// entry changes nothing.
+#[allow(clippy::too_many_arguments)]
 pub fn put(
+    start: &RenderStart,
     route_path: &str,
     pathname: &str,
     vary: &[(String, String)],
@@ -426,7 +437,10 @@ pub fn put(
     revalidate_secs: u64,
 ) {
     let key = cache_key(route_path, pathname, vary);
-    let rendered_at = now_secs();
+    let Some(_claim) = claim_write(&key, start) else {
+        return;
+    };
+    let rendered_at = start.at;
     // Populate the in-memory layer too — the just-rendered page is hot, so the
     // first cookie-anonymous reader after this serves from RAM, not disk.
     if let Some(mem) = mem_cache() {
@@ -621,38 +635,94 @@ pub fn wipe_stale_namespaces() {
     }
 }
 
-/// Single-flight guard for the write-tee: dedupe concurrent writes of the same
-/// key so two simultaneous renders don't both write (the first wins; the rest
-/// skip). Returns true if THIS caller acquired the write slot.
-fn write_guard() -> &'static Mutex<std::collections::HashSet<String>> {
-    static G: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    G.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+/// When a render started, for [`put`] and [`remove`]. Keep it until the
+/// render's result is stored or dropped.
+pub struct RenderStart {
+    /// Unix seconds.
+    at: u64,
+    /// Place in the order of all render starts of this process.
+    order: u64,
 }
 
-/// Try to claim the write slot for a key. Returns a guard that releases on drop
-/// (or None if another writer holds it).
-pub fn try_claim_write(
-    route_path: &str,
-    pathname: &str,
-    vary: &[(String, String)],
-) -> Option<WriteClaim> {
-    let key = cache_key(route_path, pathname, vary);
-    let mut set = write_guard().lock().unwrap();
-    if set.insert(key.clone()) {
-        Some(WriteClaim { key })
-    } else {
-        None
+impl RenderStart {
+    pub fn now() -> Self {
+        let mut writes = writes().0.lock().unwrap();
+        writes.last_order += 1;
+        let order = writes.last_order;
+        writes.in_flight.insert(order);
+        Self {
+            at: now_secs(),
+            order,
+        }
     }
 }
 
-/// Releases the single-flight write slot on drop.
-pub struct WriteClaim {
+impl Drop for RenderStart {
+    fn drop(&mut self) {
+        let mut writes = writes().0.lock().unwrap();
+        writes.in_flight.remove(&self.order);
+        // A key is remembered while a render that is older than its last write
+        // can still finish.
+        let oldest = writes.in_flight.first().copied().unwrap_or(u64::MAX);
+        writes.keys.retain(|_, key| key.busy || key.newest > oldest);
+    }
+}
+
+/// Which render wrote each entry last, so that renders that finish out of
+/// order leave the newest result.
+#[derive(Default)]
+struct Writes {
+    last_order: u64,
+    in_flight: std::collections::BTreeSet<u64>,
+    keys: std::collections::HashMap<String, KeyWrites>,
+}
+
+#[derive(Default)]
+struct KeyWrites {
+    /// The newest render that wrote the entry or waits to write it.
+    newest: u64,
+    /// A write is in progress.
+    busy: bool,
+}
+
+fn writes() -> &'static (Mutex<Writes>, std::sync::Condvar) {
+    static W: std::sync::OnceLock<(Mutex<Writes>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+/// Claim the entry `key` for the render `start`. Waits for a write in
+/// progress. `None` when a newer render wrote the entry or is about to.
+fn claim_write(key: &str, start: &RenderStart) -> Option<WriteClaim> {
+    let (lock, released) = writes();
+    let mut writes = lock.lock().unwrap();
+    loop {
+        let state = writes.keys.entry(key.to_string()).or_default();
+        if start.order < state.newest {
+            return None;
+        }
+        state.newest = start.order;
+        if !state.busy {
+            state.busy = true;
+            return Some(WriteClaim {
+                key: key.to_string(),
+            });
+        }
+        writes = released.wait(writes).unwrap();
+    }
+}
+
+/// Releases the entry on drop.
+struct WriteClaim {
     key: String,
 }
+
 impl Drop for WriteClaim {
     fn drop(&mut self) {
-        write_guard().lock().unwrap().remove(&self.key);
+        let (lock, released) = writes();
+        if let Some(state) = lock.lock().unwrap().keys.get_mut(&self.key) {
+            state.busy = false;
+        }
+        released.notify_all();
     }
 }
 
@@ -797,6 +867,52 @@ mod tests {
     }
 
     #[test]
+    fn a_render_that_finishes_late_does_not_replace_a_newer_result() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp = unique_tmp("late");
+        std::env::set_var("PYLON_SSR_CACHE_ROOT", &tmp);
+        std::env::set_var("PYLON_ARTIFACT_ID", "late-test");
+        let page = "/__late__";
+        let store =
+            |start: &RenderStart, body: &[u8]| put(start, page, page, &[], 200, &[], body, 60);
+        let stored = || get(page, page, &[]).map(|e| e.body);
+
+        let slow = RenderStart::now();
+        let quick = RenderStart::now();
+        store(&quick, b"new");
+        drop(quick);
+        store(&slow, b"old");
+        assert_eq!(stored().unwrap(), b"new");
+        remove(&slow, page, page, &[]);
+        assert_eq!(stored().unwrap(), b"new", "nor does it remove the entry");
+
+        // The page went away while the slow render was read.
+        remove(&RenderStart::now(), page, page, &[]);
+        store(&slow, b"old");
+        assert!(stored().is_none());
+        // Memory and disk agree.
+        assert!(!cache_dir()
+            .join(format!("{}.meta", cache_key(page, page, &[])))
+            .exists());
+
+        // The age counts from the start of the render.
+        let mut early = RenderStart::now();
+        early.at -= 30;
+        store(&early, b"early");
+        assert!(get(page, page, &[]).unwrap().age_secs >= 30);
+        drop((slow, early));
+        let key = cache_key(page, page, &[]);
+        assert!(
+            !writes().0.lock().unwrap().keys.contains_key(&key),
+            "a key is forgotten when no older render is left"
+        );
+
+        std::env::remove_var("PYLON_SSR_CACHE_ROOT");
+        std::env::remove_var("PYLON_ARTIFACT_ID");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn remove_drops_the_entry_from_memory_and_disk() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
@@ -810,6 +926,7 @@ mod tests {
         {
             let headers = vec![("content-type".to_string(), "text/html".to_string())];
             put(
+                &RenderStart::now(),
                 "/__rm_race__",
                 "/__rm_race__",
                 &[],
@@ -819,7 +936,7 @@ mod tests {
                 60,
             );
             let noted = removals().load(std::sync::atomic::Ordering::Acquire);
-            remove("/__rm_race__", "/__rm_race__", &[]);
+            remove(&RenderStart::now(), "/__rm_race__", "/__rm_race__", &[]);
             assert_ne!(removals().load(std::sync::atomic::Ordering::Acquire), noted);
             if let Some(mem) = mem_cache() {
                 let key = cache_key("/__rm_race__", "/__rm_race__", &[]);
@@ -828,12 +945,13 @@ mod tests {
             assert!(get("/__rm_race__", "/__rm_race__", &[]).is_none());
             // A removal of a page with no entry does not move the count.
             let quiet = removals().load(std::sync::atomic::Ordering::Acquire);
-            remove("/__rm_never__", "/__rm_never__", &[]);
+            remove(&RenderStart::now(), "/__rm_never__", "/__rm_never__", &[]);
             assert_eq!(removals().load(std::sync::atomic::Ordering::Acquire), quiet);
         }
         let headers = vec![("content-type".to_string(), "text/html".to_string())];
         let vary = [("host".to_string(), "a.test".to_string())];
         put(
+            &RenderStart::now(),
             "/__rm__",
             "/__rm__",
             &vary,
@@ -843,6 +961,7 @@ mod tests {
             60,
         );
         put(
+            &RenderStart::now(),
             "/__rm_keep__",
             "/__rm_keep__",
             &vary,
@@ -853,7 +972,7 @@ mod tests {
         );
         assert!(get("/__rm__", "/__rm__", &vary).is_some());
 
-        remove("/__rm__", "/__rm__", &vary);
+        remove(&RenderStart::now(), "/__rm__", "/__rm__", &vary);
         assert!(get("/__rm__", "/__rm__", &vary).is_none());
         // Not served again from disk either, once memory is empty.
         if let Some(mem) = mem_cache() {
@@ -862,7 +981,7 @@ mod tests {
         assert!(get("/__rm__", "/__rm__", &vary).is_none());
         assert!(get("/__rm_keep__", "/__rm_keep__", &vary).is_some());
         // Removing what is not there is fine.
-        remove("/__rm__", "/__rm__", &vary);
+        remove(&RenderStart::now(), "/__rm__", "/__rm__", &vary);
         std::env::remove_var("PYLON_SSR_CACHE_ROOT");
     }
 
@@ -878,7 +997,16 @@ mod tests {
         std::env::remove_var("PYLON_ARTIFACT_ID");
 
         let headers = vec![("content-type".to_string(), "text/html".to_string())];
-        put("/p", "/p", &[], 200, &headers, b"<html>hi</html>", 60);
+        put(
+            &RenderStart::now(),
+            "/p",
+            "/p",
+            &[],
+            200,
+            &headers,
+            b"<html>hi</html>",
+            60,
+        );
         let e = get("/p", "/p", &[]).expect("hit");
         assert_eq!(e.status, 200);
         assert_eq!(e.body, b"<html>hi</html>");
@@ -886,7 +1014,7 @@ mod tests {
         assert_eq!(e.headers, headers);
 
         // A zero-TTL entry is immediately stale.
-        put("/q", "/q", &[], 200, &headers, b"x", 0);
+        put(&RenderStart::now(), "/q", "/q", &[], 200, &headers, b"x", 0);
         assert!(!get("/q", "/q", &[]).unwrap().fresh);
 
         // Miss for an unknown path.
@@ -905,7 +1033,16 @@ mod tests {
         std::env::set_var("PYLON_ARTIFACT_ID", "build-A");
 
         let headers = vec![("content-type".to_string(), "text/html".to_string())];
-        put("/p", "/p", &[], 200, &headers, b"A", 60);
+        put(
+            &RenderStart::now(),
+            "/p",
+            "/p",
+            &[],
+            200,
+            &headers,
+            b"A",
+            60,
+        );
         assert!(get("/p", "/p", &[]).is_some());
 
         let ns_a = build_namespace();
@@ -920,7 +1057,16 @@ mod tests {
         assert!(!dir.join(&ns_a).exists(), "prior build dir wiped");
         assert!(!dir.join("build-OLD").exists(), "stray build dir wiped");
         // build-B is the current namespace; it's preserved (even if empty).
-        put("/p", "/p", &[], 200, &headers, b"B", 60);
+        put(
+            &RenderStart::now(),
+            "/p",
+            "/p",
+            &[],
+            200,
+            &headers,
+            b"B",
+            60,
+        );
         assert_eq!(get("/p", "/p", &[]).unwrap().body, b"B");
         let ns_b = build_namespace();
         assert!(dir.join(&ns_b).exists(), "current build dir kept");

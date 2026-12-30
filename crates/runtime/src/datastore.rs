@@ -480,8 +480,12 @@ impl Runtime {
                         let result = match op {
                             Op::Insert { entity, data } => {
                                 let ent = manifest.entities.iter().find(|e| e.name == *entity);
+                                let with_id = self
+                                    .with_id_for_encryption(entity, data)
+                                    .map_err(into_data_error)?;
+                                let data = with_id.as_ref().unwrap_or(data);
                                 let prepared = self
-                                    .prepare_write_payload(entity, data, false)
+                                    .prepare_write_payload(entity, None, data, false)
                                     .map_err(into_data_error)?;
                                 // json fields: serialized for the SQL row, parsed
                                 // for the CRDT patch — same split as Runtime::insert.
@@ -499,7 +503,7 @@ impl Runtime {
                                     pg.crdt
                                         .apply_patch(tx, entity, &id, crdt_fields, &prepared)
                                         .map_err(|e| DataError {
-                                            code: "CRDT_APPLY_FAILED".into(),
+                                            code: e.code_or("CRDT_APPLY_FAILED"),
                                             message: format!("crdt write {entity}/{id}: {e}"),
                                         })?;
                                     let mut row = sql_data.clone();
@@ -520,7 +524,7 @@ impl Runtime {
                             Op::Update { entity, id, data } => {
                                 let ent = manifest.entities.iter().find(|e| e.name == *entity);
                                 let prepared = self
-                                    .prepare_write_payload(entity, data, false)
+                                    .prepare_write_payload(entity, Some(id), data, false)
                                     .map_err(into_data_error)?;
                                 let ser = ent.and_then(|e| {
                                     crate::serialize_json_fields_for_storage(e, &prepared)
@@ -540,7 +544,7 @@ impl Runtime {
                                         &prepared,
                                     )
                                     .map_err(|e| DataError {
-                                        code: "CRDT_APPLY_FAILED".into(),
+                                        code: e.code_or("CRDT_APPLY_FAILED"),
                                         message: format!("crdt update {entity}/{id}: {e}"),
                                     })?;
                                     let updated = tx_update(tx, &manifest, entity, id, sql_data)?;
@@ -583,7 +587,7 @@ impl Runtime {
                                 let deleted = if ent.map(|e| e.crdt).unwrap_or(false) {
                                     crate::pg_loro_store::delete_row_records(tx, entity, id)
                                         .map_err(|e| DataError {
-                                            code: "CRDT_SIDECAR_DELETE_FAILED".into(),
+                                            code: e.code_or("CRDT_SIDECAR_DELETE_FAILED"),
                                             message: format!(
                                                 "delete pg crdt snapshot {entity}/{id}: {e}"
                                             ),
@@ -630,9 +634,7 @@ impl Runtime {
 /// to bound the lookup. Path resolution is currently top-level only
 /// (`["userId"]`), nested paths get dot-joined and handed to the
 /// store as-is — Postgres mode supports JSON-path indexing, SQLite
-/// mode will throw an unknown-column error which we turn into a
-/// `false` so a misconfigured policy fails closed instead of bringing
-/// down the request.
+/// mode answers an unknown-column error. A store error denies the rule.
 pub struct DataStoreResolver {
     store: std::sync::Arc<dyn DataStore>,
 }
@@ -648,7 +650,7 @@ impl pylon_policy::PolicyDataResolver for DataStoreResolver {
         &self,
         entity: &str,
         conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-    ) -> bool {
+    ) -> Result<bool, pylon_policy::LookupError> {
         pylon_router::StoreResolver(self.store.as_ref()).entity_exists(entity, conditions)
     }
 }
@@ -719,26 +721,23 @@ impl DataStore for Runtime {
         result
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         if self.crdt_private_entities.contains(entity) {
-            return true;
+            return Ok(true);
         }
-        if self.is_postgres() {
-            return self.pg_data_store().is_none_or(|store| {
-                store.with_client(|client| {
-                    client.query_one(
+        if let Some(store) = self.pg_data_store() {
+            return store.with_client(|client| {
+                client
+                    .query_one(
                         "SELECT EXISTS(SELECT 1 FROM _pylon_crdt_private_entities WHERE entity = $1)",
                         &[&entity],
-                    ).map(|row| row.get::<_, bool>(0)).map_err(|error| DataError {
-                        code: "CRDT_PRIVACY_READ_FAILED".into(),
-                        message: error.to_string(),
-                    })
-                }).unwrap_or(true)
+                    )
+                    .map(|row| row.get::<_, bool>(0))
+                    .map_err(pylon_storage::pg_tx_store::pg_err_to_data)
             });
         }
-        self.lock_read_conn()
-            .map(|conn| crate::crdt_privacy::sqlite_has_private_history(&conn, entity))
-            .unwrap_or(true)
+        let conn = self.lock_read_conn().map_err(into_data_error)?;
+        crate::crdt_privacy::sqlite_has_private_history(&conn, entity)
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
@@ -999,18 +998,19 @@ impl DataStore for Runtime {
 
         // One read transaction, so the index and the rows are of the same
         // commit. Writers do not wait for it.
-        let conn = self.lock_read_conn().map_err(into_data_error)?;
+        let conn = self.lock_timed_read_conn().map_err(into_data_error)?;
         let read = conn.unchecked_transaction().map_err(|e| DataError {
             code: "SEARCH_READ_FAILED".into(),
             message: e.to_string(),
         })?;
         let result =
             pylon_storage::search_query::run_search(&read, entity, cfg, &parsed).map_err(|e| {
-                DataError {
+                crate::RuntimeError {
                     code: e.code,
                     message: e.message,
                 }
-            })?;
+            });
+        let result = conn.within_time(result).map_err(into_data_error)?;
         serde_json::to_value(&result).map_err(|e| DataError {
             code: "SEARCH_SERIALIZE_FAILED".into(),
             message: e.to_string(),
@@ -1061,8 +1061,8 @@ impl DataStore for Runtime {
                 message: e.message,
             })?
         } else {
-            let conn = self.lock_read_conn().map_err(into_data_error)?;
-            pylon_storage::vector::scan_topk(
+            let conn = self.lock_timed_read_conn().map_err(into_data_error)?;
+            let scored = pylon_storage::vector::scan_topk(
                 &conn,
                 entity,
                 &parsed.field,
@@ -1071,10 +1071,11 @@ impl DataStore for Runtime {
                 limit,
                 &parsed.filter,
             )
-            .map_err(|e| DataError {
+            .map_err(|e| crate::RuntimeError {
                 code: e.code,
                 message: e.message,
-            })?
+            });
+            conn.within_time(scored).map_err(into_data_error)?
         };
 
         let ids: Vec<String> = scored.iter().map(|(id, _)| id.clone()).collect();
@@ -1126,7 +1127,7 @@ impl DataStore for Runtime {
                         .crdt
                         .snapshot(client, entity, row_id)
                         .map_err(|e| DataError {
-                            code: "CRDT_SNAPSHOT_FAILED".into(),
+                            code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                             message: format!("snapshot {entity}/{row_id}: {e}"),
                         })
                 })?;
@@ -1152,7 +1153,7 @@ impl DataStore for Runtime {
             .crdt_store()
             .snapshot(&conn, entity, row_id)
             .map_err(|e| DataError {
-                code: "CRDT_SNAPSHOT_FAILED".into(),
+                code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                 message: format!("snapshot {entity}/{row_id}: {e}"),
             })?;
         Ok(Some(snap))
@@ -1471,7 +1472,7 @@ impl DataStore for Runtime {
                         tx, entity, row_id,
                     )
                     .map_err(|e| DataError {
-                        code: "CRDT_SNAPSHOT_FAILED".into(),
+                        code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                         message: format!("post-update snapshot {entity}/{row_id}: {e}"),
                     })?;
                     let post_row = read_row(tx)?.ok_or_else(orphan)?;
@@ -1566,7 +1567,7 @@ impl DataStore for Runtime {
                     .crdt_store()
                     .project(&conn, entity, row_id, &crdt_fields)
                     .map_err(|e| crate::RuntimeError {
-                        code: "CRDT_APPLY_FAILED".into(),
+                        code: e.code_or("CRDT_APPLY_FAILED"),
                         message: format!("read the doc of {entity}/{row_id}: {e}"),
                     })?;
                 // Policy `exists(...)` reads through the held connection;
@@ -1652,7 +1653,7 @@ impl DataStore for Runtime {
                     .crdt_store()
                     .snapshot(&conn, entity, row_id)
                     .map_err(|e| crate::RuntimeError {
-                        code: "CRDT_SNAPSHOT_FAILED".into(),
+                        code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                         message: format!("post-merge snapshot {entity}/{row_id}: {e}"),
                     })?;
                 let post_row = self
@@ -1833,9 +1834,9 @@ impl Runtime {
 }
 
 impl Runtime {
-    /// `maxLength` for a CRDT push: every limited field whose merged value
-    /// differs from the row as it was before the push. A field the push
-    /// left alone keeps its value even when it is over a limit added
+    /// `maxLength` and the NUL check for a CRDT push: every field whose
+    /// merged value differs from the row as it was before the push. A field
+    /// the push left alone keeps its value even when it is over a limit added
     /// later. Measured on the value as read (decrypted), not on the
     /// stored ciphertext of an encrypted field.
     fn check_crdt_push_lengths(
@@ -1844,17 +1845,21 @@ impl Runtime {
         projected: &serde_json::Value,
         row_before: &serde_json::Value,
     ) -> Result<(), crate::RuntimeError> {
-        if ent.fields.iter().all(|f| f.max_length.is_none()) {
+        let nul = pylon_kernel::util::holds_nul(projected);
+        if !nul && ent.fields.iter().all(|f| f.max_length.is_none()) {
             return Ok(());
         }
         let as_read = self.projection_as_read(&ent.name, projected);
         let null = serde_json::Value::Null;
-        for field in ent.fields.iter().filter(|f| f.max_length.is_some()) {
+        for field in ent.fields.iter().filter(|f| nul || f.max_length.is_some()) {
             let Some(stored) = projected.get(&field.name) else {
                 continue;
             };
             if crate::same_json_value(row_before.get(&field.name).unwrap_or(&null), stored) {
                 continue;
+            }
+            if nul {
+                crate::refuse_nul(ent, &serde_json::json!({ field.name.as_str(): stored }))?;
             }
             crate::check_field_length(ent, field, as_read.get(&field.name).unwrap_or(&null))?;
         }
@@ -1923,7 +1928,12 @@ pub struct WsSseNotifier {
     /// The open connections, told when a user's session changes. Set via
     /// [`Self::with_live_connections`] on the notifier the routes use.
     pub live: Option<Arc<crate::live_connections::LiveConnections>>,
+    /// Told the id of each deleted auth User row, once the delete committed.
+    /// Set via [`Self::with_user_deleted`].
+    pub user_deleted: Option<UserDeleted>,
 }
+
+pub type UserDeleted = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl WsSseNotifier {
     /// Construct with no cluster fanout (single-machine deploy).
@@ -1942,6 +1952,7 @@ impl WsSseNotifier {
             reactive: None,
             policy: None,
             live: None,
+            user_deleted: None,
         }
     }
 
@@ -1961,6 +1972,7 @@ impl WsSseNotifier {
             reactive: None,
             policy: None,
             live: None,
+            user_deleted: None,
         }
     }
 
@@ -1980,6 +1992,13 @@ impl WsSseNotifier {
         self
     }
 
+    /// Call `f` for every User row that a write on this server deletes, also
+    /// one that a function deletes with `ctx.db.delete`.
+    pub fn with_user_deleted(mut self, f: UserDeleted) -> Self {
+        self.user_deleted = Some(f);
+        self
+    }
+
     /// Attach the policy engine — call after construction. Required
     /// for per-broadcast CRDT re-auth (codex P1). When None, the
     /// notifier degrades to subscribe-time-only auth.
@@ -1994,6 +2013,13 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
         // Dependency matching uses entity and row identifiers.
         if let Some(reactive) = &self.reactive {
             reactive.on_change(event);
+        }
+        if let Some(user_deleted) = &self.user_deleted {
+            if event.entity == self.auth_user.entity
+                && matches!(event.kind, pylon_sync::ChangeKind::Delete)
+            {
+                user_deleted(&event.row_id);
+            }
         }
         // The event is in the change log's ring: the live dispatcher
         // (`crate::live_dispatch`) hands it to the WS and SSE hubs in
@@ -2196,6 +2222,15 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
                 ));
         }
     }
+
+    fn notify_log_redacted(&self) {
+        if self.cluster_bus.is_active() {
+            self.cluster_bus
+                .publish(&pylon_cluster::Envelope::log_redacted(
+                    self.cluster_bus.instance_id(),
+                ));
+        }
+    }
 }
 
 /// Install the cluster-bus subscriber for inbound peer messages. Call
@@ -2256,6 +2291,21 @@ pub fn install_cluster_bus_subscriber(
             let _ = (&manifest_handler, &auth_user_handler);
             return;
         }
+        // A change too large for the bus. The live dispatcher reads it from
+        // the change log.
+        if let Some(event) = envelope.as_change_notice() {
+            change_log_handler.note_peer_seq(event.seq);
+            if let Some(r) = &reactive_handler {
+                r.on_change(&event);
+            }
+            return;
+        }
+        // A user was purged on a peer. Reading the head reads the stored
+        // events again when it shows a redaction.
+        if envelope.is_log_redacted() {
+            change_log_handler.durable_seq();
+            return;
+        }
         // Presence relayed from a peer machine. Same secure-by-default
         // routing as the local `notify_presence` path: a room-scoped frame
         // reaches ONLY that room's subscribers (via the scoped push below);
@@ -2281,13 +2331,17 @@ pub fn install_cluster_bus_subscriber(
         // CRDT binary: re-encode the wire frame and fan to local
         // subscribers. Check the local schema independently: a peer may run
         // an older schema that still permits private CRDT history.
-        if let Some(crdt) = envelope.as_crdt() {
-            if !ws_handler.supports_crdt_replication(&crdt.entity) {
+        let crdt = match envelope.as_crdt() {
+            Some(c) => Some((c.entity, c.row_id, Some(c.snapshot))),
+            None => envelope
+                .as_crdt_notice()
+                .map(|(entity, row_id)| (entity, row_id, None)),
+        };
+        if let Some((entity, row_id, snapshot)) = crdt {
+            if !ws_handler.supports_crdt_replication(&entity) {
                 return;
             }
-            let subs = ws_handler
-                .subscriptions()
-                .subscribers(&crdt.entity, &crdt.row_id);
+            let subs = ws_handler.subscriptions().subscribers(&entity, &row_id);
             if subs.is_empty() {
                 return;
             }
@@ -2297,31 +2351,51 @@ pub fn install_cluster_bus_subscriber(
             // is sent: a deleted row reaches the clients as a delete.
             let row = store
                 .upgrade()
-                .map(|s| pylon_http::DataStore::get_by_id(s.as_ref(), &crdt.entity, &crdt.row_id));
+                .map(|s| pylon_http::DataStore::get_by_id(s.as_ref(), &entity, &row_id));
             let row = match row {
                 Some(Ok(Some(row))) => row,
                 Some(Ok(None)) | None => return,
                 Some(Err(e)) => {
                     tracing::warn!(
                         "[cluster] CRDT frame of {}/{} not sent, the row could not be read: {}",
-                        crdt.entity,
-                        crdt.row_id,
+                        entity,
+                        row_id,
                         e.message
                     );
                     return;
                 }
             };
+            let snapshot = match snapshot {
+                Some(snapshot) => snapshot,
+                // The document was too large for the bus.
+                None => {
+                    let stored = store.upgrade().map(|s| {
+                        pylon_http::DataStore::crdt_snapshot(s.as_ref(), &entity, &row_id)
+                    });
+                    match stored {
+                        Some(Ok(Some(snapshot))) => snapshot,
+                        Some(Ok(None)) | None => return,
+                        Some(Err(e)) => {
+                            tracing::warn!(
+                                "[cluster] CRDT frame of {entity}/{row_id} not sent, the document could not be read: {}",
+                                e.message
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
             match pylon_router::encode_crdt_frame(
                 pylon_router::CRDT_FRAME_SNAPSHOT,
-                &crdt.entity,
-                &crdt.row_id,
-                &crdt.snapshot,
+                &entity,
+                &row_id,
+                &snapshot,
             ) {
                 Ok(frame) => ws_handler.broadcast_binary_to_authed(
                     &subs,
                     frame,
-                    &crdt.entity,
-                    &crdt.row_id,
+                    &entity,
+                    &row_id,
                     &row,
                     // The envelope has no change number. This one is at or
                     // above every change this machine has sent, and the
@@ -2332,8 +2406,8 @@ pub fn install_cluster_bus_subscriber(
                 Err(e) => {
                     tracing::warn!(
                         "[cluster] inbound CRDT frame encode failed for {}/{}: {}",
-                        crdt.entity,
-                        crdt.row_id,
+                        entity,
+                        row_id,
                         e
                     );
                 }
@@ -3524,7 +3598,7 @@ use pylon_auth::email::{ConsoleTransport, EmailTransport, HttpEmailTransport};
 ///   and a fixed template, so it's safe to back with a shared,
 ///   locked-down platform key on a dedicated sending subdomain.
 pub struct EmailAdapter {
-    transport: Box<dyn EmailTransport>,
+    transport: Arc<dyn EmailTransport>,
 }
 
 impl EmailAdapter {
@@ -3560,10 +3634,10 @@ impl EmailAdapter {
     fn wrap(http: Option<HttpEmailTransport>) -> Self {
         match http {
             Some(t) => Self {
-                transport: Box::new(t),
+                transport: Arc::new(t),
             },
             None => Self {
-                transport: Box::new(ConsoleTransport),
+                transport: Arc::new(ConsoleTransport),
             },
         }
     }
@@ -3572,6 +3646,10 @@ impl EmailAdapter {
 impl pylon_router::EmailSender for EmailAdapter {
     fn send(&self, msg: &pylon_kernel::EmailMessage) -> Result<(), String> {
         self.transport.send(msg).map_err(|e| e.message)
+    }
+
+    fn send_later(&self, mail: pylon_router::LaterMail) {
+        crate::email_queue::send(Arc::clone(&self.transport), mail);
     }
 }
 
@@ -4212,9 +4290,11 @@ impl<'a> DataStore for TxStore<'a> {
         self.runtime.manifest()
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
-        self.runtime.crdt_private_entities.contains(entity)
-            || crate::crdt_privacy::sqlite_has_private_history(self.conn, entity)
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
+        if self.runtime.crdt_private_entities.contains(entity) {
+            return Ok(true);
+        }
+        crate::crdt_privacy::sqlite_has_private_history(self.conn, entity)
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
@@ -4584,6 +4664,35 @@ impl<'a> HookEnforcingDataStore<'a> {
 }
 
 impl<'a> DataStore for HookEnforcingDataStore<'a> {
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        self.inner.lock_row(entity, id)
+    }
+
+    /// The writes `f` makes in the transaction run the plugin chain too.
+    fn write_atomically(
+        &self,
+        f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        let auth = self.effective_auth();
+        self.inner.write_atomically(&mut |tx| {
+            f(&HookEnforcingDataStore::new(
+                tx,
+                Arc::clone(&self.plugins),
+                auth.clone(),
+            ))
+        })
+    }
+
+    fn list_after_filtered(
+        &self,
+        entity: &str,
+        after: Option<&str>,
+        limit: usize,
+        filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        self.inner.list_after_filtered(entity, after, limit, filter)
+    }
+
     fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
         self.inner.take_changes()
     }
@@ -4600,7 +4709,7 @@ impl<'a> DataStore for HookEnforcingDataStore<'a> {
         self.inner.manifest()
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         self.inner.has_private_crdt_history(entity)
     }
 
@@ -5007,17 +5116,17 @@ impl<'a> PgBufferedTxStore<'a> {
     /// Run the runtime's canonical write preprocessing (`maxLength`,
     /// UTC RFC 3339 datetime canonicalization, AEAD field encryption,
     /// and vector validation) for this transaction store. An insert
-    /// (`assign_id`) also takes field defaults and a checked id.
+    /// (no `row_id`) also takes field defaults and a checked id.
     fn prepare_for_write<'d>(
         &self,
         entity: &str,
+        row_id: Option<&str>,
         data: &'d serde_json::Value,
-        assign_id: bool,
     ) -> Result<std::borrow::Cow<'d, serde_json::Value>, DataError> {
-        if !assign_id {
+        if row_id.is_some() {
             return self
                 .runtime
-                .prepare_write_payload(entity, data, false)
+                .prepare_write_payload(entity, row_id, data, false)
                 .map_err(runtime_err_to_data);
         }
         // An insert takes the static field defaults and a checked id, as
@@ -5034,7 +5143,7 @@ impl<'a> PgBufferedTxStore<'a> {
             obj.insert("id".into(), serde_json::Value::String(id));
         }
         self.runtime
-            .prepare_write_payload(entity, &row, false)
+            .prepare_write_payload(entity, None, &row, false)
             .map(|c| std::borrow::Cow::Owned(c.into_owned()))
             .map_err(runtime_err_to_data)
     }
@@ -5159,7 +5268,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         self.inner.manifest()
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         self.inner.has_private_crdt_history(entity)
     }
 
@@ -5190,7 +5299,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         entity: &str,
         data: &serde_json::Value,
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
-        let data = self.prepare_for_write(entity, data, true)?;
+        let data = self.prepare_for_write(entity, None, data)?;
         let (id, row) = self.inner.insert_returning(entity, &data)?;
         let row = self.record_inserted(entity, &id, row)?;
         Ok((id, row))
@@ -5203,7 +5312,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     ) -> Result<Vec<String>, DataError> {
         let mut prepared = Vec::with_capacity(rows.len());
         for row in rows {
-            prepared.push(self.prepare_for_write(entity, row, true)?.into_owned());
+            prepared.push(self.prepare_for_write(entity, None, row)?.into_owned());
         }
         let inserted = self.inner.insert_many_returning(entity, &prepared)?;
         inserted
@@ -5278,7 +5387,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         id: &str,
         data: &serde_json::Value,
     ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
-        let data = self.prepare_for_write(entity, data, false)?;
+        let data = self.prepare_for_write(entity, Some(id), data)?;
         let written = self.inner.update_returning(entity, id, &data)?;
         self.record_updated(entity, id, written)
     }
@@ -5293,7 +5402,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
             prepared.push(pylon_http::RowUpdate {
                 id: row.id.clone(),
                 data: self
-                    .prepare_for_write(entity, &row.data, false)?
+                    .prepare_for_write(entity, Some(&row.id), &row.data)?
                     .into_owned(),
             });
         }
@@ -5485,11 +5594,28 @@ impl<'a> AutoBroadcastStore<'a> {
 }
 
 impl<'a> DataStore for AutoBroadcastStore<'a> {
+    fn write_atomically(
+        &self,
+        f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        self.logged(f)
+    }
+
+    fn list_after_filtered(
+        &self,
+        entity: &str,
+        after: Option<&str>,
+        limit: usize,
+        filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        self.inner.list_after_filtered(entity, after, limit, filter)
+    }
+
     fn manifest(&self) -> &pylon_kernel::AppManifest {
         self.inner.manifest()
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         self.inner.has_private_crdt_history(entity)
     }
 
@@ -5679,6 +5805,9 @@ pub struct FnOpsImpl {
     /// Audit store for `ctx.audit` and for events a mutation buffered.
     /// Set by the server once the auth stores exist.
     pub audit: std::sync::OnceLock<Arc<pylon_auth::audit::AuditStore>>,
+    /// Checks the identity of a scheduled job when it runs. Set by the
+    /// server once the auth stores exist.
+    pub job_identity: std::sync::OnceLock<JobIdentityCheck>,
     /// Plugin chain. Wrapped around mutation transactional stores so
     /// `ctx.db.insert/update/delete` from a TS handler fires the same
     /// `before_*`/`after_*` hooks the entity-API path runs. Without
@@ -5714,6 +5843,11 @@ impl FnOpsImpl {
             return;
         }
         crate::app_audit::flush_committed(self.audit.get().map(|a| a.as_ref()), events);
+    }
+
+    /// Install the check scheduled jobs run their identity through.
+    pub fn set_job_identity_check(&self, check: JobIdentityCheck) {
+        let _ = self.job_identity.set(check);
     }
 
     /// Install the audit store for `ctx.audit` and post-commit flushes.
@@ -6674,6 +6808,35 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
         }))
     }
 
+    fn check_client_query(
+        &self,
+        query: pylon_functions::runner::ClientQuery<'_>,
+    ) -> Result<(), (String, String)> {
+        use pylon_functions::runner::ClientQuery;
+        use pylon_router::client_query::{
+            check_client_filter, check_client_graph, check_client_lookup,
+        };
+        match query {
+            ClientQuery::Lookup { entity, field } => {
+                check_client_lookup(&self.manifest, entity, field)
+            }
+            ClientQuery::Filter { entity, filter } => {
+                check_client_filter(&self.manifest, entity, filter)
+            }
+            ClientQuery::Graph(query) => check_client_graph(&self.manifest, query),
+        }
+        .map_err(|e| (e.code, e.message))
+    }
+
+    fn read_filter(
+        &self,
+        entity: &str,
+        auth: &pylon_functions::protocol::AuthInfo,
+    ) -> Option<pylon_kernel::row_filter::RowFilter> {
+        self.engine
+            .effective_read_filter(entity, &policy_auth_ctx(auth), false)
+    }
+
     fn check_read_scan(
         &self,
         entity: &str,
@@ -6684,6 +6847,7 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
             .check_entity_scan(entity, &policy_auth_ctx(auth))
         {
             pylon_policy::PolicyResult::Allowed => Ok(()),
+            failed if failed.is_lookup_failure() => Err(policy_unchecked(entity, &failed)),
             pylon_policy::PolicyResult::Denied { reason, .. } => {
                 Err(("POLICY_DENIED".into(), reason))
             }
@@ -6700,6 +6864,7 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
             .check_entity_read_aggregate(entity, &policy_auth_ctx(auth))
         {
             pylon_policy::PolicyResult::Allowed => Ok(()),
+            failed if failed.is_lookup_failure() => Err(policy_unchecked(entity, &failed)),
             pylon_policy::PolicyResult::Denied { reason, .. } => {
                 Err(("SEARCH_REQUIRES_ROW_INDEPENDENT_POLICY".into(), reason))
             }
@@ -6731,6 +6896,7 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
         };
         match result {
             pylon_policy::PolicyResult::Allowed => Ok(()),
+            failed if failed.is_lookup_failure() => Err(policy_unchecked(entity, &failed)),
             pylon_policy::PolicyResult::Denied {
                 policy_name,
                 reason,
@@ -6753,25 +6919,29 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
         entity: &str,
         auth: &pylon_functions::protocol::AuthInfo,
         rows: Vec<serde_json::Value>,
-    ) -> Vec<serde_json::Value> {
+    ) -> Result<Vec<serde_json::Value>, (String, String)> {
         let auth_ctx = policy_auth_ctx(auth);
         let auth_user = &self.manifest.auth.user;
-        rows.into_iter()
+        let mut readable = Vec::with_capacity(rows.len());
+        for row in rows {
             // Per-row read fence — identical to the entity/sync list path's
-            // `row_visible`. `check_entity_read` with the row present evaluates
-            // row-dependent policies (`existing.ownerId == auth.userId`, tenant
-            // scoping) and correctly handles admin (full-operator admin passes;
-            // admin-with-active-tenant is scoped per row).
-            .filter(|row| {
-                matches!(
-                    self.engine.check_entity_read(entity, &auth_ctx, Some(row)),
-                    pylon_policy::PolicyResult::Allowed
-                )
-            })
-            // Wire projection — strip `server_only` + the User row's
-            // `passwordHash`/`_*`. Same helper every sync wire path runs.
-            .map(|row| pylon_router::project_row_for_wire(&self.manifest, auth_user, entity, row))
-            .collect()
+            // `readable_rows`. `check_entity_read` with the row present
+            // evaluates row-dependent policies (`existing.ownerId ==
+            // auth.userId`, tenant scoping) and correctly handles admin
+            // (full-operator admin passes; admin-with-active-tenant is scoped
+            // per row).
+            if self.row_readable(entity, &auth_ctx, &row)? {
+                // Wire projection — strip `server_only` + the User row's
+                // `passwordHash`/`_*`. Same helper every sync wire path runs.
+                readable.push(pylon_router::project_row_for_wire(
+                    &self.manifest,
+                    auth_user,
+                    entity,
+                    row,
+                ));
+            }
+        }
+        Ok(readable)
     }
 
     fn filter_client_search(
@@ -6780,24 +6950,10 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
         auth: &pylon_functions::protocol::AuthInfo,
         mut result: serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let auth_ctx = policy_auth_ctx(auth);
         self.check_read_aggregate(entity, auth)?;
         // Belt-and-suspenders per-hit filter + wire projection.
-        let auth_user = &self.manifest.auth.user;
         if let Some(hits) = result.get_mut("hits").and_then(|v| v.as_array_mut()) {
-            let projected: Vec<serde_json::Value> = std::mem::take(hits)
-                .into_iter()
-                .filter(|hit| {
-                    matches!(
-                        self.engine.check_entity_read(entity, &auth_ctx, Some(hit)),
-                        pylon_policy::PolicyResult::Allowed
-                    )
-                })
-                .map(|hit| {
-                    pylon_router::project_row_for_wire(&self.manifest, auth_user, entity, hit)
-                })
-                .collect();
-            *hits = projected;
+            *hits = self.filter_client_read(entity, auth, std::mem::take(hits))?;
         }
         Ok(result)
     }
@@ -6813,27 +6969,48 @@ impl pylon_functions::runner::PolicyGate for PolicyGateAdapter {
         // Per-hit fence + wire projection on each hit's `doc`.
         let auth_user = &self.manifest.auth.user;
         if let Some(hits) = result.get_mut("hits").and_then(|v| v.as_array_mut()) {
-            let projected: Vec<serde_json::Value> = std::mem::take(hits)
-                .into_iter()
-                .filter_map(|mut hit| {
-                    let doc = hit.get_mut("doc")?.take();
-                    if !matches!(
-                        self.engine.check_entity_read(entity, &auth_ctx, Some(&doc)),
-                        pylon_policy::PolicyResult::Allowed
-                    ) {
-                        return None;
-                    }
-                    let projected_doc =
-                        pylon_router::project_row_for_wire(&self.manifest, auth_user, entity, doc);
-                    hit.as_object_mut()?
-                        .insert("doc".to_string(), projected_doc);
-                    Some(hit)
-                })
-                .collect();
-            *hits = projected;
+            for mut hit in std::mem::take(hits) {
+                let Some(fields) = hit.as_object_mut() else {
+                    continue;
+                };
+                let Some(doc) = fields.get_mut("doc").map(serde_json::Value::take) else {
+                    continue;
+                };
+                if !self.row_readable(entity, &auth_ctx, &doc)? {
+                    continue;
+                }
+                let doc =
+                    pylon_router::project_row_for_wire(&self.manifest, auth_user, entity, doc);
+                fields.insert("doc".to_string(), doc);
+                hits.push(hit);
+            }
         }
         Ok(result)
     }
+}
+
+impl PolicyGateAdapter {
+    /// `Err` when the read policy could not be checked for `row`.
+    fn row_readable(
+        &self,
+        entity: &str,
+        auth: &pylon_auth::AuthContext,
+        row: &serde_json::Value,
+    ) -> Result<bool, (String, String)> {
+        self.engine
+            .check_entity_read(entity, auth, Some(row))
+            .decided()
+            .map_err(|denied| policy_unchecked(entity, &denied))
+    }
+}
+
+/// The error of an operation on `entity` whose policy could not be checked.
+fn policy_unchecked(entity: &str, denied: &pylon_policy::PolicyResult) -> (String, String) {
+    tracing::error!(entity, error = ?denied, "a policy could not be checked");
+    (
+        pylon_kernel::errors::POLICY_CHECK_FAILED.into(),
+        format!("The access policy of {entity} could not be checked. Try again."),
+    )
 }
 
 /// Name of the matching `ctx.db.*` method for error messages.
@@ -7103,6 +7280,7 @@ pub fn try_spawn_functions(
         notifier,
         job_queue: Arc::clone(&job_queue_for_handlers),
         audit: std::sync::OnceLock::new(),
+        job_identity: std::sync::OnceLock::new(),
         plugins,
         shards: shards.clone(),
         mutation_gate,
@@ -7232,6 +7410,31 @@ pub fn try_spawn_functions(
     Some(ops)
 }
 
+/// Whether `caller` may schedule `target`. The job runs without the checks of
+/// an HTTP call, so a public function that takes the name from a request must
+/// not reach a function that its caller could not. An admin and an
+/// `internal: true` function may schedule anything.
+fn check_schedule_target(
+    target: &pylon_functions::registry::FnDef,
+    caller: &pylon_functions::runner::ScheduleCallerInfo,
+) -> Result<(), String> {
+    if caller.caller_is_admin || caller.caller_internal {
+        return Ok(());
+    }
+    let name = &target.name;
+    if target.internal {
+        return Err(format!(
+            "Public function may not enqueue internal:true target \"{name}\" via scheduler. Mark the calling function internal:true if this is legitimate cron self-perpetuation, or call the work synchronously."
+        ));
+    }
+    if target.auth == pylon_functions::registry::FnAuthMode::Admin {
+        return Err(format!(
+            "\"{name}\" is auth: \"admin\", and the caller is not an admin. Check the caller and call ctx.auth.elevate({{ admin: true, reason }}) first, or mark the calling function internal: true."
+        ));
+    }
+    Ok(())
+}
+
 /// Register the schedule hook on a single runner. Same logic for
 /// every runner in the pool — only the closure-captured Arcs vary
 /// per registration.
@@ -7242,68 +7445,53 @@ fn install_schedule_hook(
 ) {
     let job_queue_for_cancel = Arc::clone(&job_queue);
     let registry_for_schedule = Arc::clone(registry);
-    runner.set_schedule_hook(Box::new(
-        move |fn_name, args, delay_ms, run_at, caller| {
-            // Pass-3 audit P1: refuse a non-admin public action's
-            // attempt to enqueue an internal:true target. Otherwise
-            // any public action that takes user-controlled fn_name
-            // becomes an internal-fn smuggling proxy, and the
-            // dispatched job runs with anonymous auth context.
-            // Internal callers (cron self-perpetuation, internal
-            // -> internal scheduling) are allowed; admin contexts
-            // skip the gate entirely.
-            if !caller.caller_is_admin && !caller.caller_internal {
-                if let Some(target) = registry_for_schedule.get(fn_name) {
-                    if target.internal {
-                        return Err(format!(
-                            "Public function may not enqueue internal:true target \"{fn_name}\" via scheduler. Mark the calling function internal:true if this is legitimate cron self-perpetuation, or call the work synchronously."
-                        ));
-                    }
-                }
-            }
+    runner.set_schedule_hook(Box::new(move |fn_name, args, delay_ms, run_at, caller| {
+        if let Some(target) = registry_for_schedule.get(fn_name) {
+            check_schedule_target(&target, &caller)?;
+        }
 
-            // Propagate the scheduling caller's identity to the job
-            // so the eventual handler runs as that caller, not as
-            // anonymous. Without this every scheduled callback ran
-            // with `user_id: None, is_admin: false`, which broke
-            // apps whose internal mutations reject anonymous direct
-            // callers as a defense against HTTP smuggling. The
-            // smuggle gate above already enforces chain-of-custody
-            // (only admin/internal callers can schedule internal
-            // targets), so admin-scheduled jobs running as admin
-            // is consistent — not a new escalation path.
-            let job_auth = crate::jobs::JobAuth {
-                user_id: caller.caller_user_id.clone(),
-                is_admin: caller.caller_is_admin,
-                tenant_id: caller.caller_tenant_id.clone(),
-                is_guest: caller.caller_is_guest,
-            };
+        // Propagate the scheduling caller's identity to the job
+        // so the eventual handler runs as that caller, not as
+        // anonymous. Without this every scheduled callback ran
+        // with `user_id: None, is_admin: false`, which broke
+        // apps whose internal mutations reject anonymous direct
+        // callers as a defense against HTTP smuggling. The
+        // smuggle gate above already enforces chain-of-custody
+        // (only admin/internal callers can schedule internal
+        // targets), so admin-scheduled jobs running as admin
+        // is consistent — not a new escalation path.
+        let job_auth = crate::jobs::JobAuth {
+            user_id: caller.caller_user_id.clone(),
+            is_admin: caller.caller_is_admin,
+            tenant_id: caller.caller_tenant_id.clone(),
+            is_guest: caller.caller_is_guest,
+            account_admin: caller.caller_is_admin && !caller.caller_elevated,
+        };
 
-            let job = job_queue.new_job(
-                fn_name,
-                args,
-                crate::jobs::Priority::Normal,
-                schedule_delay_secs(delay_ms, run_at),
-                3,
-                "functions",
-                Some(job_auth),
-            );
-            let id = job.id.clone();
+        let job = job_queue.new_job(
+            fn_name,
+            args,
+            crate::jobs::Priority::Normal,
+            schedule_delay_secs(delay_ms, run_at),
+            3,
+            "functions",
+            Some(job_auth),
+        );
+        let id = job.id.clone();
 
-            // Inside a mutation the buffer is `Some`: defer the enqueue
-            // until the transaction commits. The id is already real.
-            let buffered = MUTATION_SCHEDULE_BUFFER.with(|cell| {
-                let slot = cell.borrow();
-                slot.as_ref()
-                    .map(|b| b.borrow_mut().push(PendingSchedule { job: job.clone() }))
-                    .is_some()
-            });
-            if buffered {
-                return Ok(id);
-            }
-            job_queue.try_enqueue_job(job)
-        },
-    ));
+        // Inside a mutation the buffer is `Some`: defer the enqueue
+        // until the transaction commits. The id is already real.
+        let buffered = MUTATION_SCHEDULE_BUFFER.with(|cell| {
+            let slot = cell.borrow();
+            slot.as_ref()
+                .map(|b| b.borrow_mut().push(PendingSchedule { job: job.clone() }))
+                .is_some()
+        });
+        if buffered {
+            return Ok(id);
+        }
+        job_queue.try_enqueue_job(job)
+    }));
 
     // `ctx.scheduler.cancel(id)`: drop a schedule buffered by the running
     // mutation, else cancel the pending job. Takes effect at once; a
@@ -7361,6 +7549,7 @@ fn install_shard_on_stop(
                 is_admin: true,
                 tenant_id: None,
                 is_guest: false,
+                account_admin: false,
             }),
         );
         if let Err(e) = queue.try_enqueue_job(job) {
@@ -8057,6 +8246,12 @@ fn connection_row_from_json(
     }
 }
 
+/// Checks, when a scheduled job runs, that the account it runs as still has
+/// what the job was scheduled with, and takes away an admin right the account
+/// lost. `Err` holds the reason the job must not run.
+pub type JobIdentityCheck =
+    Arc<dyn Fn(&mut crate::jobs::JobAuth) -> Result<(), String> + Send + Sync>;
+
 /// Bridge scheduled function calls (via `ctx.scheduler.runAfter` or
 /// `runAt`) to the function runner. Without this, the schedule hook
 /// enqueues a job whose `name` is the function name — but no handler
@@ -8064,9 +8259,8 @@ fn connection_row_from_json(
 /// registered" and the scheduled callback never runs.
 ///
 /// Registers one handler per loaded function. Each handler invokes
-/// `FnOpsImpl::call` with a system auth context (no user_id, not
-/// admin) so the called function runs with the same privileges a
-/// trusted-server-side caller would have. The args come from the
+/// `FnOpsImpl::call` with the identity stored on the job, after
+/// [`JobIdentityCheck`]. The args come from the
 /// job payload, which the schedule hook copies verbatim from the
 /// `runAfter(ms, fn, args)` invocation.
 fn register_function_job_handlers(ops: &Arc<FnOpsImpl>, job_queue: &Arc<crate::jobs::JobQueue>) {
@@ -8094,7 +8288,25 @@ fn register_function_job_handlers(ops: &Arc<FnOpsImpl>, job_queue: &Arc<crate::j
                 // Falls back to anonymous when the job was enqueued
                 // without auth — e.g. framework cron jobs, manual
                 // dead-letter retries, pre-0.3.76 persisted jobs.
-                let auth = match &job.auth {
+                //
+                // The account can change between the schedule and the run,
+                // so a right that comes from it is checked again here.
+                let mut stored = job.auth.clone();
+                if let (Some(a), Some(check)) = (stored.as_mut(), ops.job_identity.get()) {
+                    let was_admin = a.is_admin;
+                    if let Err(reason) = check(a) {
+                        return crate::jobs::JobResult::Retry(reason);
+                    }
+                    let admin_only = ops.registry.get(&fn_name).is_some_and(|def| {
+                        def.auth == pylon_functions::registry::FnAuthMode::Admin
+                    });
+                    if was_admin && !a.is_admin && admin_only {
+                        return crate::jobs::JobResult::Retry(format!(
+                            "FORBIDDEN: \"{fn_name}\" is auth: \"admin\", and the user who scheduled it is no longer an admin"
+                        ));
+                    }
+                }
+                let auth = match &stored {
                     Some(a) => FnAuth {
                         user_id: a.user_id.clone(),
                         is_admin: a.is_admin,
@@ -8108,6 +8320,7 @@ fn register_function_job_handlers(ops: &Arc<FnOpsImpl>, job_queue: &Arc<crate::j
                         // extension to carry roles is a follow-up.
                         roles: Vec::new(),
                         is_guest: a.is_guest,
+                        elevated: a.is_admin && !a.account_admin,
                     },
                     None => FnAuth {
                         user_id: None,
@@ -8115,6 +8328,7 @@ fn register_function_job_handlers(ops: &Arc<FnOpsImpl>, job_queue: &Arc<crate::j
                         tenant_id: None,
                         roles: Vec::new(),
                         is_guest: false,
+                        elevated: false,
                     },
                 };
                 match ops.call(&fn_name, job.payload.clone(), auth, None, None, None) {
@@ -8199,6 +8413,7 @@ pub(crate) fn register_app_crons(
                 tenant_id: None,
                 roles: Vec::new(),
                 is_guest: false,
+                elevated: false,
             };
             match ops.call(&fn_name, serde_json::json!({}), auth, None, None, None) {
                 Ok(_) => crate::jobs::JobResult::Success,
@@ -8365,6 +8580,7 @@ mod cron_lease_logic_tests {
             error: None,
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             queue: "default".into(),
             auth: None,
         }
@@ -8672,8 +8888,10 @@ fn run_crdt_op(
             format!("unknown entity {}", req.entity),
         ));
     }
-    if store.has_private_crdt_history(&req.entity)
-        || !pylon_router::supports_crdt_replication(manifest, &manifest.auth.user, &req.entity)
+    if !pylon_router::supports_crdt_replication(manifest, &manifest.auth.user, &req.entity)
+        || store
+            .has_private_crdt_history(&req.entity)
+            .map_err(|e| (e.code, e.message))?
     {
         return Err((
             "CRDT_REPLICATION_DISABLED".into(),
@@ -8696,10 +8914,10 @@ fn run_crdt_op(
                 return Ok(serde_json::Value::Null);
             };
             if enforce
-                && !matches!(
-                    policy.check_entity_read(&req.entity, &auth_ctx, Some(&row)),
-                    pylon_policy::PolicyResult::Allowed
-                )
+                && !policy
+                    .check_entity_read(&req.entity, &auth_ctx, Some(&row))
+                    .decided()
+                    .map_err(|denied| policy_unchecked(&req.entity, &denied))?
             {
                 return Ok(serde_json::Value::Null);
             }
@@ -10943,6 +11161,7 @@ mod auth_info_guest_tests {
             tenant_id: None,
             roles: Vec::new(),
             is_guest: true,
+            elevated: false,
         }
     }
 
@@ -10953,6 +11172,7 @@ mod auth_info_guest_tests {
             tenant_id: None,
             roles: Vec::new(),
             is_guest: false,
+            elevated: false,
         }
     }
 
@@ -11043,6 +11263,7 @@ mod ssr_client_read_fence_tests {
             tenant_id: None,
             roles: vec![],
             is_guest: false,
+            elevated: false,
         }
     }
 
@@ -11066,15 +11287,15 @@ mod ssr_client_read_fence_tests {
                 &self,
                 _: &str,
                 conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                self.active.load(Ordering::SeqCst)
+                Ok(self.active.load(Ordering::SeqCst)
                     && conditions.iter().any(|(path, op, value)| {
                         *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-a"
                     })
                     && conditions.iter().any(|(path, op, value)| {
                         *op == pylon_policy::ExistsOp::Eq && path == &["userId"] && value == "u1"
-                    })
+                    }))
             }
         }
         let mut m = note_manifest();
@@ -11196,7 +11417,9 @@ mod ssr_client_read_fence_tests {
     fn filters_foreign_rows_and_strips_server_only() {
         let m = note_manifest();
         let gate = adapter(&m);
-        let out = gate.filter_client_read("Note", &user("u1"), rows());
+        let out = gate
+            .filter_client_read("Note", &user("u1"), rows())
+            .unwrap();
         // Only u1's note survives (per-row read policy), and the serverOnly
         // `secret` field is stripped before it can cross to the client.
         assert_eq!(out, vec![serde_json::json!({"id": "1", "owner": "u1"})]);
@@ -11206,7 +11429,9 @@ mod ssr_client_read_fence_tests {
     fn different_user_sees_only_their_own_row() {
         let m = note_manifest();
         let gate = adapter(&m);
-        let out = gate.filter_client_read("Note", &user("u2"), rows());
+        let out = gate
+            .filter_client_read("Note", &user("u2"), rows())
+            .unwrap();
         assert_eq!(out, vec![serde_json::json!({"id": "2", "owner": "u2"})]);
     }
 
@@ -11256,11 +11481,93 @@ mod ssr_client_read_fence_tests {
         let mut m = note_manifest();
         m.policies.clear();
         let gate = adapter(&m);
-        let out = gate.filter_client_read("Note", &user("u1"), rows());
+        let out = gate
+            .filter_client_read("Note", &user("u1"), rows())
+            .unwrap();
         assert!(
             out.is_empty(),
             "no-policy entity must default-deny SSR reads"
         );
+    }
+
+    #[test]
+    fn page_reads_cannot_name_a_private_field() {
+        use pylon_functions::runner::ClientQuery;
+        let gate = adapter(&note_manifest());
+        let secret = serde_json::json!({ "secret": "guess" });
+        let nested =
+            serde_json::json!({ "$or": [{ "owner": "u1" }, { "secret": { "$like": "s" } }] });
+        let sorted = serde_json::json!({ "$order": { "secret": "asc" } });
+        let graph = serde_json::json!({ "Note": { "where": { "secret": "guess" } } });
+        for query in [
+            ClientQuery::Lookup {
+                entity: "Note",
+                field: "secret",
+            },
+            ClientQuery::Filter {
+                entity: "Note",
+                filter: &secret,
+            },
+            ClientQuery::Filter {
+                entity: "Note",
+                filter: &nested,
+            },
+            ClientQuery::Filter {
+                entity: "Note",
+                filter: &sorted,
+            },
+            ClientQuery::Graph(&graph),
+        ] {
+            let (code, _) = gate.check_client_query(query).expect_err("private field");
+            assert_eq!(code, "FIELD_NOT_PUBLIC", "{query:?}");
+        }
+        let public = serde_json::json!({ "owner": "u1", "$order": { "id": "asc" }, "$limit": 5 });
+        for query in [
+            ClientQuery::Lookup {
+                entity: "Note",
+                field: "owner",
+            },
+            ClientQuery::Filter {
+                entity: "Note",
+                filter: &public,
+            },
+        ] {
+            gate.check_client_query(query).unwrap();
+        }
+    }
+
+    /// An action has no transaction of its own: the store it writes through
+    /// opens one with the plugin chain, and locks the row inside it.
+    #[test]
+    fn the_action_store_locks_a_row_in_its_own_transaction() {
+        let runtime = crate::Runtime::in_memory(note_manifest()).unwrap();
+        let id = runtime
+            .insert("Note", &serde_json::json!({ "owner": "u1", "secret": "s" }))
+            .unwrap();
+        let change_log = Arc::new(pylon_sync::ChangeLog::new());
+        let notifier: Arc<dyn pylon_router::ChangeNotifier> = Arc::new(pylon_router::NoopNotifier);
+        let auto = AutoBroadcastStore::new(&runtime, &change_log, &notifier);
+        let store = HookEnforcingDataStore::new(
+            &auto,
+            Arc::new(pylon_plugin::PluginRegistry::new(note_manifest())),
+            pylon_auth::AuthContext::authenticated("u1".into()),
+        );
+        assert_eq!(
+            store.lock_row("Note", &id).unwrap_err().code,
+            "ROW_LOCK_UNSUPPORTED"
+        );
+        store
+            .write_atomically(&mut |tx| {
+                assert_eq!(tx.lock_row("Note", &id)?.unwrap()["owner"], "u1");
+                tx.update("Note", &id, &serde_json::json!({ "owner": "u2" }))?;
+                Ok(())
+            })
+            .unwrap();
+        let row = DataStore::get_by_id(&runtime, "Note", &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["owner"], "u2");
+        assert_eq!(change_log.len(), 1);
     }
 
     #[test]
@@ -11321,6 +11628,34 @@ mod ssr_client_read_fence_tests {
 #[cfg(test)]
 mod schedule_cancel_tests {
     use super::*;
+
+    #[test]
+    fn a_public_function_schedules_only_what_its_caller_may_call() {
+        let target = |auth: &str, internal: bool| {
+            serde_json::from_value::<pylon_functions::registry::FnDef>(serde_json::json!({
+                "name": "work", "fn_type": "mutation", "auth": auth, "internal": internal,
+            }))
+            .unwrap()
+        };
+        let caller = |admin: bool, internal: bool| pylon_functions::runner::ScheduleCallerInfo {
+            caller_internal: internal,
+            caller_is_admin: admin,
+            caller_elevated: false,
+            caller_user_id: Some("u1".into()),
+            caller_tenant_id: None,
+            caller_is_guest: false,
+        };
+        let check = |auth, internal, caller| {
+            super::check_schedule_target(&target(auth, internal), &caller).is_ok()
+        };
+        assert!(check("user", false, caller(false, false)));
+        assert!(!check("admin", false, caller(false, false)));
+        assert!(!check("user", true, caller(false, false)));
+        for allowed in [caller(true, false), caller(false, true)] {
+            assert!(check("admin", false, allowed.clone()));
+            assert!(check("user", true, allowed));
+        }
+    }
 
     fn job(queue: &crate::jobs::JobQueue, name: &str) -> crate::jobs::Job {
         queue.new_job(
@@ -12066,64 +12401,75 @@ mod resolver_exists_tests {
         let resolver = DataStoreResolver::new(spy);
 
         // Matching row -> true via exists_matching.
-        assert!(resolver.entity_exists(
-            "OrgMember",
-            &[
-                (
-                    vec!["orgId".into()],
-                    pylon_policy::ExistsOp::Eq,
-                    serde_json::json!("org_1"),
-                ),
-                (
-                    vec!["userId".into()],
-                    pylon_policy::ExistsOp::Eq,
-                    serde_json::json!("user_1"),
-                ),
-            ],
-        ));
+        assert_eq!(
+            resolver.entity_exists(
+                "OrgMember",
+                &[
+                    (
+                        vec!["orgId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::json!("org_1"),
+                    ),
+                    (
+                        vec!["userId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::json!("user_1"),
+                    ),
+                ],
+            ),
+            Ok(true)
+        );
         // Non-matching row -> false via exists_matching.
-        assert!(!resolver.entity_exists(
-            "OrgMember",
-            &[
-                (
+        assert_eq!(
+            resolver.entity_exists(
+                "OrgMember",
+                &[
+                    (
+                        vec!["orgId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::json!("org_1"),
+                    ),
+                    (
+                        vec!["userId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::json!("user_2"),
+                    ),
+                ],
+            ),
+            Ok(false)
+        );
+        // Unknown entity -> an error, which denies the rule.
+        assert!(resolver
+            .entity_exists(
+                "DoesNotExist",
+                &[(
                     vec!["orgId".into()],
                     pylon_policy::ExistsOp::Eq,
                     serde_json::json!("org_1"),
-                ),
-                (
-                    vec!["userId".into()],
-                    pylon_policy::ExistsOp::Eq,
-                    serde_json::json!("user_2"),
-                ),
-            ],
-        ));
-        // Unknown entity -> fails closed (false).
-        assert!(!resolver.entity_exists(
-            "DoesNotExist",
-            &[(
-                vec!["orgId".into()],
-                pylon_policy::ExistsOp::Eq,
-                serde_json::json!("org_1"),
-            )],
-        ));
+                )],
+            )
+            .is_err());
         assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
 
         // Null condition value -> fails closed immediately without hitting store.
-        assert!(!resolver.entity_exists(
-            "OrgMember",
-            &[
-                (
-                    vec!["orgId".into()],
-                    pylon_policy::ExistsOp::Eq,
-                    serde_json::json!("org_1"),
-                ),
-                (
-                    vec!["userId".into()],
-                    pylon_policy::ExistsOp::Eq,
-                    serde_json::Value::Null,
-                ),
-            ],
-        ));
+        assert_eq!(
+            resolver.entity_exists(
+                "OrgMember",
+                &[
+                    (
+                        vec!["orgId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::json!("org_1"),
+                    ),
+                    (
+                        vec!["userId".into()],
+                        pylon_policy::ExistsOp::Eq,
+                        serde_json::Value::Null,
+                    ),
+                ],
+            ),
+            Ok(false)
+        );
         assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
     }
 

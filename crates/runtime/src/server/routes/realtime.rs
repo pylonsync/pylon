@@ -6,6 +6,7 @@ use crate::http_transport::{Header, Method, Response};
 
 use crate::live_connections::EndsWith;
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
+use crate::server::fn_calls::{call_owner, PER_USER_ENV};
 use crate::server::*;
 
 pub(super) fn try_handle(
@@ -267,10 +268,9 @@ pub(super) fn try_handle(
                                 Some(frame) => {
                                     // Format as SSE with an id: line carrying the tick
                                     // number so clients can resume with Last-Event-ID.
-                                    let mut chunk =
-                                        format!("id: {}\ndata: ", frame.tick).into_bytes();
-                                    chunk.extend_from_slice(&frame.bytes);
-                                    chunk.extend_from_slice(b"\n\n");
+                                    let mut chunk = format!("id: {}\n", frame.tick).into_bytes();
+                                    crate::sse_frame::push_data(&mut chunk, &frame.bytes);
+                                    chunk.push(b'\n');
                                     chunk
                                 }
                                 None if queue.is_closed() || !shard_cleanup.is_running() => break,
@@ -441,21 +441,10 @@ pub(super) fn try_handle(
             return None;
         }
 
-        let watch = watch_stream(&entry);
-        if let Err(request) = spawn_hub_sse(
-            request,
-            Arc::clone(stream_hub),
-            entry,
-            stream_id,
-            since,
-            false, // resume connections are cursor-aware by definition
-            watch,
-            "GET",
-            &stream_limiter,
-            dispatch_peer_ip,
-            Arc::clone(mt),
-            cors_origin.clone(),
-        ) {
+        let place = ctx
+            .stream_readers
+            .attach(stream_limiter, &entry, &stream_id, dispatch_peer_ip);
+        let Some(place) = place else {
             let body = json_error(
                 "STREAM_OVERLOADED",
                 "Server is at its streaming concurrency cap. Retry shortly.",
@@ -468,7 +457,22 @@ pub(super) fn try_handle(
             );
             let _ = request.respond(resp);
             mt.record_request("GET", 503);
-        }
+            return None;
+        };
+        let watch = watch_stream(&entry);
+        spawn_hub_sse(
+            request,
+            Arc::clone(stream_hub),
+            entry,
+            stream_id,
+            since,
+            false, // resume connections are cursor-aware by definition
+            watch,
+            "GET",
+            place,
+            Arc::clone(mt),
+            cors_origin.clone(),
+        );
         return None;
     }
 
@@ -520,22 +524,11 @@ pub(super) fn try_handle(
                 mt.record_request("POST", 404);
                 return None;
             }
-            // 1b. `internal: true` functions reachable only from
-            // admin contexts. The non-streaming router path (in
-            // routes/functions.rs) already enforces this; the
-            // SSE fast path missed the same gate, which let any
-            // caller invoke an internal function by setting
-            // `Accept: text/event-stream`. Caught in the
-            // 2026-05-09 codex security audit.
-            //
-            // Match the router's response shape exactly: 404
-            // FN_NOT_FOUND, NOT 403 FN_INTERNAL. A 403 confirms
-            // the function exists, letting an attacker enumerate
-            // the internal-function namespace by scanning for
-            // 403-vs-404. Caught in the 2026-05-10 codex pass-2
-            // audit (P2 regression).
+            // 1b. The same gate as the router path. The answer is the
+            // one for an unknown function, so a caller cannot learn
+            // which internal functions exist.
             if let Some(def) = fn_def.as_ref() {
-                if def.internal && !auth_ctx.is_admin {
+                if !pylon_router::may_call_over_http(def, auth_ctx) {
                     let err = json_error(
                         "FN_NOT_FOUND",
                         &format!("Function \"{fn_name}\" is not registered"),
@@ -590,23 +583,15 @@ pub(super) fn try_handle(
                     return None;
                 }
             }
-            // 2. Per-function rate limit. Match router identity:
-            // user_id when authed, peer_ip when anonymous, "anon"
-            // only as a last-resort fallback. Previously the SSE
-            // path used a global "anon" bucket — one bad actor
-            // would rate-limit every other anonymous caller off
-            // the SSE endpoint. Caught in the 2026-05-10 codex
-            // pass-2 audit (P2 regression). `peer_ip` is bound
-            // earlier in the request loop from `resolve_client_ip`.
-            let identity = auth_ctx.user_id.as_deref().unwrap_or_else(|| {
-                if peer_ip.is_empty() {
-                    "anon"
-                } else {
-                    peer_ip.as_str()
-                }
-            });
+            // 2. Per-function rate limit, under the same key as a call
+            // without streaming.
+            let identity = pylon_router::rate_identity(
+                auth_ctx.user_id.as_deref(),
+                auth_ctx.is_guest,
+                peer_ip,
+            );
             if let Err(retry_after) =
-                pylon_router::FnOps::check_rate_limit(fn_ops.as_ref(), &fn_name, identity)
+                pylon_router::FnOps::check_rate_limit(fn_ops.as_ref(), &fn_name, &identity)
             {
                 let body = format!(
                     r#"{{"error":{{"code":"RATE_LIMITED","message":"Function \"{fn_name}\" rate limit exceeded","retry_after_secs":{retry_after}}}}}"#
@@ -630,6 +615,60 @@ pub(super) fn try_handle(
                 return None;
             }
 
+            let refuse = |request: crate::http_transport::Request,
+                          status: u16,
+                          code: &str,
+                          message: &str| {
+                let _ = request.respond(with_security_headers(
+                    Response::from_string(json_error(code, message))
+                        .with_status_code(status)
+                        .with_header(
+                            Header::from_bytes("Content-Type", "application/json").unwrap(),
+                        )
+                        .with_header(Header::from_bytes("Retry-After", "1").unwrap())
+                        .with_header(
+                            Header::from_bytes(
+                                "Access-Control-Allow-Origin",
+                                cors_origin.as_bytes().to_vec(),
+                            )
+                            .unwrap(),
+                        ),
+                ));
+                mt.record_request("POST", status);
+            };
+            // The call keeps its slots until the function ends, also when the
+            // client leaves. The reader's slot is apart: it frees when the
+            // client leaves, so the client can resume the stream.
+            let owner = call_owner(auth_ctx, dispatch_peer_ip);
+            let call_slot = match ctx.running_calls.acquire(owner.as_ref()) {
+                Ok(slot) => slot,
+                Err(limit) => {
+                    refuse(
+                        request,
+                        429,
+                        "TOO_MANY_STREAMS",
+                        &format!(
+                            "{limit} streaming calls of this client run now, and that is the limit \
+                             ({PER_USER_ENV}). Wait until one ends."
+                        ),
+                    );
+                    return None;
+                }
+            };
+            let stream_slots = ctx
+                .call_limiter
+                .acquire(dispatch_peer_ip)
+                .zip(stream_limiter.acquire(dispatch_peer_ip).map(Arc::new));
+            let Some((running_slot, reader_slot)) = stream_slots else {
+                refuse(
+                    request,
+                    503,
+                    "STREAM_OVERLOADED",
+                    "Server is at its streaming concurrency cap. Retry shortly.",
+                );
+                return None;
+            };
+
             let args: serde_json::Value =
                 serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
 
@@ -639,6 +678,7 @@ pub(super) fn try_handle(
                 tenant_id: auth_ctx.tenant_id.clone(),
                 roles: auth_ctx.roles.clone(),
                 is_guest: auth_ctx.is_guest,
+                elevated: false,
             };
 
             // The Accept header alone does not pick the wire format.
@@ -663,9 +703,7 @@ pub(super) fn try_handle(
             // Chunks flow into the hub (never blocking on this HTTP
             // connection); the channel below only signals "the
             // handler streamed" vs "it answered plain" for content
-            // negotiation. `None` from create means the hub is full
-            // of live streams — the StreamLimiter would refuse the
-            // connection anyway, so answer 503 the same way.
+            // negotiation.
             let stream_id = {
                 // CSPRNG, not crate::generate_id(): row ids are
                 // deliberately time-ordered (cursor pagination), which
@@ -700,27 +738,33 @@ pub(super) fn try_handle(
                 }
                 hex
             };
-            let Some(stream_entry) = stream_hub.create(
+            let stream_entry = match stream_hub.create(
                 stream_id.clone(),
+                owner.as_ref().map(|o| o.key.as_str()),
                 &fn_name,
                 auth.user_id.as_deref(),
                 auth.tenant_id.as_deref(),
-            ) else {
-                let body = json_error(
-                    "STREAM_OVERLOADED",
-                    "Server is at its streaming buffer cap. Retry shortly.",
-                );
-                let resp = with_security_headers(
-                    Response::from_string(&body)
-                        .with_status_code(503u16)
-                        .with_header(
-                            Header::from_bytes("Content-Type", "application/json").unwrap(),
-                        )
-                        .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
-                );
-                let _ = request.respond(resp);
-                mt.record_request("POST", 503);
-                return None;
+            ) {
+                Ok(entry) => entry,
+                Err(crate::stream_hub::CreateRefused::OwnerFull) => {
+                    refuse(
+                        request,
+                        429,
+                        "TOO_MANY_STREAMS",
+                        "The running streams of this client use up its part of the stream buffer \
+                         (PYLON_STREAM_TOTAL_MAX_BYTES). Wait until one ends.",
+                    );
+                    return None;
+                }
+                Err(crate::stream_hub::CreateRefused::HubFull) => {
+                    refuse(
+                        request,
+                        503,
+                        "STREAM_OVERLOADED",
+                        "Server is at its streaming buffer cap. Retry shortly.",
+                    );
+                    return None;
+                }
             };
 
             // Before the handler runs: it can take long to stream, and the
@@ -734,7 +778,9 @@ pub(super) fn try_handle(
             let hub_call = Arc::clone(stream_hub);
             let entry_call = Arc::clone(&stream_entry);
             let sid_for_call = stream_id.clone();
+            let slots = (call_slot, running_slot);
             std::thread::spawn(move || {
+                let _slots = slots;
                 // If FnOps::call panics after the first chunk, the
                 // negotiation channel is already detached and nobody
                 // would ever terminate the stream — auto-resuming
@@ -888,7 +934,10 @@ pub(super) fn try_handle(
                     // detaches the negotiation channel; the call
                     // thread's sends error harmlessly.
                     drop(ev_rx);
-                    if let Err(request) = spawn_hub_sse(
+                    let place = ctx
+                        .stream_readers
+                        .add(&stream_id, dispatch_peer_ip, reader_slot);
+                    spawn_hub_sse(
                         request,
                         Arc::clone(stream_hub),
                         stream_entry,
@@ -897,26 +946,10 @@ pub(super) fn try_handle(
                         true, // legacy_quiet: old clients read this path
                         watch,
                         "POST",
-                        &stream_limiter,
-                        dispatch_peer_ip,
+                        place,
                         Arc::clone(mt),
                         cors_origin.clone(),
-                    ) {
-                        let body = json_error(
-                            "STREAM_OVERLOADED",
-                            "Server is at its streaming concurrency cap. Retry shortly.",
-                        );
-                        let resp = with_security_headers(
-                            Response::from_string(&body)
-                                .with_status_code(503u16)
-                                .with_header(
-                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                                )
-                                .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
-                        );
-                        let _ = request.respond(resp);
-                        mt.record_request("POST", 503);
-                    }
+                    );
                 }
             }
             return None;

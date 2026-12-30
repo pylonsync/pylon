@@ -22,9 +22,11 @@
 //! AFTER the HMAC proves the machine minted the payload, so the trust
 //! boundary is the signature check, not the parse.
 //!
-//! **Staleness:** a role revoked mid-connection keeps its old grants
-//! until the blob expires. The TTL bounds that window; the relay closes
-//! expired connections so clients re-handshake against the machine.
+//! **Ending access:** when a user signs out, loses a role or a key, or is
+//! deactivated, the machine tells the relay ([`AccessEnd`]). The relay
+//! closes the user's connections and refuses blobs issued before that
+//! moment. When the message cannot be delivered, the blob's expiry ends the
+//! connection.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -35,13 +37,6 @@ type HmacSha256 = Hmac<Sha256>;
 
 const APP_SECRET_CONTEXT: &[u8] = b"pylon-relay-app-v1\0";
 
-/// Derive the relay secret for one app from the worker's root secret.
-///
-/// Pylon Cloud runs one relay worker for many customer apps. Customer
-/// machines must never receive the worker root secret because app code can
-/// read its own environment. The control plane gives each machine this
-/// derived value instead. The worker derives the same value from the routed
-/// app id before it verifies a request or auth blob.
 /// SHA-256 hex of a relay manifest payload (`{"manifest":…,"auth_user":…}`
 /// exactly as sent). A server sends it with each batch of events, and the
 /// relay delivers the batch only while it holds that manifest, so every
@@ -57,6 +52,13 @@ pub fn manifest_digest(manifest_payload: &str) -> String {
     out
 }
 
+/// Derive the relay secret for one app from the worker's root secret.
+///
+/// Pylon Cloud runs one relay worker for many customer apps. Customer
+/// machines must never receive the worker root secret because app code can
+/// read its own environment. The control plane gives each machine this
+/// derived value instead. The worker derives the same value from the routed
+/// app id before it verifies a request or auth blob.
 pub fn derive_app_secret(root_secret: &str, app: &str) -> String {
     let mut mac =
         HmacSha256::new_from_slice(root_secret.as_bytes()).expect("HMAC accepts any key length");
@@ -71,10 +73,20 @@ pub fn derive_app_secret(root_secret: &str, app: &str) -> String {
     out
 }
 
-/// Default blob lifetime. Long enough that reconnect churn doesn't
-/// hammer the machine, short enough that a revoked role converges
-/// within minutes.
+/// Default and longest blob lifetime. Long enough that reconnect churn
+/// doesn't hammer the machine, short enough to bound the access of a blob
+/// whose [`AccessEnd`] did not reach the relay.
 pub const DEFAULT_TTL_SECS: u64 = 15 * 60;
+
+/// The body of `POST /sync/end`: the access of `users` changed at `at_ms`
+/// (Unix milliseconds). It has no `exp`, so it never reads as a client's
+/// claims (see [`is_client_claims`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccessEnd {
+    pub app: String,
+    pub users: Vec<String>,
+    pub at_ms: u64,
+}
 
 /// The signed claims — a mirror of the policy-relevant [`AuthContext`]
 /// fields. API-key fields are deliberately absent: the relay is a
@@ -100,6 +112,11 @@ pub struct RelayAuthClaims {
     pub tenant_id: Option<String>,
     /// Unix seconds after which the blob is dead.
     pub exp: u64,
+    /// Unix milliseconds at which the machine started to check the
+    /// credential behind this blob. 0 in a blob of an older server; see
+    /// [`RelayAuthClaims::issued_ms`].
+    #[serde(default)]
+    pub iat_ms: u64,
 }
 
 /// Whether `payload` is a client's claims. A blob and a machine's request
@@ -110,7 +127,7 @@ pub fn is_client_claims(payload: &[u8]) -> bool {
 }
 
 impl RelayAuthClaims {
-    pub fn from_auth(app: &str, auth: &AuthContext, exp: u64) -> Self {
+    pub fn from_auth(app: &str, auth: &AuthContext, iat_ms: u64, exp: u64) -> Self {
         Self {
             app: app.to_string(),
             user_id: auth.user_id.clone(),
@@ -119,7 +136,19 @@ impl RelayAuthClaims {
             roles: auth.roles.clone(),
             tenant_id: auth.tenant_id.clone(),
             exp,
+            iat_ms,
         }
+    }
+
+    /// When the blob was issued, in Unix milliseconds. For a blob without
+    /// the claim: its expiry less the default lifetime.
+    pub fn issued_ms(&self) -> u64 {
+        if self.iat_ms > 0 {
+            return self.iat_ms;
+        }
+        self.exp
+            .saturating_sub(DEFAULT_TTL_SECS)
+            .saturating_mul(1000)
     }
 
     /// The sanctioned trusted constructor — only call this on claims
@@ -191,18 +220,22 @@ fn hmac_hex(secret: &str, exp: u64, claims_json: &[u8]) -> String {
 }
 
 /// Mint a blob for an already-authenticated, already-enriched context.
+/// `iat_ms` is the time (Unix milliseconds) before the caller checked that
+/// the credential still stands: an [`AccessEnd`] at or after it refuses the
+/// blob.
 /// `exp` must be absolute unix seconds (caller adds the TTL — the
 /// relay has no shared clock source with the machine beyond unix time).
 pub fn mint(
     secret: &str,
     app: &str,
     auth: &AuthContext,
+    iat_ms: u64,
     exp: u64,
 ) -> Result<String, RelayBlobError> {
     if secret.is_empty() {
         return Err(RelayBlobError::SecretNotConfigured);
     }
-    let claims = RelayAuthClaims::from_auth(app, auth, exp);
+    let claims = RelayAuthClaims::from_auth(app, auth, iat_ms, exp);
     let claims_json = serde_json::to_vec(&claims).expect("claims serialize");
     let sig = hmac_hex(secret, exp, &claims_json);
     Ok(format!("{}.{exp}.{sig}", base64_url(&claims_json)))
@@ -292,7 +325,7 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_policy_fields() {
-        let blob = mint("s3cret", "appA", &ctx(), 2_000).unwrap();
+        let blob = mint("s3cret", "appA", &ctx(), 1, 2_000).unwrap();
         let claims = verify("s3cret", "appA", &blob, 1_000).unwrap();
         assert_eq!(claims.app, "appA");
         let auth = claims.into_auth_context();
@@ -313,7 +346,7 @@ mod tests {
         // checked against the routed app.
         let mut admin = AuthContext::anonymous();
         admin.is_admin = true; // worst case: an unscoped-admin blob
-        let blob = mint("shared", "appA", &admin, 2_000).unwrap();
+        let blob = mint("shared", "appA", &admin, 1, 2_000).unwrap();
         assert_eq!(
             verify("shared", "appB", &blob, 1_000),
             Err(RelayBlobError::WrongApp)
@@ -344,8 +377,34 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_carries_when_it_was_issued() {
+        let blob = mint("s", "app", &ctx(), 1_500_250, 2_000).unwrap();
+        assert_eq!(
+            verify("s", "app", &blob, 1_600).unwrap().issued_ms(),
+            1_500_250
+        );
+        // A blob of an older server has no such claim.
+        let old: RelayAuthClaims =
+            serde_json::from_str(r#"{"app":"app","user_id":"u1","exp":2000}"#).unwrap();
+        assert_eq!(old.issued_ms(), 1_100_000);
+        assert!(is_client_claims(br#"{"app":"app","exp":2000}"#));
+    }
+
+    /// A machine endpoint refuses a body that reads as client claims, so an
+    /// end message must not.
+    #[test]
+    fn an_access_end_does_not_read_as_client_claims() {
+        let end = AccessEnd {
+            app: "app".into(),
+            users: vec!["u1".into()],
+            at_ms: 5,
+        };
+        assert!(!is_client_claims(&serde_json::to_vec(&end).unwrap()));
+    }
+
+    #[test]
     fn expired_blob_is_rejected() {
-        let blob = mint("s", "app", &ctx(), 500).unwrap();
+        let blob = mint("s", "app", &ctx(), 1, 500).unwrap();
         assert_eq!(verify("s", "app", &blob, 500), Err(RelayBlobError::Expired));
         assert_eq!(
             verify("s", "app", &blob, 9_999),
@@ -355,7 +414,7 @@ mod tests {
 
     #[test]
     fn wrong_secret_and_tampering_are_rejected() {
-        let blob = mint("right", "app", &ctx(), 2_000).unwrap();
+        let blob = mint("right", "app", &ctx(), 1, 2_000).unwrap();
         assert_eq!(
             verify("wrong", "app", &blob, 1_000),
             Err(RelayBlobError::BadSignature)
@@ -399,7 +458,7 @@ mod tests {
     #[test]
     fn empty_secret_means_feature_off() {
         assert_eq!(
-            mint("", "app", &ctx(), 2_000),
+            mint("", "app", &ctx(), 1, 2_000),
             Err(RelayBlobError::SecretNotConfigured)
         );
         assert_eq!(

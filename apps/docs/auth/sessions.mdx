@@ -17,8 +17,11 @@ type Session = {
   device?: string;        // optional user-agent / device label
   created_at: number;     // unix epoch seconds
   tenant_id?: string;     // active organization (multi-tenant apps)
+  merged_guest_id?: string; // the guest whose rows moved to this user at sign-in
 }
 ```
+
+`GET /api/auth/me` returns `merged_guest_id`: the id of the guest who signed in and whose rows moved to the account, or `null` when no guest was merged. If moving the rows fails, it stays `null` and the guest session keeps working. The next `/api/auth/me` of the account, or the next sign-in of the guest, moves the rest. A row that the account may have only once (a unique field) stays with the guest when the account already has one. `merged_guest_id` stays through a token refresh. The sync clients use it to send the writes that the guest made offline as the new user.
 
 ## Defaults
 
@@ -247,7 +250,11 @@ curl -X POST https://your-app/api/auth/session \
   -d '{"user_id": "usr_xyz"}'
 ```
 
-This is the admin-only path. Never expose it without admin auth. In non-dev mode, non-admin requests get 403 `FORBIDDEN`. Use it for:
+This is the admin-only path. Never expose it without admin auth. In non-dev mode, non-admin requests get 403 `FORBIDDEN`. The id of a Studio operator gets 403 `OPERATOR_SESSION`.
+
+Pylon stores who made the session, and writes a `session_issued` audit event. When a Studio operator or an admin user of the app loses access (the operator or the user is deleted, or SCIM deactivates the user), the sessions they made end too. Tokens that were refreshed or exchanged from such a session also end. A session made with `PYLON_ADMIN_TOKEN` has no person behind it. It ends like any other session of the user.
+
+Use this route for:
 
 - Backfill scripts that need to sign in as a user
 - Tests

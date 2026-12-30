@@ -94,7 +94,16 @@ pub trait PhoneCodeBackend: Send + Sync {
     /// when exactly one row was deleted, preventing concurrent replay across
     /// threads or replicas.
     fn consume(&self, phone: &str, code: &str, now_unix_secs: u64) -> Result<bool, String>;
-    fn put_attempts(&self, phone: &str, attempts: u32);
+    /// Add one attempt to the pending code of `phone` iff it is still `code`,
+    /// has not expired and has fewer than `max` attempts. One step.
+    /// `Ok(false)`: nothing changed.
+    fn take_attempt(
+        &self,
+        phone: &str,
+        code: &str,
+        max: u32,
+        now_unix_secs: u64,
+    ) -> Result<bool, String>;
     /// Delete expired codes (`expires_at <= now_unix_secs`), preserving
     /// unexpired codes and their resend timestamps.
     fn prune_expired(&self, now_unix_secs: u64);
@@ -161,10 +170,25 @@ impl PhoneCodeBackend for InMemoryPhoneCodeBackend {
             Ok(false)
         }
     }
-    fn put_attempts(&self, phone: &str, attempts: u32) {
-        if let Some(c) = self.codes.lock().unwrap().get_mut(phone) {
-            c.attempts = attempts;
-        }
+    fn take_attempt(
+        &self,
+        phone: &str,
+        code: &str,
+        max: u32,
+        now_unix_secs: u64,
+    ) -> Result<bool, String> {
+        let mut codes = self
+            .codes
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        let Some(c) = codes
+            .get_mut(phone)
+            .filter(|c| c.code == code && c.expires_at > now_unix_secs && c.attempts < max)
+        else {
+            return Ok(false);
+        };
+        c.attempts += 1;
+        Ok(true)
     }
     fn prune_expired(&self, now_unix_secs: u64) {
         if let Ok(mut codes) = self.codes.lock() {
@@ -319,22 +343,25 @@ impl PhoneCodeStore {
             attempts: entry.attempts,
         };
         let source = source_of(peer_ip);
-        match self.guard.guess(&key, source.as_deref(), live, &code, now) {
+        let take_attempt = || {
+            self.backend
+                .take_attempt(&normalized, &entry.code, MAX_ATTEMPTS, now)
+        };
+        match self
+            .guard
+            .guess(&key, source.as_deref(), live, &code, now, take_attempt)
+        {
             Guess::Correct => match self.backend.consume(&normalized, &code, now) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(PhoneCodeError::NotFound),
                 Err(_) => Err(PhoneCodeError::StorageError),
             },
             Guess::Refused => Err(PhoneCodeError::TooManyAttempts),
-            Guess::Wrong { counted } => {
-                if counted {
-                    self.backend.put_attempts(&normalized, entry.attempts + 1);
-                    if entry.attempts + 1 >= MAX_ATTEMPTS {
-                        return Err(PhoneCodeError::TooManyAttempts);
-                    }
-                }
-                Err(PhoneCodeError::BadCode)
+            Guess::Failed => Err(PhoneCodeError::StorageError),
+            Guess::Wrong { counted } if counted && entry.attempts + 1 >= MAX_ATTEMPTS => {
+                Err(PhoneCodeError::TooManyAttempts)
             }
+            Guess::Wrong { .. } => Err(PhoneCodeError::BadCode),
         }
     }
 }
@@ -625,7 +652,9 @@ mod tests {
             fn consume(&self, _phone: &str, _code: &str, _now: u64) -> Result<bool, String> {
                 self.consume_result.clone()
             }
-            fn put_attempts(&self, _phone: &str, _attempts: u32) {}
+            fn take_attempt(&self, _: &str, _: &str, _: u32, _: u64) -> Result<bool, String> {
+                Ok(true)
+            }
             fn prune_expired(&self, _now_unix_secs: u64) {}
         }
 

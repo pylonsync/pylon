@@ -17,11 +17,31 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long a successful DNS check counts before sign-in checks again.
 const VERIFIED_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// How long a successful check counts for [`proven_for_discovery`].
+const DISCOVERY_PROVEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a missing record counts for [`proven_for_discovery`].
+const DISCOVERY_MISSING_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// How many DNS checks for [`proven_for_discovery`] run at once. Anyone can
+/// ask for a domain, and each check holds a request thread.
+const DISCOVERY_CHECKS: usize = 4;
+
+/// The most domains one org's SSO config may list.
+pub const MAX_DOMAINS: usize = 20;
+
+/// The time one save has for the DNS checks of all its domains.
+pub const VERIFY_ALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The time one DNS request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The TXT record (name, value) an org publishes to prove it owns `domain`.
 /// The value is derived from the org id, so a record published for one org
@@ -39,7 +59,17 @@ pub fn domain_verification_record(org_id: &str, domain: &str) -> (String, String
 /// Looks up the TXT strings published at a DNS name.
 pub trait TxtLookup: Send + Sync {
     fn txt(&self, name: &str) -> Result<Vec<String>, String>;
+
+    /// [`txt`](Self::txt) that gives up at `deadline`.
+    fn txt_until(&self, name: &str, deadline: Instant) -> Result<Vec<String>, String> {
+        if Instant::now() >= deadline {
+            return Err(OUT_OF_TIME.into());
+        }
+        self.txt(name)
+    }
 }
+
+const OUT_OF_TIME: &str = "the DNS checks took too long";
 
 /// TXT lookups over DNS-over-HTTPS (the JSON API). The endpoint is
 /// `PYLON_SSO_DOH_URL` when set, else Cloudflare then Google. Requests go
@@ -53,6 +83,10 @@ const DEFAULT_DOH_ENDPOINTS: &[&str] = &[
 
 impl TxtLookup for DohTxtLookup {
     fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+        self.txt_until(name, Instant::now() + VERIFY_ALL_TIMEOUT)
+    }
+
+    fn txt_until(&self, name: &str, deadline: Instant) -> Result<Vec<String>, String> {
         let configured = std::env::var("PYLON_SSO_DOH_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -66,12 +100,17 @@ impl TxtLookup for DohTxtLookup {
         let agent = crate::org_sso::guarded_agent();
         let mut last_err = String::new();
         for endpoint in endpoints {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                last_err = OUT_OF_TIME.into();
+                break;
+            }
             let response = agent
                 .get(&endpoint)
                 .query("name", name)
                 .query("type", "TXT")
                 .set("Accept", "application/dns-json")
-                .timeout(Duration::from_secs(5))
+                .timeout(left.min(REQUEST_TIMEOUT))
                 .call()
                 .map_err(|e| format!("{endpoint}: {e}"))
                 .and_then(|r| r.into_string().map_err(|e| format!("{endpoint}: {e}")));
@@ -149,6 +188,8 @@ pub enum SsoDomainError {
     },
     /// The DNS lookup itself failed.
     LookupFailed { domain: String, error: String },
+    /// The config lists more than [`MAX_DOMAINS`] domains.
+    TooManyDomains,
 }
 
 impl SsoDomainError {
@@ -158,6 +199,7 @@ impl SsoDomainError {
             Self::DomainNotClaimed { .. } => "SSO_EMAIL_DOMAIN_NOT_CLAIMED",
             Self::DomainNotVerified { .. } => "SSO_DOMAIN_NOT_VERIFIED",
             Self::LookupFailed { .. } => "SSO_DOMAIN_LOOKUP_FAILED",
+            Self::TooManyDomains => "TOO_MANY_SSO_DOMAINS",
         }
     }
 
@@ -177,6 +219,9 @@ impl SsoDomainError {
             Self::LookupFailed { domain, error } => {
                 format!("Could not check the DNS records of {domain}: {error}")
             }
+            Self::TooManyDomains => {
+                format!("An SSO config can list at most {MAX_DOMAINS} email domains.")
+            }
         }
     }
 }
@@ -192,10 +237,39 @@ fn operator_allowlist() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn verified_cache() -> &'static Mutex<HashMap<(String, String), Instant>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<(String, String), Instant>>> =
+/// The answer of the last DNS check of an org's domain.
+#[derive(Clone, Copy)]
+struct Checked {
+    proven: bool,
+    at: Instant,
+}
+
+/// One entry per `(org id, domain)`. Only domains an org lists, or tried to
+/// save, are checked.
+fn checks() -> &'static Mutex<HashMap<(String, String), Checked>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<(String, String), Checked>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_check(org_id: &str, domain: &str) -> Option<Checked> {
+    checks()
+        .lock()
+        .unwrap()
+        .get(&(org_id.to_string(), domain.to_string()))
+        .copied()
+}
+
+fn record_check(org_id: &str, domain: &str, proven: bool) {
+    let mut checks = checks().lock().unwrap();
+    checks.retain(|_, c| c.at.elapsed() < DISCOVERY_PROVEN_TTL);
+    checks.insert(
+        (org_id.to_string(), domain.to_string()),
+        Checked {
+            proven,
+            at: Instant::now(),
+        },
+    );
 }
 
 /// Whether `org_id` has proven it owns `domain`: the operator allowlist
@@ -205,27 +279,136 @@ pub fn verify_domain_ownership(
     org_id: &str,
     domain: &str,
 ) -> Result<(), SsoDomainError> {
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let deadline = Instant::now() + VERIFY_ALL_TIMEOUT;
+    let domain = normalize(domain);
     if operator_allowlist().contains(&domain) {
         return Ok(());
     }
-    let key = (org_id.to_string(), domain.clone());
-    if let Some(at) = verified_cache().lock().unwrap().get(&key) {
-        if at.elapsed() < VERIFIED_TTL {
-            return Ok(());
+    match last_check(org_id, &domain) {
+        Some(c) if c.proven && c.at.elapsed() < VERIFIED_TTL => Ok(()),
+        _ => check_dns(lookup, org_id, domain, deadline),
+    }
+}
+
+fn normalize(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The domains of a config to save: normalized, each one once, at most
+/// [`MAX_DOMAINS`].
+pub fn requested_domains<'a>(
+    raw: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, SsoDomainError> {
+    let mut domains: Vec<String> = Vec::new();
+    for domain in raw {
+        let domain = normalize(domain);
+        if domain.is_empty() || domains.contains(&domain) {
+            continue;
+        }
+        if domains.len() == MAX_DOMAINS {
+            return Err(SsoDomainError::TooManyDomains);
+        }
+        domains.push(domain);
+    }
+    Ok(domains)
+}
+
+/// [`verify_domain_ownership`] for every domain of a config to save. All
+/// checks together end at `deadline`; a second try starts with the domains
+/// this one proved.
+pub fn verify_all(
+    lookup: &dyn TxtLookup,
+    org_id: &str,
+    domains: &[String],
+    deadline: Instant,
+) -> Result<(), SsoDomainError> {
+    let allowed = operator_allowlist();
+    for domain in domains {
+        let known =
+            last_check(org_id, domain).is_some_and(|c| c.proven && c.at.elapsed() < VERIFIED_TTL);
+        if !known && !allowed.contains(domain) {
+            check_dns(lookup, org_id, domain.clone(), deadline)?;
         }
     }
+    Ok(())
+}
+
+/// Whether `org_id` still proves `domain`, asked in DNS now. The operator
+/// allowlist counts as proof. `Err` when DNS did not answer.
+pub fn still_proven(
+    lookup: &dyn TxtLookup,
+    org_id: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<bool, SsoDomainError> {
+    let domain = normalize(domain);
+    if operator_allowlist().contains(&domain) {
+        return Ok(true);
+    }
+    match check_dns(lookup, org_id, domain, deadline) {
+        Ok(()) => Ok(true),
+        Err(SsoDomainError::DomainNotVerified { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether to send people with an address on `domain` to the sign-in page of
+/// `org_id`, which lists it. A proof counts for a day and a missing record
+/// for ten minutes; then DNS is asked again. `Err` when DNS did not answer or
+/// too many checks run already, and no proof from the last day is known.
+pub fn proven_for_discovery(
+    lookup: &dyn TxtLookup,
+    org_id: &str,
+    domain: &str,
+) -> Result<bool, SsoDomainError> {
+    let domain = normalize(domain);
+    if let Some(c) = last_check(org_id, &domain) {
+        let ttl = if c.proven {
+            DISCOVERY_PROVEN_TTL
+        } else {
+            DISCOVERY_MISSING_TTL
+        };
+        if c.at.elapsed() < ttl {
+            return Ok(c.proven);
+        }
+    }
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let running = RUNNING.fetch_add(1, Ordering::SeqCst);
+    let _slot = Slot;
+    if running >= DISCOVERY_CHECKS {
+        return Err(SsoDomainError::LookupFailed {
+            domain,
+            error: "too many checks run now".into(),
+        });
+    }
+    still_proven(lookup, org_id, &domain, Instant::now() + REQUEST_TIMEOUT)
+}
+
+fn check_dns(
+    lookup: &dyn TxtLookup,
+    org_id: &str,
+    domain: String,
+    deadline: Instant,
+) -> Result<(), SsoDomainError> {
     let (record_name, record_value) = domain_verification_record(org_id, &domain);
-    let values = lookup
-        .txt(&record_name)
-        .map_err(|error| SsoDomainError::LookupFailed {
-            domain: domain.clone(),
-            error,
-        })?;
+    let values =
+        lookup
+            .txt_until(&record_name, deadline)
+            .map_err(|error| SsoDomainError::LookupFailed {
+                domain: domain.clone(),
+                error,
+            })?;
     if values.iter().any(|v| v.trim() == record_value) {
-        verified_cache().lock().unwrap().insert(key, Instant::now());
+        record_check(org_id, &domain, true);
         Ok(())
     } else {
+        record_check(org_id, &domain, false);
         Err(SsoDomainError::DomainNotVerified {
             domain,
             record_name,
@@ -323,6 +506,66 @@ mod tests {
         let domains = vec!["acme.com".to_string()];
         let err = check_sso_email(&Down, "org_down", &domains, "jane@acme.com").unwrap_err();
         assert_eq!(err.code(), "SSO_DOMAIN_LOOKUP_FAILED");
+    }
+
+    /// A zone that counts its lookups.
+    struct Counted(Zone, AtomicUsize);
+
+    impl TxtLookup for Counted {
+        fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.txt(name)
+        }
+    }
+
+    #[test]
+    fn a_config_lists_each_domain_once_and_at_most_twenty() {
+        let same = ["Acme.com", "acme.com.", " acme.com", ""];
+        assert_eq!(requested_domains(same).unwrap(), vec!["acme.com"]);
+        let many: Vec<String> = (0..21).map(|n| format!("d{n}.com")).collect();
+        let first = many[..20].iter().map(String::as_str);
+        assert_eq!(requested_domains(first).unwrap().len(), 20);
+        let err = requested_domains(many.iter().map(String::as_str)).unwrap_err();
+        assert_eq!(err.code(), "TOO_MANY_SSO_DOMAINS");
+        assert!(err.message().contains("20"));
+    }
+
+    #[test]
+    fn the_checks_of_one_save_share_a_deadline() {
+        struct Slow(AtomicUsize);
+        impl TxtLookup for Slow {
+            fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                let domain = name.trim_start_matches("_pylon-sso.");
+                Ok(vec![domain_verification_record("org_slow", domain).1])
+            }
+        }
+        let domains: Vec<String> = (0..20).map(|n| format!("slow{n}.com")).collect();
+        let slow = Slow(AtomicUsize::new(0));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let err = verify_all(&slow, "org_slow", &domains, deadline).unwrap_err();
+        assert_eq!(err.code(), "SSO_DOMAIN_LOOKUP_FAILED");
+        assert!(slow.0.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[test]
+    fn discovery_asks_dns_once_per_period() {
+        let zone = Counted(published("org_found", "found.com"), AtomicUsize::new(0));
+        for _ in 0..3 {
+            assert_eq!(
+                proven_for_discovery(&zone, "org_found", "FOUND.com"),
+                Ok(true)
+            );
+            assert_eq!(
+                proven_for_discovery(&zone, "org_gone", "found.com"),
+                Ok(false)
+            );
+        }
+        assert_eq!(zone.1.load(Ordering::SeqCst), 2);
+        // A sign-in reads DNS again after a missing record.
+        let zone = published("org_gone", "found.com");
+        assert!(verify_domain_ownership(&zone, "org_gone", "found.com").is_ok());
     }
 
     #[test]

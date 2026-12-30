@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,13 @@ use std::time::{Duration, Instant};
 /// lock contention low under high concurrency without wasting memory on empty
 /// maps.
 const SHARD_COUNT: usize = 16;
+
+/// The most keys one limiter keeps. The least recently used go first.
+const MAX_BUCKETS: usize = 100_000;
+const MAX_BUCKETS_PER_SHARD: usize = MAX_BUCKETS / SHARD_COUNT;
+
+/// How often `check` removes the buckets of clients that stopped.
+const CLEANUP_EVERY_SECS: u64 = 60;
 
 type Bucket = HashMap<String, VecDeque<Instant>>;
 
@@ -28,6 +36,9 @@ pub struct RateLimiter {
     window: Duration,
     max_requests: u32,
     shards: Box<[Mutex<Bucket>]>,
+    started: Instant,
+    /// Seconds after `started` of the last cleanup.
+    cleaned_at: AtomicU64,
 }
 
 impl RateLimiter {
@@ -45,6 +56,8 @@ impl RateLimiter {
             window: Duration::from_secs(window_secs),
             max_requests,
             shards,
+            started: Instant::now(),
+            cleaned_at: AtomicU64::new(0),
         }
     }
 
@@ -65,6 +78,7 @@ impl RateLimiter {
         if self.max_requests == 0 {
             return Err(self.window.as_secs().max(1));
         }
+        self.cleanup_when_due();
         let mut buckets = self.shard_for(ip).lock().unwrap_or_else(|e| e.into_inner());
         // Timestamp under the lock so concurrent inserts stay in time order.
         let now = Instant::now();
@@ -86,9 +100,59 @@ impl RateLimiter {
             return Ok(());
         }
 
+        if buckets.len() >= MAX_BUCKETS_PER_SHARD {
+            self.make_room(&mut buckets, now);
+        }
         // First request from this IP (in this shard) — now we pay for the key.
         buckets.insert(ip.to_string(), VecDeque::from([now]));
         Ok(())
+    }
+
+    /// Whether `check` would refuse `ip` now. Counts nothing.
+    pub(crate) fn is_limited(&self, ip: &str) -> bool {
+        let mut buckets = self.shard_for(ip).lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        buckets.get_mut(ip).is_some_and(|timestamps| {
+            self.expire(timestamps, now);
+            timestamps.len() as u32 >= self.max_requests
+        })
+    }
+
+    /// Remove the expired buckets of a full shard, then the least recently
+    /// used eighth when that was not enough.
+    fn make_room(&self, buckets: &mut Bucket, now: Instant) {
+        buckets.retain(|_, timestamps| {
+            self.expire(timestamps, now);
+            !timestamps.is_empty()
+        });
+        if buckets.len() < MAX_BUCKETS_PER_SHARD {
+            return;
+        }
+        let mut last_used: Vec<Instant> =
+            buckets.values().filter_map(|t| t.back().copied()).collect();
+        let excess = MAX_BUCKETS_PER_SHARD / 8;
+        let cutoff = *last_used.select_nth_unstable(excess).1;
+        let mut left = excess + 1;
+        buckets.retain(|_, timestamps| {
+            let old = left > 0 && timestamps.back().is_none_or(|t| *t <= cutoff);
+            left -= old as usize;
+            !old
+        });
+    }
+
+    /// Run [`Self::cleanup`] when the last one is a minute old. One caller
+    /// does it; the others continue.
+    fn cleanup_when_due(&self) {
+        let now = self.started.elapsed().as_secs();
+        let last = self.cleaned_at.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= CLEANUP_EVERY_SECS
+            && self
+                .cleaned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.cleanup();
+        }
     }
 
     fn expire(&self, timestamps: &mut VecDeque<Instant>, now: Instant) {
@@ -102,8 +166,7 @@ impl RateLimiter {
 
     /// Remove all expired entries from every bucket.
     ///
-    /// Call periodically (e.g., from a background thread) to prevent unbounded
-    /// memory growth from IPs that stop sending requests.
+    /// `check` calls it once a minute.
     pub fn cleanup(&self) {
         for shard in self.shards.iter() {
             let mut buckets = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,6 +262,39 @@ mod tests {
         // After cleanup, counts should be zero (expired entries removed).
         assert_eq!(rl.current_count("10.0.0.1"), 0);
         assert_eq!(rl.current_count("10.0.0.2"), 0);
+    }
+
+    #[test]
+    fn a_check_cleans_up_once_a_minute() {
+        let mut rl = RateLimiter::new(10, 1);
+        for i in 0..50 {
+            rl.check(&format!("10.0.0.{i}")).unwrap();
+        }
+        thread::sleep(Duration::from_millis(1100));
+        let held =
+            |rl: &RateLimiter| -> usize { rl.shards.iter().map(|s| s.lock().unwrap().len()).sum() };
+        rl.check("10.0.1.1").unwrap();
+        assert_eq!(held(&rl), 51, "the last cleanup is under a minute old");
+        rl.started = Instant::now() - Duration::from_secs(CLEANUP_EVERY_SECS);
+        rl.check("10.0.1.1").unwrap();
+        assert_eq!(held(&rl), 1);
+    }
+
+    #[test]
+    fn a_full_shard_drops_the_least_recently_used_keys() {
+        let rl = RateLimiter::new(10, 3600);
+        let now = Instant::now();
+        let mut buckets: Bucket = (0..MAX_BUCKETS_PER_SHARD)
+            .map(|i| {
+                let at = now - Duration::from_millis(i as u64);
+                (i.to_string(), VecDeque::from([at]))
+            })
+            .collect();
+        rl.make_room(&mut buckets, now);
+        assert!(buckets.len() < MAX_BUCKETS_PER_SHARD);
+        assert!(buckets.len() >= MAX_BUCKETS_PER_SHARD * 3 / 4);
+        assert!(buckets.contains_key("0"), "the newest stays");
+        assert!(!buckets.contains_key(&(MAX_BUCKETS_PER_SHARD - 1).to_string()));
     }
 
     #[test]

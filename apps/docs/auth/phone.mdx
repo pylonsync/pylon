@@ -159,7 +159,7 @@ The shipped `pylon` binary wires only the built-in Twilio transport. The `/phone
 - **Daily wrong-guess limit per number** — 50 wrong guesses per 24 hours with 6-digit codes, 10 with 4-digit codes. After that, the number gets 12-digit codes. Stored in the auth database, so a restart does not reset it. See [Wrong-guess limit](/auth/magic-codes#wrong-guess-limit).
 - **Constant-time code comparison** — no timing leak on verify.
 - **Per-number rate limit** on `send-code` so a phone-number enumeration attack cannot exhaust the SMS budget.
-- **Optional CAPTCHA gate** — set `PYLON_CAPTCHA_PROVIDER` to require a captcha token before send. See [CAPTCHA](/auth/captcha).
+- **Optional CAPTCHA gate** — set `PYLON_CAPTCHA_PROVIDER` and `PYLON_CAPTCHA_SECRET` to require a captcha token before send. See [CAPTCHA](/auth/captcha).
 - **Twilio credentials never logged.** On transport failure only the provider error is logged at warn level (`[phone] twilio send failed: <error>`). The SMS body and the code are never written to logs.
 
 ## Where to go next

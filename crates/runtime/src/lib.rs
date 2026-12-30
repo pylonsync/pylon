@@ -5,8 +5,10 @@ pub mod app_api_keys;
 pub mod app_audit;
 pub mod app_auth_ops;
 pub mod audit_backend;
+mod auth_failures;
 pub mod cache_handlers;
 pub mod cache_server;
+mod change_audience;
 pub mod change_log_pruner;
 pub mod change_log_store;
 pub mod compress;
@@ -20,15 +22,18 @@ pub mod db_copy;
 pub mod dev_access;
 pub mod dev_diagnostics;
 pub mod disk;
+mod email_queue;
 pub mod encryption;
 pub mod entity_writer;
 pub mod file_urls;
 pub mod fn_calls;
 pub mod frontend;
+mod http_conns;
 pub mod http_transport;
 pub mod image_optim;
 mod io_runtime;
 pub mod ip_limit;
+mod job_identity;
 pub mod job_store;
 pub mod jobs;
 pub mod leader;
@@ -82,9 +87,11 @@ pub mod pg_loro_store;
 pub mod pg_workflow_store;
 pub mod phone_code_backend;
 pub mod presence;
+mod provisioned_accounts;
 pub mod pubsub;
 pub mod rate_limit;
 pub mod reactive;
+mod relay_access_end;
 pub mod request_auth;
 pub mod resp;
 pub mod resp_server;
@@ -104,6 +111,8 @@ pub mod shard_wt;
 pub mod siwe_backend;
 mod sqlite_row_filter;
 pub mod sse;
+mod sse_frame;
+mod sso_domain_claims;
 pub mod ssr_cache;
 pub mod stream_hub;
 mod studio_changes;
@@ -118,6 +127,7 @@ pub mod verification_backend;
 pub mod workflow_store;
 pub mod workflows;
 pub mod ws;
+pub(crate) mod ws_admission;
 pub mod ws_limits;
 
 /// End-to-end lifecycle harness — boots the real runtime + change-log
@@ -257,9 +267,21 @@ pub fn accept_tcp(
     #[cfg(unix)]
     {
         use std::os::unix::io::{AsRawFd, FromRawFd};
+        // A child process must not inherit the socket: the connection would
+        // stay open after the server closes it.
         // SAFETY: `accept` with null addr/len pointers is explicitly valid —
         // it tells the kernel not to write a peer address. The returned fd is
         // owned by us; we hand it straight to `TcpStream::from_raw_fd`.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let fd = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let fd = unsafe {
             libc::accept(
                 listener.as_raw_fd(),
@@ -271,6 +293,11 @@ pub fn accept_tcp(
             return Err(std::io::Error::last_os_error());
         }
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        // SAFETY: `fd` is open and owned by `stream`.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok((stream, peer_ip_unix(fd)))
     }
     #[cfg(not(unix))]
@@ -324,6 +351,13 @@ use rusqlite::Connection;
 // Encryption helpers — used by Runtime constructors + Runtime methods that
 // touch encrypted fields (insert/update/get_by_id/list/list_after/lookup).
 // ---------------------------------------------------------------------------
+
+/// The most stored event data one range read of the change log returns. A read
+/// always returns at least one event.
+const MAX_LOG_PAGE_BYTES: i64 = 8 * 1024 * 1024;
+
+/// Reads of the change log one redaction makes before it gives up.
+const MAX_REDACT_PASSES: usize = 5;
 
 /// Build `entity → [encrypted field names]` from the manifest. Called
 /// once per `Runtime::open` and cached. Entities with no encrypted
@@ -839,18 +873,7 @@ impl From<pylon_http::DataError> for RuntimeError {
 // SQL safety helpers
 // ---------------------------------------------------------------------------
 
-/// The code of a failed SQLite write: `SQLITE_BUSY` when the database was
-/// busy or locked and `SQLITE_IOERR` on an I/O error (both pass if tried
-/// again), else `default`.
-pub(crate) fn sqlite_write_code(e: &rusqlite::Error, default: &'static str) -> &'static str {
-    match e.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            "SQLITE_BUSY"
-        }
-        Some(rusqlite::ErrorCode::SystemIoFailure) => "SQLITE_IOERR",
-        _ => default,
-    }
-}
+pub(crate) use pylon_storage::sqlite::sqlite_write_code;
 
 /// Start a write transaction on the SQLite write connection. It takes the
 /// database's write lock at once (`BEGIN IMMEDIATE`), waiting out the busy
@@ -1030,6 +1053,103 @@ impl<'a> std::ops::Deref for ReadConnGuard<'a> {
         match self {
             ReadConnGuard::Pooled(g) => g,
             ReadConnGuard::Write(g) => g,
+        }
+    }
+}
+
+fn graph_too_large(e: pylon_storage::StorageError) -> RuntimeError {
+    RuntimeError {
+        code: e.code,
+        message: e.message,
+    }
+}
+
+/// Longest a client query may read a SQLite database, when
+/// `PYLON_QUERY_TIMEOUT_MS` is unset. The same time as the default Postgres
+/// `statement_timeout`.
+const DEFAULT_QUERY_TIMEOUT_MS: u64 = 60_000;
+
+/// Database steps between two looks at the clock.
+const TIME_CHECK_STEPS: std::ffi::c_int = 10_000;
+
+/// The query time limit from `PYLON_QUERY_TIMEOUT_MS`. Read once. 0 and
+/// unreadable values fall back to the default.
+fn query_timeout() -> std::time::Duration {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*LIMIT.get_or_init(|| {
+        std::env::var("PYLON_QUERY_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_QUERY_TIMEOUT_MS)
+    }))
+}
+
+/// A read connection that stops a query after [`query_timeout`]. The limit
+/// ends when the guard is dropped. An in-memory database has one connection
+/// for reads and writes, which gets no limit.
+pub(crate) struct TimedReadConn<'a> {
+    conn: ReadConnGuard<'a>,
+    expired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<'a> TimedReadConn<'a> {
+    fn new(mut conn: ReadConnGuard<'a>, limit: std::time::Duration) -> Result<Self, RuntimeError> {
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let ReadConnGuard::Pooled(pooled) = &mut conn {
+            let started = std::time::Instant::now();
+            let flag = Arc::clone(&expired);
+            pooled
+                .progress_handler(
+                    TIME_CHECK_STEPS,
+                    Some(move || {
+                        let over = started.elapsed() >= limit;
+                        if over {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        over
+                    }),
+                )
+                .map_err(|e| RuntimeError {
+                    code: "QUERY_FAILED".into(),
+                    message: format!("Could not set the query time limit: {e}"),
+                })?;
+        }
+        Ok(Self { conn, expired })
+    }
+
+    /// `result`, or `QUERY_TIMEOUT` when the time limit stopped the query. A
+    /// stopped query can look like one with fewer rows, so check each result.
+    pub(crate) fn within_time<T>(
+        &self,
+        result: Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        if self.expired.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(RuntimeError {
+                code: "QUERY_TIMEOUT".into(),
+                message: format!(
+                    "The query took longer than {} ms. Add an index or a narrower filter, or raise PYLON_QUERY_TIMEOUT_MS.",
+                    query_timeout().as_millis()
+                ),
+            });
+        }
+        result
+    }
+}
+
+impl std::ops::Deref for TimedReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Drop for TimedReadConn<'_> {
+    fn drop(&mut self) {
+        if let ReadConnGuard::Pooled(pooled) = &mut self.conn {
+            if let Err(e) = pooled.progress_handler(0, None::<fn() -> bool>) {
+                tracing::warn!("[sqlite] could not clear the query time limit: {e}");
+            }
         }
     }
 }
@@ -1515,12 +1635,12 @@ impl Runtime {
             if !has_value {
                 continue;
             }
-            *row =
-                self.maybe_encrypt_row(&event.entity, row)
-                    .map_err(|e| pylon_http::DataError {
-                        code: e.code,
-                        message: e.message,
-                    })?;
+            *row = self
+                .maybe_encrypt_row(&event.entity, None, row)
+                .map_err(|e| pylon_http::DataError {
+                    code: e.code,
+                    message: e.message,
+                })?;
         }
         Ok(())
     }
@@ -1689,11 +1809,22 @@ impl Runtime {
         let mut unreadable = false;
         let result: Result<Vec<pylon_sync::ChangeEvent>, pylon_http::DataError> =
             pg.store.with_client(|c| {
+                // The sizes come first, so a page of large rows is not read
+                // whole. The first event is always in the page.
                 let rows = c
                     .query(
-                        "SELECT seq, entity, row_id, kind, data, prev_data, ts \
-                         FROM pylon_change_log WHERE seq > $1 ORDER BY seq ASC LIMIT $2",
-                        &[&(since as i64), &(limit as i64)],
+                        "WITH page AS ( \
+                             SELECT seq, ROW_NUMBER() OVER (ORDER BY seq) AS n, \
+                                    SUM(COALESCE(pg_column_size(data), 0) \
+                                        + COALESCE(pg_column_size(prev_data), 0)) \
+                                        OVER (ORDER BY seq) AS running \
+                             FROM (SELECT seq, data, prev_data FROM pylon_change_log \
+                                   WHERE seq > $1 ORDER BY seq LIMIT $2) next \
+                         ) \
+                         SELECT l.seq, l.entity, l.row_id, l.kind, l.data, l.prev_data, l.ts \
+                         FROM page JOIN pylon_change_log l USING (seq) \
+                         WHERE page.n = 1 OR page.running <= $3 ORDER BY l.seq",
+                        &[&(since as i64), &(limit as i64), &MAX_LOG_PAGE_BYTES],
                     )
                     .map_err(|e| pylon_http::DataError {
                         code: "PG_CHANGE_LOG_PULL_FAILED".into(),
@@ -1768,23 +1899,74 @@ impl Runtime {
         })
     }
 
-    /// The last number any server committed to `pylon_change_log`.
-    /// `None` on a backend mismatch or a failed read. See
-    /// [`pylon_sync::ChangeLogStore::head`].
-    pub fn pg_change_log_head(&self) -> Option<u64> {
+    /// The key that seals page cursors. See
+    /// [`pylon_sync::ChangeLogStore::cursor_key`].
+    pub(crate) fn change_log_cursor_key(&self) -> Result<[u8; 32], RuntimeError> {
+        if let Some(pg) = self.pg_backend() {
+            return pg
+                .store
+                .with_client(pylon_storage::change_log::pg_cursor_key)
+                .map_err(data_err_to_runtime);
+        }
+        Ok(pylon_storage::change_log::sqlite_cursor_key(
+            &*self.lock_read_conn()?,
+        )?)
+    }
+
+    /// Remove the rows from the logged events of a purged user. See
+    /// [`pylon_sync::ChangeLogStore::redact`].
+    pub(crate) fn redact_change_log(
+        &self,
+        redaction: &pylon_sync::LogRedaction<'_>,
+    ) -> Result<u64, RuntimeError> {
+        use pylon_storage::change_log as log;
+        let mut redacted = 0;
+        // Again after each pass: a write that began before the purge can log
+        // an event during one.
+        for _ in 0..MAX_REDACT_PASSES {
+            let found = match self.pg_backend() {
+                Some(pg) => pg.store.with_client(|c| log::pg_redactable(c, redaction)),
+                None => log::sqlite_redactable(&*self.lock_read_conn()?, redaction),
+            }?;
+            if found.is_empty() {
+                return Ok(redacted);
+            }
+            match self.pg_backend() {
+                Some(pg) => redacted += pg.store.with_client(|c| log::pg_redact(c, &found))?,
+                None => {
+                    for batch in found.chunks(log::REDACT_BATCH) {
+                        redacted += log::sqlite_redact(&*self.lock_conn_pub()?, batch)?;
+                    }
+                }
+            }
+        }
+        Err(RuntimeError {
+            code: "CHANGE_LOG_REDACT_INCOMPLETE".into(),
+            message: "new changes of the user kept arriving; run the purge again".into(),
+        })
+    }
+
+    /// The last number any server committed to `pylon_change_log`, and how
+    /// many redactions ran. `None` on a backend mismatch or a failed read.
+    /// See [`pylon_sync::ChangeLogStore::head`].
+    pub fn pg_change_log_head(&self) -> Option<(u64, u64)> {
         let RuntimeBackend::Postgres(pg) = &self.backend else {
             return None;
         };
-        let result: Result<i64, pylon_http::DataError> = pg.store.with_client(|c| {
-            c.query_one("SELECT seq FROM pylon_change_head WHERE id = 1", &[])
-                .map(|row| row.get(0))
-                .map_err(|e| pylon_http::DataError {
-                    code: "PG_CHANGE_HEAD_READ_FAILED".into(),
-                    message: e.to_string(),
-                })
+        let result: Result<(i64, i64), pylon_http::DataError> = pg.store.with_client(|c| {
+            c.query_one(
+                "SELECT seq, COALESCE((SELECT redactions FROM pylon_change_state \
+                 WHERE id = 1), 0) FROM pylon_change_head WHERE id = 1",
+                &[],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .map_err(|e| pylon_http::DataError {
+                code: "PG_CHANGE_HEAD_READ_FAILED".into(),
+                message: e.to_string(),
+            })
         });
         match result {
-            Ok(seq) => Some(seq.max(0) as u64),
+            Ok((seq, redactions)) => Some((seq.max(0) as u64, redactions.max(0) as u64)),
             Err(e) => {
                 tracing::warn!("[change_log] head read failed: {}", e.message);
                 None
@@ -2070,6 +2252,7 @@ impl Runtime {
             )
             .map_err(|e| unavailable(&e))?;
         let mut out = Vec::new();
+        let mut bytes = 0;
         for row in rows {
             let Some(event) = row
                 .map_err(|e| unavailable(&e))?
@@ -2085,7 +2268,11 @@ impl Runtime {
                 );
                 return Err(StoreReadError::Unreadable);
             };
+            bytes += pylon_sync::event_bytes(&event) as i64;
             out.push(event);
+            if bytes >= MAX_LOG_PAGE_BYTES {
+                break;
+            }
         }
         Ok(out)
     }
@@ -2723,7 +2910,7 @@ impl Runtime {
             .crdt_store()
             .has_snapshot(conn, &ent.name, id)
             .map_err(|e| RuntimeError {
-                code: "CRDT_SNAPSHOT_FAILED".into(),
+                code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                 message: format!("read the snapshot of {} {id}: {e}", ent.name),
             })?;
         if has_doc && !self.crdt_reconcile_pending(conn, &ent.name, id) {
@@ -2748,7 +2935,7 @@ impl Runtime {
                 .crdt_store()
                 .held_fields(conn, &ent.name, id, &fields)
                 .map_err(|e| RuntimeError {
-                    code: "CRDT_SNAPSHOT_FAILED".into(),
+                    code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                     message: format!("read the doc of {} {id}: {e}", ent.name),
                 })?;
             let mut values = missing_values(&fields, &held, &row);
@@ -2792,7 +2979,7 @@ impl Runtime {
                 message: e.message,
             })?;
         let err = |e: loro_store::LoroStoreError| pylon_http::DataError {
-            code: "CRDT_SNAPSHOT_FAILED".into(),
+            code: e.code_or("CRDT_SNAPSHOT_FAILED"),
             message: format!("read the doc of {} {id}: {e}", ent.name),
         };
         // The cached doc is checked against the stored version first (another
@@ -2835,7 +3022,7 @@ impl Runtime {
                         pg_row_for_doc(c, ent, &fields, id)
                     })
                     .map_err(|e| pylon_http::DataError {
-                        code: "CRDT_APPLY_FAILED".into(),
+                        code: e.code_or("CRDT_APPLY_FAILED"),
                         message: format!("seed the doc of {} {id}: {e}", ent.name),
                     })
             })?;
@@ -2858,7 +3045,7 @@ impl Runtime {
             .crdt_store()
             .has_snapshot(conn, &ent.name, id)
             .map_err(|e| RuntimeError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("read the snapshot of {} {id}: {e}", ent.name),
             })?;
         if has_doc {
@@ -2874,7 +3061,7 @@ impl Runtime {
             .crdt_store()
             .project(conn, &ent.name, id, fields)
             .map_err(|e| RuntimeError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("read the doc of {} {id}: {e}", ent.name),
             })?;
         Ok((has_doc, Some(before)))
@@ -2899,7 +3086,7 @@ impl Runtime {
             .crdt_store()
             .project(conn, &ent.name, id, fields)
             .map_err(|e| RuntimeError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("read the doc of {} {id}: {e}", ent.name),
             })?;
         let null = serde_json::Value::Null;
@@ -2939,7 +3126,7 @@ impl Runtime {
                 .crdt_store()
                 .held_fields(conn, &ent.name, id, fields)
                 .map_err(|e| RuntimeError {
-                    code: "CRDT_APPLY_FAILED".into(),
+                    code: e.code_or("CRDT_APPLY_FAILED"),
                     message: format!("read the doc of {} {id}: {e}", ent.name),
                 })?,
         };
@@ -2999,7 +3186,7 @@ impl Runtime {
             .crdt_store()
             .has_snapshot(conn, &ent.name, id)
             .map_err(|e| RuntimeError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("read the snapshot of {} {id}: {e}", ent.name),
             })?;
         if !has_doc {
@@ -3031,7 +3218,7 @@ impl Runtime {
         let held = store
             .held_fields(conn, &ent.name, id, fields)
             .map_err(|e| RuntimeError {
-                code: "CRDT_SNAPSHOT_FAILED".into(),
+                code: e.code_or("CRDT_SNAPSHOT_FAILED"),
                 message: format!("read the doc of {} {id}: {e}", ent.name),
             })?;
         let values = if held.len() == fields.len() {
@@ -3274,6 +3461,7 @@ impl Runtime {
     pub(crate) fn maybe_encrypt_row(
         &self,
         entity: &str,
+        row_id: Option<&str>,
         data: &serde_json::Value,
     ) -> Result<serde_json::Value, RuntimeError> {
         let fields = match self.encrypted_fields.get(entity) {
@@ -3293,12 +3481,12 @@ impl Runtime {
         };
         let mut out = data.clone();
         let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        encryption::encrypt_row_fields(key, entity, &mut out, &field_refs).map_err(|e| {
-            RuntimeError {
+        encryption::encrypt_row_fields(key, entity, row_id, &mut out, &field_refs).map_err(
+            |e| RuntimeError {
                 code: "ENCRYPTION_FAILED".into(),
                 message: e.to_string(),
-            }
-        })?;
+            },
+        )?;
         Ok(out)
     }
 
@@ -3309,13 +3497,18 @@ impl Runtime {
     ///    and unknown; otherwise pass `data` through untouched).
     /// 2. Validate `maxLength` against plaintext values before encryption.
     /// 1. Validate that every field name exists in the entity schema.
-    /// 2. Validate `maxLength` against plaintext UTF-8 lengths.
+    /// 2. Refuse the NUL character, which Postgres cannot store, and
+    ///    validate `maxLength` against plaintext UTF-8 lengths.
     /// 3. Canonicalize `datetime` fields to UTC RFC 3339.
     /// 4. Encrypt `encrypted: true` fields via AEAD.
     /// 5. Validate `vector(dims)` field shapes and finiteness.
+    ///
+    /// `row_id` is the row an update writes. An insert passes `None`; its
+    /// row holds the id ([`Self::with_id_for_encryption`]).
     pub(crate) fn prepare_write_payload<'a>(
         &self,
         entity: &str,
+        row_id: Option<&str>,
         data: &'a serde_json::Value,
         require_entity: bool,
     ) -> Result<std::borrow::Cow<'a, serde_json::Value>, RuntimeError> {
@@ -3334,16 +3527,34 @@ impl Runtime {
                 }
             }
         }
+        refuse_nul(ent, data)?;
         validate_field_lengths(ent, data)?;
         let mut current = match canonicalize_datetime_fields(ent, data) {
             Some(v) => std::borrow::Cow::Owned(v),
             None => std::borrow::Cow::Borrowed(data),
         };
         if self.encrypted_fields.contains_key(entity) {
-            current = std::borrow::Cow::Owned(self.maybe_encrypt_row(entity, &current)?);
+            current = std::borrow::Cow::Owned(self.maybe_encrypt_row(entity, row_id, &current)?);
         }
         validate_vector_fields(ent, &current)?;
         Ok(current)
+    }
+
+    /// `data` with a new id, for an insert into an entity with encrypted
+    /// fields: encryption binds each value to the id. `None` when nothing
+    /// needs to change.
+    pub(crate) fn with_id_for_encryption(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
+        if !self.encrypted_fields.contains_key(entity) || !data.is_object() {
+            return Ok(None);
+        }
+        let id = resolve_or_generate_id(data)?;
+        let mut row = data.clone();
+        row["id"] = serde_json::Value::String(id);
+        Ok(Some(row))
     }
 
     /// Read-boundary row normalization, called on every read path
@@ -3380,7 +3591,8 @@ impl Runtime {
     }
 
     /// Re-encrypt every encrypted field value that is not sealed with the
-    /// current key (v1 values and values sealed with a previous key).
+    /// current key (v1 values and values sealed with a previous key) or not
+    /// bound to its row.
     /// Reads `batch` rows at a time per entity.
     ///
     /// Each value is replaced only if it still holds the ciphertext that
@@ -3414,7 +3626,7 @@ impl Runtime {
                         let Some(old) = row.get(field).and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        if !key.needs_rotation(old) {
+                        if !key.needs_reseal(old, entity, field, Some(id)) {
                             continue;
                         }
                         let plain = match key.decrypt(old, entity, field, Some(id)) {
@@ -3763,6 +3975,9 @@ impl Runtime {
             let result = pg
                 .store
                 .with_transaction_raw(|tx| -> Result<bool, RuntimeError> {
+                    // The document before the row, as every CRDT write.
+                    pylon_storage::pg_tx_store::lock_crdt_row(tx, entity, id)
+                        .map_err(|e| query_err(e.to_string()))?;
                     let current: Option<Option<String>> = tx
                         .query_opt(&select, &[&id])
                         .map_err(|e| query_err(e.to_string()))?
@@ -4092,7 +4307,9 @@ impl Runtime {
         } else {
             data
         };
-        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let with_id = self.with_id_for_encryption(entity, data)?;
+        let data = with_id.as_ref().unwrap_or(data);
+        let prepared = self.prepare_write_payload(entity, None, data, true)?;
         let data: &serde_json::Value = &prepared;
         if let Some(pg) = self.pg_backend() {
             // `json` fields: pre-serialize to TEXT for the PG SQL
@@ -4127,7 +4344,7 @@ impl Runtime {
                         pg.crdt
                             .apply_patch(tx, entity, &id, &crdt_fields, data)
                             .map_err(|e| RuntimeError {
-                                code: "CRDT_APPLY_FAILED".into(),
+                                code: e.code_or("CRDT_APPLY_FAILED"),
                                 message: format!("crdt write {entity}/{id}: {e}"),
                             })?;
                         pylon_storage::pg_tx_store::tx_insert(tx, &self.manifest, entity, &row)
@@ -4182,7 +4399,7 @@ impl Runtime {
                 sb.crdt
                     .apply_patch(&conn, entity, &id, &crdt_fields, data)
                     .map_err(|e| RuntimeError {
-                        code: "CRDT_APPLY_FAILED".into(),
+                        code: e.code_or("CRDT_APPLY_FAILED"),
                         message: format!("crdt write {entity}/{id}: {e}"),
                     })?;
             }
@@ -4274,9 +4491,13 @@ impl Runtime {
 
         let fields = ent.fields.as_slice();
 
-        let mut result = stmt
-            .query_row(rusqlite::params![id], |row| Ok(row_to_json(row, fields)))
-            .ok();
+        let mut result = rusqlite::OptionalExtension::optional(
+            stmt.query_row(rusqlite::params![id], |row| Ok(row_to_json(row, fields))),
+        )
+        .map_err(|e| RuntimeError {
+            code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+            message: format!("Read of {entity}/{id} failed: {e}"),
+        })?;
         if let Some(r) = result.as_mut() {
             self.normalize_row_on_read(entity, r);
         }
@@ -4572,7 +4793,7 @@ impl Runtime {
     ) -> Result<bool, RuntimeError> {
         let matches =
             |row: &serde_json::Value| expected.is_none_or(|expected| row_matches(row, expected));
-        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let prepared = self.prepare_write_payload(entity, Some(id), data, true)?;
         let data: &serde_json::Value = &prepared;
         if let Some(pg) = self.pg_backend() {
             let ent = self.require_entity(entity)?;
@@ -4621,7 +4842,7 @@ impl Runtime {
                             .crdt
                             .apply_patch_locked(tx, entity, id, crdt_fields, &row, data)
                             .map_err(|e| RuntimeError {
-                                code: "CRDT_APPLY_FAILED".into(),
+                                code: e.code_or("CRDT_APPLY_FAILED"),
                                 message: format!("crdt update {entity}/{id}: {e}"),
                             })?;
                         let written = pylon_storage::pg_tx_store::tx_update_locked(
@@ -4725,7 +4946,7 @@ impl Runtime {
                     .crdt
                     .apply_patch(&conn, entity, id, &crdt_fields, data)
                     .map_err(|e| RuntimeError {
-                        code: "CRDT_APPLY_FAILED".into(),
+                        code: e.code_or("CRDT_APPLY_FAILED"),
                         message: format!("crdt write {entity}/{id}: {e}"),
                     })?;
                 corrections = crdt_container_corrections(&crdt_fields, data, &projected);
@@ -4833,7 +5054,7 @@ impl Runtime {
                     .with_transaction_raw(|tx| -> Result<bool, RuntimeError> {
                         pg_loro_store::delete_row_records(tx, entity, id).map_err(|e| {
                             RuntimeError {
-                                code: "CRDT_SIDECAR_DELETE_FAILED".into(),
+                                code: e.code_or("CRDT_SIDECAR_DELETE_FAILED"),
                                 message: format!("delete pg crdt snapshot {entity}/{id}: {e}"),
                             }
                         })?;
@@ -4983,7 +5204,7 @@ impl Runtime {
         self.crdt_store()
             .delete_row(conn, entity, id)
             .map_err(|e| RuntimeError {
-                code: "CRDT_SIDECAR_DELETE_FAILED".into(),
+                code: e.code_or("CRDT_SIDECAR_DELETE_FAILED"),
                 message: format!("delete crdt snapshot {entity}/{id}: {e}"),
             })
     }
@@ -5020,10 +5241,17 @@ impl Runtime {
         );
         let fields = ent.fields.as_slice();
 
-        let mut result = conn.prepare_cached(&sql).ok().and_then(|mut stmt| {
-            stmt.query_row(rusqlite::params![value], |row| Ok(row_to_json(row, fields)))
-                .ok()
-        });
+        let mut result = conn
+            .prepare_cached(&sql)
+            .and_then(|mut stmt| {
+                rusqlite::OptionalExtension::optional(
+                    stmt.query_row(rusqlite::params![value], |row| Ok(row_to_json(row, fields))),
+                )
+            })
+            .map_err(|e| RuntimeError {
+                code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+                message: format!("Lookup of {entity} by {field} failed: {e}"),
+            })?;
         if let Some(r) = result.as_mut() {
             self.normalize_row_on_read(entity, r);
         }
@@ -5077,7 +5305,7 @@ impl Runtime {
         entity: &str,
         filter: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, RuntimeError> {
-        self.query_filtered_inner(entity, filter, None)
+        self.query_filtered_inner(entity, filter, None, &mut |_| Ok(()))
     }
 
     /// [`Runtime::query_filtered`], pushing down an additional `RowFilter`
@@ -5089,14 +5317,17 @@ impl Runtime {
         filter: &serde_json::Value,
         row_filter: &pylon_kernel::row_filter::RowFilter,
     ) -> Result<Vec<serde_json::Value>, RuntimeError> {
-        self.query_filtered_inner(entity, filter, Some(row_filter))
+        self.query_filtered_inner(entity, filter, Some(row_filter), &mut |_| Ok(()))
     }
 
+    /// `take` gets each row as it is read, and an error of it ends the read.
+    /// With a `row_filter` on Postgres it gets none.
     fn query_filtered_inner(
         &self,
         entity: &str,
         filter: &serde_json::Value,
         row_filter: Option<&pylon_kernel::row_filter::RowFilter>,
+        take: &mut dyn FnMut(&serde_json::Value) -> Result<(), pylon_storage::StorageError>,
     ) -> Result<Vec<serde_json::Value>, RuntimeError> {
         // `$search` reads the FTS index; while it is being built it would
         // miss rows.
@@ -5110,7 +5341,7 @@ impl Runtime {
                 Some(rf) => pylon_http::DataStore::query_filtered_with_row_filter(
                     &pg.store, entity, filter, rf,
                 ),
-                None => pylon_http::DataStore::query_filtered(&pg.store, entity, filter),
+                None => pg.store.query_filtered_while(entity, filter, take),
             }
             .map_err(data_err_to_runtime)?;
             // Decrypt `field.encrypted()` columns, same as get_by_id/list/lookup
@@ -5122,7 +5353,7 @@ impl Runtime {
         }
         let ent = self.require_entity(entity)?;
         self.require_auto_fts(ent, filter)?;
-        let conn = self.lock_read_conn()?;
+        let conn = self.lock_timed_read_conn()?;
 
         let fields = ent.fields.as_slice();
         let (sql, values) = build_filtered_sql_with_row_filter(
@@ -5141,22 +5372,27 @@ impl Runtime {
             message: format!("Failed to prepare filtered query: {e}"),
         })?;
 
+        let query_err = |e: rusqlite::Error| RuntimeError {
+            code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+            message: format!("Filtered query failed: {e}"),
+        };
         let rows = stmt
             .query_map(param_refs.as_slice(), |row| Ok(row_to_json(row, fields)))
-            .map_err(|e| RuntimeError {
-                code: "QUERY_FAILED".into(),
-                message: format!("Filtered query failed: {e}"),
-            })?;
-
-        let mut result = Vec::new();
-        for row in rows {
-            if let Ok(mut val) = row {
-                // Decrypt `field.encrypted()` columns — see the PG branch above
-                // and get_by_id/list/lookup. normalize_row_on_read self-guards, so
-                // entities with no encrypted fields pay nothing.
-                self.normalize_row_on_read(entity, &mut val);
-                result.push(val);
-            }
+            .map_err(query_err)
+            .and_then(|rows| {
+                rows.map(|row| {
+                    let row = row.map_err(query_err)?;
+                    take(&row).map_err(graph_too_large)?;
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()
+            });
+        let mut result = conn.within_time(rows)?;
+        for row in &mut result {
+            // Decrypt `field.encrypted()` columns — see the PG branch above
+            // and get_by_id/list/lookup. normalize_row_on_read self-guards, so
+            // entities with no encrypted fields pay nothing.
+            self.normalize_row_on_read(entity, row);
         }
         Ok(result)
     }
@@ -5208,14 +5444,14 @@ impl Runtime {
         )?;
         let params: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|value| value.as_ref()).collect();
-        let conn = self.lock_read_conn()?;
+        let conn = self.lock_timed_read_conn()?;
         let result = conn
             .prepare_cached(&format!("SELECT COUNT(*) FROM ({sql}) AS pylon_count"))
             .and_then(|mut statement| statement.query_row(params.as_slice(), |row| row.get(0)));
-        result.map_err(|error| RuntimeError {
+        conn.within_time(result.map_err(|error| RuntimeError {
             code: "QUERY_FAILED".into(),
             message: format!("Filtered count failed: {error}"),
-        })
+        }))
     }
 
     /// Return whether at least one row matches `filter`, without decoding or
@@ -5230,8 +5466,8 @@ impl Runtime {
             return pylon_http::DataStore::exists_matching(&pg.store, entity, filter)
                 .map_err(data_err_to_runtime);
         }
-        let conn = self.lock_read_conn()?;
-        self.exists_matching_with_conn(&conn, entity, filter)
+        let conn = self.lock_timed_read_conn()?;
+        conn.within_time(self.exists_matching_with_conn(&conn, entity, filter))
     }
 
     /// [`Runtime::exists_matching`] on a given SQLite connection, so an
@@ -5279,8 +5515,8 @@ impl Runtime {
             return pylon_http::DataStore::count_matching(&pg.store, entity, filter)
                 .map_err(data_err_to_runtime);
         }
-        let conn = self.lock_read_conn()?;
-        self.count_matching_with_conn(&conn, entity, filter)
+        let conn = self.lock_timed_read_conn()?;
+        conn.within_time(self.count_matching_with_conn(&conn, entity, filter))
     }
 
     /// `$search` reads the FTS index. While the index is being built it
@@ -5347,17 +5583,20 @@ impl Runtime {
     /// Execute a graph-style query.
     ///
     /// Input: `{ "User": { "where": { "email": "..." }, "include": { "posts": {} } } }`
-    /// Returns nested results following relations.
+    /// Returns nested results following relations. An include that cannot be
+    /// read fails the query.
     pub fn query_graph(
         &self,
         query: &serde_json::Value,
     ) -> Result<serde_json::Value, RuntimeError> {
+        use pylon_storage::graph::is_misdeclared_relation;
         let obj = query.as_object().ok_or_else(|| RuntimeError {
             code: "INVALID_QUERY".into(),
             message: "Graph query must be a JSON object".into(),
         })?;
 
         let mut results = serde_json::Map::new();
+        let mut budget = pylon_storage::graph::GraphBudget::from_env();
 
         for (entity_name, query_opts) in obj {
             let _ent = self.require_entity(entity_name)?;
@@ -5430,9 +5669,16 @@ impl Runtime {
                         // One-to-many: children whose `rel.field` matches the
                         // parent's `rel.field`. Bucket by that same join key.
                         let filter = serde_json::json!({ &rel.field: { "$in": &fks } });
-                        let related = match self.query_filtered(&rel.target, &filter) {
+                        let mut reader = budget.reader();
+                        let related = match self.query_filtered_inner(
+                            &rel.target,
+                            &filter,
+                            None,
+                            &mut |row| reader.take(row),
+                        ) {
                             Ok(r) => r,
-                            Err(_) => continue, // matches old: a failed child query left the field unset
+                            Err(e) if is_misdeclared_relation(&e.code) => continue,
+                            Err(e) => return Err(e),
                         };
                         let mut buckets: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
                         for child in related {
@@ -5444,30 +5690,52 @@ impl Runtime {
                                 buckets.entry(k).or_default().push(child);
                             }
                         }
+                        let sizes: HashMap<&str, u64> = buckets
+                            .iter()
+                            .map(|(fk, children)| {
+                                let size =
+                                    children.iter().map(pylon_storage::graph::json_size).sum();
+                                (fk.as_str(), size)
+                            })
+                            .collect();
                         for (row, fk) in rows.iter_mut().zip(&parent_keys) {
                             if let Some(fk) = fk {
-                                let mine = buckets.get(fk).cloned().unwrap_or_default();
-                                row[rel_name.as_str()] = serde_json::Value::Array(mine);
+                                let children =
+                                    buckets.get(fk).map(Vec::as_slice).unwrap_or_default();
+                                let size = sizes.get(fk.as_str()).copied().unwrap_or_default();
+                                budget
+                                    .charge(children.len() as u64, size)
+                                    .map_err(graph_too_large)?;
+                                row[rel_name.as_str()] =
+                                    serde_json::Value::Array(children.to_vec());
                             }
                         }
                     } else {
                         // Many-to-one / one-to-one: child keyed by its `id`.
                         let filter = serde_json::json!({ "id": { "$in": &fks } });
-                        let related = match self.query_filtered(&rel.target, &filter) {
+                        let mut reader = budget.reader();
+                        let related = match self.query_filtered_inner(
+                            &rel.target,
+                            &filter,
+                            None,
+                            &mut |row| reader.take(row),
+                        ) {
                             Ok(r) => r,
-                            Err(_) => continue,
+                            Err(e) if is_misdeclared_relation(&e.code) => continue,
+                            Err(e) => return Err(e),
                         };
-                        let mut by_id: HashMap<String, serde_json::Value> = HashMap::new();
+                        let mut by_id: HashMap<String, (u64, serde_json::Value)> = HashMap::new();
                         for child in related {
                             if let Some(id) =
                                 child.get("id").and_then(|v| v.as_str()).map(String::from)
                             {
-                                by_id.insert(id, child);
+                                by_id.insert(id, (pylon_storage::graph::json_size(&child), child));
                             }
                         }
                         for (row, fk) in rows.iter_mut().zip(&parent_keys) {
                             if let Some(fk) = fk {
-                                if let Some(child) = by_id.get(fk) {
+                                if let Some((size, child)) = by_id.get(fk) {
+                                    budget.charge(1, *size).map_err(graph_too_large)?;
                                     // Only assign on a match — same as the old
                                     // get_by_id, which left the field unset on None.
                                     row[rel_name.as_str()] = child.clone();
@@ -5507,7 +5775,9 @@ impl Runtime {
         } else {
             data
         };
-        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let with_id = self.with_id_for_encryption(entity, data)?;
+        let data = with_id.as_ref().unwrap_or(data);
+        let prepared = self.prepare_write_payload(entity, None, data, true)?;
         let data: &serde_json::Value = &prepared;
         let id = resolve_or_generate_id(data)?;
 
@@ -5529,7 +5799,7 @@ impl Runtime {
             self.crdt_store()
                 .apply_patch(conn, entity, &id, &crdt_fields, data)
                 .map_err(|e| RuntimeError {
-                    code: "CRDT_APPLY_FAILED".into(),
+                    code: e.code_or("CRDT_APPLY_FAILED"),
                     message: format!("crdt seed {entity}/{id}: {e}"),
                 })?;
         }
@@ -5594,7 +5864,7 @@ impl Runtime {
         id: &str,
         data: &serde_json::Value,
     ) -> Result<bool, RuntimeError> {
-        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let prepared = self.prepare_write_payload(entity, Some(id), data, true)?;
         self.update_prepared_with_conn(conn, entity, id, &prepared)
     }
 
@@ -5669,7 +5939,7 @@ impl Runtime {
                 .crdt_store()
                 .apply_patch(conn, entity, id, crdt_fields, data)
                 .map_err(|e| RuntimeError {
-                    code: "CRDT_APPLY_FAILED".into(),
+                    code: e.code_or("CRDT_APPLY_FAILED"),
                     message: format!("crdt write {entity}/{id}: {e}"),
                 })?;
             if let Some(corrections) = crdt_container_corrections(crdt_fields, data, &projected) {
@@ -5861,10 +6131,17 @@ impl Runtime {
             quote_ident(field)
         );
         let fields = ent.fields.as_slice();
-        let mut row = conn.prepare_cached(&sql).ok().and_then(|mut stmt| {
-            stmt.query_row(rusqlite::params![value], |row| Ok(row_to_json(row, fields)))
-                .ok()
-        });
+        let mut row = conn
+            .prepare_cached(&sql)
+            .and_then(|mut stmt| {
+                rusqlite::OptionalExtension::optional(
+                    stmt.query_row(rusqlite::params![value], |row| Ok(row_to_json(row, fields))),
+                )
+            })
+            .map_err(|e| RuntimeError {
+                code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+                message: format!("Lookup of {entity} by {field} failed: {e}"),
+            })?;
         if let Some(r) = row.as_mut() {
             self.normalize_row_on_read(entity, r);
         }
@@ -5999,7 +6276,7 @@ impl Runtime {
                 .map_err(data_err_to_runtime);
         }
         let ent = self.require_entity(entity)?;
-        let conn = self.lock_read_conn()?;
+        let conn = self.lock_timed_read_conn()?;
         let obj = spec.as_object().ok_or_else(|| RuntimeError {
             code: "INVALID_QUERY".into(),
             message: "aggregate spec must be an object".into(),
@@ -6154,12 +6431,14 @@ impl Runtime {
             format!(" GROUP BY {}", group_by.join(", "))
         };
 
+        // One group over the limit is enough to know that there are too many.
         let sql = format!(
-            "SELECT {} FROM {}{}{}",
+            "SELECT {} FROM {}{}{} LIMIT {}",
             full_select.join(", "),
             quote_ident(entity),
             where_sql,
-            group_sql
+            group_sql,
+            pylon_kernel::util::query_max_limit().saturating_add(1)
         );
 
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -6196,17 +6475,16 @@ impl Runtime {
                 }
                 Ok(serde_json::Value::Object(obj))
             })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
             .map_err(|e| RuntimeError {
                 code: "QUERY_FAILED".into(),
                 message: format!("Aggregate failed: {e}"),
-            })?;
-
-        let mut result = Vec::new();
-        for row in rows {
-            if let Ok(val) = row {
-                result.push(val);
-            }
-        }
+            });
+        let result = conn.within_time(rows)?;
+        pylon_kernel::util::check_group_count(result.len()).map_err(|message| RuntimeError {
+            code: "TOO_MANY_GROUPS".into(),
+            message,
+        })?;
         Ok(serde_json::json!({ "rows": result }))
     }
 
@@ -6255,6 +6533,12 @@ impl Runtime {
             })?;
             Ok(ReadConnGuard::Write(guard))
         }
+    }
+
+    /// [`Self::lock_read_conn`] with the time limit for client queries. The
+    /// wait for a free connection does not count.
+    pub(crate) fn lock_timed_read_conn(&self) -> Result<TimedReadConn<'_>, RuntimeError> {
+        TimedReadConn::new(self.lock_read_conn()?, query_timeout())
     }
 
     /// Force-flush + truncate the WAL on the main write connection. Called
@@ -6658,7 +6942,7 @@ fn rotate_sealed_values(
         let Some(old) = obj.get(field).and_then(|v| v.as_str()) else {
             continue;
         };
-        if !key.needs_rotation(old) {
+        if !key.needs_reseal(old, entity, field, id.as_deref()) {
             continue;
         }
         let plain = match key.decrypt(old, entity, field, id.as_deref()) {
@@ -6789,6 +7073,31 @@ pub(crate) fn validate_field_lengths(
 ) -> Result<(), RuntimeError> {
     match ent.max_length_violation(data) {
         Some(message) => Err(field_too_long(message)),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a text or JSON value that holds the NUL character. Postgres
+/// stores it in no text or JSON column, so SQLite refuses it too: an app
+/// can then move its data to Postgres.
+pub(crate) fn refuse_nul(
+    ent: &pylon_kernel::ManifestEntity,
+    data: &serde_json::Value,
+) -> Result<(), RuntimeError> {
+    let Some(obj) = data.as_object() else {
+        return Ok(());
+    };
+    match obj
+        .iter()
+        .find(|(_, value)| pylon_kernel::util::holds_nul(value))
+    {
+        Some((field, _)) => Err(RuntimeError {
+            code: "INVALID_TEXT".into(),
+            message: format!(
+                "\"{field}\" on \"{}\" holds the NUL character (U+0000). Remove it.",
+                ent.name
+            ),
+        }),
         None => Ok(()),
     }
 }
@@ -11468,6 +11777,29 @@ mod tests {
         client.join().unwrap();
     }
 
+    /// A child that starts while a connection is open does not keep the
+    /// connection open after the server closes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_process_does_not_inherit_an_accepted_connection() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (stream, _) = accept_tcp(&listener).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(stream);
+        let end = client.read(&mut [0u8; 1]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(end.unwrap(), 0);
+    }
+
     /// The fix's core guarantee: an accept loop built on `accept_tcp` keeps
     /// running through a burst of connections that abort immediately — the
     /// exact churn that made libstd's asserting accept panic on macOS
@@ -12197,11 +12529,11 @@ mod write_preprocessing_tests {
         // 1. Unknown entity: rejected when require_entity=true, passed through when false.
         let payload = serde_json::json!({ "label": "ok" });
         let err = rt
-            .prepare_write_payload("Missing", &payload, true)
+            .prepare_write_payload("Missing", None, &payload, true)
             .unwrap_err();
         assert_eq!(err.code, "ENTITY_NOT_FOUND");
         let passthrough = rt
-            .prepare_write_payload("Missing", &payload, false)
+            .prepare_write_payload("Missing", None, &payload, false)
             .unwrap();
         assert_eq!(passthrough.as_ref(), &payload);
 
@@ -12212,7 +12544,7 @@ mod write_preprocessing_tests {
             "updatedAt": "2026-04-29T16:28:34Z",
         });
         let err = rt
-            .prepare_write_payload("Record", &unknown_field, true)
+            .prepare_write_payload("Record", None, &unknown_field, true)
             .unwrap_err();
         assert_eq!(err.code, "INVALID_COLUMN");
         assert!(err.message.contains("updatedAt"), "got: {}", err.message);
@@ -12224,7 +12556,7 @@ mod write_preprocessing_tests {
             "occurredAt": "2026-04-29T16:28:34+02:00",
         });
         let err = rt
-            .prepare_write_payload("Record", &over_length, true)
+            .prepare_write_payload("Record", None, &over_length, true)
             .unwrap_err();
         assert_eq!(err.code, "FIELD_TOO_LONG");
 
@@ -12237,7 +12569,9 @@ mod write_preprocessing_tests {
             "occurredAt": "2026-04-29T16:28:34+02:00",
             "embedding": [0.25, 0.75],
         });
-        let prepared = rt.prepare_write_payload("Record", &valid, true).unwrap();
+        let prepared = rt
+            .prepare_write_payload("Record", None, &valid, true)
+            .unwrap();
         assert_eq!(prepared["label"], "keep-me");
         assert_eq!(prepared["occurredAt"], "2026-04-29T14:28:34.000Z");
         let ct = prepared["secret"].as_str().expect("encrypted string");
@@ -12259,7 +12593,7 @@ mod write_preprocessing_tests {
             "embedding": [1.0, 2.0, 3.0],
         });
         let err = rt
-            .prepare_write_payload("Record", &bad_vec, true)
+            .prepare_write_payload("Record", None, &bad_vec, true)
             .unwrap_err();
         assert_eq!(err.code, "VECTOR_INVALID");
     }
@@ -12498,6 +12832,74 @@ mod exists_matching_tests {
             .query_filtered_with_row_filter("Task", &serde_json::json!({}), &RowFilter::Nothing)
             .unwrap();
         assert!(empty.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod counted_read_tests {
+    use super::*;
+
+    /// The reader of a query ends it, before the rest of the rows is in
+    /// memory.
+    fn check(rt: &Runtime) {
+        for n in 0..10 {
+            rt.insert("CountedRow", &serde_json::json!({ "n": n }))
+                .unwrap();
+        }
+        let filter = serde_json::json!({ "$order": { "n": "asc" } });
+        let read = |max: usize| {
+            let mut seen = 0;
+            let rows = rt.query_filtered_inner("CountedRow", &filter, None, &mut |row| {
+                assert_eq!(row["n"], seen);
+                seen += 1;
+                if seen <= max {
+                    return Ok(());
+                }
+                Err(pylon_storage::StorageError {
+                    code: "GRAPH_TOO_LARGE".into(),
+                    message: "full".into(),
+                })
+            });
+            (rows.map(|rows| rows.len()).map_err(|e| e.code), seen)
+        };
+        assert_eq!(read(3), (Err("GRAPH_TOO_LARGE".into()), 4));
+        assert_eq!(read(10), (Ok(10), 10));
+    }
+
+    fn manifest() -> AppManifest {
+        AppManifest {
+            entities: vec![ManifestEntity {
+                name: "CountedRow".into(),
+                fields: vec![ManifestField {
+                    name: "n".into(),
+                    field_type: "int".into(),
+                    ..Default::default()
+                }],
+                crdt: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reader_ends_a_sqlite_query() {
+        check(&Runtime::in_memory(manifest()).unwrap());
+    }
+
+    #[test]
+    fn a_reader_ends_a_postgres_query() {
+        let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+            return;
+        };
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS \"CountedRow\";
+                 CREATE TABLE \"CountedRow\" (id TEXT PRIMARY KEY, n BIGINT);",
+            )
+            .unwrap();
+        check(&Runtime::open_postgres(&url, manifest()).unwrap());
     }
 }
 

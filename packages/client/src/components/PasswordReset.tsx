@@ -18,6 +18,8 @@ export interface ForgotPasswordProps {
 	signInUrl?: string;
 	/** Override headline. */
 	title?: ReactNode;
+	/** Token of your CAPTCHA widget. Required when the server has a CAPTCHA. */
+	captchaToken?: string;
 	className?: string;
 }
 
@@ -30,6 +32,7 @@ export interface ForgotPasswordProps {
 export function ForgotPassword({
 	signInUrl = "/sign-in",
 	title = "Reset your password",
+	captchaToken,
 	className,
 }: ForgotPasswordProps) {
 	const [email, setEmail] = useState("");
@@ -42,7 +45,7 @@ export function ForgotPassword({
 		setError(null);
 		setPending(true);
 		try {
-			await requestPasswordReset(email);
+			await requestPasswordReset(email, captchaToken);
 			setSent(true);
 		} catch (err) {
 			setError(messageFromError(err));

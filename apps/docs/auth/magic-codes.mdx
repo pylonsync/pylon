@@ -129,7 +129,7 @@ A correct code clears the count for that email. The count is stored in the auth 
 
 ### Repeated sends
 
-A second request while a code is less than 5 minutes old sends the same code again, so another person cannot replace the code that the user types in. Pylon sends at most one email a minute to an address. After 5 sends in an hour, it sends one every 5 minutes.
+A second request while a code is less than 5 minutes old sends the same code again, so another person cannot replace the code that the user types in. Pylon sends at most one email a minute to an address. After 5 sends in an hour, it sends one every 5 minutes. The same limits apply to sign-in links (`/api/auth/magic-link/send`).
 
 ## Configuring email delivery
 

@@ -69,6 +69,24 @@ fn postgres_logged_events_keep_payloads_and_a_failed_batch_uses_no_number() {
         .collect();
     let logged: Vec<_> = events.iter().map(|e| (e.seq, e.row_id.clone())).collect();
     assert_eq!(changed, logged);
+    // A page of large rows ends early, with at least one event.
+    let mut large: Vec<_> = (1..=3).map(event).collect();
+    for e in &mut large {
+        // Random text, which the database cannot compress.
+        let text: String = (0..160_000)
+            .map(|_| format!("{:032x}", rand::random::<u128>()))
+            .collect();
+        e.data = Some(json!({ "text": text }));
+        e.prev_data = None;
+    }
+    runtime
+        .in_transaction(&mut |tx| tx.log_changes(&mut large))
+        .unwrap();
+    let page = runtime
+        .pg_change_log_pull_range(large[0].seq - 1, 3)
+        .unwrap();
+    assert_eq!(page, large[..1]);
+
     let nulls = client
         .query(
             "SELECT data IS NULL, data = 'null'::jsonb FROM pylon_change_log \
@@ -207,10 +225,7 @@ fn postgres_mutation_crdt_documents_exclude_server_only_vectors() {
         .retain(|field| field.name != "embedding");
     drop(runtime);
     let reopened = Runtime::open_postgres(&url, public_schema).unwrap();
-    assert!(DataStore::has_private_crdt_history(
-        &reopened,
-        "CrdtVectorNote"
-    ));
+    assert!(DataStore::has_private_crdt_history(&reopened, "CrdtVectorNote").unwrap());
     assert!(pylon_router::supports_crdt_replication(
         reopened.manifest(),
         &reopened.manifest().auth.user,
@@ -232,12 +247,12 @@ fn postgres_running_instances_read_new_history_restrictions() {
             .unwrap()
             .as_nanos()
     );
-    assert!(!DataStore::has_private_crdt_history(&old, &name));
+    assert!(!DataStore::has_private_crdt_history(&old, &name).unwrap());
     let mut schema = AppManifest::default();
     schema.auth.user.entity = name.clone();
     let new = Runtime::open_postgres(&url, schema).unwrap();
-    assert!(DataStore::has_private_crdt_history(&new, &name));
-    assert!(DataStore::has_private_crdt_history(&old, &name));
+    assert!(DataStore::has_private_crdt_history(&new, &name).unwrap());
+    assert!(DataStore::has_private_crdt_history(&old, &name).unwrap());
 }
 
 /// A server of this version does not start on a database that the old

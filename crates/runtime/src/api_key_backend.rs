@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use pylon_auth::api_key::{ApiKey, ApiKeyBackend};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 const SQLITE_TABLE: &str = "_pylon_api_keys";
 const PG_TABLE: &str = "_pylon_api_keys";
@@ -128,8 +128,11 @@ impl ApiKeyBackend for SqliteApiKeyBackend {
             .map_err(|e| format!("api-key persist failed: {e}"))
     }
 
-    fn get(&self, id: &str) -> Option<ApiKey> {
-        let guard = self.conn.lock().ok()?;
+    fn get(&self, id: &str) -> Result<Option<ApiKey>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "api-key store lock poisoned".to_string())?;
         guard
             .query_row(
                 &format!(
@@ -139,20 +142,22 @@ impl ApiKeyBackend for SqliteApiKeyBackend {
                 rusqlite::params![id],
                 row_to_key,
             )
-            .ok()
+            .optional()
+            .map_err(|e| format!("api-key lookup failed: {e}"))
     }
 
-    fn delete(&self, id: &str) -> bool {
-        let Ok(guard) = self.conn.lock() else {
-            return false;
-        };
+    fn delete_owned(&self, id: &str, user_id: &str) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "api-key store lock poisoned".to_string())?;
         guard
             .execute(
-                &format!("DELETE FROM {SQLITE_TABLE} WHERE id = ?1"),
-                rusqlite::params![id],
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE id = ?1 AND user_id = ?2"),
+                rusqlite::params![id, user_id],
             )
             .map(|n| n > 0)
-            .unwrap_or(false)
+            .map_err(|e| format!("api-key delete failed: {e}"))
     }
 
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
@@ -168,22 +173,22 @@ impl ApiKeyBackend for SqliteApiKeyBackend {
             .map_err(|e| format!("sqlite delete_for_user failed: {e}"))
     }
 
-    fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
-        let Ok(guard) = self.conn.lock() else {
-            return vec![];
-        };
-        let mut stmt = match guard.prepare(&format!(
-            "SELECT id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at
-             FROM {SQLITE_TABLE} WHERE user_id = ?1 ORDER BY created_at DESC"
-        )) {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        let iter = match stmt.query_map(rusqlite::params![user_id], row_to_key) {
-            Ok(it) => it,
-            Err(_) => return vec![],
-        };
-        iter.filter_map(|r| r.ok()).collect()
+    fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKey>, String> {
+        let failed = |e: rusqlite::Error| format!("api-key list failed: {e}");
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "api-key store lock poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(&format!(
+                "SELECT id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at
+                 FROM {SQLITE_TABLE} WHERE user_id = ?1 ORDER BY created_at DESC"
+            ))
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map(rusqlite::params![user_id], row_to_key)
+            .map_err(failed)?;
+        rows.collect::<Result<_, _>>().map_err(failed)
     }
 
     fn touch(&self, id: &str, now: u64) {
@@ -319,8 +324,8 @@ mod pg {
                 .map_err(|e| format!("api-key persist failed: {e}"))
         }
 
-        fn get(&self, id: &str) -> Option<ApiKey> {
-            match self.conn.with_client(|c| {
+        fn get(&self, id: &str) -> Result<Option<ApiKey>, String> {
+            let row = self.conn.with_client(|c| {
                 c.query_opt(
                     &format!(
                         "SELECT id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at
@@ -328,25 +333,18 @@ mod pg {
                     ),
                     &[&id],
                 )
-            }) {
-                Ok(row) => row.map(|r| pg_row_to_key(&r)),
-                Err(e) => {
-                    tracing::warn!("[pg] api-key lookup failed: {e}");
-                    None
-                }
-            }
+            })?;
+            Ok(row.map(|r| pg_row_to_key(&r)))
         }
 
-        fn delete(&self, id: &str) -> bool {
-            match self.conn.with_client(|c| {
-                c.execute(&format!("DELETE FROM {PG_TABLE} WHERE id = $1"), &[&id])
-            }) {
-                Ok(n) => n > 0,
-                Err(e) => {
-                    tracing::warn!("[pg] api-key delete failed: {e}");
-                    false
-                }
-            }
+        fn delete_owned(&self, id: &str, user_id: &str) -> Result<bool, String> {
+            let deleted = self.conn.with_client(|c| {
+                c.execute(
+                    &format!("DELETE FROM {PG_TABLE} WHERE id = $1 AND user_id = $2"),
+                    &[&id, &user_id],
+                )
+            })?;
+            Ok(deleted > 0)
         }
 
         fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
@@ -361,8 +359,8 @@ mod pg {
                 .map_err(|e| format!("pg delete_for_user failed: {e}"))
         }
 
-        fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
-            match self.conn.with_client(|c| {
+        fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKey>, String> {
+            let rows = self.conn.with_client(|c| {
                 c.query(
                     &format!(
                         "SELECT id, user_id, name, prefix, secret_hash, scopes, expires_at, last_used_at, created_at
@@ -370,13 +368,8 @@ mod pg {
                     ),
                     &[&user_id],
                 )
-            }) {
-                Ok(rows) => rows.iter().map(pg_row_to_key).collect(),
-                Err(e) => {
-                    tracing::warn!("[pg] api-key list failed: {e}");
-                    vec![]
-                }
-            }
+            })?;
+            Ok(rows.iter().map(pg_row_to_key).collect())
         }
 
         fn touch(&self, id: &str, now: u64) {
@@ -425,17 +418,36 @@ mod tests {
             created_at: 100,
         };
         backend.put(&key).expect("put");
-        let got = backend.get("key_test").unwrap();
+        let got = backend.get("key_test").unwrap().unwrap();
         assert_eq!(got.user_id, "user_1");
         assert_eq!(got.name, "ci");
         assert_eq!(got.scopes.as_deref(), Some("read"));
         assert_eq!(got.expires_at, Some(123));
         // touch updates last_used_at
         backend.touch("key_test", 999);
-        assert_eq!(backend.get("key_test").unwrap().last_used_at, Some(999));
-        // delete removes
-        assert!(backend.delete("key_test"));
-        assert!(backend.get("key_test").is_none());
+        assert_eq!(
+            backend.get("key_test").unwrap().unwrap().last_used_at,
+            Some(999)
+        );
+        assert_eq!(backend.delete_owned("key_test", "user_2"), Ok(false));
+        assert_eq!(backend.delete_owned("key_test", "user_1"), Ok(true));
+        assert!(backend.get("key_test").unwrap().is_none());
+    }
+
+    /// A broken store is not an empty one: a delete that did not happen must
+    /// not look like one.
+    #[test]
+    fn a_failed_statement_is_an_error() {
+        let backend = SqliteApiKeyBackend::in_memory().unwrap();
+        let conn = backend.conn.lock().unwrap();
+        conn.execute_batch(&format!("DROP TABLE {SQLITE_TABLE}"))
+            .unwrap();
+        drop(conn);
+        assert!(backend.get("k").is_err());
+        assert!(backend.delete_owned("k", "u").is_err());
+        assert!(backend.list_for_user("u").is_err());
+        let store = pylon_auth::api_key::ApiKeyStore::with_backend(Box::new(backend));
+        assert!(store.revoke("k", "u").is_err());
     }
 
     #[test]
@@ -456,7 +468,7 @@ mod tests {
                 })
                 .expect("put");
         }
-        let list = backend.list_for_user("u");
+        let list = backend.list_for_user("u").unwrap();
         // Newest first → "c", "b", "a"
         let names: Vec<_> = list.iter().map(|k| k.name.clone()).collect();
         assert_eq!(names, vec!["c", "b", "a"]);

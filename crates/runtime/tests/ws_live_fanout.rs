@@ -520,18 +520,15 @@ fn private_history_wire_case(remove_field: bool) {
         )
         .unwrap();
     let public_id = old.insert("PublicDoc", &json!({"title":"public"})).unwrap();
-    assert!(!DataStore::has_private_crdt_history(&old, "PrivateDoc"));
+    assert!(!DataStore::has_private_crdt_history(&old, "PrivateDoc").unwrap());
     schema.entities[0].fields[1].server_only = true;
     let private_runtime = Runtime::open(path.to_str().unwrap(), schema.clone()).unwrap();
-    assert!(DataStore::has_private_crdt_history(
-        &private_runtime,
-        "PrivateDoc"
-    ));
+    assert!(DataStore::has_private_crdt_history(&private_runtime, "PrivateDoc").unwrap());
     assert!(
-        DataStore::has_private_crdt_history(&old, "PrivateDoc"),
+        DataStore::has_private_crdt_history(&old, "PrivateDoc").unwrap(),
         "running instances must see restrictions from another instance"
     );
-    assert!(!DataStore::has_private_crdt_history(&old, "PublicDoc"));
+    assert!(!DataStore::has_private_crdt_history(&old, "PublicDoc").unwrap());
     drop(old);
     drop(private_runtime);
     if remove_field {
@@ -543,10 +540,7 @@ fn private_history_wire_case(remove_field: bool) {
         ));
     }
     let runtime = Arc::new(Runtime::open(path.to_str().unwrap(), schema).unwrap());
-    assert!(DataStore::has_private_crdt_history(
-        runtime.as_ref(),
-        "PrivateDoc"
-    ));
+    assert!(DataStore::has_private_crdt_history(runtime.as_ref(), "PrivateDoc").unwrap());
     let snapshot = DataStore::crdt_snapshot(runtime.as_ref(), "PrivateDoc", &private_id)
         .unwrap()
         .unwrap();

@@ -41,7 +41,7 @@ export type ButtonProps = Omit<
  * (`data-pending`) until the Promise settles, so the action cannot run twice.
  *
  * To render a link with the look of a button, pass the link to `render`:
- * `<Button render={<a href="/studio/logout" />}>Sign out</Button>`.
+ * `<Button render={<a href="/studio/health" />}>Health</Button>`.
  */
 function Button({ className, variant, size, ...props }: ButtonProps) {
 	return (

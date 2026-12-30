@@ -276,15 +276,23 @@ impl PhoneCodeBackend for SqlitePhoneCodeBackend {
         Ok(deleted == 1)
     }
 
-    fn put_attempts(&self, phone: &str, attempts: u32) {
-        if let Ok(guard) = self.conn.lock() {
-            if let Err(e) = guard.execute(
-                "UPDATE _pylon_phone_codes SET attempts = ?2 WHERE phone = ?1",
-                rusqlite::params![phone, attempts as i64],
-            ) {
-                tracing::error!(error = %e, "[phone-code] SQLite put_attempts failed");
-            }
-        }
+    fn take_attempt(
+        &self,
+        phone: &str,
+        code: &str,
+        max: u32,
+        now_unix_secs: u64,
+    ) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite mutex poisoned: {e}"))?
+            .execute(
+                "UPDATE _pylon_phone_codes SET attempts = attempts + 1
+                 WHERE phone = ?1 AND code = ?2 AND attempts < ?3 AND expires_at > ?4",
+                rusqlite::params![phone, code, max, now_unix_secs as i64],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite take_attempt failed: {e}"))
     }
 
     fn prune_expired(&self, now_unix_secs: u64) {
@@ -477,15 +485,23 @@ mod pg {
             Ok(deleted == 1)
         }
 
-        fn put_attempts(&self, phone: &str, attempts: u32) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    "UPDATE _pylon_phone_codes SET attempts = $2 WHERE phone = $1",
-                    &[&phone, &(attempts as i64)],
-                )
-            }) {
-                tracing::warn!("[phone-code] PG put_attempts failed: {e}");
-            }
+        fn take_attempt(
+            &self,
+            phone: &str,
+            code: &str,
+            max: u32,
+            now_unix_secs: u64,
+        ) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        "UPDATE _pylon_phone_codes SET attempts = attempts + 1
+                         WHERE phone = $1 AND code = $2 AND attempts < $3 AND expires_at > $4",
+                        &[&phone, &code, &i64::from(max), &(now_unix_secs as i64)],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg take_attempt failed: {e}"))
         }
 
         fn prune_expired(&self, now_unix_secs: u64) {
@@ -534,9 +550,17 @@ mod tests {
         );
         assert_eq!(b.get("+15551234567").unwrap(), Some(pc.clone()));
 
-        b.put_attempts("+15551234567", 3);
+        let now = 1_700_000_020;
+        assert_eq!(b.take_attempt(&pc.phone, "000000", 2, now), Ok(false));
+        assert_eq!(
+            b.take_attempt(&pc.phone, &pc.code, 2, pc.expires_at),
+            Ok(false)
+        );
+        assert_eq!(b.take_attempt(&pc.phone, &pc.code, 2, now), Ok(true));
+        assert_eq!(b.take_attempt(&pc.phone, &pc.code, 2, now), Ok(true));
+        assert_eq!(b.take_attempt(&pc.phone, &pc.code, 2, now), Ok(false));
         let updated = b.get("+15551234567").unwrap().unwrap();
-        assert_eq!(updated.attempts, 3);
+        assert_eq!(updated.attempts, 2);
         assert_eq!(updated.issued_at, 1_700_000_000);
 
         // Once the throttle window elapses, ON CONFLICT(phone) DO UPDATE succeeds.

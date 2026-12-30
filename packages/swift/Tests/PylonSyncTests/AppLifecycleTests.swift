@@ -456,6 +456,8 @@ final class AppLifecycleTests: XCTestCase {
             }
             return try await inner.loadAllRows()
         }
+        func saveIdentity(_ userId: String?) async throws { try await inner.saveIdentity(userId) }
+        func loadIdentity() async throws -> (known: Bool, userId: String?) { try await inner.loadIdentity() }
         func loadCursor() async throws -> SyncCursor? { try await inner.loadCursor() }
         func saveCursor(_ cursor: SyncCursor) async throws { try await inner.saveCursor(cursor) }
         func persist(_ change: ChangeEvent) async throws { try await inner.persist(change) }
@@ -536,6 +538,7 @@ final class AppLifecycleTests: XCTestCase {
         defer { try? FileManager.default.removeItem(atPath: path) }
         let persistence = try SlowStartPersistence(path: path)
         try await persistence.inner.saveCursor(SyncCursor(last_seq: 77))
+        try await persistence.inner.saveIdentity("u1")
         let server = Server()
         let sockets = Sockets()
         let engine = await makeEngine(server, sockets, persistence: persistence)

@@ -2315,7 +2315,12 @@ export async function _doBuildInner(
   const precompress = opts.precompress ?? process.env.NODE_ENV !== "development";
   if (precompress) {
     const zlib: any = await import("node:zlib");
-    const { files, bytes, brotliBytes } = precompressBuild(fs, path, zlib.default ?? zlib, outdir);
+    const { files, bytes, brotliBytes } = await precompressBuild(
+      fs,
+      path,
+      zlib.default ?? zlib,
+      outdir,
+    );
     if (files > 0) {
       // eslint-disable-next-line no-console
       console.log(

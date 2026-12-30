@@ -37,6 +37,10 @@ export const OrgMember = entity("OrgMember", {
   // Custom fields:
   title: field.string().optional(),
   department: field.string().optional(),
+}, {
+  // One membership per user and organization. Keep this index: Pylon checks for
+  // a membership before it adds one, and the index also covers your own writes.
+  indexes: [{ name: "org_user", fields: ["orgId", "userId"], unique: true }],
 });
 
 // REQUIRED fields: id (auto), orgId, email, role, invitedBy,
@@ -120,13 +124,14 @@ All endpoints are under `/api/auth/`. Org management requires a session. API-key
 | `/orgs` | POST | any session | Create an org; caller becomes Owner |
 | `/orgs` | GET | any session | List orgs the caller belongs to |
 | `/orgs/:id` | GET | any member | Org details + caller's role |
-| `/orgs/:id` | DELETE | Owner | Delete the org |
+| `/orgs/:id` | DELETE | Owner | Delete the org (see [Deleting an org](#deleting-an-org)) |
 | `/orgs/:id/members` | GET | any member | List members |
 | `/orgs/:id/members/:user_id` | PUT | Owner/Admin | Change role (see [Owners](#owners)) |
 | `/orgs/:id/members/:user_id` | DELETE | Owner/Admin (or self) | Remove member (see [Owners](#owners)) |
 | `/orgs/:id/invites` | POST | Owner/Admin | Send email invite |
 | `/orgs/:id/invites` | GET | Owner/Admin | List pending invites |
 | `/orgs/:id/invites/:invite_id` | DELETE | Owner/Admin | Revoke pending invite |
+| `/invites/:token/accept` | GET | none | Page with an Accept button, for the link in the email |
 | `/invites/:token/accept` | POST | invited user | Accept an invite |
 | `/invites/mine` | GET | verified email | Pending invites for the caller's email |
 | `/invites/by-id/:id/accept` | POST | verified email | Accept an invite without the token |
@@ -165,6 +170,14 @@ Response:
 ```
 
 Pylon adds the caller as `Owner` in the same transaction as the org: if either row cannot be written, neither is. `created_by` is set to the caller's user id and cannot change.
+
+A guest cannot create an org or send an invite (`403 GUEST_NOT_ALLOWED`). A name has 200 characters at most (`400 NAME_TOO_LONG`).
+
+## Deleting an org
+
+`DELETE /orgs/:id` deletes the org, its members and its invites in one transaction. It then deletes the SSO and SAML configuration of the org and ends the access of the former members on their open connections. Your own entities stay: delete the rows of the org in your app.
+
+If the answer is `503 SSO_CONFIG_DELETE_FAILED`, the org is gone but its SSO configuration is not. The owner sends the same request again to finish.
 
 ## Listing user's orgs
 
@@ -210,7 +223,7 @@ Pylon sends the email through the auth email transport (`PYLON_AUTH_EMAIL_*`, fa
 
 ### The invite email
 
-The email links to `/api/auth/invites/<token>/accept` by default. A browser that opens it while signed in accepts the invite and lands on `/?invite=accepted`. A signed-out browser goes to `/login?next=...` and comes back to accept after sign-in.
+The email links to `/api/auth/invites/<token>/accept` by default. A browser that opens it while signed in shows a page with the name of the org and an Accept button. The button accepts the invite and opens `/?invite=accepted`. A signed-out browser goes to `/login?next=...` and comes back to the page after sign-in. Opening the link alone accepts nothing, so mail scanners cannot use it up.
 
 To send invitees to your own page instead, set `PYLON_INVITE_URL`. `{token}` in it is replaced with the invite token; without `{token}`, Pylon appends `token=` as a query parameter. A path is joined to the app's public URL.
 
@@ -227,7 +240,9 @@ PYLON_EMAIL_APP_NAME=Miles
 PYLON_EMAIL_TEMPLATE_ORG_INVITE_SUBJECT="Join {{org_name}} on {{app_name}}"
 ```
 
-One user can send 100 invites an hour (`PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR`), and one IP address 30 a minute (`PYLON_AUTH_INVITE_IP_PER_MIN`). Over a limit, the answer is `429 RATE_LIMITED`.
+One user can send 100 invites an hour (`PYLON_AUTH_INVITE_ACCOUNT_PER_HOUR`), and one IP address 30 a minute (`PYLON_AUTH_INVITE_IP_PER_MIN`). One address gets 5 invites an hour at most, from all orgs together (`PYLON_AUTH_INVITE_RECIPIENT_PER_HOUR`). Over a limit, the answer is `429 RATE_LIMITED`.
+
+An org has one pending invite for each address: a new invite replaces the old one, and the old link stops working. An org can have 500 pending invites. After that, the answer is `409 TOO_MANY_PENDING_INVITES` until invites are accepted, revoked or expire.
 
 Invites are:
 

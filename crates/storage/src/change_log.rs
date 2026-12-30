@@ -20,9 +20,13 @@
 //! next bootstrap moves the head above those numbers and keeps the gap
 //! floor. The holes that server left are then above the floor, so a client
 //! with a cursor before one of them resyncs.
+//!
+//! A one-row state table holds what the servers of one app share about the
+//! log besides its numbers: the key that seals page cursors, and on Postgres
+//! how many redactions ran (see [`LogRedaction`]).
 
 use pylon_http::DataError;
-use pylon_sync::ChangeEvent;
+use pylon_sync::{ChangeEvent, LogRedaction};
 
 /// The head row after bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +39,35 @@ pub struct Head {
     /// It never moves up: retention can prune events above it, and a raised
     /// floor would make those look like holes.
     pub gap_floor: u64,
+}
+
+/// Events to redact in one transaction.
+pub const REDACT_BATCH: usize = 500;
+
+/// A key as the state table stores it.
+fn new_cursor_key() -> String {
+    use rand::RngCore;
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read a key the state table stores.
+pub fn parse_cursor_key(stored: &str) -> Result<[u8; 32], DataError> {
+    let mut key = [0u8; 32];
+    let valid = stored.len() == 64 && stored.is_ascii();
+    for (i, byte) in key.iter_mut().enumerate().filter(|_| valid) {
+        *byte = u8::from_str_radix(&stored[i * 2..i * 2 + 2], 16)
+            .map_err(|e| data_error("CURSOR_KEY_INVALID", e.to_string()))?;
+    }
+    if valid {
+        Ok(key)
+    } else {
+        Err(data_error(
+            "CURSOR_KEY_INVALID",
+            "the stored cursor key is not 32 bytes of hex".into(),
+        ))
+    }
 }
 
 fn data_error(code: &str, message: String) -> DataError {
@@ -64,7 +97,16 @@ pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result
          CREATE TABLE IF NOT EXISTS _pylon_change_head (\
          id INTEGER PRIMARY KEY CHECK (id = 1),\
          seq INTEGER NOT NULL,\
-         gap_floor INTEGER NOT NULL);",
+         gap_floor INTEGER NOT NULL);\
+         CREATE TABLE IF NOT EXISTS _pylon_change_state (\
+         id INTEGER PRIMARY KEY CHECK (id = 1),\
+         cursor_key TEXT NOT NULL);",
+    )
+    .map_err(err)?;
+    conn.execute(
+        "INSERT INTO _pylon_change_state (id, cursor_key) VALUES (1, ?1) \
+         ON CONFLICT (id) DO NOTHING",
+        [new_cursor_key()],
     )
     .map_err(err)?;
     conn.execute(
@@ -94,6 +136,80 @@ pub fn sqlite_head(conn: &rusqlite::Connection) -> Result<Head, DataError> {
     .map_err(|e| data_error("SQLITE_CHANGE_HEAD_READ_FAILED", e.to_string()))
 }
 
+/// The key that seals page cursors.
+pub fn sqlite_cursor_key(conn: &rusqlite::Connection) -> Result<[u8; 32], DataError> {
+    let stored: String = conn
+        .query_row(
+            "SELECT cursor_key FROM _pylon_change_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| data_error("SQLITE_CURSOR_KEY_READ_FAILED", e.to_string()))?;
+    parse_cursor_key(&stored)
+}
+
+/// The numbers of the events in `redaction` that still hold a row, oldest
+/// first. Reads the whole log.
+pub fn sqlite_redactable(
+    conn: &rusqlite::Connection,
+    redaction: &LogRedaction<'_>,
+) -> Result<Vec<i64>, DataError> {
+    let err = |e: rusqlite::Error| data_error("SQLITE_CHANGE_LOG_REDACT_FAILED", e.to_string());
+    // The byte search skips the JSON parse of a row without the id.
+    let names_user = |column: &str| {
+        let fields: Vec<String> = redaction
+            .fields
+            .iter()
+            .map(|field| format!("json_extract(CAST({column} AS TEXT), '$.\"{field}\"') = ?1"))
+            .collect();
+        format!(
+            "({column} IS NOT NULL AND instr({column}, ?2) > 0 AND \
+             CASE WHEN json_valid(CAST({column} AS TEXT)) THEN ({}) ELSE 1 END)",
+            fields.join(" OR ")
+        )
+    };
+    let (data, prev) = (names_user("data"), names_user("prev_data"));
+    let sql = format!(
+        "SELECT seq FROM _pylon_change_log \
+         WHERE (data IS NOT NULL OR prev_data IS NOT NULL) AND (\
+         (entity = ?3 AND row_id = ?1) OR {data} OR {prev} \
+         OR (entity, row_id) IN \
+         (SELECT entity, row_id FROM _pylon_change_log WHERE kind = 'delete' AND {data})) \
+         ORDER BY seq"
+    );
+    let escaped = serde_json::Value::from(redaction.user_id).to_string();
+    let needle = escaped.as_bytes()[1..escaped.len() - 1].to_vec();
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let seqs = stmt
+        .query_map(
+            rusqlite::params![redaction.user_id, needle, redaction.user_entity],
+            |row| row.get(0),
+        )
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(seqs)
+}
+
+/// Remove the rows from the logged events `seqs`, and keep the events: a
+/// client that is behind still learns that each row changed. Pass at most
+/// [`REDACT_BATCH`] numbers, so writers wait only for a short time.
+pub fn sqlite_redact(conn: &rusqlite::Connection, seqs: &[i64]) -> Result<u64, DataError> {
+    let list = serde_json::Value::from(seqs).to_string();
+    conn.execute(
+        "UPDATE _pylon_change_log SET data = NULL, prev_data = NULL \
+         WHERE seq IN (SELECT value FROM json_each(?1))",
+        [list],
+    )
+    .map(|redacted| redacted as u64)
+    .map_err(|e| data_error("SQLITE_CHANGE_LOG_REDACT_FAILED", e.to_string()))
+}
+
+/// [`pg_write_error`] on SQLite.
+fn sqlite_write_error(code: &'static str, e: rusqlite::Error) -> DataError {
+    data_error(crate::sqlite::sqlite_write_code(&e, code), e.to_string())
+}
+
 /// Number `events` in order from `_pylon_change_head`, without keeping
 /// them in `_pylon_change_log`. For a database that nothing reads the log
 /// back from (an in-memory one: it restarts empty). Call inside an open
@@ -116,7 +232,7 @@ pub fn sqlite_number(
             [events.len() as i64],
             |row| row.get(0),
         )
-        .map_err(|e| data_error("SQLITE_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?;
+        .map_err(|e| sqlite_write_error("SQLITE_CHANGE_HEAD_UPDATE_FAILED", e))?;
     let first = last as u64 - events.len() as u64 + 1;
     for (event, seq) in events.iter_mut().zip(first..) {
         event.seq = seq;
@@ -141,7 +257,7 @@ pub fn sqlite_append(
              (seq, entity, row_id, kind, data, prev_data, timestamp) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
-        .map_err(|e| data_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
+        .map_err(|e| sqlite_write_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e))?;
     let encode = |v: &Option<serde_json::Value>| {
         v.as_ref()
             .map(serde_json::to_vec)
@@ -158,7 +274,7 @@ pub fn sqlite_append(
             encode(&event.prev_data)?,
             event.timestamp,
         ])
-        .map_err(|e| data_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
+        .map_err(|e| sqlite_write_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e))?;
     }
     Ok(())
 }
@@ -194,6 +310,17 @@ fn pg_error_detail(e: &postgres::Error) -> String {
         src = s.source();
     }
     detail
+}
+
+/// The error of a failed write to the log: the code of a temporary failure
+/// when the write can pass if tried again, else `code`.
+#[cfg(feature = "postgres-live")]
+fn pg_write_error(code: &str, e: postgres::Error) -> DataError {
+    let e = crate::pg_tx_store::pg_err_to_data(e);
+    if e.code == "PG_TX_QUERY_FAILED" {
+        return e;
+    }
+    data_error(code, e.message)
 }
 
 /// Move an existing head above the numbers an older server used: those in
@@ -277,7 +404,17 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
          CREATE TABLE IF NOT EXISTS pylon_change_head (\
          id SMALLINT PRIMARY KEY CHECK (id = 1),\
          seq BIGINT NOT NULL,\
-         gap_floor BIGINT NOT NULL);",
+         gap_floor BIGINT NOT NULL);\
+         CREATE TABLE IF NOT EXISTS pylon_change_state (\
+         id SMALLINT PRIMARY KEY CHECK (id = 1),\
+         cursor_key TEXT NOT NULL,\
+         redactions BIGINT NOT NULL DEFAULT 0);",
+    )
+    .map_err(err)?;
+    tx.execute(
+        "INSERT INTO pylon_change_state (id, cursor_key) VALUES (1, $1) \
+         ON CONFLICT (id) DO NOTHING",
+        &[&new_cursor_key()],
     )
     .map_err(err)?;
     // Last: this locks the log against inserts even when the index exists.
@@ -345,6 +482,74 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
     Ok(started)
 }
 
+/// The key that seals page cursors.
+#[cfg(feature = "postgres-live")]
+pub fn pg_cursor_key(client: &mut impl postgres::GenericClient) -> Result<[u8; 32], DataError> {
+    let stored: String = client
+        .query_one(
+            "SELECT cursor_key FROM pylon_change_state WHERE id = 1",
+            &[],
+        )
+        .map_err(|e| data_error("PG_CURSOR_KEY_READ_FAILED", pg_error_detail(&e)))?
+        .get(0);
+    parse_cursor_key(&stored)
+}
+
+/// [`sqlite_redactable`] on Postgres.
+#[cfg(feature = "postgres-live")]
+pub fn pg_redactable(
+    client: &mut impl postgres::GenericClient,
+    redaction: &LogRedaction<'_>,
+) -> Result<Vec<i64>, DataError> {
+    let names_user = |column: &str| {
+        let fields: Vec<String> = redaction
+            .fields
+            .iter()
+            .map(|field| format!("{column}->>'{field}' = $1"))
+            .collect();
+        format!("({})", fields.join(" OR "))
+    };
+    let (data, prev) = (names_user("data"), names_user("prev_data"));
+    let sql = format!(
+        "SELECT seq FROM pylon_change_log \
+         WHERE (data IS NOT NULL OR prev_data IS NOT NULL) AND (\
+         (entity = $2 AND row_id = $1) OR {data} OR {prev} \
+         OR (entity, row_id) IN \
+         (SELECT entity, row_id FROM pylon_change_log WHERE kind = 'delete' AND {data})) \
+         ORDER BY seq"
+    );
+    let rows = client
+        .query(&sql, &[&redaction.user_id, &redaction.user_entity])
+        .map_err(|e| data_error("PG_CHANGE_LOG_REDACT_FAILED", pg_error_detail(&e)))?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// [`sqlite_redact`] on Postgres. Each batch also raises the redaction count,
+/// which tells the other servers to drop the events they hold in memory.
+#[cfg(feature = "postgres-live")]
+pub fn pg_redact(client: &mut postgres::Client, seqs: &[i64]) -> Result<u64, DataError> {
+    let err = |e: postgres::Error| data_error("PG_CHANGE_LOG_REDACT_FAILED", pg_error_detail(&e));
+    let mut redacted = 0;
+    for batch in seqs.chunks(REDACT_BATCH) {
+        let mut tx = client.transaction().map_err(err)?;
+        tx.execute(
+            "UPDATE pylon_change_state SET redactions = redactions + 1 WHERE id = 1",
+            &[],
+        )
+        .map_err(err)?;
+        // Locks the rows in the order the prune deletes them.
+        redacted += tx
+            .execute(
+                "UPDATE pylon_change_log SET data = NULL, prev_data = NULL WHERE seq IN \
+                 (SELECT seq FROM pylon_change_log WHERE seq = ANY($1) ORDER BY seq FOR UPDATE)",
+                &[&batch],
+            )
+            .map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
+    Ok(redacted)
+}
+
 /// Number `events` in order and insert them into `pylon_change_log` in one
 /// statement. Call as the last statements of an open transaction: the head
 /// row stays locked until COMMIT. Writes nothing for an empty slice.
@@ -369,7 +574,7 @@ pub fn pg_append(
              WHERE id = 1 RETURNING seq",
             &[&n],
         )
-        .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e)))?
+        .map_err(|e| pg_write_error("PG_CHANGE_HEAD_UPDATE_FAILED", e))?
         .get(0);
     let seqs: Vec<i64> = (last - n + 1..=last).collect();
     for (event, seq) in events.iter_mut().zip(&seqs) {
@@ -387,7 +592,7 @@ pub fn pg_append(
          SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::jsonb[], $7::text[])",
         &[&seqs, &entities, &row_ids, &kinds, &data, &prev, &timestamps],
     )
-    .map_err(|e| data_error("PG_CHANGE_LOG_INSERT_FAILED", pg_error_detail(&e)))?;
+    .map_err(|e| pg_write_error("PG_CHANGE_LOG_INSERT_FAILED", e))?;
     Ok(())
 }
 
@@ -408,6 +613,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_write_to_a_locked_log_is_a_temporary_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.db");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        sqlite_bootstrap(&writer, 0).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let err = sqlite_append(&other, &mut [event("a")]).unwrap_err();
+        assert_eq!(err.code, "SQLITE_BUSY", "{err:?}");
+        writer
+            .execute_batch("ROLLBACK; DROP TABLE _pylon_change_log")
+            .unwrap();
+        let err = sqlite_append(&other, &mut [event("a")]).unwrap_err();
+        assert_eq!(err.code, "SQLITE_CHANGE_HEAD_UPDATE_FAILED", "{err:?}");
+    }
+
     fn logged(conn: &rusqlite::Connection) -> Vec<(i64, String)> {
         let mut stmt = conn
             .prepare("SELECT seq, row_id FROM _pylon_change_log ORDER BY seq")
@@ -416,6 +639,88 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn sqlite_cursor_key_stays_the_same() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite_bootstrap(&conn, 0).unwrap();
+        let key = sqlite_cursor_key(&conn).unwrap();
+        assert_ne!(key, [0; 32]);
+        sqlite_bootstrap(&conn, 0).unwrap();
+        assert_eq!(sqlite_cursor_key(&conn).unwrap(), key);
+        assert!(parse_cursor_key("00").is_err());
+        assert!(parse_cursor_key(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn sqlite_redaction_keeps_the_events_and_other_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite_bootstrap(&conn, 0).unwrap();
+        let user = "u\"1";
+        let log = |entity: &str, row_id: &str, kind, data, prev_data| ChangeEvent {
+            entity: entity.into(),
+            kind,
+            data: Some(data),
+            prev_data,
+            ..event(row_id)
+        };
+        use serde_json::json;
+        let mut events = [
+            log("User", user, ChangeKind::Insert, json!({"id": user}), None),
+            // Another owner had this row before the user, who had it when it
+            // was deleted.
+            log(
+                "Note",
+                "n1",
+                ChangeKind::Insert,
+                json!({"userId": "bob"}),
+                None,
+            ),
+            log(
+                "Note",
+                "n1",
+                ChangeKind::Delete,
+                json!({"userId": user}),
+                None,
+            ),
+            // The user gave this row away.
+            log(
+                "Note",
+                "n2",
+                ChangeKind::Update,
+                json!({"userId": "bob"}),
+                Some(json!({"userId": user})),
+            ),
+            // Only mentions the user.
+            log(
+                "Note",
+                "n3",
+                ChangeKind::Insert,
+                json!({"title": user}),
+                None,
+            ),
+        ];
+        sqlite_append(&conn, &mut events).unwrap();
+        let redaction = LogRedaction {
+            user_entity: "User",
+            user_id: user,
+            fields: &["userId", "ownerId"],
+        };
+        let found = sqlite_redactable(&conn, &redaction).unwrap();
+        assert_eq!(found, vec![1, 2, 3, 4]);
+        assert_eq!(sqlite_redact(&conn, &found).unwrap(), 4);
+        assert!(sqlite_redactable(&conn, &redaction).unwrap().is_empty());
+        assert_eq!(logged(&conn).len(), 5);
+        let kept: i64 = conn
+            .query_row(
+                "SELECT seq FROM _pylon_change_log \
+                 WHERE data IS NOT NULL OR prev_data IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 5);
     }
 
     #[test]

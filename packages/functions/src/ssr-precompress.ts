@@ -22,26 +22,41 @@ export interface PrecompressResult {
  * next to every compressible file in `outdir` of at least
  * `MIN_COMPRESS_BYTES`. A copy that is not smaller than the file is not
  * written. Copies left by an earlier build are replaced.
+ *
+ * zlib compresses on its own thread: a build runs in a process that also
+ * serves calls and renders, and quality 11 takes seconds for a few megabytes.
+ * One file at a time, so a small machine keeps its CPU and memory.
  */
-export function precompressBuild(fs: any, path: any, zlib: any, outdir: string): PrecompressResult {
+export async function precompressBuild(
+  fs: any,
+  path: any,
+  zlib: any,
+  outdir: string,
+): Promise<PrecompressResult> {
+  const compress = (method: "brotliCompress" | "gzip", data: Uint8Array, options: unknown) =>
+    new Promise<Uint8Array>((resolve, reject) => {
+      zlib[method](data, options, (err: Error | null, out: Uint8Array) =>
+        err ? reject(err) : resolve(out),
+      );
+    });
   const result: PrecompressResult = { files: 0, bytes: 0, brotliBytes: 0 };
-  const walk = (dir: string) => {
+  const walk = async (dir: string): Promise<void> => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(full);
+        await walk(full);
         continue;
       }
       if (!entry.isFile() || !COMPRESSIBLE.has(path.extname(entry.name))) continue;
       const data: Uint8Array = fs.readFileSync(full);
       if (data.length < MIN_COMPRESS_BYTES) continue;
-      const br: Uint8Array = zlib.brotliCompressSync(data, {
+      const br = await compress("brotliCompress", data, {
         params: {
           [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
           [zlib.constants.BROTLI_PARAM_SIZE_HINT]: data.length,
         },
       });
-      const gz: Uint8Array = zlib.gzipSync(data, { level: 9 });
+      const gz = await compress("gzip", data, { level: 9 });
       let wrote = false;
       for (const [ext, copy] of [
         [".br", br],
@@ -62,6 +77,6 @@ export function precompressBuild(fs: any, path: any, zlib: any, outdir: string):
       }
     }
   };
-  walk(outdir);
+  await walk(outdir);
   return result;
 }

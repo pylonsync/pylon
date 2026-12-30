@@ -212,36 +212,24 @@ pub(super) fn build_http_server(
     Ok(Arc::new(server))
 }
 
-/// Rebuild the HTTP listener after `recv()` returned an error that wasn't a
-/// shutdown — tiny_http gives up its accept loop and drops its listener after
-/// ~64 consecutive `EINVAL`s (e.g. a sustained connection-reset storm on
-/// macOS's `[::]` dual-stack socket), which would otherwise silently kill the
-/// dev server. We re-bind the same port with bounded exponential backoff and
-/// return the new handle. Returns `None` only if a shutdown is requested while
-/// we're retrying.
-pub(super) fn rebuild_with_retry(
-    port: u16,
-    scope: &crate::listen::ListenScope,
-) -> Option<Arc<Server>> {
+/// Bind the port again after every accept task gave up on its listener, with
+/// bounded exponential backoff. `server` stays, so its open connections
+/// continue. Returns early when a shutdown is requested.
+pub(super) fn rebind_with_retry(server: &Server, port: u16, scope: &crate::listen::ListenScope) {
     let mut delay_ms = 50u64;
-    loop {
-        if SHUTDOWN.load(Ordering::Relaxed) {
-            return None;
-        }
-        match build_http_server(port, scope) {
-            Ok(server) => {
-                tracing::warn!(
-                    "HTTP listener rebuilt on port {port} after recv() give-up \
-                     (connection-reset storm or transient accept error)"
-                );
-                return Some(server);
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let bound = crate::listen::bind_listeners(port, scope)
+            .map_err(|e| e.to_string())
+            .and_then(|listeners| server.replace_listeners(listeners));
+        match bound {
+            Ok(()) => {
+                tracing::warn!("HTTP listener replaced on port {port} after accept errors");
+                return;
             }
             Err(e) => {
-                // Bind may transiently fail while the old socket lingers in
-                // TIME_WAIT. Back off (capped at 2s) and keep trying — the dev
-                // server staying up is worth the wait.
+                // The bind can fail for a moment while the old socket closes.
                 tracing::warn!(
-                    "HTTP listener rebuild on port {port} failed ({e}); \
+                    "HTTP listener on port {port} cannot be replaced ({e}); \
                      retrying in {delay_ms}ms"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));

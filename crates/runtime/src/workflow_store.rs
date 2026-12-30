@@ -14,6 +14,68 @@ const WORKFLOW_COLUMNS: &str = "id, name, input, status, output, error, created_
      started_at, completed_at, wake_at, waiting_for, current_step, max_retries, \
      key, wait_deadline, cancel_reason";
 
+/// Why a run was not saved.
+#[derive(Debug)]
+pub struct SaveError {
+    /// The database refuses this value, so the same save fails each time.
+    /// `false` for a failure that can pass, for example a lost connection.
+    pub refused: bool,
+    pub message: String,
+}
+
+impl From<SaveError> for String {
+    fn from(e: SaveError) -> Self {
+        e.message
+    }
+}
+
+fn save_error(what: &'static str) -> impl Fn(rusqlite::Error) -> SaveError {
+    move |e| SaveError {
+        refused: e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig),
+        message: format!("{what}: {e}"),
+    }
+}
+
+/// Every run in any status, with its steps and stored events, read without a
+/// change to the database. Used to copy the store to Postgres.
+pub(crate) fn read_all(conn: &Connection) -> Result<Vec<WorkflowInstance>, String> {
+    let columns: Vec<(&str, &str)> = WORKFLOW_COLUMNS
+        .split(',')
+        .map(str::trim)
+        .map(|name| match name {
+            "key" | "wait_deadline" | "cancel_reason" => (name, "NULL"),
+            _ => (name, name),
+        })
+        .collect();
+    let list = crate::job_store::select_list(conn, "workflows", &columns)?;
+    let has_events = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'workflow_events')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| format!("Schema inspect failed: {e}"))?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {list} FROM workflows ORDER BY created_at ASC"
+        ))
+        .map_err(|e| format!("Prepare failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_workflow(row)))
+        .map_err(|e| format!("Query failed: {e}"))?;
+    let mut workflows = Vec::new();
+    for row in rows {
+        let mut wf = row.map_err(|e| format!("Query failed: {e}"))?;
+        wf.steps = load_steps(conn, &wf.id)?;
+        if has_events {
+            wf.pending_events = load_events(conn, &wf.id)?;
+        }
+        workflows.push(wf);
+    }
+    Ok(workflows)
+}
+
 /// SQLite-backed persistent storage for workflow instances.
 pub struct WorkflowStore {
     conn: Mutex<Connection>,
@@ -120,14 +182,14 @@ impl WorkflowStore {
     }
 
     /// Save a workflow instance (insert or update), including all steps.
-    pub fn save(&self, wf: &WorkflowInstance) -> Result<(), String> {
+    pub fn save(&self, wf: &WorkflowInstance) -> Result<(), SaveError> {
         let mut guard = self.conn.lock().unwrap();
         // One transaction: the row, its steps, and its inbox are rewritten
         // together, so a crash mid-save cannot drop buffered events or
         // step history.
         let conn = guard
             .transaction()
-            .map_err(|e| format!("Begin workflow save failed: {e}"))?;
+            .map_err(save_error("Begin workflow save failed"))?;
 
         conn.execute(
             "INSERT OR REPLACE INTO workflows \
@@ -154,7 +216,7 @@ impl WorkflowStore {
                 wf.cancel_reason,
             ],
         )
-        .map_err(|e| format!("Save workflow failed: {e}"))?;
+        .map_err(save_error("Save workflow failed"))?;
 
         // The engine is the only writer in SQLite mode and saves the whole
         // inbox, so replace it like the steps.
@@ -162,7 +224,7 @@ impl WorkflowStore {
             "DELETE FROM workflow_events WHERE workflow_id = ?1",
             rusqlite::params![wf.id],
         )
-        .map_err(|e| format!("Delete events failed: {e}"))?;
+        .map_err(save_error("Delete events failed"))?;
         for ev in &wf.pending_events {
             conn.execute(
                 "INSERT INTO workflow_events (workflow_id, seq, event, data, received_at) \
@@ -175,7 +237,7 @@ impl WorkflowStore {
                     ev.received_at
                 ],
             )
-            .map_err(|e| format!("Insert event failed: {e}"))?;
+            .map_err(save_error("Insert event failed"))?;
         }
 
         // Replace all steps: delete then re-insert.
@@ -183,7 +245,7 @@ impl WorkflowStore {
             "DELETE FROM workflow_steps WHERE workflow_id = ?1",
             rusqlite::params![wf.id],
         )
-        .map_err(|e| format!("Delete steps failed: {e}"))?;
+        .map_err(save_error("Delete steps failed"))?;
 
         let mut stmt = conn
             .prepare(
@@ -192,7 +254,7 @@ impl WorkflowStore {
                   started_at, completed_at, duration_ms, retry_count) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
-            .map_err(|e| format!("Prepare step insert failed: {e}"))?;
+            .map_err(save_error("Prepare step insert failed"))?;
 
         for (i, step) in wf.steps.iter().enumerate() {
             stmt.execute(rusqlite::params![
@@ -208,12 +270,12 @@ impl WorkflowStore {
                 step.duration_ms.map(|v| v as i64),
                 step.retry_count,
             ])
-            .map_err(|e| format!("Insert step failed: {e}"))?;
+            .map_err(save_error("Insert step failed"))?;
         }
         drop(stmt);
 
         conn.commit()
-            .map_err(|e| format!("Commit workflow save failed: {e}"))
+            .map_err(save_error("Commit workflow save failed"))
     }
 
     /// Load a workflow instance by ID, including its steps.
@@ -238,28 +300,6 @@ impl WorkflowStore {
             }
             None => Ok(None),
         }
-    }
-
-    /// Load every workflow run in any status, with its steps and stored
-    /// events. Used to copy the store to Postgres.
-    pub fn load_all(&self) -> Result<Vec<WorkflowInstance>, String> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {WORKFLOW_COLUMNS} FROM workflows ORDER BY created_at ASC"
-            ))
-            .map_err(|e| format!("Prepare failed: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| Ok(row_to_workflow(row)))
-            .map_err(|e| format!("Query failed: {e}"))?;
-        let mut workflows = Vec::new();
-        for row in rows {
-            let mut wf = row.map_err(|e| format!("Query failed: {e}"))?;
-            wf.steps = load_steps(&conn, &wf.id)?;
-            wf.pending_events = load_events(&conn, &wf.id)?;
-            workflows.push(wf);
-        }
-        Ok(workflows)
     }
 
     /// Load all active workflows (Pending, Running, WaitingForEvent).

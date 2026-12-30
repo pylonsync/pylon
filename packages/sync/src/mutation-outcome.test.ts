@@ -146,6 +146,7 @@ describe("mutation outcome in a follower tab", () => {
   function follower() {
     const engine = new SyncEngine({
       baseUrl: "http://test.invalid",
+      token: "t",
       persist: false,
       multiTab: false,
     });

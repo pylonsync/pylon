@@ -53,6 +53,10 @@ export interface ResolvedSession {
    *  login. `null` for password/magic-link users — render an initials
    *  fallback. Absent on servers older than 0.4.2. */
   avatarUrl?: string | null;
+  /** The guest user this session's sign-in merged into `userId`. Queued
+   *  writes and uploads of that guest are sent as `userId`. `null` when
+   *  the sign-in merged no guest; absent on servers that do not report it. */
+  mergedGuestId?: string | null;
 }
 
 /**
@@ -83,6 +87,15 @@ export interface PushOpResult {
   kind?: "insert" | "update" | "delete";
   status: "applied" | "replayed" | "pending" | "error" | "deduped";
   seq?: number;
+  /** With `pending`: a temporary server failure stopped the write. Send it
+   *  again after this many milliseconds. Without it, send it again at once:
+   *  another request with the same op id is still running, or the push had
+   *  too many writes. */
+  retry_after_ms?: number;
+  /** With `pending`: the server found no conflict for this write up to this
+   *  sequence. The next push uses it when it is above the write's own
+   *  `base_seq`. */
+  base_seq?: number;
   error?: { code: string; message: string } | string;
   /**
    * Server sequence reported on a `CONFLICT` error. When `resync_required` is

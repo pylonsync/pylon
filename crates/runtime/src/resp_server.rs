@@ -14,14 +14,43 @@
 //! Keys:    KEYS, TYPE, DBSIZE, FLUSHALL, FLUSHDB
 //! Conn:    PING, ECHO, QUIT, COMMAND, INFO
 
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
-use pylon_plugin::builtin::cache::CachePlugin;
+use pylon_plugin::builtin::cache::{CachePlugin, MAX_TTL_SECS};
 
-use crate::resp::{parse_resp, RespValue};
+use crate::auth_failures::AuthFailures;
+use crate::ip_limit::{ConnSlots, IpConnCounter};
+use crate::resp::{parse_resp_within, FrameLimits, RespValue, FRAME_TOO_LARGE};
+
+/// Connections the server holds at once, and the share of one client
+/// address. An app server keeps a pool of 10 to 50.
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS_PER_IP: u32 = 256;
+
+/// Time a client has to send the password.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wrong passwords on one connection before it closes.
+const MAX_AUTH_FAILURES: u32 = 10;
+
+/// Time a client may take to accept a reply.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `PYLON_RESP_MAX_FRAME_BYTES`: the largest command, 64 MiB by default.
+fn frame_limits() -> FrameLimits {
+    let bytes = std::env::var("PYLON_RESP_MAX_FRAME_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(FrameLimits::DEFAULT.bytes);
+    FrameLimits {
+        bytes,
+        ..FrameLimits::DEFAULT
+    }
+}
 
 /// Default bind address — loopback only.
 ///
@@ -95,12 +124,27 @@ pub fn start_resp_server(
     tracing::warn!("[resp] RESP server listening on resp://{bind}:{port}");
     tracing::warn!("[resp] Compatible with redis-cli: redis-cli -h {bind} -p {port}");
 
+    serve(cache, listener, requirepass, AUTH_TIMEOUT);
+}
+
+fn serve(
+    cache: Arc<CachePlugin>,
+    listener: TcpListener,
+    requirepass: Option<String>,
+    auth_timeout: Duration,
+) {
     let requirepass = requirepass.map(Arc::new);
+    let limits = frame_limits();
+    let failures = Arc::new(AuthFailures::new());
+    let slots = ConnSlots::new(
+        MAX_CONNECTIONS,
+        IpConnCounter::for_clients(MAX_CONNECTIONS_PER_IP),
+    );
 
     loop {
         // Panic-proof accept: libstd's accept asserts (panics) on a truncated
         // macOS dual-stack sockaddr. See crate::accept_tcp.
-        let (stream, _peer_ip) = match crate::accept_tcp(&listener) {
+        let (stream, peer_ip) = match crate::accept_tcp(&listener) {
             Ok(v) => v,
             Err(_) => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -110,9 +154,31 @@ pub fn start_resp_server(
 
         let cache = Arc::clone(&cache);
         let requirepass = requirepass.clone();
-        thread::spawn(move || {
-            handle_client(cache, stream, requirepass);
-        });
+        let slot = match slots.acquire(peer_ip.unwrap_or(Ipv6Addr::UNSPECIFIED.into())) {
+            Ok(slot) => slot,
+            Err(_) => {
+                refuse(stream);
+                continue;
+            }
+        };
+        let session = Session {
+            cache,
+            requirepass,
+            peer_ip,
+            failures: Arc::clone(&failures),
+            limits,
+            auth_timeout,
+        };
+        let refused = stream.try_clone();
+        let started = thread::Builder::new()
+            .name("pylon-resp".into())
+            .spawn(move || {
+                let _slot = slot;
+                session.run(stream);
+            });
+        if let (Err(_), Ok(stream)) = (started, refused) {
+            refuse(stream);
+        }
     }
 }
 
@@ -150,78 +216,181 @@ pub(crate) fn is_loopback_addr(addr: &str) -> bool {
     false
 }
 
-fn handle_client(cache: Arc<CachePlugin>, stream: TcpStream, requirepass: Option<Arc<String>>) {
-    let write_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(stream);
-    let mut writer = write_stream;
+/// The answer Redis gives at its connection limit.
+fn refuse(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.write_all(&RespValue::err("max number of clients reached").serialize());
+}
 
-    // If no password is required, the connection is pre-authed. Otherwise,
-    // every command except PING / AUTH / QUIT is rejected with NOAUTH
-    // until a successful AUTH.
-    let mut authed = requirepass.is_none();
+/// Reads from a client that must send the password before `deadline`.
+struct ClientReader {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
 
-    loop {
-        let value = match parse_resp(&mut reader) {
-            Ok(v) => v,
-            Err(_) => break, // Client disconnected or protocol error
+impl Read for ClientReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl ClientReader {
+    /// The client sent the password: it may now stay idle, as the pools of
+    /// Redis clients do. Keepalive ends a connection whose peer is gone.
+    fn authenticated(&mut self) {
+        self.deadline = None;
+        let _ = self.stream.set_read_timeout(None);
+        let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(300));
+        let _ = socket2::SockRef::from(&self.stream).set_tcp_keepalive(&keepalive);
+    }
+}
+
+struct Session {
+    cache: Arc<CachePlugin>,
+    requirepass: Option<Arc<String>>,
+    peer_ip: Option<std::net::IpAddr>,
+    failures: Arc<AuthFailures>,
+    limits: FrameLimits,
+    auth_timeout: Duration,
+}
+
+impl Session {
+    fn run(self, stream: TcpStream) {
+        let Ok(writer) = stream.try_clone() else {
+            return;
         };
+        let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
+        let mut reader = BufReader::new(ClientReader {
+            stream,
+            deadline: Some(Instant::now() + self.auth_timeout),
+        });
+        if self.requirepass.is_none() {
+            reader.get_mut().authenticated();
+        }
+        self.serve(reader, writer);
+    }
+}
 
-        // Commands arrive as arrays: ["SET", "key", "value"]
-        let args = match value {
-            RespValue::Array(Some(items)) => items,
-            _ => {
-                let _ = writer.write_all(&RespValue::err("Expected array command").serialize());
+impl Session {
+    fn serve(self, mut reader: BufReader<ClientReader>, mut writer: TcpStream) {
+        let Session {
+            cache,
+            requirepass,
+            peer_ip,
+            failures,
+            limits,
+            ..
+        } = self;
+        let mut wrong_passwords = 0;
+
+        // If no password is required, the connection is pre-authed. Otherwise,
+        // every command except PING / AUTH / QUIT is rejected with NOAUTH
+        // until a successful AUTH.
+        let mut authed = requirepass.is_none();
+
+        loop {
+            let limits = if authed {
+                limits
+            } else {
+                FrameLimits::BEFORE_AUTH
+            };
+            let value = match parse_resp_within(&mut reader, limits) {
+                Ok(v) => v,
+                // Client disconnected or protocol error.
+                Err(e) => {
+                    if e.starts_with(FRAME_TOO_LARGE) {
+                        let setting = if authed {
+                            " (PYLON_RESP_MAX_FRAME_BYTES)"
+                        } else {
+                            " before AUTH"
+                        };
+                        let _ =
+                            writer.write_all(&RespValue::err(&format!("{e}{setting}")).serialize());
+                    }
+                    break;
+                }
+            };
+
+            // Commands arrive as arrays: ["SET", "key", "value"]
+            let args = match value {
+                RespValue::Array(Some(items)) => items,
+                _ => {
+                    let _ = writer.write_all(&RespValue::err("Expected array command").serialize());
+                    continue;
+                }
+            };
+
+            let cmd_parts: Vec<String> = args
+                .iter()
+                .filter_map(|v| match v {
+                    RespValue::BulkString(Some(s)) => Some(s.clone()),
+                    RespValue::SimpleString(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            if cmd_parts.is_empty() {
+                let _ = writer.write_all(&RespValue::err("Empty command").serialize());
                 continue;
             }
-        };
 
-        let cmd_parts: Vec<String> = args
-            .iter()
-            .filter_map(|v| match v {
-                RespValue::BulkString(Some(s)) => Some(s.clone()),
-                RespValue::SimpleString(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
+            let upper = cmd_parts[0].to_uppercase();
 
-        if cmd_parts.is_empty() {
-            let _ = writer.write_all(&RespValue::err("Empty command").serialize());
-            continue;
-        }
+            // AUTH handling — happens before the authed gate so it works
+            // pre-auth (the whole point) and also post-auth (Redis lets you
+            // re-AUTH; we accept it idempotently).
+            if upper == "AUTH" {
+                if failures.blocked(peer_ip) {
+                    let _ = writer.write_all(
+                        &RespValue::err("too many wrong passwords. Try again in one minute")
+                            .serialize(),
+                    );
+                    break;
+                }
+                let response = handle_auth(requirepass.as_deref(), &cmd_parts, &mut authed);
+                let _ = writer.write_all(&response.serialize());
+                let _ = writer.flush();
+                if matches!(&response, RespValue::Error(e) if e.starts_with(WRONG_PASSWORD)) {
+                    failures.record(peer_ip);
+                    wrong_passwords += 1;
+                    if wrong_passwords >= MAX_AUTH_FAILURES {
+                        break;
+                    }
+                } else if authed {
+                    reader.get_mut().authenticated();
+                }
+                continue;
+            }
 
-        let upper = cmd_parts[0].to_uppercase();
+            // Gate: pre-auth connections can only PING / QUIT.
+            if !authed && upper != "PING" && upper != "QUIT" {
+                let _ = writer.write_all(
+                    &RespValue::Error("NOAUTH Authentication required.".into()).serialize(),
+                );
+                let _ = writer.flush();
+                continue;
+            }
 
-        // AUTH handling — happens before the authed gate so it works
-        // pre-auth (the whole point) and also post-auth (Redis lets you
-        // re-AUTH; we accept it idempotently).
-        if upper == "AUTH" {
-            let response = handle_auth(requirepass.as_deref(), &cmd_parts, &mut authed);
+            let response = execute_command(&cache, &cmd_parts);
             let _ = writer.write_all(&response.serialize());
             let _ = writer.flush();
-            continue;
-        }
 
-        // Gate: pre-auth connections can only PING / QUIT.
-        if !authed && upper != "PING" && upper != "QUIT" {
-            let _ = writer
-                .write_all(&RespValue::Error("NOAUTH Authentication required.".into()).serialize());
-            let _ = writer.flush();
-            continue;
-        }
-
-        let response = execute_command(&cache, &cmd_parts);
-        let _ = writer.write_all(&response.serialize());
-        let _ = writer.flush();
-
-        // QUIT: send OK then close.
-        if upper == "QUIT" {
-            break;
+            // QUIT: send OK then close.
+            if upper == "QUIT" {
+                break;
+            }
         }
     }
 }
+
+const WRONG_PASSWORD: &str = "WRONGPASS";
 
 /// Handle the `AUTH` command.
 ///
@@ -256,7 +425,22 @@ fn handle_auth(requirepass: Option<&String>, args: &[String], authed: &mut bool)
         RespValue::ok()
     } else {
         // Don't flip `authed` — wrong password keeps the connection gated.
-        RespValue::Error("WRONGPASS invalid username-password pair or user is disabled.".into())
+        RespValue::Error(format!(
+            "{WRONG_PASSWORD} invalid username-password pair or user is disabled."
+        ))
+    }
+}
+
+fn invalid_expire(command: &str) -> RespValue {
+    RespValue::err(&format!("invalid expire time in '{command}' command"))
+}
+
+/// A lifetime in seconds from a command argument.
+fn expire_seconds(arg: &str, command: &str) -> Result<u64, RespValue> {
+    match arg.parse::<u64>() {
+        Ok(secs) if secs <= MAX_TTL_SECS => Ok(secs),
+        Ok(_) => Err(invalid_expire(command)),
+        Err(_) => Err(RespValue::err("value is not an integer or out of range")),
     }
 }
 
@@ -301,19 +485,25 @@ fn execute_command(cache: &CachePlugin, args: &[String]) -> RespValue {
                 match args[i].to_uppercase().as_str() {
                     "EX" => {
                         i += 1;
-                        ttl = args.get(i).and_then(|v| v.parse::<u64>().ok());
+                        ttl = match args.get(i).map(|v| expire_seconds(v, "set")) {
+                            Some(Ok(secs)) => Some(secs),
+                            Some(Err(refused)) => return refused,
+                            None => return RespValue::err("syntax error"),
+                        };
                     }
                     "PX" => {
                         i += 1;
-                        ttl = args.get(i).and_then(|v| v.parse::<u64>().ok()).map(|ms| {
-                            // Convert ms to seconds, rounding up so sub-second TTLs
-                            // still expire rather than becoming zero (infinite).
-                            if ms == 0 {
-                                0
-                            } else {
-                                (ms + 999) / 1000
+                        // Rounded up, so a TTL below one second still expires.
+                        ttl = match args.get(i).map(|v| v.parse::<u64>()) {
+                            Some(Ok(ms)) if ms.div_ceil(1000) <= MAX_TTL_SECS => {
+                                Some(ms.div_ceil(1000))
                             }
-                        });
+                            Some(Ok(_)) => return invalid_expire("set"),
+                            Some(Err(_)) => {
+                                return RespValue::err("value is not an integer or out of range")
+                            }
+                            None => return RespValue::err("syntax error"),
+                        };
                     }
                     "NX" => nx = true,
                     "XX" => xx = true,
@@ -457,9 +647,9 @@ fn execute_command(cache: &CachePlugin, args: &[String]) -> RespValue {
             if args.len() < 3 {
                 return RespValue::err("wrong number of arguments for 'expire' command");
             }
-            let secs: u64 = match args[2].parse() {
-                Ok(n) => n,
-                Err(_) => return RespValue::err("value is not an integer or out of range"),
+            let secs = match expire_seconds(&args[2], "expire") {
+                Ok(secs) => secs,
+                Err(refused) => return refused,
             };
             RespValue::int(if cache.expire(&args[1], secs) { 1 } else { 0 })
         }
@@ -1458,5 +1648,88 @@ mod tests {
         assert_eq!(responses[1], RespValue::ok());
         assert_eq!(responses[2], RespValue::bulk("hello"));
         assert_eq!(responses[3], RespValue::ok()); // QUIT
+    }
+
+    /// Start the server on an ephemeral port, with a short AUTH timeout.
+    fn start(requirepass: Option<&str>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let password = requirepass.map(str::to_string);
+        thread::spawn(move || {
+            serve(
+                Arc::new(CachePlugin::new(100)),
+                listener,
+                password,
+                Duration::from_millis(400),
+            )
+        });
+        addr
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    }
+
+    fn reply(s: &mut TcpStream) -> String {
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn a_connection_without_the_password_closes_and_one_with_it_stays() {
+        let addr = start(Some("hunter2"));
+        // Sends one byte at a time and never a command.
+        let mut slow = connect(addr);
+        let started = Instant::now();
+        while slow.write_all(b"*").is_ok() && started.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let mut client = connect(addr);
+        client
+            .write_all(&build_command(&["AUTH", "hunter2"]))
+            .unwrap();
+        assert_eq!(reply(&mut client), "+OK\r\n");
+        thread::sleep(Duration::from_millis(700));
+        client.write_all(&build_command(&["PING"])).unwrap();
+        assert_eq!(reply(&mut client), "+PONG\r\n");
+    }
+
+    #[test]
+    fn a_large_frame_before_auth_is_refused() {
+        let addr = start(Some("hunter2"));
+        let mut s = connect(addr);
+        s.write_all(b"*2\r\n$4\r\nAUTH\r\n$100000000\r\n").unwrap();
+        assert!(reply(&mut s).contains("before AUTH"));
+        assert_eq!(s.read(&mut [0u8; 8]).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn a_connection_closes_after_ten_wrong_passwords() {
+        let addr = start(Some("hunter2"));
+        let mut s = connect(addr);
+        for _ in 0..MAX_AUTH_FAILURES {
+            s.write_all(&build_command(&["AUTH", "x"])).unwrap();
+            assert!(reply(&mut s).starts_with("-WRONGPASS"));
+        }
+        assert_eq!(s.read(&mut [0u8; 8]).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn a_huge_ttl_is_an_error_and_the_cache_still_answers() {
+        let cache = CachePlugin::new(100);
+        let max = u64::MAX.to_string();
+        let mut cmds = build_command(&["SET", "k", "v"]);
+        cmds.extend(build_command(&["EXPIRE", "k", &max]));
+        cmds.extend(build_command(&["SET", "k", "w", "EX", &max]));
+        cmds.extend(build_command(&["SET", "k", "w", "PX", &max]));
+        cmds.extend(build_command(&["GET", "k"]));
+        let out = String::from_utf8(run_session(&cache, &cmds)).unwrap();
+        assert_eq!(out.matches("invalid expire time").count(), 3, "{out}");
+        assert!(out.ends_with("$1\r\nv\r\n"), "{out}");
     }
 }

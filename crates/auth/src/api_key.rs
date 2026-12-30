@@ -84,13 +84,18 @@ pub trait ApiKeyBackend: Send + Sync {
     /// Returns whether it was stored. The count and the write MUST be one
     /// step: requests that run together never pass the limit.
     fn put_within_limit(&self, key: &ApiKey, max: usize) -> Result<bool, String>;
-    fn get(&self, id: &str) -> Option<ApiKey>;
-    fn delete(&self, id: &str) -> bool;
+    /// `Ok(None)`: no key has this id. A failed read is an error, so that a
+    /// good key is not reported as wrong.
+    fn get(&self, id: &str) -> Result<Option<ApiKey>, String>;
+    /// Delete the key iff it belongs to `user_id`, in one step. `Ok(false)`:
+    /// there is no such key. MUST report failure: a key that survives still
+    /// signs in.
+    fn delete_owned(&self, id: &str, user_id: &str) -> Result<bool, String>;
     /// Delete every key of a user and return how many there were. MUST
     /// report failure: a key that survives still signs in.
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String>;
     /// All keys for a given user, used by management endpoints.
-    fn list_for_user(&self, user_id: &str) -> Vec<ApiKey>;
+    fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKey>, String>;
     /// Update `last_used_at`. Called on every successful auth — must
     /// be cheap. Implementations are free to debounce (write at most
     /// once per minute, etc.) but the in-memory default writes
@@ -132,11 +137,15 @@ impl ApiKeyBackend for InMemoryApiKeyBackend {
         keys.insert(key.id.clone(), key.clone());
         Ok(true)
     }
-    fn get(&self, id: &str) -> Option<ApiKey> {
-        self.keys.lock().unwrap().get(id).cloned()
+    fn get(&self, id: &str) -> Result<Option<ApiKey>, String> {
+        Ok(self.keys.lock().unwrap().get(id).cloned())
     }
-    fn delete(&self, id: &str) -> bool {
-        self.keys.lock().unwrap().remove(id).is_some()
+    fn delete_owned(&self, id: &str, user_id: &str) -> Result<bool, String> {
+        let mut keys = self.keys.lock().unwrap();
+        if !keys.get(id).is_some_and(|key| key.user_id == user_id) {
+            return Ok(false);
+        }
+        Ok(keys.remove(id).is_some())
     }
     fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         let mut keys = self.keys.lock().unwrap();
@@ -144,14 +153,10 @@ impl ApiKeyBackend for InMemoryApiKeyBackend {
         keys.retain(|_, key| key.user_id != user_id);
         Ok(before - keys.len())
     }
-    fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
-        self.keys
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|k| k.user_id == user_id)
-            .cloned()
-            .collect()
+    fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKey>, String> {
+        let keys = self.keys.lock().unwrap();
+        let owned = keys.values().filter(|k| k.user_id == user_id);
+        Ok(owned.cloned().collect())
     }
     fn touch(&self, id: &str, now: u64) {
         if let Some(k) = self.keys.lock().unwrap().get_mut(id) {
@@ -182,6 +187,8 @@ pub enum ApiKeyVerifyError {
     BadSecret,
     /// `expires_at` has passed.
     Expired,
+    /// The store could not be read, so nothing is known about the key.
+    Storage,
 }
 
 impl std::fmt::Display for ApiKeyVerifyError {
@@ -191,6 +198,7 @@ impl std::fmt::Display for ApiKeyVerifyError {
             Self::NotFound => f.write_str("API key not found"),
             Self::BadSecret => f.write_str("API key secret mismatch"),
             Self::Expired => f.write_str("API key has expired"),
+            Self::Storage => f.write_str("API key could not be checked"),
         }
     }
 }
@@ -265,7 +273,14 @@ impl ApiKeyStore {
     /// check), which is not a new use of the key.
     pub fn verify_without_touch(&self, token: &str) -> Result<ApiKey, ApiKeyVerifyError> {
         let (id, secret) = parse_token(token).ok_or(ApiKeyVerifyError::Malformed)?;
-        let key = self.backend.get(&id).ok_or(ApiKeyVerifyError::NotFound)?;
+        let key = self
+            .backend
+            .get(&id)
+            .map_err(|e| {
+                tracing::warn!("[auth] reading an API key failed: {e}");
+                ApiKeyVerifyError::Storage
+            })?
+            .ok_or(ApiKeyVerifyError::NotFound)?;
         if let Some(exp) = key.expires_at {
             if exp <= now_secs() {
                 return Err(ApiKeyVerifyError::Expired);
@@ -278,8 +293,9 @@ impl ApiKeyStore {
         Ok(key)
     }
 
-    pub fn revoke(&self, id: &str) -> bool {
-        self.backend.delete(id)
+    /// Delete the key `id` of `user_id`. `Ok(false)`: they have no such key.
+    pub fn revoke(&self, id: &str, user_id: &str) -> Result<bool, String> {
+        self.backend.delete_owned(id, user_id)
     }
 
     /// Delete every key of a user and return how many there were.
@@ -287,15 +303,28 @@ impl ApiKeyStore {
         self.backend.delete_for_user(user_id)
     }
 
-    /// The key with this id, without verifying a secret. For server code
-    /// that already holds the id (an ownership check before a revoke).
-    pub fn get(&self, id: &str) -> Option<ApiKey> {
+    /// The key with this id, without verifying a secret.
+    pub fn get(&self, id: &str) -> Result<Option<ApiKey>, String> {
         self.backend.get(id)
     }
 
-    pub fn list_for_user(&self, user_id: &str) -> Vec<ApiKey> {
+    pub fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKey>, String> {
         self.backend.list_for_user(user_id)
     }
+}
+
+/// Whether a key may expire at `at` (unix seconds). An expiry in milliseconds
+/// lies thousands of years ahead and would never end the key.
+pub fn check_expiry(at: u64) -> Result<(), &'static str> {
+    const MAX_AHEAD_SECS: u64 = 10 * 366 * 24 * 60 * 60;
+    let now = now_secs();
+    if at <= now {
+        return Err("The expiry must be in the future");
+    }
+    if at > now + MAX_AHEAD_SECS {
+        return Err("The expiry must be less than 10 years ahead, in unix seconds");
+    }
+    Ok(())
 }
 
 /// A new key and its plaintext token. Nothing is stored.
@@ -442,7 +471,10 @@ mod tests {
             crate::recheck_bearer_token(Some(&plaintext), &sessions, &store, None, None, None)
                 .expect("recheck");
         assert_eq!(ctx.user_id.as_deref(), Some("user_1"));
-        assert_eq!(store.backend.get(&key.id).unwrap().last_used_at, None);
+        assert_eq!(
+            store.backend.get(&key.id).unwrap().unwrap().last_used_at,
+            None
+        );
         crate::resolve_bearer_token(
             Some(&plaintext),
             crate::SessionUse::Token { host: None },
@@ -453,9 +485,15 @@ mod tests {
             None,
         )
         .expect("resolve");
-        assert!(store.backend.get(&key.id).unwrap().last_used_at.is_some());
+        assert!(store
+            .backend
+            .get(&key.id)
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_some());
         // A revoked key fails the re-check.
-        store.revoke(&key.id);
+        store.revoke(&key.id, &key.user_id).unwrap();
         assert!(
             crate::recheck_bearer_token(Some(&plaintext), &sessions, &store, None, None, None)
                 .is_err()
@@ -477,17 +515,17 @@ mod tests {
             fn put_within_limit(&self, _key: &ApiKey, _max: usize) -> Result<bool, String> {
                 Err("connection closed".into())
             }
-            fn get(&self, _id: &str) -> Option<ApiKey> {
-                None
+            fn get(&self, _id: &str) -> Result<Option<ApiKey>, String> {
+                Err("connection closed".into())
             }
-            fn delete(&self, _id: &str) -> bool {
-                false
+            fn delete_owned(&self, _id: &str, _user_id: &str) -> Result<bool, String> {
+                Err("connection closed".into())
             }
             fn delete_for_user(&self, _user_id: &str) -> Result<usize, String> {
                 Err("connection closed".into())
             }
-            fn list_for_user(&self, _user_id: &str) -> Vec<ApiKey> {
-                vec![]
+            fn list_for_user(&self, _user_id: &str) -> Result<Vec<ApiKey>, String> {
+                Err("connection closed".into())
             }
             fn touch(&self, _id: &str, _now: u64) {}
         }
@@ -496,6 +534,27 @@ mod tests {
             .create("u".into(), "n".into(), None, None)
             .expect_err("a failed persist must not yield a plaintext key");
         assert!(err.contains("connection closed"));
+        // A key that cannot be read is not a wrong key.
+        let (token, _) = mint("u".into(), "n".into(), None, None);
+        let refused = crate::resolve_bearer_token(
+            Some(&token),
+            crate::SessionUse::Token { host: None },
+            &crate::SessionStore::new(),
+            &store,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(refused.unwrap_err(), crate::CREDENTIAL_CHECK_FAILED);
+    }
+
+    #[test]
+    fn an_expiry_is_ahead_but_not_far() {
+        let now = now_secs();
+        assert!(check_expiry(now + 60).is_ok());
+        assert!(check_expiry(now + 9 * 366 * 86_400).is_ok());
+        assert!(check_expiry(now).is_err());
+        assert!(check_expiry((now + 60) * 1000).is_err());
     }
 
     #[test]
@@ -546,7 +605,8 @@ mod tests {
         let (plaintext, key) = store
             .create("u".into(), "n".into(), None, None)
             .expect("create");
-        assert!(store.revoke(&key.id));
+        assert_eq!(store.revoke(&key.id, "someone_else"), Ok(false));
+        assert_eq!(store.revoke(&key.id, "u"), Ok(true));
         let err = store.verify(&plaintext).unwrap_err();
         assert!(matches!(err, ApiKeyVerifyError::NotFound));
     }
@@ -559,7 +619,7 @@ mod tests {
             .expect("create");
         assert!(key.last_used_at.is_none());
         let _ = store.verify(&plaintext);
-        let after = store.list_for_user("u")[0].clone();
+        let after = store.list_for_user("u").unwrap()[0].clone();
         assert!(after.last_used_at.is_some(), "touch should refresh");
     }
 
@@ -569,8 +629,8 @@ mod tests {
         let _ = store.create("alice".into(), "k1".into(), None, None);
         let _ = store.create("alice".into(), "k2".into(), None, None);
         let _ = store.create("bob".into(), "k3".into(), None, None);
-        assert_eq!(store.list_for_user("alice").len(), 2);
-        assert_eq!(store.list_for_user("bob").len(), 1);
+        assert_eq!(store.list_for_user("alice").unwrap().len(), 2);
+        assert_eq!(store.list_for_user("bob").unwrap().len(), 1);
     }
 
     #[test]

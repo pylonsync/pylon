@@ -136,13 +136,30 @@ impl MagicCodeBackend for SqliteMagicCodeBackend {
             .map(|n| n > 0)
             .map_err(|e| format!("sqlite magic-code consume failed: {e}"))
     }
-    fn bump_attempts(&self, email: &str) {
-        if let Ok(guard) = self.conn.lock() {
-            let _ = guard.execute(
-                &format!("UPDATE {SQLITE_TABLE} SET attempts = attempts + 1 WHERE email = ?1"),
-                rusqlite::params![email],
-            );
-        }
+    fn take_attempt(&self, email: &str, code: &str, max: u32, now: u64) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?
+            .execute(
+                &format!(
+                    "UPDATE {SQLITE_TABLE} SET attempts = attempts + 1
+                     WHERE email = ?1 AND code = ?2 AND attempts < ?3 AND expires_at > ?4"
+                ),
+                rusqlite::params![email, code, max, now as i64],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("sqlite magic-code take_attempt failed: {e}"))
+    }
+    fn purge_expired(&self, now: u64) -> Result<u64, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("sqlite magic-code mutex poisoned: {e}"))?
+            .execute(
+                &format!("DELETE FROM {SQLITE_TABLE} WHERE expires_at <= ?1"),
+                rusqlite::params![now as i64],
+            )
+            .map(|n| n as u64)
+            .map_err(|e| format!("sqlite magic-code purge failed: {e}"))
     }
     fn load_all(&self) -> Vec<MagicCode> {
         let Ok(guard) = self.conn.lock() else {
@@ -276,15 +293,35 @@ mod pg {
                 .map(|n| n > 0)
                 .map_err(|e| format!("pg magic-code consume failed: {e}"))
         }
-        fn bump_attempts(&self, email: &str) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!("UPDATE {PG_TABLE} SET attempts = attempts + 1 WHERE email = $1"),
-                    &[&email],
-                )
-            }) {
-                tracing::warn!("[pg] magic-code bump_attempts failed: {e}");
-            }
+        fn take_attempt(
+            &self,
+            email: &str,
+            code: &str,
+            max: u32,
+            now: u64,
+        ) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "UPDATE {PG_TABLE} SET attempts = attempts + 1
+                             WHERE email = $1 AND code = $2 AND attempts < $3 AND expires_at > $4"
+                        ),
+                        &[&email, &code, &(max as i32), &(now as i64)],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| format!("pg magic-code take_attempt failed: {e}"))
+        }
+        fn purge_expired(&self, now: u64) -> Result<u64, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_TABLE} WHERE expires_at <= $1"),
+                        &[&(now as i64)],
+                    )
+                })
+                .map_err(|e| format!("pg magic-code purge failed: {e}"))
         }
         fn load_all(&self) -> Vec<MagicCode> {
             let rows = match self.conn.with_client(|c| {
@@ -327,13 +364,37 @@ mod tests {
         assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
         let got = b.get(&mc.email).unwrap();
         assert_eq!(got.code, "123456");
-        b.bump_attempts(&mc.email);
-        assert_eq!(b.get(&mc.email).unwrap().attempts, 1);
+        assert_eq!(b.take_attempt(&mc.email, "000000", 2, 100), Ok(false));
+        assert_eq!(
+            b.take_attempt(&mc.email, "123456", 2, 9999999999),
+            Ok(false)
+        );
+        assert_eq!(b.take_attempt(&mc.email, "123456", 2, 100), Ok(true));
+        assert_eq!(b.take_attempt(&mc.email, "123456", 2, 100), Ok(true));
+        assert_eq!(b.take_attempt(&mc.email, "123456", 2, 100), Ok(false));
+        assert_eq!(b.get(&mc.email).unwrap().attempts, 2);
         assert_eq!(b.consume(&mc.email, "000000"), Ok(false));
         assert_eq!(b.consume(&mc.email, "123456"), Ok(true));
         assert_eq!(b.consume(&mc.email, "123456"), Ok(false));
         assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
         b.remove(&mc.email);
         assert!(b.get(&mc.email).is_none());
+    }
+
+    #[test]
+    fn sqlite_purge_deletes_only_expired_codes() {
+        let b = SqliteMagicCodeBackend::in_memory().unwrap();
+        for (email, expires_at) in [("old@b.com", 100), ("live@b.com", 101)] {
+            let mc = MagicCode {
+                email: email.into(),
+                code: "123456".into(),
+                expires_at,
+                attempts: 0,
+            };
+            assert_eq!(b.replace(email, None, &mc), Ok(true));
+        }
+        assert_eq!(b.purge_expired(100), Ok(1));
+        assert!(b.get("old@b.com").is_none());
+        assert!(b.get("live@b.com").is_some());
     }
 }

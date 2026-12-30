@@ -186,11 +186,7 @@ impl WasmShardHost {
             }
             match finished.get(sid.as_str()) {
                 Some(t) => {
-                    let to = self.ticket_for(t);
-                    let notice = TransferNotice {
-                        shard: to.shard,
-                        ticket: to.ticket,
-                    };
+                    let notice = super::transfer::notice_for(t);
                     let holder = super::transfer::holder_of(t);
                     shard.hand_off(&sid, holder.as_ref(), &notice, Duration::ZERO);
                 }
@@ -304,22 +300,38 @@ impl WasmShardHost {
 }
 
 /// The notice for one connection of `sid` when its shard goes to another
-/// machine: a new ticket with that connection's own user and claims. A
-/// connection the module admitted under an id its credentials do not name
-/// gets none, because a ticket would make it the id's holder: it closes, and
-/// the client connects again as before.
+/// machine. One that joined with a ticket gets a new one with its own user
+/// and claims. One that joined with its session gets an empty ticket, and
+/// the client connects again with its session: a ticket would tell the
+/// module that a server function admitted it. A connection the module
+/// admitted under an id its credentials do not name, or whose own ticket the
+/// server cannot renew, gets no notice: it closes, and the client connects
+/// again as before.
 fn same_shard_notice(shard: &str, sid: &SubscriberId, auth: &ShardAuth) -> Option<TransferNotice> {
-    auth.owns(sid).then(|| TransferNotice {
+    if !auth.owns(sid) {
+        return None;
+    }
+    let ticket = match &auth.ticket {
+        None => String::new(),
+        Some(t) => {
+            let origin = crate::shard_tickets::origin_of(auth);
+            let renewed = crate::shard_tickets::renew(
+                shard,
+                sid.as_str(),
+                auth.holder_user().map(str::to_string),
+                t.claims.clone(),
+                origin,
+                TICKET_TTL_SECS,
+            );
+            match renewed {
+                None if origin.by_session => String::new(),
+                renewed => renewed?,
+            }
+        }
+    };
+    Some(TransferNotice {
         shard: shard.to_string(),
-        ticket: crate::shard_tickets::mint(
-            shard,
-            sid.as_str(),
-            auth.holder_user().map(str::to_string),
-            auth.ticket
-                .as_ref()
-                .map_or(serde_json::Value::Null, |t| t.claims.clone()),
-            Some(TICKET_TTL_SECS),
-        ),
+        ticket,
     })
 }
 
@@ -342,8 +354,8 @@ mod tests {
     use super::*;
     use pylon_realtime::ShardTicket;
 
-    /// Each connection gets a ticket with its own user and claims, and one
-    /// whose credentials do not name the subscriber gets none.
+    /// A connection that had a ticket gets one with its own user and claims,
+    /// and one whose credentials do not name the subscriber gets none.
     #[test]
     fn a_hand_over_ticket_carries_the_connection_s_own_identity() {
         let sid = SubscriberId::new("alice");
@@ -366,6 +378,7 @@ mod tests {
         };
         let ticketed = |user: &str, claims: serde_json::Value| ShardAuth {
             ticket: Some(ShardTicket {
+                origin: Default::default(),
                 shard: "west".into(),
                 sid: "alice".into(),
                 user_id: Some(user.into()),
@@ -384,14 +397,23 @@ mod tests {
             read(&ticketed("bob", serde_json::Value::Null)),
             Some(("alice".into(), Some("bob".into()), serde_json::Value::Null))
         );
+        // A session gets no ticket, and connects again with the session.
+        let notice = same_shard_notice("west", &sid, &session("alice")).unwrap();
         assert_eq!(
-            read(&session("alice")),
-            Some((
-                "alice".into(),
-                Some("alice".into()),
-                serde_json::Value::Null
-            ))
+            (notice.shard.as_str(), notice.ticket.as_str()),
+            ("west", "")
         );
+        // A first ticket from long ago is not renewed.
+        let mut old = ticketed("alice", serde_json::Value::Null);
+        old.ticket.as_mut().unwrap().iat = 1;
+        assert_eq!(read(&old), None);
+        // Its client has a session to connect with, when it began with one.
+        old.ticket.as_mut().unwrap().origin = pylon_realtime::TicketOrigin {
+            first_iat: 1,
+            by_session: true,
+            ..Default::default()
+        };
+        assert_eq!(same_shard_notice("west", &sid, &old).unwrap().ticket, "");
         assert_eq!(read(&session("mallory")), None);
         assert_eq!(read(&ShardAuth::default()), None);
         assert_eq!(read(&ShardAuth::admin()), None);

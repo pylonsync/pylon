@@ -53,6 +53,13 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 fn field(name: &str) -> ManifestField {
     ManifestField {
         name: name.into(),
@@ -163,10 +170,17 @@ impl Relay {
 
     /// Connect with a cursor: the relay replays its ring after it.
     fn connect_since(&self, since: Option<u64>) -> Client {
+        self.dial("u1", now_ms(), since).expect("relay socket")
+    }
+
+    /// Connect with a blob of `user` issued at `issued_ms`. `Err` is the
+    /// status the relay refused the socket with.
+    fn dial(&self, user: &str, issued_ms: u64, since: Option<u64>) -> Result<Client, u16> {
         let blob = pylon_auth::relay_blob::mint(
             &self.secret,
             &self.app,
-            &AuthContext::authenticated("u1".into()),
+            &AuthContext::authenticated(user.into()),
+            issued_ms,
             now_secs() + 600,
         )
         .unwrap();
@@ -183,13 +197,17 @@ impl Relay {
             "Sec-WebSocket-Protocol",
             format!("bearer.{blob}").parse().unwrap(),
         );
-        let (ws, _) = tungstenite::connect(request).expect("relay socket");
+        let (ws, _) = match tungstenite::connect(request) {
+            Ok(connected) => connected,
+            Err(tungstenite::Error::Http(resp)) => return Err(resp.status().as_u16()),
+            Err(e) => panic!("relay socket: {e}"),
+        };
         if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
             stream
                 .set_read_timeout(Some(Duration::from_millis(100)))
                 .unwrap();
         }
-        Client { ws }
+        Ok(Client { ws })
     }
 }
 
@@ -552,4 +570,32 @@ fn a_run_number_that_never_pushes_blocks_no_one() {
         relay.push_run(&digest, &[2], 0, Some("boot-b"), Some(b)),
         200
     );
+}
+
+/// When a user's access ends, the relay closes that user's sockets, refuses
+/// the blobs issued before, and accepts a new one.
+#[test]
+fn an_access_end_closes_the_users_sockets_and_refuses_old_blobs() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    relay.send_manifest("1");
+    let before = now_ms();
+    let mut one = relay.dial("u1", before, None).ok().unwrap();
+    let mut two = relay.dial("u2", before, None).ok().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let body = serde_json::to_string(&pylon_auth::relay_blob::AccessEnd {
+        app: relay.app.clone(),
+        users: vec!["u1".into()],
+        at_ms: now_ms(),
+    })
+    .unwrap();
+    assert_eq!(relay.post("end", &body), 200);
+    assert_eq!(one.read_for(Duration::from_secs(1)).close, Some(4401));
+    assert_eq!(two.read_for(Duration::from_millis(500)).close, None);
+    assert_eq!(relay.dial("u1", before, None).err(), Some(401));
+    assert!(relay.dial("u2", before, None).is_ok());
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(relay.dial("u1", now_ms(), None).is_ok());
 }

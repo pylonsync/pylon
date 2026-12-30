@@ -1,6 +1,7 @@
 pub mod change_log;
 pub mod files;
 pub mod graph;
+pub mod local_uploads;
 #[cfg(feature = "postgres-live")]
 pub mod pg_datastore;
 #[cfg(feature = "postgres-live")]

@@ -2,6 +2,9 @@
 //! a session that passed the second factor, or from a trusted device. Also:
 //! an authorization code ends when the user signs out everywhere.
 
+#[path = "support/totp_codes.rs"]
+mod totp_codes;
+
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
 use pylon_runtime::Runtime;
 use serde_json::{json, Value};
@@ -165,11 +168,7 @@ impl Person {
     }
 
     fn verify(&self, session: &str, trust_device: bool) -> Reply {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let code = pylon_auth::totp::compute_at(&self.secret, now);
+        let code = totp_codes::next_code(&self.secret);
         let r = call(
             "POST",
             "/api/auth/totp/verify",

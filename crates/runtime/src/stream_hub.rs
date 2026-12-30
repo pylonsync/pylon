@@ -46,11 +46,19 @@ const ABANDONED_LIVE_SECS: u64 = 24 * 3600;
 /// this, a handler writing 1-byte chunks would pin ~100x its nominal
 /// budget in real memory.
 const FRAME_OVERHEAD_BYTES: usize = 96;
-/// Default global budget across ALL buffered streams. The per-stream
-/// cap bounds one stream; this bounds the fleet — completed streams
-/// evict oldest-first when the total crosses it, and new streams are
-/// refused rather than letting buffers OOM the machine.
-const DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// The default budget for all buffered streams is an eighth of the memory,
+/// within these limits. Completed streams evict oldest-first when the total
+/// crosses it, and new streams are refused.
+const MIN_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// The most bytes and streams of one owner, as a part of the totals.
+const OWNER_BYTES_PART: usize = 4;
+const OWNER_STREAMS_PART: usize = 20;
+/// A share below this would refuse the calls that one owner can run at once.
+const MIN_OWNER_STREAMS: usize = 32;
+/// The newest bytes a running stream always keeps when the budget is spent.
+/// A normal AI reply fits in it.
+const KEPT_LIVE_BYTES: usize = 256 * 1024;
 /// A completed stream younger than this is protected from cap/budget
 /// eviction — "come back for the result" must survive an attacker
 /// churning new streams.
@@ -105,6 +113,27 @@ struct StreamBuf {
 pub struct StreamEntry {
     state: Mutex<StreamBuf>,
     cond: Condvar,
+    owner: Option<Owner>,
+}
+
+/// Who a stream counts for, and the bytes of all streams of that owner.
+#[derive(Clone)]
+struct Owner {
+    key: Arc<str>,
+    bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Why [`StreamHub::create`] refused a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRefused {
+    /// The owner's running streams use up the owner's share.
+    OwnerFull,
+    /// The hub is full.
+    HubFull,
+}
+
+fn default_total_bytes(memory: u64) -> usize {
+    ((memory / 8) as usize).clamp(MIN_TOTAL_BYTES, MAX_TOTAL_BYTES)
 }
 
 impl StreamEntry {
@@ -169,7 +198,7 @@ impl StreamHub {
             total_bytes: std::sync::atomic::AtomicUsize::new(0),
             max_total_bytes: env_parse::<usize>("PYLON_STREAM_TOTAL_MAX_BYTES")
                 .filter(|n| *n > 0)
-                .unwrap_or(DEFAULT_MAX_TOTAL_BYTES),
+                .unwrap_or_else(|| default_total_bytes(crate::memory::limit_bytes())),
             eviction_grace: Duration::from_secs(EVICTION_GRACE_SECS),
         }
     }
@@ -182,7 +211,7 @@ impl StreamHub {
             retain: Duration::from_secs(retain_secs),
             max_streams,
             total_bytes: std::sync::atomic::AtomicUsize::new(0),
-            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
             eviction_grace: Duration::from_secs(EVICTION_GRACE_SECS),
         }
     }
@@ -192,54 +221,37 @@ impl StreamHub {
         self.eviction_grace = Duration::from_secs(secs);
     }
 
-    /// Register a new stream. Returns `None` when the hub is at its
-    /// stream cap and nothing is evictable — the caller then serves the
-    /// call unbuffered (streams, but can't resume) rather than failing.
+    /// Register a new stream for `owner` (a user id or a client address).
+    ///
+    /// An owner over its share loses its own oldest completed stream first.
     pub fn create(
         &self,
         stream_id: String,
+        owner: Option<&str>,
         fn_name: &str,
         user_id: Option<&str>,
         tenant_id: Option<&str>,
-    ) -> Option<Arc<StreamEntry>> {
-        use std::sync::atomic::Ordering;
-        // Refuse new buffers when the fleet-wide byte budget is spent —
-        // the caller answers 503 rather than this hub OOMing the box.
-        if self.total_bytes.load(Ordering::Relaxed) >= self.max_total_bytes {
+    ) -> Result<Arc<StreamEntry>, CreateRefused> {
+        if self.is_over_budget() {
             self.enforce_global_budget();
-            if self.total_bytes.load(Ordering::Relaxed) >= self.max_total_bytes {
-                return None;
+            if self.is_over_budget() {
+                return Err(CreateRefused::HubFull);
             }
         }
         let mut streams = self.streams.lock().unwrap();
+        let owner = match owner {
+            Some(key) => Some(self.make_room_for_owner(&mut streams, key)?),
+            None => None,
+        };
         if streams.len() >= self.max_streams {
-            // Evict the oldest terminal stream to make room — but only
-            // past the eviction grace window. A fresh completed stream
-            // holds someone's un-fetched final result; refusing the NEW
-            // stream beats destroying an existing one (an attacker
-            // churning streams must not be able to evict other users'
-            // results).
-            let now = Instant::now();
-            let victim = streams
-                .iter()
-                .filter_map(|(id, e)| {
-                    let st = e.state.lock().unwrap();
-                    match (st.status, st.completed_at) {
-                        (StreamStatus::Live, _) | (_, None) => None,
-                        (_, Some(done)) if now.duration_since(done) >= self.eviction_grace => {
-                            Some((id.clone(), done, st.bytes))
-                        }
-                        _ => None,
-                    }
-                })
-                .min_by_key(|(_, at, _)| *at);
-            match victim {
-                Some((id, _, bytes)) => {
-                    streams.remove(&id);
-                    self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                None => return None,
-            }
+            // A completed stream inside the grace window can hold a result
+            // that nobody has read yet, so the new stream is refused instead.
+            let victim = self
+                .evictable(&streams)
+                .into_iter()
+                .next()
+                .ok_or(CreateRefused::HubFull)?;
+            self.drop_stream(&mut streams, &victim);
         }
         let now = Instant::now();
         let entry = Arc::new(StreamEntry {
@@ -260,9 +272,108 @@ impl StreamHub {
                 last_read_at: now,
             }),
             cond: Condvar::new(),
+            owner,
         });
         streams.insert(stream_id, Arc::clone(&entry));
-        Some(entry)
+        Ok(entry)
+    }
+
+    /// The owner's record, after its oldest completed streams made room for
+    /// one more.
+    fn make_room_for_owner(
+        &self,
+        streams: &mut HashMap<String, Arc<StreamEntry>>,
+        key: &str,
+    ) -> Result<Owner, CreateRefused> {
+        use std::sync::atomic::Ordering;
+        let max_streams = (self.max_streams / OWNER_STREAMS_PART)
+            .max(MIN_OWNER_STREAMS)
+            .min(self.max_streams);
+        let mut owner = None;
+        let mut count = 0;
+        let mut completed = Vec::new();
+        for (id, entry) in streams.iter() {
+            let Some(o) = entry.owner.as_ref().filter(|o| &*o.key == key) else {
+                continue;
+            };
+            owner.get_or_insert_with(|| o.clone());
+            count += 1;
+            if let Some(done) = entry.state.lock().unwrap().completed_at {
+                completed.push((done, id.clone()));
+            }
+        }
+        let Some(owner) = owner else {
+            return Ok(Owner {
+                key: key.into(),
+                bytes: Arc::default(),
+            });
+        };
+        completed.sort();
+        for (_, id) in completed {
+            if count < max_streams && owner.bytes.load(Ordering::Relaxed) < self.owner_bytes() {
+                break;
+            }
+            self.drop_stream(streams, &id);
+            count -= 1;
+        }
+        if count >= max_streams || owner.bytes.load(Ordering::Relaxed) >= self.owner_bytes() {
+            return Err(CreateRefused::OwnerFull);
+        }
+        Ok(owner)
+    }
+
+    fn owner_bytes(&self) -> usize {
+        self.max_total_bytes / OWNER_BYTES_PART
+    }
+
+    fn is_over_budget(&self) -> bool {
+        self.total_bytes.load(std::sync::atomic::Ordering::Relaxed) >= self.max_total_bytes
+    }
+
+    fn add_bytes(&self, entry: &StreamEntry, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(owner) = &entry.owner {
+            owner.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn free_bytes(&self, entry: &StreamEntry, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(owner) = &entry.owner {
+            owner.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn drop_stream(&self, streams: &mut HashMap<String, Arc<StreamEntry>>, id: &str) {
+        if let Some(entry) = streams.remove(id) {
+            let bytes = entry.state.lock().unwrap().bytes;
+            self.free_bytes(&entry, bytes);
+        }
+    }
+
+    /// The completed streams that may go, first the ones past the grace
+    /// window, oldest first. Then the ones inside it whose owner uses at least
+    /// half of the owner's share: one owner's results must not keep the hub
+    /// full for everyone.
+    fn evictable(&self, streams: &HashMap<String, Arc<StreamEntry>>) -> Vec<String> {
+        use std::sync::atomic::Ordering;
+        let now = Instant::now();
+        let mut found: Vec<(bool, Instant, String)> = streams
+            .iter()
+            .filter_map(|(id, e)| {
+                let done = e.state.lock().unwrap().completed_at?;
+                let fresh = now.duration_since(done) < self.eviction_grace;
+                let large_owner = e
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.bytes.load(Ordering::Relaxed) >= self.owner_bytes() / 2);
+                (!fresh || large_owner).then(|| (fresh, done, id.clone()))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, _, id)| id).collect()
     }
 
     pub fn get(&self, stream_id: &str) -> Option<Arc<StreamEntry>> {
@@ -272,44 +383,21 @@ impl StreamHub {
     /// Drop a stream immediately. Used when a call turns out not to
     /// stream at all (plain-JSON answer) — nothing to resume.
     pub fn remove(&self, stream_id: &str) {
-        use std::sync::atomic::Ordering;
-        if let Some(e) = self.streams.lock().unwrap().remove(stream_id) {
-            let bytes = e.state.lock().unwrap().bytes;
-            self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        }
+        self.drop_stream(&mut self.streams.lock().unwrap(), stream_id);
     }
 
-    /// Evict whole terminal streams (oldest-completed first, outside
-    /// the grace window) until the global byte budget is met. Called
-    /// after appends when the fleet total crosses the budget; never
-    /// touches Live streams. Lock order map→entry, same as create.
+    /// Evict completed streams until the byte budget is met. Never touches
+    /// running streams. Lock order: map, then entry.
     pub fn enforce_global_budget(&self) {
-        use std::sync::atomic::Ordering;
-        if self.total_bytes.load(Ordering::Relaxed) < self.max_total_bytes {
+        if !self.is_over_budget() {
             return;
         }
         let mut streams = self.streams.lock().unwrap();
-        let now = Instant::now();
-        let mut candidates: Vec<(String, Instant, usize)> = streams
-            .iter()
-            .filter_map(|(id, e)| {
-                let st = e.state.lock().unwrap();
-                match (st.status, st.completed_at) {
-                    (StreamStatus::Live, _) | (_, None) => None,
-                    (_, Some(done)) if now.duration_since(done) >= self.eviction_grace => {
-                        Some((id.clone(), done, st.bytes))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        candidates.sort_by_key(|(_, at, _)| *at);
-        for (id, _, bytes) in candidates {
-            if self.total_bytes.load(Ordering::Relaxed) < self.max_total_bytes {
+        for id in self.evictable(&streams) {
+            if !self.is_over_budget() {
                 break;
             }
-            streams.remove(&id);
-            self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.drop_stream(&mut streams, &id);
         }
     }
 
@@ -317,11 +405,9 @@ impl StreamHub {
     /// have been abandoned (no reads, no writes) for 24h. Returns the
     /// number removed.
     pub fn cleanup_expired(&self) -> usize {
-        use std::sync::atomic::Ordering;
         let now = Instant::now();
         let mut streams = self.streams.lock().unwrap();
         let before = streams.len();
-        let mut freed = 0usize;
         streams.retain(|_, e| {
             let st = e.state.lock().unwrap();
             let keep = match st.status {
@@ -335,13 +421,10 @@ impl StreamHub {
                 },
             };
             if !keep {
-                freed += st.bytes;
+                self.free_bytes(e, st.bytes);
             }
             keep
         });
-        if freed > 0 {
-            self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
-        }
         before - streams.len()
     }
 
@@ -358,33 +441,42 @@ impl StreamHub {
     /// follow up with [`Self::enforce_global_budget`] outside any entry
     /// lock when the append pushed the fleet total over budget.
     pub fn append(&self, entry: &StreamEntry, event: Option<&str>, data: &str) -> u64 {
-        use std::sync::atomic::Ordering;
         let cost = frame_cost(event, data);
         let mut st = entry.state.lock().unwrap();
         let seq = st.next_seq;
         st.next_seq += 1;
         st.bytes += cost;
-        self.total_bytes.fetch_add(cost, Ordering::Relaxed);
+        self.add_bytes(entry, cost);
         st.frames.push_back(StreamFrame {
             seq,
             event: event.map(str::to_string),
             data: data.to_string(),
         });
-        self.evict_over_cap(&mut st);
+        self.evict_over_cap(entry, &mut st);
         drop(st);
         entry.cond.notify_all();
         seq
     }
 
     /// Byte-cap eviction: drop oldest, advance the truncation
-    /// watermark. Never evicts the newest frame.
-    fn evict_over_cap(&self, st: &mut StreamBuf) {
+    /// watermark. Never evicts the newest frame. A stream also gives up
+    /// frames when its owner's share or the total is spent.
+    fn evict_over_cap(&self, entry: &StreamEntry, st: &mut StreamBuf) {
         use std::sync::atomic::Ordering;
-        while st.bytes > self.max_bytes_per_stream && st.frames.len() > 1 {
+        let over_cap = |bytes: usize| {
+            bytes > self.max_bytes_per_stream
+                || (bytes > KEPT_LIVE_BYTES
+                    && (self.is_over_budget()
+                        || entry
+                            .owner
+                            .as_ref()
+                            .is_some_and(|o| o.bytes.load(Ordering::Relaxed) > self.owner_bytes())))
+        };
+        while over_cap(st.bytes) && st.frames.len() > 1 {
             if let Some(dropped) = st.frames.pop_front() {
                 let cost = frame_cost(dropped.event.as_deref(), &dropped.data);
                 st.bytes -= cost;
-                self.total_bytes.fetch_sub(cost, Ordering::Relaxed);
+                self.free_bytes(entry, cost);
                 st.oldest_seq = dropped.seq + 1;
             }
         }
@@ -402,7 +494,6 @@ impl StreamHub {
     }
 
     fn finish(&self, entry: &StreamEntry, status: StreamStatus, event: &str, data: &str) {
-        use std::sync::atomic::Ordering;
         let cost = frame_cost(Some(event), data);
         let mut st = entry.state.lock().unwrap();
         if st.status != StreamStatus::Live {
@@ -411,7 +502,7 @@ impl StreamHub {
         let seq = st.next_seq;
         st.next_seq += 1;
         st.bytes += cost;
-        self.total_bytes.fetch_add(cost, Ordering::Relaxed);
+        self.add_bytes(entry, cost);
         st.frames.push_back(StreamFrame {
             seq,
             event: Some(event.to_string()),
@@ -419,7 +510,7 @@ impl StreamHub {
         });
         // A huge return value must not bypass the per-stream cap; the
         // terminal frame itself is the back of the deque and survives.
-        self.evict_over_cap(&mut st);
+        self.evict_over_cap(entry, &mut st);
         st.status = status;
         st.meta.status = status;
         st.completed_at = Some(Instant::now());
@@ -510,7 +601,9 @@ mod tests {
     #[test]
     fn append_replay_and_terminal() {
         let h = hub();
-        let e = h.create("s1".into(), "chat", Some("u1"), None).unwrap();
+        let e = h
+            .create("s1".into(), None, "chat", Some("u1"), None)
+            .unwrap();
         assert_eq!(h.append(&e, None, "hello"), 1);
         assert_eq!(h.append(&e, Some("tick"), "x"), 2);
         h.complete(&e, "{\"ok\":true}");
@@ -545,7 +638,7 @@ mod tests {
     #[test]
     fn live_wait_heartbeats_then_delivers() {
         let h = Arc::new(hub());
-        let e = h.create("s1".into(), "chat", None, None).unwrap();
+        let e = h.create("s1".into(), None, "chat", None, None).unwrap();
         assert!(matches!(
             h.wait_frames(&e, 0, Duration::from_millis(20), || false),
             WaitOutcome::Heartbeat
@@ -565,7 +658,7 @@ mod tests {
     #[test]
     fn byte_cap_evicts_oldest_and_gones_stale_cursors() {
         let h = StreamHub::with_caps(100, 3600, 10);
-        let e = h.create("s1".into(), "chat", None, None).unwrap();
+        let e = h.create("s1".into(), None, "chat", None, None).unwrap();
         // 10 frames × 30 bytes overflows the 100-byte cap.
         for i in 0..10 {
             h.append(&e, None, &format!("{:030}", i));
@@ -585,23 +678,23 @@ mod tests {
     fn stream_cap_protects_fresh_results_then_evicts_stale_ones() {
         let mut h = StreamHub::with_caps(1024, 3600, 2);
         h.set_eviction_grace_for_test(3600);
-        let a = h.create("a".into(), "f", None, None).unwrap();
-        let _b = h.create("b".into(), "f", None, None).unwrap();
+        let a = h.create("a".into(), None, "f", None, None).unwrap();
+        let _b = h.create("b".into(), None, "f", None, None).unwrap();
         // Hub full of LIVE streams — refuse (caller answers 503).
-        assert!(h.create("c".into(), "f", None, None).is_none());
+        assert!(h.create("c".into(), None, "f", None, None).is_err());
         // A FRESH completed stream is inside the eviction grace window:
         // its un-fetched result must survive an attacker churning new
         // streams, so create still refuses.
         h.complete(&a, "null");
         assert!(
-            h.create("c".into(), "f", None, None).is_none(),
+            h.create("c".into(), None, "f", None, None).is_err(),
             "fresh completed streams are protected from eviction"
         );
         assert!(h.get("a").is_some());
         // Outside the grace window the stale completed stream is fair game.
         h.set_eviction_grace_for_test(0);
         std::thread::sleep(Duration::from_millis(5));
-        assert!(h.create("c".into(), "f", None, None).is_some());
+        assert!(h.create("c".into(), None, "f", None, None).is_ok());
         assert!(h.get("a").is_none(), "stale completed stream was evicted");
         assert!(h.get("b").is_some());
     }
@@ -610,7 +703,7 @@ mod tests {
     fn byte_accounting_tracks_total_and_frees_on_removal() {
         use std::sync::atomic::Ordering;
         let h = StreamHub::with_caps(1024 * 1024, 3600, 10);
-        let e = h.create("s1".into(), "f", None, None).unwrap();
+        let e = h.create("s1".into(), None, "f", None, None).unwrap();
         h.append(&e, None, "0123456789");
         h.append(&e, Some("tick"), "x");
         let total = h.total_bytes.load(Ordering::Relaxed);
@@ -633,7 +726,7 @@ mod tests {
     #[test]
     fn cleanup_reaps_expired_completed_streams() {
         let h = StreamHub::with_caps(1024, 0, 10); // 0s retention
-        let e = h.create("s1".into(), "f", None, None).unwrap();
+        let e = h.create("s1".into(), None, "f", None, None).unwrap();
         h.complete(&e, "null");
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(h.cleanup_expired(), 1);
@@ -644,12 +737,86 @@ mod tests {
     fn ownership_metadata_survives() {
         let h = hub();
         let e = h
-            .create("s1".into(), "chat", Some("u9"), Some("t3"))
+            .create("s1".into(), None, "chat", Some("u9"), Some("t3"))
             .unwrap();
         let m = h.meta(&e);
         assert_eq!(m.fn_name, "chat");
         assert_eq!(m.user_id.as_deref(), Some("u9"));
         assert_eq!(m.tenant_id.as_deref(), Some("t3"));
         assert_eq!(m.status, StreamStatus::Live);
+    }
+
+    #[test]
+    fn the_default_budget_follows_the_memory() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(default_total_bytes(256 * MIB), 32 << 20);
+        assert_eq!(default_total_bytes(64 * MIB), 16 << 20);
+        assert_eq!(default_total_bytes(64 * 1024 * MIB), 256 << 20);
+    }
+
+    #[test]
+    fn an_owner_over_its_share_loses_its_own_oldest_result() {
+        let mut h = StreamHub::with_caps(4096, 3600, 100);
+        h.max_total_bytes = 4000;
+        let other = h
+            .create("other".into(), Some("bob"), "f", None, None)
+            .unwrap();
+        h.complete(&other, "null");
+        for id in ["a1", "a2"] {
+            let e = h.create(id.into(), Some("ann"), "f", None, None).unwrap();
+            h.append(&e, None, &"x".repeat(500));
+            h.complete(&e, "null");
+        }
+        assert!(h.create("a3".into(), Some("ann"), "f", None, None).is_ok());
+        assert!(h.get("a1").is_none());
+        assert!(h.get("a2").is_some());
+        assert!(h.get("other").is_some());
+    }
+
+    #[test]
+    fn an_owner_whose_running_streams_fill_its_share_is_refused_alone() {
+        let mut h = StreamHub::with_caps(4096, 3600, 100);
+        h.max_total_bytes = 4000;
+        let e = h.create("a".into(), Some("ann"), "f", None, None).unwrap();
+        h.append(&e, None, &"x".repeat(1000));
+        assert_eq!(
+            h.create("a2".into(), Some("ann"), "f", None, None).err(),
+            Some(CreateRefused::OwnerFull)
+        );
+        assert!(h.create("b".into(), Some("bob"), "f", None, None).is_ok());
+    }
+
+    #[test]
+    fn results_of_large_owners_do_not_keep_the_hub_full() {
+        let mut h = StreamHub::with_caps(4096, 3600, 100);
+        h.max_total_bytes = 4000;
+        for owner in ["o1", "o2", "o3", "o4"] {
+            let e = h
+                .create(owner.into(), Some(owner), "f", None, None)
+                .unwrap();
+            h.append(&e, None, &"x".repeat(1000));
+            h.complete(&e, "null");
+        }
+        assert!(h.create("b".into(), Some("bob"), "f", None, None).is_ok());
+    }
+
+    #[test]
+    fn running_streams_give_up_old_frames_when_the_budget_is_spent() {
+        let mut h = StreamHub::with_caps(4 << 20, 3600, 100);
+        h.max_total_bytes = 4 << 20;
+        let chunk = "x".repeat(64 * 1024);
+        let streams: Vec<_> = (0..8)
+            .map(|i| {
+                h.create(format!("s{i}"), Some("ann"), "f", None, None)
+                    .unwrap()
+            })
+            .collect();
+        for _ in 0..40 {
+            for e in &streams {
+                h.append(e, None, &chunk);
+            }
+        }
+        let total = h.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(total <= 8 * (KEPT_LIVE_BYTES + (128 << 10)), "{total}");
     }
 }

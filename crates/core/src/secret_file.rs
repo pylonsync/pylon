@@ -13,8 +13,154 @@
 //! so writing the key and stopping there leaves it readable by every account
 //! on the machine.
 
-use std::io;
-use std::path::Path;
+//!
+//! A new secret goes through [`load_or_create`] or [`replace`]: the file has
+//! its final permissions before the first byte is in it, and appears under its
+//! name complete. [`restrict_to_owner`] is for a file that already exists.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A secret read from a file.
+#[derive(Debug)]
+pub struct StoredSecret {
+    pub secret: Vec<u8>,
+    /// Why other users of the machine may still be able to read the file. Its
+    /// permissions cannot change on a read-only mount or when somebody else
+    /// owns it. The caller logs this.
+    pub not_private: Option<io::Error>,
+}
+
+impl StoredSecret {
+    fn private(secret: Vec<u8>) -> Self {
+        Self {
+            secret,
+            not_private: None,
+        }
+    }
+}
+
+/// Read the secret at `path`, or store the one `make` returns. The parent
+/// directory is created. When another process creates the file at the same
+/// time, one secret wins and both processes use it. A file that exists and
+/// that others can open is restricted to its owner when that is possible.
+pub fn load_or_create(
+    path: &Path,
+    make: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<StoredSecret> {
+    match fs::read(path) {
+        Ok(secret) => {
+            let not_private = if is_private(path) {
+                None
+            } else {
+                restrict_to_owner(path).err()
+            };
+            return Ok(StoredSecret {
+                secret,
+                not_private,
+            });
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let secret = make()?;
+    let tmp = write_temporary(path, &secret)?;
+    // A link, not a rename: it never replaces a file that exists.
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(StoredSecret::private(secret)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::read(path).map(StoredSecret::private)
+        }
+        // A file system without hard links.
+        Err(_) => match write_private(path, &secret) {
+            Ok(()) => Ok(StoredSecret::private(secret)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                fs::read(path).map(StoredSecret::private)
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Whether the permissions already keep everybody but the owner out. Always
+/// false where there is no mode to read.
+fn is_private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Store `secret` at `path`, in place of what is there.
+pub fn replace(path: &Path, secret: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = write_temporary(path, secret)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// A complete private file next to `path`, with a name of its own.
+fn write_temporary(path: &Path, secret: &[u8]) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    name.push(format!(
+        ".{}-{nanos}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(name);
+    write_private(&tmp, secret)?;
+    Ok(tmp)
+}
+
+/// Create `path`, which must not exist, readable by the owner only from the
+/// start. Nothing stays behind after an error.
+fn write_private(path: &Path, secret: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Nobody else can open the file until the handle closes.
+        options.share_mode(0);
+    }
+    let file = options.open(path)?;
+    let written = fill(file, path, secret);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+fn fill(mut file: File, path: &Path, secret: &[u8]) -> io::Result<()> {
+    restrict_to_owner(path)?;
+    file.write_all(secret)?;
+    file.sync_all()
+}
 
 /// Restrict `path` so only the current user can read or write it.
 ///
@@ -186,7 +332,82 @@ mod windows_impl {
 
 #[cfg(test)]
 mod tests {
-    use super::restrict_to_owner;
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pylon-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_secret_is_created_once_and_private() {
+        let dir = scratch("create");
+        let path = dir.join("nested").join("key");
+        let secrets: Vec<StoredSecret> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let path = &path;
+                    scope.spawn(move || load_or_create(path, || Ok(vec![i; 32])).unwrap())
+                })
+                .collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let stored = fs::read(&path).unwrap();
+        assert!(
+            secrets.iter().all(|s| s.secret == stored),
+            "one secret for all"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            // A file from before gets its permissions on the next read.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            load_or_create(&path, || unreachable!()).unwrap();
+            assert_eq!(mode(&path), 0o600);
+            // One that is private already keeps the mode it has.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            load_or_create(&path, || unreachable!()).unwrap();
+            assert_eq!(mode(&path), 0o400);
+        }
+        replace(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let left = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir.join("nested")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A mounted secret belongs to another user or is on a read-only mount.
+    #[test]
+    #[cfg(unix)]
+    fn a_secret_whose_permissions_cannot_change_still_loads() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("mounted");
+        let me = fs::metadata(&dir).unwrap().uid();
+        fs::remove_dir(&dir).unwrap();
+        // Readable by everyone and owned by root, who could change it.
+        let path = Path::new("/etc/hosts");
+        if fs::metadata(path).unwrap().uid() == me {
+            return;
+        }
+        let stored = load_or_create(path, || unreachable!()).unwrap();
+        assert_eq!(stored.secret, fs::read(path).unwrap());
+        assert!(stored.not_private.is_some());
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_stored_is_an_error() {
+        let dir = scratch("refused");
+        let file = dir.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(load_or_create(&file.join("key"), || Ok(vec![1])).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 
     /// The file stays readable by the process that locked it down. A DACL
     /// that names the wrong trustee would still "succeed" at the API level

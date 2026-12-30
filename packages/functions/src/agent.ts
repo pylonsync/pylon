@@ -36,7 +36,9 @@
  * including tool calls, with zero extra plumbing.
  */
 
+import { DEFAULT_MAX_HISTORY_CHARS, fitHistory } from "./agent-history";
 import {
+  MAX_PENDING_CHARS,
   RUN_SUPERSEDED,
   type AgentLoopId,
   type LoadedRun,
@@ -115,6 +117,14 @@ export interface AgentDefinition {
    *  a steered turn too. The run row's cumulative `steps` counts every
    *  invocation and is not capped. */
   maxSteps?: number;
+  /** The longest `input` a client can send, in characters (default
+   *  32,768). Longer input fails with `AGENT_INPUT_TOO_LONG`. Input from
+   *  server code (`ctx.agents.run`) has no limit. */
+  maxInputChars?: number;
+  /** How much of the transcript goes to the model, in characters (default
+   *  400,000). Above it, the oldest complete turns are left out. They stay
+   *  stored, and the newest turn is always sent whole. */
+  maxHistoryChars?: number;
   /** max_tokens per completion (default: server default). */
   maxTokens?: number;
   /** Auth gate for the action (default "user" — runs are owner-scoped,
@@ -175,6 +185,8 @@ export function validatorToJsonSchema(val: AnyValidator): Record<string, unknown
       return { type: "string" };
     case "int":
       return { type: "integer" };
+    case "datetime":
+      return { type: "string", description: "ISO 8601 date or datetime" };
     case "number":
       return { type: "number" };
     case "boolean":
@@ -433,6 +445,16 @@ async function runAgentLoop(
     );
   }
 
+  const invocation = invocationOf(ctx);
+  const maxInputChars = def.maxInputChars ?? MAX_PENDING_CHARS;
+  if (!invocation && input.length > maxInputChars) {
+    throw ctx.error(
+      "AGENT_INPUT_TOO_LONG",
+      `The input is ${input.length} characters. The limit is ${maxInputChars}. The agent option maxInputChars changes it`,
+    );
+  }
+  const maxHistoryChars = def.maxHistoryChars ?? DEFAULT_MAX_HISTORY_CHARS;
+
   // A run left "running" longer than the agent's timeout is a dead
   // generation (the process died before the terminal status write) —
   // continuations may take it over instead of waiting forever.
@@ -440,7 +462,6 @@ async function runAgentLoop(
 
   // Server code that started this run with ctx.agents.run may pass a
   // context for the tools. It wins over one stored on the run.
-  const invocation = invocationOf(ctx);
   const invocationContext = asContext(invocation?.context);
   let runContext = invocationContext;
   let runUserId: string | null = ctx.auth.userId ?? null;
@@ -465,7 +486,7 @@ async function runAgentLoop(
       };
       messages: StoredMessage[];
       generation?: string | null;
-    }>("__pylon_agent_read", { runId: args.runId });
+    }>("__pylon_agent_read", { runId: args.runId, maxHistoryChars });
     if (loaded.run.agent !== agentName) {
       throw ctx.error(
         "AGENT_MISMATCH",
@@ -659,6 +680,7 @@ async function runAgentLoop(
           `Agent exceeded ${maxSteps} tool round-trips`,
         );
       }
+      history = fitHistory(history, maxHistoryChars);
       const system =
         typeof def.system === "function" ? def.system(ctx, args) : def.system;
       let partial = "";

@@ -314,7 +314,11 @@ function ApiKeys() {
 	const [error, setError] = useState<string | null>(null);
 
 	const refresh = useCallback(async () => {
-		setKeys(await listApiKeys());
+		try {
+			setKeys(await listApiKeys());
+		} catch (err) {
+			setError(messageFromError(err));
+		}
 	}, []);
 
 	useEffect(() => {

@@ -29,7 +29,7 @@
 //! immutable`. The hash encodes the exact transform so any change
 //! produces a different URL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::http_transport::{Header, Request, Response};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 /// Allowed output formats. AVIF encodes are 5-20x slower than WebP,
 /// but the on-disk transform cache means each variant encodes once
@@ -69,6 +70,8 @@ enum OutFormat {
 /// | `PYLON_IMAGE_MAX_PIXELS` | `40000000` (40M) | Decoded pixel cap (bounds decode memory). Prevents image bombs. |
 /// | `PYLON_IMAGE_FETCH_TIMEOUT_MS` | `15000` | Remote-source fetch timeout. |
 /// | `PYLON_IMAGE_CONCURRENCY` | CPU count | Transforms that run at once. More requests wait their turn. |
+/// | `PYLON_IMAGE_CACHE_MAX_ENTRIES` | `20000` | Transforms kept on disk. The oldest are removed first. `0` = no limit. |
+/// | `PYLON_IMAGE_CACHE_MAX_BYTES` | `536870912` (512MB) | Total size of the transforms kept on disk. `0` = no limit. |
 /// | `PYLON_IMAGE_WAIT_MS` | `1500` | How long a request waits for its transform. Past it, the request gets the original file and the transform finishes in the background. |
 #[derive(Debug, Clone)]
 struct ImageConfig {
@@ -112,7 +115,8 @@ impl RemotePattern {
             None => (s, ""),
         };
         Some(RemotePattern {
-            host: host.to_string(),
+            // A parsed URL has its host in lowercase.
+            host: host.to_ascii_lowercase(),
             path_prefix: path.to_string(),
         })
     }
@@ -339,6 +343,13 @@ fn snap_u8(want: u8, allowed: &[u8]) -> u8 {
     snap_to(want, allowed)
 }
 
+const MAX_SNAP_WARNINGS: usize = 256;
+
+fn snap_warnings() -> &'static Mutex<HashSet<(String, i64, i64)>> {
+    static SEEN: OnceLock<Mutex<HashSet<(String, i64, i64)>>> = OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
 /// Warn once per distinct (param, requested, resolved) triple.
 ///
 /// Snapping keeps the page working, but silently rendering something other
@@ -347,17 +358,13 @@ fn snap_u8(want: u8, allowed: &[u8]) -> u8 {
 /// `pylon dev` says how to fix it.
 ///
 /// Deduped because a gallery would otherwise emit one line per image per
-/// request; the set is tiny and bounded by the allowlist sizes.
+/// request. The requested value comes from the caller, so only the first
+/// [`MAX_SNAP_WARNINGS`] are reported.
 fn warn_snapped(param: &str, env_var: &str, requested: i64, resolved: i64, allowed: &str) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static SEEN: OnceLock<Mutex<HashSet<(String, i64, i64)>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     let key = (param.to_string(), requested, resolved);
-    // Already reported, or the lock is poisoned — either way, stay quiet.
-    let first_time = match seen.lock() {
-        Ok(mut set) => set.insert(key),
+    // Already reported, enough reported, or the lock is poisoned: stay quiet.
+    let first_time = match snap_warnings().lock() {
+        Ok(mut set) => set.len() < MAX_SNAP_WARNINGS && set.insert(key),
         Err(_) => false,
     };
     if !first_time {
@@ -524,183 +531,199 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Split an http(s) URL into `(host, path)` for allowlist matching.
-/// Returns `None` for any non-http(s) scheme — so a redirect to
-/// `file://`, `gopher://`, etc. is rejected. Strips `user:pass@`
-/// userinfo and the `:port` suffix off the host, mirroring the
-/// original inline parser.
-fn extract_host_path(url: &str) -> Option<(&str, &str)> {
-    let after_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
-    let (host_with_port, path_with_query) =
-        match after_scheme.find(|c: char| c == '/' || c == '?' || c == '#') {
-            Some(i) => (&after_scheme[..i], &after_scheme[i..]),
-            None => (after_scheme, ""),
-        };
-    let path = match path_with_query.find(|c: char| c == '?' || c == '#') {
-        Some(i) => &path_with_query[..i],
-        None => path_with_query,
-    };
-    let host_no_auth = match host_with_port.rsplit_once('@') {
-        Some((_, h)) => h,
-        None => host_with_port,
-    };
-    let host = match host_no_auth.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => host_no_auth,
-    };
-    Some((host, path))
+/// Where a source image is. Each image has one value here, however a request
+/// spells its `src`.
+#[derive(Debug)]
+enum ImageSource {
+    /// A file inside the frontend dir.
+    Local {
+        file: PathBuf,
+        /// `/`-rooted path of the file inside that dir.
+        path: String,
+    },
+    /// An http(s) URL that the allowlist admits.
+    Remote(Url),
 }
 
-/// Resolve a redirect `Location` against the current absolute URL.
-/// Returns an absolute http(s) URL, or `None` if it can't be resolved to
-/// one (the caller then rejects the redirect — fail closed). Handles
-/// absolute, scheme-relative (`//host/..`), origin-relative (`/path`),
-/// and bare-relative locations.
-fn resolve_redirect(base: &str, loc: &str) -> Option<String> {
-    let loc = loc.trim();
-    if loc.is_empty() {
-        return None;
+impl ImageSource {
+    /// Names the image in the transform's cache key.
+    fn key(&self) -> &str {
+        match self {
+            ImageSource::Local { path, .. } => path,
+            ImageSource::Remote(url) => url.as_str(),
+        }
     }
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return Some(loc.to_string());
-    }
-    let scheme = if base.starts_with("https://") {
-        "https"
-    } else {
-        "http"
-    };
-    let after_scheme = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))?;
-    let authority = after_scheme
-        .split(|c| c == '/' || c == '?' || c == '#')
-        .next()
-        .unwrap_or(after_scheme);
-    if let Some(rest) = loc.strip_prefix("//") {
-        return Some(format!("{scheme}://{rest}"));
-    }
-    if loc.starts_with('/') {
-        return Some(format!("{scheme}://{authority}{loc}"));
-    }
-    // Bare relative path — resolve against the base URL's directory.
-    let base_path = &after_scheme[authority.len()..];
-    let path_only = base_path.split(['?', '#']).next().unwrap_or(base_path);
-    let dir_end = path_only.rfind('/').map(|i| i + 1).unwrap_or(0);
-    Some(format!(
-        "{scheme}://{authority}{}{loc}",
-        &path_only[..dir_end]
-    ))
 }
 
-/// Read the source bytes — either off the local frontend dir or
-/// over HTTP for remote allowlisted URLs. Enforces the byte cap
-/// from [`ImageConfig::max_bytes`] for both paths.
-fn load_source(
+/// Find the image `src` names. The error says why there is none; it can tell
+/// what exists on the server, so [`respond_no_source`] keeps it in the log.
+fn find_source(
     src: &str,
     frontend_dir: Option<&Path>,
     cfg: &ImageConfig,
-) -> Result<Vec<u8>, String> {
-    if src.starts_with("http://") || src.starts_with("https://") {
-        if cfg.remote_allowlist.is_empty() {
-            return Err(format!(
-                "remote image source not allowed (set PYLON_IMAGE_REMOTE_ALLOWLIST): {src}"
-            ));
-        }
-        // SSRF-hardened fetch:
-        //   - `.redirects(0)` so ureq never auto-follows. We follow
-        //     manually and re-run the allowlist check on EVERY hop —
-        //     otherwise an allowlisted host that 302s to
-        //     `http://169.254.169.254/…` (cloud metadata) or an internal
-        //     service would be fetched (the allowlist only ever validated
-        //     the first URL).
-        //   - a guarded resolver that refuses to connect to any
-        //     private/loopback/link-local address, on every hop and after
-        //     any DNS rebind (ureq connects to exactly what it returns).
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .resolver(|netloc: &str| pylon_kernel::net_guard::resolve_guarded(netloc))
-            .build();
+) -> Result<ImageSource, String> {
+    if src.starts_with('/') {
+        let dir = frontend_dir.ok_or("no frontend dir configured for local images")?;
+        return find_local(src, dir);
+    }
+    if cfg.remote_allowlist.is_empty() {
+        return Err(format!(
+            "remote image source not allowed (set PYLON_IMAGE_REMOTE_ALLOWLIST): {src}"
+        ));
+    }
+    let mut url = Url::parse(src).map_err(|e| format!("invalid image URL {src}: {e}"))?;
+    url.set_fragment(None);
+    check_remote(&url, cfg)?;
+    Ok(ImageSource::Remote(url))
+}
 
-        const MAX_HOPS: u32 = 3;
-        let mut url = src.to_string();
-        let mut hops = 0u32;
-        let res = loop {
-            let (host, path) = extract_host_path(&url)
-                .ok_or_else(|| format!("remote image URL is not http(s): {url}"))?;
-            if !cfg.remote_allowlist.iter().any(|p| p.matches(host, path)) {
+fn find_local(src: &str, dir: &Path) -> Result<ImageSource, String> {
+    let path = src.split(['?', '#']).next().unwrap_or_default();
+    // Checked before the disk is read, so a path that leaves the dir looks
+    // the same whether or not a file is there.
+    let mut file = dir.to_path_buf();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return Err(format!("path escapes the frontend dir: {src}")),
+            _ if segment.contains(['\\', '\0']) => {
+                return Err(format!("invalid path: {src}"));
+            }
+            _ => file.push(segment),
+        }
+    }
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("frontend dir missing: {e}"))?;
+    let file = file
+        .canonicalize()
+        .map_err(|e| format!("image not found: {src}: {e}"))?;
+    // A symlink can still lead out of the dir.
+    let relative = file
+        .strip_prefix(&dir)
+        .map_err(|_| format!("path escapes the frontend dir: {src}"))?;
+    let mut path = String::new();
+    for part in relative {
+        path.push('/');
+        path.push_str(&part.to_string_lossy());
+    }
+    Ok(ImageSource::Local { file, path })
+}
+
+/// Check one URL of a remote fetch against the allowlist. The same parsed
+/// value is then sent, so the check and the request cannot read it in
+/// different ways.
+fn check_remote(url: &Url, cfg: &ImageConfig) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("remote image URL is not http(s): {url}"));
+    }
+    let host = url.host_str().unwrap_or_default();
+    let path = url.path();
+    // The parser removes `..`. A server can decode `%2F` and find one again,
+    // which would leave an allowed path prefix.
+    if has_encoded_dot_segment(path) {
+        return Err(format!("remote image path has encoded dot segments: {url}"));
+    }
+    if !cfg.remote_allowlist.iter().any(|p| p.matches(host, path)) {
+        return Err(format!(
+            "host {host} (path {path}) not allowed by PYLON_IMAGE_REMOTE_ALLOWLIST"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a server that decodes `path`, once or more often, finds a `.` or
+/// `..` segment.
+fn has_encoded_dot_segment(path: &str) -> bool {
+    let mut decoded = path.to_string();
+    for _ in 0..4 {
+        let next = percent_decode(&decoded);
+        if next
+            .split(['/', '\\'])
+            .any(|segment| matches!(segment, "." | ".."))
+        {
+            return true;
+        }
+        if next == decoded {
+            return false;
+        }
+        decoded = next;
+    }
+    // Still encoded after four rounds: no image has such a name.
+    true
+}
+
+/// Read the source bytes, up to [`ImageConfig::max_bytes`].
+fn load_source(source: &ImageSource, cfg: &ImageConfig) -> Result<Vec<u8>, String> {
+    match source {
+        ImageSource::Local { file, .. } => {
+            let meta = std::fs::metadata(file).map_err(|e| format!("metadata failed: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("not a file: {}", file.display()));
+            }
+            if meta.len() > cfg.max_bytes {
                 return Err(format!(
-                    "host {host} (path {path}) not allowed by PYLON_IMAGE_REMOTE_ALLOWLIST"
+                    "local source exceeds PYLON_IMAGE_MAX_BYTES ({})",
+                    cfg.max_bytes
                 ));
             }
-            let resp = agent
-                .get(&url)
-                .timeout(cfg.fetch_timeout)
-                .call()
-                .map_err(|e| format!("fetch failed: {e}"))?;
-            let status = resp.status();
-            if (300..400).contains(&status) {
-                hops += 1;
-                if hops > MAX_HOPS {
-                    return Err(format!(
-                        "too many redirects fetching remote image (> {MAX_HOPS})"
-                    ));
-                }
-                let loc = resp
-                    .header("location")
-                    .ok_or_else(|| "redirect response without a Location header".to_string())?;
-                url = resolve_redirect(&url, loc)
-                    .ok_or_else(|| format!("unfollowable redirect Location: {loc}"))?;
-                continue;
-            }
-            break resp;
-        };
-
-        let mut buf: Vec<u8> = Vec::new();
-        // `.take(N)` silently truncates; we want a hard error so
-        // the operator knows their cap is too tight or the source
-        // is unexpectedly huge. Take(max_bytes + 1) lets us detect
-        // overshoot.
-        res.into_reader()
-            .take(cfg.max_bytes + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("read failed: {e}"))?;
-        if (buf.len() as u64) > cfg.max_bytes {
-            return Err(format!(
-                "remote source exceeds PYLON_IMAGE_MAX_BYTES ({})",
-                cfg.max_bytes
-            ));
+            std::fs::read(file).map_err(|e| format!("read failed: {e}"))
         }
-        Ok(buf)
-    } else if let Some(p) = src.strip_prefix('/') {
-        // Local file — must be under frontend dir.
-        let dir = match frontend_dir {
-            Some(d) => d,
-            None => return Err("no frontend dir configured for local images".into()),
-        };
-        let full = dir.join(p);
-        // Canonicalize + verify still inside dir.
-        let dir_canon = dir
-            .canonicalize()
-            .map_err(|e| format!("frontend dir missing: {e}"))?;
-        let full_canon = full
-            .canonicalize()
-            .map_err(|e| format!("image not found: {e}"))?;
-        if !full_canon.starts_with(&dir_canon) {
-            return Err("path escapes frontend dir".into());
-        }
-        let meta = std::fs::metadata(&full_canon).map_err(|e| format!("metadata failed: {e}"))?;
-        if meta.len() > cfg.max_bytes {
-            return Err(format!(
-                "local source exceeds PYLON_IMAGE_MAX_BYTES ({})",
-                cfg.max_bytes
-            ));
-        }
-        std::fs::read(&full_canon).map_err(|e| format!("read failed: {e}"))
-    } else {
-        Err(format!("unsupported src scheme: {src}"))
+        ImageSource::Remote(url) => fetch_remote(url, cfg),
     }
+}
+
+/// Fetch an allowed URL.
+///
+/// - Redirects are followed here, not by ureq, so that every hop passes the
+///   allowlist.
+/// - The resolver refuses private, loopback and link-local addresses on every
+///   hop. ureq connects to exactly the address it returns.
+fn fetch_remote(url: &Url, cfg: &ImageConfig) -> Result<Vec<u8>, String> {
+    const MAX_HOPS: u32 = 3;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(|netloc: &str| pylon_kernel::net_guard::resolve_guarded(netloc))
+        .build();
+    let mut url = url.clone();
+    let mut hops = 0u32;
+    let res = loop {
+        check_remote(&url, cfg)?;
+        let resp = agent
+            .request_url("GET", &url)
+            .timeout(cfg.fetch_timeout)
+            .call()
+            .map_err(|e| format!("fetch failed: {e}"))?;
+        if !(300..400).contains(&resp.status()) {
+            break resp;
+        }
+        hops += 1;
+        if hops > MAX_HOPS {
+            return Err(format!(
+                "too many redirects fetching remote image (> {MAX_HOPS})"
+            ));
+        }
+        let location = resp
+            .header("location")
+            .ok_or("redirect response without a Location header")?;
+        url = url
+            .join(location)
+            .map_err(|e| format!("unfollowable redirect Location {location}: {e}"))?;
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    // One byte past the cap tells a source that is too large from one that
+    // ends at the cap.
+    res.into_reader()
+        .take(cfg.max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if (buf.len() as u64) > cfg.max_bytes {
+        return Err(format!(
+            "remote source exceeds PYLON_IMAGE_MAX_BYTES ({})",
+            cfg.max_bytes
+        ));
+    }
+    Ok(buf)
 }
 
 /// Resize + re-encode using the fast pipeline:
@@ -915,7 +938,8 @@ fn default_format(headers: &[Header], cfg: &ImageConfig) -> OutFormat {
     OutFormat::Jpeg
 }
 
-/// Content-addressed cache path for a transform.
+/// Content-addressed cache path for a transform. `src` is
+/// [`ImageSource::key`].
 fn cache_path(cache_dir: &Path, src: &str, width: u32, quality: u8, fmt: OutFormat) -> PathBuf {
     let mut h = Sha256::new();
     h.update(src.as_bytes());
@@ -1048,7 +1072,11 @@ pub fn serve(request: Request, cache_root: &Path, frontend_dir: Option<&Path>, c
     if let Err(e) = std::fs::create_dir_all(&cache_dir) {
         tracing::warn!(error = %e, "image cache dir create failed");
     }
-    let dest = cache_path(&cache_dir, &parsed.src, parsed.width, parsed.quality, fmt);
+    let source = match find_source(&parsed.src, frontend_dir, cfg) {
+        Ok(source) => source,
+        Err(detail) => return respond_no_source(request, &detail),
+    };
+    let dest = cache_path(&cache_dir, source.key(), parsed.width, parsed.quality, fmt);
 
     // A transform made before: serve it.
     match read_cached_image(&dest) {
@@ -1057,34 +1085,29 @@ pub fn serve(request: Request, cache_root: &Path, frontend_dir: Option<&Path>, c
             return;
         }
         Ok(None) => {}
-        Err((status, message)) => {
-            respond_err(request, status, &message);
-            return;
-        }
+        Err((_, detail)) => return respond_no_source(request, &detail),
     }
 
     // The source is read here, so a bad source answers with its error and
     // the original is at hand if the transform takes too long.
-    let source = match load_source(&parsed.src, frontend_dir, cfg) {
+    let source = match load_source(&source, cfg) {
         Ok(bytes) => Arc::new(bytes),
-        Err(e) => {
-            respond_err(request, 400, &e);
-            return;
-        }
+        Err(detail) => return respond_no_source(request, &detail),
     };
 
     // Make the transform in the background, one per variant, at most
     // `concurrency` at once. Wait for it up to `wait`; past that, answer
     // with the original so a page never waits on the resizer. The next
-    // request gets the transform from the cache.
-    warm(
+    // request gets the transform from the cache. A transform that does not
+    // start (it failed before, or too many wait) is not waited for.
+    let started = warm(
         dest.clone(),
         Arc::clone(&source),
         parsed.width,
         parsed.quality,
         fmt,
     );
-    let deadline = Instant::now() + cfg.wait;
+    let deadline = Instant::now() + if started { cfg.wait } else { Duration::ZERO };
     loop {
         if let Ok(Some(bytes)) = read_cached_image(&dest) {
             respond_image(request, &bytes, fmt.mime(), true, cors_origin);
@@ -1188,10 +1211,44 @@ fn permits() -> &'static Permits {
 /// tried again. Requests for it get the original meanwhile.
 const FAILED_RETRY_AFTER: Duration = Duration::from_secs(600);
 
+/// The most failed variants that are remembered. The oldest go first.
+const MAX_FAILED: usize = 1024;
+
+/// The most transforms that run or wait, and the most bytes of source images
+/// they hold. Past either, a request gets the original and starts nothing;
+/// a later request makes the transform.
+const MAX_WARMING: usize = 64;
+const MAX_WARMING_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 struct Warming {
-    running: std::collections::HashSet<PathBuf>,
+    /// The bytes of the source each running or waiting transform holds.
+    running: HashMap<PathBuf, usize>,
     failed: HashMap<PathBuf, Instant>,
+}
+
+impl Warming {
+    /// Whether one more transform of a source of `bytes` may wait. A single
+    /// source of any allowed size always may.
+    fn has_room(&self, bytes: usize) -> bool {
+        self.running.is_empty()
+            || (self.running.len() < MAX_WARMING
+                && self.running.values().sum::<usize>() + bytes <= MAX_WARMING_BYTES)
+    }
+
+    fn remember_failure(&mut self, dest: PathBuf) {
+        if self.failed.len() >= MAX_FAILED {
+            self.failed
+                .retain(|_, at| at.elapsed() < FAILED_RETRY_AFTER);
+        }
+        if self.failed.len() >= MAX_FAILED {
+            let oldest = self.failed.iter().min_by_key(|(_, at)| **at);
+            if let Some(path) = oldest.map(|(path, _)| path.clone()) {
+                self.failed.remove(&path);
+            }
+        }
+        self.failed.insert(dest, Instant::now());
+    }
 }
 
 fn warming() -> &'static Mutex<Warming> {
@@ -1201,19 +1258,24 @@ fn warming() -> &'static Mutex<Warming> {
 
 /// Start making a variant in the background, unless it is already being
 /// made or failed recently. The thread waits for a permit, so a page of
-/// many pictures queues instead of running every encode at once.
-fn warm(dest: PathBuf, source: Arc<Vec<u8>>, width: u32, quality: u8, fmt: OutFormat) {
+/// many pictures queues instead of running every encode at once. Returns
+/// whether the variant is being made.
+fn warm(dest: PathBuf, source: Arc<Vec<u8>>, width: u32, quality: u8, fmt: OutFormat) -> bool {
     {
         let mut w = warming().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = w.failed.get(&dest) {
             if at.elapsed() < FAILED_RETRY_AFTER {
-                return;
+                return false;
             }
             w.failed.remove(&dest);
         }
-        if !w.running.insert(dest.clone()) {
-            return;
+        if w.running.contains_key(&dest) {
+            return true;
         }
+        if !w.has_room(source.len()) {
+            return false;
+        }
+        w.running.insert(dest.clone(), source.len());
     }
     let claimed = dest.clone();
     let spawned = std::thread::Builder::new()
@@ -1225,18 +1287,103 @@ fn warm(dest: PathBuf, source: Arc<Vec<u8>>, width: u32, quality: u8, fmt: OutFo
                     process(&source, width, quality, fmt, config()).map_err(|e| (500, e))
                 })
             };
+            drop(source);
+            if result.is_ok() {
+                if let Some(cache_dir) = dest.parent() {
+                    maybe_sweep_cache(cache_dir);
+                }
+            }
             let mut w = warming().lock().unwrap_or_else(|e| e.into_inner());
             w.running.remove(&dest);
             if let Err((_, message)) = result {
                 tracing::warn!(error = %message, path = %dest.display(), "image transform failed");
-                w.failed.insert(dest, Instant::now());
+                w.remember_failure(dest);
             }
         });
     if spawned.is_err() {
         // No thread: forget the claim so a later request can try again.
         let mut w = warming().lock().unwrap_or_else(|e| e.into_inner());
         w.running.remove(&claimed);
+        return false;
     }
+    true
+}
+
+/// Limits of the transform cache on disk: files, then bytes. `0` is no limit.
+/// `PYLON_IMAGE_CACHE_MAX_ENTRIES` and `PYLON_IMAGE_CACHE_MAX_BYTES` change
+/// them.
+fn cache_limits() -> (usize, u64) {
+    static LIMITS: OnceLock<(usize, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
+        (
+            read("PYLON_IMAGE_CACHE_MAX_ENTRIES").unwrap_or(20_000) as usize,
+            read("PYLON_IMAGE_CACHE_MAX_BYTES").unwrap_or(512 * 1024 * 1024),
+        )
+    })
+}
+
+/// Sweep the cache after the first write of the process, then after every
+/// 64th.
+fn maybe_sweep_cache(cache_dir: &Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if WRITES.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+        let (max_files, max_bytes) = cache_limits();
+        sweep_cache(cache_dir, max_files, max_bytes);
+    }
+}
+
+/// Remove the oldest files until the cache is within both limits. A removed
+/// transform is made again when it is asked for.
+fn sweep_cache(cache_dir: &Path, max_files: usize, max_bytes: u64) {
+    /// A temporary file this old belongs to a write that never finished.
+    const TEMP_MAX_AGE: Duration = Duration::from_secs(300);
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if entry.file_name().to_string_lossy().contains(".tmp.") {
+            if modified.elapsed().is_ok_and(|age| age > TEMP_MAX_AGE) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        bytes += meta.len();
+        files.push((modified, meta.len(), entry.path()));
+    }
+    files.sort();
+    let mut left = files.len();
+    for (_, len, path) in files {
+        let within =
+            (max_files == 0 || left <= max_files) && (max_bytes == 0 || bytes <= max_bytes);
+        if within {
+            break;
+        }
+        let _ = std::fs::remove_file(path);
+        left -= 1;
+        bytes = bytes.saturating_sub(len);
+    }
+}
+
+/// Answer for a source that cannot be read. Every cause gives the same answer,
+/// so a request cannot learn what exists on the server or its network. Dev
+/// mode shows the cause.
+fn respond_no_source(request: Request, detail: &str) {
+    tracing::debug!(detail, "image source not available");
+    let message = if crate::frontend::is_dev_mode() {
+        detail
+    } else {
+        "the image is not available"
+    };
+    respond_err(request, 404, message);
 }
 
 fn respond_err(request: Request, status: u16, msg: &str) {
@@ -1614,74 +1761,107 @@ mod tests {
         assert_eq!((px[1].r, px[1].g, px[1].b, px[1].a), (5, 6, 7, 8));
     }
 
+    fn remote_cfg(allow: &str) -> ImageConfig {
+        let mut cfg = test_cfg();
+        cfg.remote_allowlist = allow.split(',').filter_map(RemotePattern::parse).collect();
+        cfg
+    }
+
     #[test]
-    fn extract_host_path_strips_userinfo_and_port() {
+    fn a_remote_source_is_checked_as_it_is_requested() {
+        let cfg = remote_cfg("cdn.example.com/users/,*.Example.org");
+        let key = |src: &str| find_source(src, None, &cfg).map(|s| s.key().to_string());
+        for allowed in [
+            "https://cdn.example.com/users/a.png",
+            "http://user:pass@CDN.example.com:8443/users/a.png?w=1",
+            "https://img.example.org/any.png",
+        ] {
+            assert!(key(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "https://cdn.example.com/other/a.png",
+            "https://cdn.example.com/users/../other/a.png",
+            "https://cdn.example.com/users/%2e%2e/other/a.png",
+            "https://cdn.example.com/users/..%2fother/a.png",
+            "https://cdn.example.com/users/%252e%252e%252fother/a.png",
+            "https://cdn.example.com/users/..%5cother/a.png",
+            "https://other.test\\@cdn.example.com/users/a.png",
+            "https://other.test#@cdn.example.com/users/a.png",
+            "https://a.b.example.org/any.png",
+            "file:///etc/hosts",
+            "gopher://cdn.example.com/users/a.png",
+            "users/a.png",
+        ] {
+            assert!(key(refused).is_err(), "{refused}");
+        }
+        // Spellings of one URL are one image.
         assert_eq!(
-            extract_host_path("https://user:pass@cdn.example.com:8443/a/b.png?x=1"),
-            Some(("cdn.example.com", "/a/b.png"))
-        );
-        assert_eq!(
-            extract_host_path("http://cdn.example.com/img"),
-            Some(("cdn.example.com", "/img"))
-        );
-        assert_eq!(
-            extract_host_path("https://cdn.example.com"),
-            Some(("cdn.example.com", ""))
+            key("https://cdn.example.com/users/a.png#x"),
+            key("HTTPS://CDN.example.com:443/users/./a.png")
         );
     }
 
     #[test]
-    fn extract_host_path_rejects_non_http_schemes() {
-        // A redirect to one of these must be refused (returns None ->
-        // caller errors), never fetched.
-        assert_eq!(extract_host_path("file:///etc/passwd"), None);
-        assert_eq!(extract_host_path("gopher://169.254.169.254/"), None);
-        assert_eq!(extract_host_path("/local/path.png"), None);
+    fn a_redirect_target_is_checked_like_the_first_url() {
+        let cfg = remote_cfg("cdn.example.com");
+        let first = Url::parse("https://cdn.example.com/a/b.png").unwrap();
+        for (location, allowed) in [
+            ("c.png", true),
+            ("/c.png", true),
+            ("//cdn.example.com/c.png", true),
+            ("//other.test/c.png", false),
+            ("http://169.254.169.254/latest/meta-data/", false),
+            ("file:///etc/hosts", false),
+        ] {
+            let next = first.join(location).unwrap();
+            assert_eq!(check_remote(&next, &cfg).is_ok(), allowed, "{location}");
+        }
     }
 
     #[test]
-    fn redirect_revalidation_rejects_metadata_host() {
-        // The classic bypass: an allowlisted host 302s to the cloud
-        // metadata endpoint. The allowlist only permits cdn.example.com,
-        // so the resolved redirect target must NOT match.
-        let allow = RemotePattern::parse("cdn.example.com").unwrap();
-        let evil = resolve_redirect(
-            "https://cdn.example.com/img",
-            "http://169.254.169.254/latest/meta-data/",
-        )
-        .unwrap();
-        let (host, path) = extract_host_path(&evil).unwrap();
-        assert_eq!(host, "169.254.169.254");
-        assert!(
-            !allow.matches(host, path),
-            "metadata redirect target must fail the allowlist re-check"
-        );
+    fn spellings_of_a_local_path_are_one_image_inside_the_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("public");
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::write(dir.join("img/a.png"), b"a").unwrap();
+        std::fs::write(root.path().join("outside.png"), b"o").unwrap();
+        let cfg = test_cfg();
+        let find = |src: &str| find_source(src, Some(&dir), &cfg);
+        for src in [
+            "/img/a.png",
+            "//img/a.png",
+            "/img//a.png",
+            "/./img/./a.png",
+            "/img/a.png?v=2",
+        ] {
+            let source = find(src).unwrap();
+            assert_eq!(source.key(), "/img/a.png", "{src}");
+            assert_eq!(load_source(&source, &cfg).unwrap(), b"a");
+        }
+        // The same answer whether or not the file exists.
+        for src in [
+            "/../outside.png",
+            "/../missing.png",
+            "/img/../../outside.png",
+        ] {
+            assert!(find(src).unwrap_err().starts_with("path escapes"), "{src}");
+        }
+        let absolute = format!("/{}", root.path().join("outside.png").display());
+        assert!(find(&absolute).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.path().join("outside.png"), dir.join("link.png"))
+                .unwrap();
+            assert!(find("/link.png").is_err());
+        }
     }
 
     #[test]
-    fn resolve_redirect_forms() {
-        // Absolute.
-        assert_eq!(
-            resolve_redirect("https://a.com/x", "https://b.com/y").as_deref(),
-            Some("https://b.com/y")
-        );
-        // Scheme-relative inherits the base scheme.
-        assert_eq!(
-            resolve_redirect("https://a.com/x", "//b.com/y").as_deref(),
-            Some("https://b.com/y")
-        );
-        // Origin-relative keeps the base authority.
-        assert_eq!(
-            resolve_redirect("https://a.com:9000/x/y", "/z.png").as_deref(),
-            Some("https://a.com:9000/z.png")
-        );
-        // Bare-relative resolves against the base directory.
-        assert_eq!(
-            resolve_redirect("https://a.com/x/y.png", "z.png").as_deref(),
-            Some("https://a.com/x/z.png")
-        );
-        // Empty Location is unfollowable.
-        assert_eq!(resolve_redirect("https://a.com/x", ""), None);
+    fn a_repeated_near_miss_is_remembered_up_to_a_limit() {
+        for w in 0..2 * MAX_SNAP_WARNINGS as i64 {
+            warn_snapped("test", "TEST", w, 1, "1");
+        }
+        assert!(snap_warnings().lock().unwrap().len() <= MAX_SNAP_WARNINGS);
     }
 }
 
@@ -1788,10 +1968,59 @@ mod concurrency_tests {
             image::ImageFormat::WebP
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        while warming().lock().unwrap().running.contains(&dest) && Instant::now() < deadline {
+        while warming().lock().unwrap().running.contains_key(&dest) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!warming().lock().unwrap().running.contains(&dest));
+        assert!(!warming().lock().unwrap().running.contains_key(&dest));
+    }
+
+    #[test]
+    fn waiting_transforms_and_remembered_failures_are_limited() {
+        let mut w = Warming::default();
+        assert!(w.has_room(usize::MAX), "one source always has room");
+        w.running.insert("first".into(), MAX_WARMING_BYTES - 10);
+        assert!(w.has_room(10));
+        assert!(!w.has_room(11));
+        w.running = (0..MAX_WARMING)
+            .map(|i| (i.to_string().into(), 1))
+            .collect();
+        assert!(!w.has_room(1));
+
+        for i in 0..MAX_FAILED + 10 {
+            w.remember_failure(i.to_string().into());
+        }
+        assert_eq!(w.failed.len(), MAX_FAILED);
+        assert!(!w.failed.contains_key(Path::new("0")));
+    }
+
+    #[test]
+    fn the_disk_cache_drops_its_oldest_files_past_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::SystemTime::now() - Duration::from_secs(1000);
+        let file = |name: &str, age: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(start + Duration::from_secs(age)).unwrap();
+        };
+        let left = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for (i, name) in ["a.webp", "b.webp", "c.webp", "d.webp"].iter().enumerate() {
+            file(name, i as u64);
+        }
+        file("e.tmp.1.1", 0);
+        sweep_cache(dir.path(), 0, 0);
+        assert_eq!(left(), ["a.webp", "b.webp", "c.webp", "d.webp"]);
+        sweep_cache(dir.path(), 3, 0);
+        assert_eq!(left(), ["b.webp", "c.webp", "d.webp"]);
+        sweep_cache(dir.path(), 0, 250);
+        assert_eq!(left(), ["c.webp", "d.webp"]);
     }
 
     #[test]
@@ -1818,7 +2047,7 @@ mod concurrency_tests {
             OutFormat::Webp,
         );
         assert!(
-            !warming().lock().unwrap().running.contains(&dest),
+            !warming().lock().unwrap().running.contains_key(&dest),
             "a recent failure started again"
         );
         assert!(!dest.exists());

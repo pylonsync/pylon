@@ -79,7 +79,11 @@ Buffers are in-memory and bounded. Resume survives any transport failure, but no
 | --- | --- | --- |
 | `PYLON_STREAM_BUFFER_MAX_BYTES` | 4 MB | Per-stream buffer, oldest frames evict first (a resume below the window gets `410`) |
 | `PYLON_STREAM_RETAIN_SECS` | 3600 | How long completed streams stay resumable |
-| `PYLON_STREAM_MAX` | 2000 | Concurrently buffered streams |
+| `PYLON_STREAM_MAX` | 2000 | Concurrently buffered streams. One user can have a twentieth of them (100). |
+| `PYLON_STREAM_TOTAL_MAX_BYTES` | an eighth of the memory, 16 to 256 MB | Buffers of all streams. One user can have a quarter of it. |
+| `PYLON_STREAM_PER_USER_MAX` | 16 | Streaming calls of one user that run at the same time. An address with no signed-in user gets twice as many. |
+
+A call counts until its function ends, also when the client has left. A call over the limit gets `429 TOO_MANY_STREAMS`, and its function does not start. When one user has too many buffered streams, that user's oldest finished stream goes first.
 
 ## Streams versus rooms
 

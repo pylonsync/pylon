@@ -27,15 +27,34 @@ pub struct StripeConfig {
     /// Apps with multiple webhooks should run a separate verifier per
     /// endpoint with each endpoint's own secret.
     pub webhook_secret: Option<String>,
+    /// The prices a user can check out with, see [`CHECKOUT_PRICES_ENV`].
+    pub checkout_prices: Vec<String>,
+    /// [`STRIPE_API`], or a stand-in for tests.
+    pub api_base: String,
 }
+
+/// Lists the Stripe price ids that `POST /api/billing/checkout` accepts,
+/// separated by commas. The route refuses every request without it.
+pub const CHECKOUT_PRICES_ENV: &str = "PYLON_STRIPE_CHECKOUT_PRICES";
+
+pub const STRIPE_API: &str = "https://api.stripe.com";
 
 impl StripeConfig {
     pub fn from_env() -> Option<Self> {
         let api_key = std::env::var("PYLON_STRIPE_API_KEY").ok()?;
         let webhook_secret = std::env::var("PYLON_STRIPE_WEBHOOK_SECRET").ok();
+        let checkout_prices = std::env::var(CHECKOUT_PRICES_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+            .collect();
         Some(Self {
             api_key,
             webhook_secret,
+            checkout_prices,
+            api_base: STRIPE_API.into(),
         })
     }
 }
@@ -76,12 +95,11 @@ impl CheckoutMode {
 }
 
 impl StripeConfig {
-    /// Create or retrieve a Stripe customer for the given email. If
-    /// you already store `stripeCustomerId` on the user/org row, pass
-    /// it instead — `retrieve_or_create` does the lookup-or-create
-    /// dance based on which field is populated.
+    /// Create the Stripe customer of `user_id`. Requests that are repeated
+    /// within a day, or run at the same time, get the same customer.
     pub fn create_customer(
         &self,
+        user_id: &str,
         email: &str,
         name: Option<&str>,
     ) -> Result<StripeCustomer, String> {
@@ -90,7 +108,11 @@ impl StripeConfig {
             body.push_str("&name=");
             body.push_str(&url_encode(n));
         }
-        self.post("https://api.stripe.com/v1/customers", &body)
+        // Stripe refuses a key that comes back with another body, so the key
+        // covers the body too.
+        use sha2::Digest;
+        let key = Sha256::digest(format!("pylon-customer\n{user_id}\n{body}"));
+        self.post("/v1/customers", &body, Some(&bytes_to_hex(&key)))
     }
 
     /// Create a Checkout Session — the standard hosted-payment flow.
@@ -120,18 +142,27 @@ impl StripeConfig {
                 url_encode(pid)
             ));
         }
-        self.post("https://api.stripe.com/v1/checkout/sessions", &body)
+        self.post("/v1/checkout/sessions", &body, None)
     }
 
-    fn post<T: for<'de> Deserialize<'de>>(&self, url: &str, body: &str) -> Result<T, String> {
+    fn post<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<T, String> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout_read(std::time::Duration::from_secs(10))
             .user_agent("pylon-auth/0.1")
             .build();
-        let resp = agent
-            .post(url)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
+        let mut request = agent
+            .post(&format!("{}{path}", self.api_base))
+            .set("Authorization", &format!("Bearer {}", self.api_key));
+        if let Some(key) = idempotency_key {
+            request = request.set("Idempotency-Key", key);
+        }
+        let resp = request
             .set("Content-Type", "application/x-www-form-urlencoded")
             .send_string(body)
             .map_err(|e| match e {

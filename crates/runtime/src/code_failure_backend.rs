@@ -96,6 +96,39 @@ impl CodeFailureLedger for SqliteCodeFailureLedger {
                 true
             })
     }
+    fn record_within(&self, at: u64, since: u64, limits: &[(&str, u32)]) -> Result<bool, String> {
+        let failed = |e: rusqlite::Error| format!("sqlite code-failure record failed: {e}");
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|e| format!("sqlite code-failure mutex poisoned: {e}"))?;
+        // Immediate: another process on the same file must not count between
+        // the count and the insert here.
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        for (key, max) in limits {
+            let n: i64 = tx
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {TABLE} WHERE key = ?1 AND at >= ?2"),
+                    rusqlite::params![key, since as i64],
+                    |row| row.get(0),
+                )
+                .map_err(failed)?;
+            if n >= i64::from(*max) {
+                return Ok(false);
+            }
+        }
+        for (key, _) in limits {
+            tx.execute(
+                &format!("INSERT INTO {TABLE} (key, at) VALUES (?1, ?2)"),
+                rusqlite::params![key, at as i64],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)?;
+        Ok(true)
+    }
     fn count_since(&self, key: &str, since: u64) -> u32 {
         let Ok(guard) = self.conn.lock() else {
             return 0;
@@ -213,6 +246,46 @@ mod pg {
                 true
             })
         }
+        fn record_within(
+            &self,
+            at: u64,
+            since: u64,
+            limits: &[(&str, u32)],
+        ) -> Result<bool, String> {
+            let Some((first, _)) = limits.first() else {
+                return Ok(true);
+            };
+            self.conn
+                .with_client(|c| {
+                    let mut tx = c.transaction()?;
+                    // A statement of its own, so the counts see what the
+                    // previous holder of the lock committed.
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended('pylon:code:' || $1::text, 0))",
+                        &[first],
+                    )?;
+                    for (key, max) in limits {
+                        let n: i64 = tx
+                            .query_one(
+                                &format!("SELECT COUNT(*) FROM {TABLE} WHERE key = $1 AND at >= $2"),
+                                &[key, &(since as i64)],
+                            )?
+                            .get(0);
+                        if n >= i64::from(*max) {
+                            return Ok(false);
+                        }
+                    }
+                    for (key, _) in limits {
+                        tx.execute(
+                            &format!("INSERT INTO {TABLE} (key, at) VALUES ($1, $2)"),
+                            &[key, &(at as i64)],
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(true)
+                })
+                .map_err(|e| format!("pg code-failure record failed: {e}"))
+        }
         fn count_since(&self, key: &str, since: u64) -> u32 {
             match self.conn.with_client(|c| {
                 c.query_one(
@@ -242,11 +315,13 @@ mod pg {
             }
         }
         fn forget(&self, key: &str, at: u64) {
+            // Two servers that forget at the same time each take a row.
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
                         "DELETE FROM {TABLE} WHERE ctid =
-                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1)"
+                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1
+                              FOR UPDATE SKIP LOCKED)"
                     ),
                     &[&key, &(at as i64)],
                 )
@@ -295,6 +370,19 @@ mod tests {
         assert_eq!(l.count_since("phone:+15551234567", 0), 0);
         l.clear("email:a@b.com");
         assert_eq!(l.count_since("email:a@b.com", 0), 0);
+    }
+
+    #[test]
+    fn sqlite_record_within_stops_at_each_limit() {
+        let l = SqliteCodeFailureLedger::in_memory().unwrap();
+        let limits = [("phone:1", 3), ("phone:1|net", 2)];
+        assert_eq!(l.record_within(100, 0, &limits), Ok(true));
+        assert_eq!(l.record_within(100, 0, &limits), Ok(true));
+        assert_eq!(l.record_within(100, 0, &limits), Ok(false));
+        assert_eq!(l.count_since("phone:1", 0), 2, "a refusal records nothing");
+        assert_eq!(l.record_within(100, 0, &limits[..1]), Ok(true));
+        assert_eq!(l.record_within(100, 0, &limits[..1]), Ok(false));
+        assert_eq!(l.record_within(200, 101, &limits), Ok(true), "a new window");
     }
 
     #[test]

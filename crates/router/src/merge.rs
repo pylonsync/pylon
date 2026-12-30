@@ -17,15 +17,14 @@
 //! Called from `/api/auth/magic/verify` and the OAuth callback when the
 //! request arrives carrying a guest session and lands on a real user_id.
 //!
-//! Performance: walks N entities × M rows-per-entity worst case. Anonymous
-//! merges happen at most once per user lifetime and the row counts are
-//! tiny (a guest who put 200 things in their cart is not realistic), so
-//! the per-row update loop is fine. A bulk SQL `UPDATE … WHERE userId = ?`
+//! Performance: walks N entities × M rows-per-entity worst case, a page of
+//! rows per transaction. Anonymous merges happen at most once per user
+//! lifetime, so the per-row update loop is fine. A bulk SQL `UPDATE … WHERE userId = ?`
 //! would be faster but would force every backend (`Runtime`, `D1DataStore`,
 //! future Workers backends) to implement a new trait method just for this
 //! cold path.
 
-use pylon_http::DataStore;
+use pylon_http::{DataError, DataStore};
 use pylon_sync::ChangeLog;
 
 use crate::ChangeNotifier;
@@ -42,7 +41,13 @@ pub struct MergeResult {
     /// Per-entity breakdown: `(entity_name, field_name, rows_updated)`.
     /// Empty when no entity references the user entity.
     pub touched: Vec<(String, String, usize)>,
+    /// Rows that stay with the old owner: the new owner already has a row
+    /// that a unique constraint allows once.
+    pub rows_kept: usize,
 }
+
+/// Rows that move in one transaction.
+const PAGE: usize = 500;
 
 impl MergeResult {
     /// Compact CSV summary for audit-log metadata. Format:
@@ -86,11 +91,12 @@ pub fn find_user_referencing_fields(
 /// Rewrite every `id(<user_entity>)` field whose value equals `from_user_id`
 /// to `to_user_id`.
 ///
-/// Each entity's rows move in one transaction with their change-log
-/// events, so every device of the new owner receives them. A failure
-/// rolls that entity back and counts it as 0 rows moved: a partial merge
-/// is preferable to failing the sign-in itself, since the user is now
-/// authenticated and the merge can run again later.
+/// Rows move in pages, each in one transaction with its change-log events,
+/// so every device of the new owner receives them. A row that the database
+/// refuses, because the new owner already has one like it, stays.
+///
+/// `Err` when a read or a write failed. The pages before it have moved, and
+/// a second call moves the rest.
 ///
 /// Returns a [`MergeResult`] describing what moved. Caller is responsible
 /// for the audit-log entry and for deciding whether to delete the (now
@@ -102,35 +108,110 @@ pub fn transfer_user_ownership(
     from_user_id: &str,
     to_user_id: &str,
     user_entity: &str,
-) -> MergeResult {
-    if from_user_id == to_user_id {
-        return MergeResult::default();
-    }
+) -> Result<MergeResult, DataError> {
     let mut result = MergeResult::default();
+    if from_user_id == to_user_id {
+        return Ok(result);
+    }
     for (entity, field) in find_user_referencing_fields(store.manifest(), user_entity) {
-        let moved = crate::write_logged(store, change_log, |tx| {
-            let rows = tx.query_filtered(&entity, &json!({ &field: from_user_id }))?;
+        let move_rows = |ids: &[String]| {
             let patch = json!({ &field: to_user_id });
-            let mut moved = 0usize;
-            for id in rows.iter().filter_map(|row| row.get("id")?.as_str()) {
-                moved += usize::from(tx.update(&entity, id, &patch)?);
-            }
-            Ok::<_, pylon_http::DataError>(moved)
-        });
-        match moved {
-            Ok((moved, events)) => {
-                crate::broadcast_events(notifier, store, &events);
-                if moved > 0 {
-                    result.rows_updated += moved;
-                    result.touched.push((entity, field, moved));
+            let (moved, events) = crate::write_logged(store, change_log, |tx| {
+                let mut moved = 0;
+                for id in ids {
+                    // The row may have changed or gone since the page was read.
+                    let row = tx.get_by_id(&entity, id)?;
+                    if row.is_some_and(|row| row[&field] == from_user_id) {
+                        let updated = tx.update(&entity, id, &patch);
+                        moved += usize::from(updated.map_err(MoveError::Write)?);
+                    }
+                }
+                Ok::<usize, MoveError>(moved)
+            })?;
+            crate::broadcast_events(notifier, store, &events);
+            Ok::<usize, MoveError>(moved)
+        };
+        let mut moved = 0;
+        let mut after = String::new();
+        loop {
+            let filter = json!({
+                &field: from_user_id,
+                "id": { "$gt": after },
+                "$order": { "id": "asc" },
+                "$limit": PAGE,
+            });
+            let page = store.query_filtered(&entity, &filter)?;
+            let ids: Vec<String> = page
+                .iter()
+                .filter_map(|row| Some(row.get("id")?.as_str()?.to_string()))
+                .collect();
+            let Some(last) = ids.last() else {
+                break;
+            };
+            after = last.clone();
+            match move_rows(&ids) {
+                Err(e) if e.refuses_row() => {}
+                rows => {
+                    moved += rows?;
+                    continue;
                 }
             }
-            Err(e) => {
-                tracing::warn!("[merge] moving {entity}.{field} rows failed: {}", e.message);
+            // One of the rows cannot move. Find it, and move the others.
+            for id in &ids {
+                match move_rows(std::slice::from_ref(id)) {
+                    Err(e) if e.refuses_row() => {
+                        tracing::warn!(
+                            "[merge] {entity} {id} stays with the guest: {}",
+                            DataError::from(e).message
+                        );
+                        result.rows_kept += 1;
+                    }
+                    rows => moved += rows?,
+                }
             }
         }
+        if moved > 0 {
+            result.rows_updated += moved;
+            result.touched.push((entity, field, moved));
+        }
     }
-    result
+    Ok(result)
+}
+
+enum MoveError {
+    /// The update of a row failed.
+    Write(DataError),
+    Other(DataError),
+}
+
+impl MoveError {
+    /// Whether the new owner already has a row like this one. Every other
+    /// failure can pass later: a busy database, or a migration that is under
+    /// way.
+    fn refuses_row(&self) -> bool {
+        match self {
+            Self::Write(e) => {
+                e.message.contains("UNIQUE constraint failed")
+                    || e.message
+                        .contains("duplicate key value violates unique constraint")
+            }
+            Self::Other(_) => false,
+        }
+    }
+}
+
+impl From<DataError> for MoveError {
+    fn from(e: DataError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<MoveError> for DataError {
+    fn from(e: MoveError) -> Self {
+        match e {
+            MoveError::Write(e) | MoveError::Other(e) => e,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +220,49 @@ mod tests {
     use pylon_kernel::{
         AppManifest, ManifestAuthConfig, ManifestAuthUserConfig, ManifestEntity, ManifestField,
     };
+
+    /// Skipping a row is for good, so only a duplicate does it.
+    #[test]
+    fn only_a_duplicate_leaves_a_row_behind() {
+        let refused = |code: &str, message: &str| {
+            MoveError::Write(DataError {
+                code: code.into(),
+                message: message.into(),
+            })
+            .refuses_row()
+        };
+        let pg = "Postgres query in transaction failed: db error: ERROR: ";
+        for (keeps, code, message) in [
+            (
+                true,
+                "UPDATE_FAILED",
+                "UNIQUE constraint failed: Cart.userId".to_string(),
+            ),
+            (
+                true,
+                "PG_REJECTED",
+                format!("{pg}duplicate key value violates unique constraint \"u\""),
+            ),
+            (
+                false,
+                "PG_REJECTED",
+                format!("{pg}new row violates check constraint \"c\""),
+            ),
+            (
+                false,
+                "PG_REJECTED",
+                format!("{pg}relation \"audit\" does not exist"),
+            ),
+            (
+                false,
+                "PG_TX_QUERY_FAILED",
+                format!("{pg}deadlock detected"),
+            ),
+            (false, "UPDATE_FAILED", "database is locked".to_string()),
+        ] {
+            assert_eq!(refused(code, &message), keeps, "{message}");
+        }
+    }
 
     fn field(name: &str, ty: &str) -> ManifestField {
         ManifestField {

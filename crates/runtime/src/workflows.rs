@@ -1,3 +1,4 @@
+use crate::workflow_store::SaveError;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -251,6 +252,35 @@ impl WorkflowInstance {
         })
     }
 
+    /// Count a failed attempt of `step`. The run tries the step again until
+    /// it failed `max_retries` times, and fails after that.
+    fn record_failure(&mut self, step: &str, error: String) -> WorkflowStatus {
+        let failures = self
+            .steps
+            .iter()
+            .filter(|s| s.name == step && s.status == StepStatus::Failed)
+            .count() as u32;
+        if failures >= self.max_retries {
+            self.status = WorkflowStatus::Failed;
+            self.error = Some(error);
+            self.completed_at = Some(now_iso());
+            return WorkflowStatus::Failed;
+        }
+        // `current_step` stays, so the same step runs again.
+        self.steps.push(StepResult {
+            step_id: format!("step_{}", self.steps.len()),
+            name: step.to_string(),
+            status: StepStatus::Failed,
+            output: None,
+            error: Some(error),
+            started_at: Some(now_iso()),
+            completed_at: Some(now_iso()),
+            duration_ms: None,
+            retry_count: failures + 1,
+        });
+        WorkflowStatus::Running
+    }
+
     /// Resolve the current `waitForEvent` and record it as a completed
     /// step: `event:<name>` with the event data, or `timeout:<name>` with
     /// no output. The TS executor replays these records in order.
@@ -421,8 +451,15 @@ impl Drop for DistributedWorkflowLease<'_> {
         if let Err(e) = self.store.release(&self.id, &self.token) {
             tracing::warn!("[workflows] failed to release lease for {}: {e}", self.id);
         }
+        // Another driver of this process can hold a newer lease already. The
+        // memory copy is its copy then.
         if let Ok(mut tokens) = self.engine.lease_tokens.lock() {
-            tokens.remove(&self.id);
+            if tokens.get(&self.id) == Some(&self.token) {
+                tokens.remove(&self.id);
+                if let Ok(mut instances) = self.engine.instances.lock() {
+                    instances.remove(&self.id);
+                }
+            }
         }
     }
 }
@@ -469,7 +506,7 @@ impl WorkflowEngine {
         self.pg_store.lock().unwrap().clone()
     }
 
-    fn persist(&self, instance: &WorkflowInstance) -> Result<(), String> {
+    fn persist(&self, instance: &WorkflowInstance) -> Result<(), SaveError> {
         if let Some(store) = self.pg_store() {
             let token = self.lease_tokens.lock().unwrap().get(&instance.id).cloned();
             return match token {
@@ -562,11 +599,14 @@ impl WorkflowEngine {
         &self,
         mut instances: std::sync::MutexGuard<'_, HashMap<String, WorkflowInstance>>,
         workflow_id: &str,
-    ) -> Result<WorkflowInstance, String> {
+    ) -> Result<WorkflowInstance, SaveError> {
         let snapshot = instances
             .get(workflow_id)
             .cloned()
-            .ok_or_else(|| format!("Workflow '{}' not found", workflow_id))?;
+            .ok_or_else(|| SaveError {
+                refused: false,
+                message: format!("Workflow '{}' not found", workflow_id),
+            })?;
         if self.pg_store().is_some() {
             drop(instances);
             self.persist(&snapshot)?;
@@ -582,22 +622,53 @@ impl WorkflowEngine {
         Ok(snapshot)
     }
 
-    /// After a failed Postgres write, return Cancelled if the run was
-    /// cancelled concurrently (the store fences writes to cancelled runs),
-    /// otherwise the original error.
-    fn cancelled_or(&self, workflow_id: &str, err: String) -> Result<WorkflowStatus, String> {
-        if let Some(store) = self.pg_store() {
-            if let Ok(Some(latest)) = store.load(workflow_id) {
-                if latest.status == WorkflowStatus::Cancelled {
-                    self.instances
-                        .lock()
-                        .unwrap()
-                        .insert(workflow_id.to_string(), latest);
-                    return Ok(WorkflowStatus::Cancelled);
-                }
-            }
+    /// What to do after `step` was not saved:
+    /// - The run was cancelled at the same time (the store refuses writes to
+    ///   cancelled runs): return Cancelled.
+    /// - The database refuses the value: count a failed attempt of `step`, so
+    ///   the run ends after `max_retries`.
+    /// - Any other failure can pass: return it. On Postgres the next drive of
+    ///   the run repeats the step.
+    fn after_failed_save(
+        &self,
+        workflow_id: &str,
+        step: &str,
+        err: SaveError,
+    ) -> Result<WorkflowStatus, String> {
+        let pg_store = self.pg_store();
+        // SQLite has one writer, and the memory copy is the newest state: the
+        // next save writes it.
+        if pg_store.is_none() && !err.refused {
+            return Err(err.message);
         }
-        Err(err)
+        let stored = match pg_store {
+            Some(store) => store.load(workflow_id),
+            None => match self.store.lock().unwrap().as_ref() {
+                Some(store) => store.load(workflow_id),
+                None => Ok(None),
+            },
+        };
+        let Ok(Some(stored)) = stored else {
+            return Err(err.message);
+        };
+        let cancelled = stored.status == WorkflowStatus::Cancelled;
+        let mut instances = self.instances.lock().unwrap();
+        instances.insert(workflow_id.to_string(), stored);
+        if cancelled {
+            return Ok(WorkflowStatus::Cancelled);
+        }
+        if !err.refused {
+            return Err(err.message);
+        }
+        let inst = instances
+            .get_mut(workflow_id)
+            .expect("inserted under the same lock");
+        let status = inst.record_failure(
+            step,
+            format!("The database cannot store the result: {}", err.message),
+        );
+        self.persist_locked(instances, workflow_id)?;
+        Ok(status)
     }
 
     pub(crate) fn kick(&self, workflow_id: &str) {
@@ -714,7 +785,6 @@ impl WorkflowEngine {
                     created: false,
                 });
             }
-            self.instances.lock().unwrap().insert(id.clone(), instance);
         } else {
             let mut instances = self.instances.lock().unwrap();
             if let Some(k) = key {
@@ -730,7 +800,7 @@ impl WorkflowEngine {
             instances.insert(id.clone(), instance);
             if let Err(e) = self.persist_locked(instances, &id) {
                 self.instances.lock().unwrap().remove(&id);
-                return Err(e);
+                return Err(e.message);
             }
         }
         // Hand the new instance to the driver — steps never run on the
@@ -890,7 +960,7 @@ impl WorkflowEngine {
                     return Ok(WorkflowStatus::WaitingForEvent);
                 }
                 if let Err(e) = self.persist_locked(instances, workflow_id) {
-                    return self.cancelled_or(workflow_id, e);
+                    return self.after_failed_save(workflow_id, &event, e);
                 }
             }
             _ => {}
@@ -1050,10 +1120,10 @@ impl WorkflowEngine {
         if let Some(store) = self.pg_store() {
             let cancelled = store.cancel(workflow_id, reason.as_deref(), now_secs())?;
             if let Some(latest) = store.load(workflow_id)? {
-                self.instances
-                    .lock()
-                    .unwrap()
-                    .insert(workflow_id.to_string(), latest);
+                // Only a driver of this process keeps a copy.
+                if let Some(held) = self.instances.lock().unwrap().get_mut(workflow_id) {
+                    *held = latest;
+                }
             }
             return Ok(cancelled);
         }
@@ -1289,7 +1359,7 @@ impl WorkflowEngine {
                     .unwrap()
                     .insert(current.id.clone(), current.clone());
                 if let Err(e) = self.persist(&current) {
-                    tracing::warn!("[workflows] failed to wake {}: {e}", current.id);
+                    tracing::warn!("[workflows] failed to wake {}: {}", current.id, e.message);
                     continue;
                 }
                 drop(lease);
@@ -1330,7 +1400,7 @@ impl WorkflowEngine {
         for id in &woken {
             if let Some(snapshot) = instances.get(id) {
                 if let Err(e) = self.persist(snapshot) {
-                    tracing::warn!("[workflows] failed to persist wake for {id}: {e}");
+                    tracing::warn!("[workflows] failed to persist wake for {id}: {}", e.message);
                 }
             }
         }
@@ -1545,33 +1615,7 @@ impl WorkflowEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
 
-                // Count previous failures for the same step to decide retry.
-                let retry_count = inst
-                    .steps
-                    .iter()
-                    .filter(|s| s.name == step_name && s.status == StepStatus::Failed)
-                    .count() as u32;
-
-                if retry_count < inst.max_retries {
-                    inst.steps.push(StepResult {
-                        step_id: format!("step_{}", inst.steps.len()),
-                        name: step_name.to_string(),
-                        status: StepStatus::Failed,
-                        output: None,
-                        error: Some(error),
-                        started_at: Some(now_iso()),
-                        completed_at: Some(now_iso()),
-                        duration_ms: None,
-                        retry_count: retry_count + 1,
-                    });
-                    // Don't advance current_step -- retry the same step.
-                    Ok(WorkflowStatus::Running)
-                } else {
-                    inst.status = WorkflowStatus::Failed;
-                    inst.error = Some(error);
-                    inst.completed_at = Some(now_iso());
-                    Ok(WorkflowStatus::Failed)
-                }
+                Ok(inst.record_failure(step_name, error))
             }
             _ => Err(format!("Unknown action: {action}")),
         };
@@ -1581,7 +1625,13 @@ impl WorkflowEngine {
                 self.kick_at_deadline(&snapshot);
                 Ok(status)
             }
-            Err(e) => self.cancelled_or(workflow_id, e),
+            Err(e) => {
+                let step = response
+                    .get("step_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(action);
+                self.after_failed_save(workflow_id, step, e)
+            }
         }
     }
 
@@ -3050,6 +3100,143 @@ mod tests {
         let e = engine();
         e.attach_pg_store(std::sync::Arc::new(store));
         Some(std::sync::Arc::new(e))
+    }
+
+    fn sqlite_engine() -> std::sync::Arc<WorkflowEngine> {
+        let e = engine();
+        let store = crate::workflow_store::WorkflowStore::in_memory().unwrap();
+        e.attach_store(std::sync::Arc::new(store));
+        std::sync::Arc::new(e)
+    }
+
+    /// The SQLite engine, and the Postgres one when a test database is set.
+    fn stored_engines() -> Vec<std::sync::Arc<WorkflowEngine>> {
+        std::iter::once(sqlite_engine())
+            .chain(pg_engine())
+            .collect()
+    }
+
+    #[test]
+    fn values_with_a_nul_character_are_saved() {
+        for e in stored_engines() {
+            e.set_runner_hook(std::sync::Arc::new(|request| {
+                let steps = request["completed_steps"].as_array().unwrap();
+                Ok(match steps.len() {
+                    0 => serde_json::json!({
+                        "action": "fail", "step_name": "read\0", "error": "bad \0 byte",
+                    }),
+                    1 => serde_json::json!({
+                        "action": "step_complete", "step_name": "read\0",
+                        "output": { "text\0": ["a\0b", "\u{FDD0}"] },
+                    }),
+                    2 => serde_json::json!({
+                        "action": "wait_event", "event": "reply\0", "timeout": "60s",
+                    }),
+                    _ => serde_json::json!({ "action": "complete", "output": steps[2]["output"] }),
+                })
+            }));
+            let input = serde_json::json!({ "from": "x\0" });
+            let key = format!("k\0{}", pylon_cluster::new_instance_id());
+            let started = e
+                .start_with_key("onboarding", input.clone(), Some(&key))
+                .unwrap();
+            assert_eq!(
+                e.run_to_pause(&started.id, 10).unwrap(),
+                WorkflowStatus::WaitingForEvent
+            );
+            // The key is found again.
+            let again = e
+                .start_with_key("onboarding", input.clone(), Some(&key))
+                .unwrap();
+            assert_eq!(
+                (again.id.as_str(), again.created),
+                (started.id.as_str(), false)
+            );
+            let sent = e
+                .send_event(&started.id, "reply\0", serde_json::json!("yes\0"))
+                .unwrap();
+            assert!(sent.delivered);
+            assert_eq!(
+                e.run_to_pause(&started.id, 10).unwrap(),
+                WorkflowStatus::Completed
+            );
+            let run = e.get(&started.id).unwrap();
+            assert_eq!(run.input, input);
+            assert_eq!(run.key.as_deref(), Some(key.as_str()));
+            assert_eq!(run.steps[0].error.as_deref(), Some("bad \0 byte"));
+            assert_eq!(run.steps[1].name, "read\0");
+            assert_eq!(
+                run.steps[1].output,
+                Some(serde_json::json!({ "text\0": ["a\0b", "\u{FDD0}"] }))
+            );
+            assert_eq!(run.output, Some(serde_json::json!("yes\0")));
+
+            let cancelled = e.start("onboarding", input.clone()).unwrap();
+            assert!(e.cancel(&cancelled, Some("no\0")).unwrap());
+            assert_eq!(
+                e.get(&cancelled).unwrap().cancel_reason.as_deref(),
+                Some("no\0")
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_that_the_database_refuses_counts_as_a_failed_attempt() {
+        for e in stored_engines() {
+            let id = e.start("onboarding", serde_json::json!({})).unwrap();
+            let refuse = |refused: bool| {
+                let lease = e.acquire_distributed_lease(&id).unwrap();
+                e.refresh_distributed(&id).unwrap();
+                let result = e.after_failed_save(
+                    &id,
+                    "big",
+                    SaveError {
+                        refused,
+                        message: "too large".into(),
+                    },
+                );
+                drop(lease);
+                result
+            };
+            assert_eq!(refuse(false).unwrap_err(), "too large");
+            assert!(e.get(&id).unwrap().steps.is_empty());
+            let max_retries = e.get(&id).unwrap().max_retries;
+            for _ in 0..max_retries {
+                assert_eq!(refuse(true).unwrap(), WorkflowStatus::Running);
+            }
+            assert_eq!(refuse(true).unwrap(), WorkflowStatus::Failed);
+            let run = e.get(&id).unwrap();
+            assert_eq!(run.status, WorkflowStatus::Failed);
+            assert_eq!(run.steps.len(), max_retries as usize);
+            assert!(run.error.unwrap().contains("too large"));
+        }
+    }
+
+    #[test]
+    fn postgres_runs_leave_memory_after_each_drive() {
+        let Some(e) = pg_engine() else {
+            eprintln!("skipping: PYLON_TEST_PG_URL not set");
+            return;
+        };
+        let held = |e: &WorkflowEngine| {
+            (
+                e.instances.lock().unwrap().len(),
+                e.lease_tokens.lock().unwrap().len(),
+            )
+        };
+        e.set_runner_hook(std::sync::Arc::new(|request| {
+            Ok(match request["completed_steps"].as_array().unwrap().len() {
+                0 => serde_json::json!({ "action": "step_complete", "step_name": "a" }),
+                _ => serde_json::json!({ "action": "sleep", "duration": "1h" }),
+            })
+        }));
+        let id = e.start("onboarding", serde_json::json!({})).unwrap();
+        assert_eq!(held(&e), (0, 0));
+        assert_eq!(e.run_to_pause(&id, 10).unwrap(), WorkflowStatus::Sleeping);
+        assert_eq!(held(&e), (0, 0));
+        assert!(e.cancel(&id, None).unwrap());
+        assert_eq!(held(&e), (0, 0));
+        assert_eq!(e.get(&id).unwrap().status, WorkflowStatus::Cancelled);
     }
 
     #[test]

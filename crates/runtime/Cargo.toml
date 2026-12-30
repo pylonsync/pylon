@@ -64,6 +64,9 @@ tracing = { workspace = true }
 # on Pylon Cloud builds (always-on at the binary level — gated at
 # runtime by the absence of PYLON_TINYBIRD_TOKEN env, not at compile).
 ureq = { workspace = true }
+rustls = { workspace = true }
+# The trust roots of `ctx.services` requests: the same crate that ureq uses.
+webpki-roots = "0.26"
 # ctx.files.storeFromUrl spools a fetched body to disk before uploading it.
 tempfile = "3"
 # WebSocket handshake on the multiplexed HTTP port: sha1 + base64

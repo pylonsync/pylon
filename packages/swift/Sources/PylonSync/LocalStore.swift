@@ -152,6 +152,17 @@ public final class LocalStore: @unchecked Sendable {
         return server[entity]?[id]
     }
 
+    /// Every server row, as the insert that stores it. Mirrors the TS
+    /// `serverRows`.
+    func serverRows() -> [ChangeEvent] {
+        lock.lock(); defer { lock.unlock() }
+        return server.flatMap { entity, rows in
+            rows.map { id, row in
+                ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: "")
+            }
+        }
+    }
+
     /// Ids a reconcile of `entity` compares with the server's set: the
     /// server rows, and rows shown only by a write outside the mutation
     /// queue. Mirrors the TS `reconcileIds`.

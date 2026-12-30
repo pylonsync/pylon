@@ -9,8 +9,10 @@ final class MutationQueueTests: XCTestCase {
     // unlike clear(), which keeps failed for the UI.
     func testWipeAllDropsPendingAndFailed() async {
         let queue = MutationQueue()
-        let id1 = await queue.add(ClientChange(entity: "Todo", row_id: "t1", kind: .insert))
-        let id2 = await queue.add(ClientChange(entity: "Todo", row_id: "t2", kind: .insert))
+        let id1 = await queue.add(
+            ClientChange(entity: "Todo", row_id: "t1", kind: .insert), owner: "u1", ownerKnown: true)
+        let id2 = await queue.add(
+            ClientChange(entity: "Todo", row_id: "t2", kind: .insert), owner: "u1", ownerKnown: true)
         await queue.markFailed(id2, error: "boom")
         let before = await queue.all()
         XCTAssertEqual(before.count, 2)

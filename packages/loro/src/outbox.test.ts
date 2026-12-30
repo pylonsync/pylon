@@ -202,6 +202,100 @@ describe("CrdtOutbox", () => {
     expect(outbox.hasUnsent()).toBe(true);
   });
 
+  test("edits made on another copy of the doc go in the same request", async () => {
+    const server = new FakeServer();
+    const guest = new LoroDoc();
+    guest.getText("t").insert(0, "guest ");
+    guest.commit();
+    const doc = new LoroDoc();
+    let status = 403;
+    const outbox = new CrdtOutbox(doc, async (update) => {
+      if (status !== 200) throw httpError(status);
+      expect(server.doc.import(update).pending).toBeNull();
+    });
+    doc.getText("t").insert(0, "x");
+    doc.commit();
+    await settle();
+    expect(outbox.state).toBe("rejected");
+    status = 200;
+    doc.import(guest.export({ mode: "snapshot" }));
+    outbox.carry([guest.peerIdStr]);
+    doc.getText("t").insert(doc.getText("t").length, "account");
+    doc.commit();
+    await settle();
+    expect(text(server.doc)).toBe(text(doc));
+    expect(text(doc)).toContain("guest ");
+    expect(outbox.state).toBe("idle");
+  });
+
+  test("edits taken in while a request is in flight are sent after its refusal", async () => {
+    const served = new LoroDoc();
+    const guest = new LoroDoc();
+    guest.getText("t").insert(0, "guest ");
+    guest.commit();
+    const doc = new LoroDoc();
+    let refuse!: () => void;
+    const gate = new Promise<void>((r) => (refuse = r));
+    let requests = 0;
+    const outbox = new CrdtOutbox(
+      doc,
+      async (update) => {
+        requests += 1;
+        if (requests === 1) await gate;
+        const next = served.fork();
+        if (requests === 1 || next.import(update).pending) {
+          throw Object.assign(httpError(409), { code: "CRDT_MISSING_EDITS" });
+        }
+        served.import(update);
+      },
+      { retryBaseMs: 0 },
+    );
+    doc.getText("t").insert(0, "x");
+    doc.commit();
+    doc.import(guest.export({ mode: "snapshot" }));
+    outbox.carry([guest.peerIdStr]);
+    doc.getText("t").insert(doc.getText("t").length, "!");
+    doc.commit();
+    refuse();
+    await settle();
+    expect(text(served)).toBe(text(doc));
+    expect(text(served)).toContain("guest ");
+    expect(outbox.state).toBe("idle");
+  });
+
+  test("edits the server lost are sent again; edits made elsewhere are not", async () => {
+    let served = new LoroDoc();
+    const send: OutboxSend = async (update) => {
+      const next = served.fork();
+      if (next.import(update).pending) {
+        throw Object.assign(httpError(409), { code: "CRDT_MISSING_EDITS" });
+      }
+      served = next;
+    };
+    const a = new LoroDoc();
+    const outbox = new CrdtOutbox(a, send, { retryBaseMs: 0 });
+    a.getText("t").insert(0, "one ");
+    a.commit();
+    await settle();
+    expect(outbox.hasUnsent()).toBe(false);
+    served = new LoroDoc();
+    a.getText("t").insert(4, "two");
+    a.commit();
+    await settle();
+    expect(text(served)).toBe("one two");
+    expect(outbox.state).toBe("idle");
+
+    const other = new LoroDoc();
+    other.getText("t").insert(0, "other ");
+    other.commit();
+    a.import(other.export({ mode: "snapshot" }));
+    a.getText("t").insert(a.getText("t").length, "!");
+    a.commit();
+    await settle();
+    expect(outbox.state).toBe("rejected");
+    expect(text(served)).toBe("one two");
+  });
+
   test("edits that came from the server are not sent back", async () => {
     const server = new FakeServer();
     const a = new LoroDoc();

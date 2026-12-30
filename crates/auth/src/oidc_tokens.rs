@@ -80,6 +80,9 @@ impl OidcTokenRecord {
     }
 }
 
+/// Unused authorization codes that one user can have at a time.
+pub const MAX_UNUSED_CODES: usize = 20;
+
 /// A stored authorization code. Never carries the raw code, only its hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcCodeRecord {
@@ -100,8 +103,13 @@ pub struct OidcCodeRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueRequires<'a> {
     Nothing,
-    /// A live refresh token of the same grant, user and client.
-    LiveGrant,
+    /// The live refresh token with this hash, for the same grant, user and
+    /// client. Storing the tokens rotates it. One that was rotated before
+    /// `rotated_since` does not count.
+    RefreshToken {
+        hash: &'a str,
+        rotated_since: u64,
+    },
     /// The redeemed authorization code with this hash, for the same user and
     /// client. Storing the tokens removes it.
     RedeemedCode(&'a str),
@@ -143,6 +151,8 @@ pub trait OidcTokenStore: Send + Sync {
     ) -> Result<bool, String>;
 
     /// Store a new authorization code.
+    /// Store a new code. In the same step, delete the oldest unused codes of
+    /// the user, so that at most [`MAX_UNUSED_CODES`] are left.
     fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String>;
 
     /// Redeem a code, in one atomic step: only the first call gets it.
@@ -155,12 +165,6 @@ pub trait OidcTokenStore: Send + Sync {
     /// Find a token by hash. Expired rows are deleted and reported as
     /// `None`.
     fn find(&self, token_hash: &str, now: u64) -> Result<Option<OidcTokenRecord>, String>;
-
-    /// Set `rotated_at = now` on a refresh token that has not been rotated
-    /// yet, in one atomic step. Returns the token's `rotated_at` after the
-    /// call: `now` for the first caller, the earlier time for later ones,
-    /// `None` when the row is gone.
-    fn mark_rotated(&self, token_hash: &str, now: u64) -> Result<Option<u64>, String>;
 
     /// Delete every token of a grant. Returns how many rows were removed.
     fn revoke_grant(&self, grant_id: &str) -> Result<usize, String>;
@@ -210,6 +214,11 @@ impl InMemoryOidcTokenStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, InMemoryState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    #[cfg(test)]
+    pub(crate) fn rotate_at(&self, token_hash: &str, at: u64) {
+        self.lock().rows.get_mut(token_hash).unwrap().rotated_at = Some(at);
+    }
 }
 
 impl OidcTokenStore for InMemoryOidcTokenStore {
@@ -223,12 +232,16 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
         let InMemoryState { rows, codes } = &mut *state;
         let active = match requires {
             IssueRequires::Nothing => true,
-            IssueRequires::LiveGrant => rows.values().any(|r| {
+            IssueRequires::RefreshToken {
+                hash,
+                rotated_since,
+            } => rows.get(hash).is_some_and(|r| {
                 r.grant_id == first.grant_id
                     && r.user_id == first.user_id
                     && r.client_id == first.client_id
                     && r.kind == OidcTokenKind::Refresh
                     && !r.is_expired(first.created_at)
+                    && r.rotated_at.is_none_or(|t| t >= rotated_since)
             }),
             IssueRequires::RedeemedCode(hash) => codes.get(hash).is_some_and(|(c, redeemed)| {
                 *redeemed && c.user_id == first.user_id && c.client_id == first.client_id
@@ -243,16 +256,33 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
         for r in records {
             rows.insert(r.token_hash.clone(), r.clone());
         }
-        if let IssueRequires::RedeemedCode(hash) = requires {
-            codes.remove(hash);
+        match requires {
+            IssueRequires::Nothing => {}
+            IssueRequires::RefreshToken { hash, .. } => {
+                if let Some(used) = rows.get_mut(hash) {
+                    used.rotated_at.get_or_insert(first.created_at);
+                }
+            }
+            IssueRequires::RedeemedCode(hash) => {
+                codes.remove(hash);
+            }
         }
         Ok(true)
     }
 
     fn insert_code(&self, code: &OidcCodeRecord) -> Result<(), String> {
-        self.lock()
-            .codes
-            .insert(code.code_hash.clone(), (code.clone(), false));
+        let codes = &mut self.lock().codes;
+        let mut unused: Vec<(u64, String)> = codes
+            .values()
+            .filter(|(c, redeemed)| !redeemed && c.user_id == code.user_id)
+            .map(|(c, _)| (c.expires_at, c.code_hash.clone()))
+            .collect();
+        unused.sort();
+        let excess = (unused.len() + 1).saturating_sub(MAX_UNUSED_CODES);
+        for (_, hash) in &unused[..excess] {
+            codes.remove(hash);
+        }
+        codes.insert(code.code_hash.clone(), (code.clone(), false));
         Ok(())
     }
 
@@ -283,14 +313,6 @@ impl OidcTokenStore for InMemoryOidcTokenStore {
             Some(r) => Ok(Some(r.clone())),
             None => Ok(None),
         }
-    }
-
-    fn mark_rotated(&self, token_hash: &str, now: u64) -> Result<Option<u64>, String> {
-        Ok(self
-            .lock()
-            .rows
-            .get_mut(token_hash)
-            .map(|r| *r.rotated_at.get_or_insert(now)))
     }
 
     fn revoke_grant(&self, grant_id: &str) -> Result<usize, String> {
@@ -409,6 +431,26 @@ pub mod conformance {
         assert!(b.redeem_code(&h("kept"), now).unwrap().is_some());
         a.revoke_user(&other).unwrap();
 
+        // A user keeps the newest codes only. A redeemed code and the codes
+        // of other users do not count.
+        let full = MAX_UNUSED_CODES as u64;
+        b.insert_code(&code(&h("not-mine"), &other, now + 1))
+            .unwrap();
+        a.insert_code(&code(&h("in-use"), &user, now + 1)).unwrap();
+        assert!(a.redeem_code(&h("in-use"), now).unwrap().is_some());
+        for i in 0..full + 2 {
+            let s = format!("many-{i}");
+            a.insert_code(&code(&h(&s), &user, now + 60 + i)).unwrap();
+        }
+        for i in 0..full + 2 {
+            let got = b.redeem_code(&h(&format!("many-{i}")), now).unwrap();
+            assert_eq!(got.is_some(), i >= 2, "code {i}");
+        }
+        assert_eq!(issue(b, "in-use", &user), Ok(true));
+        assert!(a.redeem_code(&h("not-mine"), now).unwrap().is_some());
+        a.revoke_user(&user).unwrap();
+        a.revoke_user(&other).unwrap();
+
         // Whichever comes first, no token is left.
         for i in 0..10 {
             let s = format!("race-{i}");
@@ -450,11 +492,15 @@ pub mod conformance {
                     1_000,
                 );
                 a.insert(&old).unwrap();
+                let refresh = IssueRequires::RefreshToken {
+                    hash: &old.token_hash,
+                    rotated_since: 0,
+                };
                 let barrier = std::sync::Barrier::new(2);
                 std::thread::scope(|scope| {
                     let issue = scope.spawn(|| {
                         barrier.wait();
-                        a.insert_tokens(std::slice::from_ref(&next), IssueRequires::LiveGrant)
+                        a.insert_tokens(std::slice::from_ref(&next), refresh)
                     });
                     barrier.wait();
                     if user_wide {
@@ -467,7 +513,7 @@ pub mod conformance {
                 });
                 assert!(a.find(&next.token_hash, 100).unwrap().is_none());
                 assert_eq!(
-                    a.insert_tokens(std::slice::from_ref(&next), IssueRequires::LiveGrant),
+                    a.insert_tokens(std::slice::from_ref(&next), refresh),
                     Ok(false)
                 );
             }
@@ -500,13 +546,22 @@ pub mod conformance {
             now + 60,
         );
         store.insert(&existing).unwrap();
+        let refresh = IssueRequires::RefreshToken {
+            hash: &existing.token_hash,
+            rotated_since: 0,
+        };
         assert!(store
-            .insert_tokens(&[fresh.clone(), existing.clone()], IssueRequires::LiveGrant)
+            .insert_tokens(&[fresh.clone(), existing.clone()], refresh)
             .is_err());
         assert!(store.find(&fresh.token_hash, now).unwrap().is_none());
+        assert_eq!(
+            store.find(&existing.token_hash, now).unwrap(),
+            Some(existing.clone()),
+            "not rotated"
+        );
         store.revoke_grant(&existing.grant_id).unwrap();
         assert_eq!(
-            store.insert_tokens(std::slice::from_ref(&fresh), IssueRequires::LiveGrant),
+            store.insert_tokens(std::slice::from_ref(&fresh), refresh),
             Ok(false)
         );
 
@@ -526,7 +581,7 @@ pub mod conformance {
             "lookup deleted the row"
         );
 
-        // Rotation is set once; later calls see the first time.
+        // Issuing rotates the refresh token. The first time stays.
         let refresh = record(
             &h("r1"),
             OidcTokenKind::Refresh,
@@ -535,18 +590,37 @@ pub mod conformance {
             now + 600,
         );
         store.insert(&refresh).unwrap();
-        assert_eq!(store.mark_rotated(&h("r1"), now).unwrap(), Some(now));
-        assert_eq!(store.mark_rotated(&h("r1"), now + 30).unwrap(), Some(now));
-        assert_eq!(
-            store.find(&h("r1"), now).unwrap().unwrap().rotated_at,
-            Some(now)
-        );
-        assert_eq!(store.mark_rotated(&h("missing"), now).unwrap(), None);
+        let exchange = |hash: &str, user: &str, at: u64, rotated_since: u64| {
+            let mut next = record(
+                &h(&format!("next-{at}")),
+                OidcTokenKind::Access,
+                &g("1"),
+                &u(user),
+                now + 600,
+            );
+            next.created_at = at;
+            let requires = IssueRequires::RefreshToken {
+                hash: &h(hash),
+                rotated_since,
+            };
+            store.insert_tokens(&[next], requires).unwrap()
+        };
+        let rotated_at = || store.find(&h("r1"), now).unwrap().unwrap().rotated_at;
+        assert!(!exchange("r1", "2", now, 0), "another user");
+        assert!(!exchange("a1", "1", now, 0), "an access token");
+        assert!(!exchange("missing", "1", now, 0));
+        assert!(!exchange("r1", "1", now + 600, 0), "expired");
+        assert_eq!(rotated_at(), None);
+        assert!(exchange("r1", "1", now + 1, 0));
+        assert_eq!(rotated_at(), Some(now + 1));
+        assert!(exchange("r1", "1", now + 30, now + 1));
+        assert_eq!(rotated_at(), Some(now + 1));
+        assert!(!exchange("r1", "1", now + 90, now + 30), "rotated long ago");
 
         // Revoking a grant removes its tokens and nothing else.
         let other = record(&h("a2"), OidcTokenKind::Access, &g("2"), &u("1"), now + 60);
         store.insert(&other).unwrap();
-        assert_eq!(store.revoke_grant(&g("1")).unwrap(), 2);
+        assert_eq!(store.revoke_grant(&g("1")).unwrap(), 4);
         assert_eq!(store.find(&h("a1"), now).unwrap(), None);
         assert_eq!(store.find(&h("r1"), now).unwrap(), None);
         assert!(store.find(&h("a2"), now).unwrap().is_some());

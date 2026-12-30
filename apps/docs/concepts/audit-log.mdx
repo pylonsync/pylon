@@ -4,12 +4,24 @@ description: "Record who viewed, exported, or changed data: ctx.audit from funct
 ---
 
 Pylon keeps one append-only audit log per app. Auth events (sign-in,
-password reset, role changes) already go there. Your functions add their
-own events with `ctx.audit.log`, and entities declared `audit: true` get
+password reset, role changes) go there. See [Auth events](#auth-events).
+Your functions add their own events with `ctx.audit.log`, and entities declared `audit: true` get
 a record for every write.
 
 The log lives in the app database (`_pylon_audit_events`) on SQLite and
 Postgres. There is no API to change or delete an event.
+
+The log keeps every event unless you set a period:
+
+```bash
+PYLON_AUDIT_RETENTION_DAYS=400   # whole days, 1 to 36500
+```
+
+Once an hour, Pylon then deletes the events older than that. A value that is
+not a whole number in this range stops the server at boot.
+
+Pylon cuts long values: 512 bytes for an id, a name or a reason, and 4,096
+bytes for a `meta` value.
 
 ## Log an event
 
@@ -46,6 +58,36 @@ Inside a mutation, the event is written after the mutation commits and
 dropped if it rolls back, so a change that did not happen leaves no
 record. From an action, the event is written at once, and `log` rejects
 with `AUDIT_WRITE_FAILED` if it could not be stored.
+
+## Auth events
+
+Pylon writes these events after the change is stored:
+
+| Action | Written when |
+| --- | --- |
+| `sign_up` | A user account is made. `meta.method` is `password`, `magic_code`, `magic_link`, `phone`, `siwe`, `trusted_mint`, `org_sso` (OIDC and SAML) or `oauth:<provider>`. |
+| `sign_in` | A user signs in. `meta.method` names how. |
+| `sign_in_failed` | A sign-in is refused. `reason` is `WRONG_PASSWORD`, `ACCOUNT_DEACTIVATED` or `trusted_mint:<reason>`. |
+| `sign_out` | A session ends by request. `meta.sessions` is `current`, `other` or `all`. |
+| `password_change`, `password_reset`, `email_change` | The user changes the password, resets it by email, or changes the address. |
+| `totp_enroll`, `totp_disable`, `totp_backup_codes_regenerate` | The second factor changes. |
+| `passkey_register`, `passkey_revoke` | A passkey is added or removed. `meta.passkey_id` names it. |
+| `api_key_create`, `api_key_revoke` | A user makes or removes an API key. |
+| `oauth_link`, `oauth_unlink` | A provider account is linked to an existing user, or removed. `meta.provider` names it. |
+| `org_create`, `org_delete` | An org is made or deleted. |
+| `org_invite_send`, `org_invite_accept` | An invite is sent or accepted. |
+| `org_role_change` | A member gets another role. `meta.old_role` and `meta.new_role` hold the roles. |
+| `org_member_remove` | A member is removed, or leaves. |
+| `account_delete` | A user deletes the account. |
+| `account_deactivate`, `account_reactivate` | A [SCIM](/auth/scim) client deactivates or reactivates a user. |
+| `anonymous_merge` | A guest signs in, and Pylon moves the guest's rows to the account. |
+| `email_proof_reset` | A user proves an address that somebody else registered, and Pylon removes the earlier sign-in methods. |
+| `session_issued` | An operator makes a session for a user. |
+
+Org events have the org as `tenant`, whichever org the caller works in.
+The sign-in, sign-up and password reset events have no `tenant`, except a
+sign-in through the SSO of an org. To find the failed sign-ins of the members
+of an org, filter by `subject`.
 
 ## Record every write to an entity
 

@@ -86,6 +86,8 @@ pub fn mark_build_ready(state: &SharedBuildState) {
 }
 
 pub fn mark_build_failed(state: &SharedBuildState, msg: String) {
+    // Visitors do not see the message (`serve_build_failed`).
+    tracing::error!("Frontend build failed: {msg}");
     if let Ok(mut s) = state.write() {
         *s = BuildState::Failed(msg);
     }
@@ -972,15 +974,16 @@ fn resolve_safe(root: &Path, request_path: &str) -> Option<PathBuf> {
 /// per-IP rate limiter skips these (see server.rs).
 pub fn is_static_asset_request(cfg: &FrontendConfig, url: &str) -> bool {
     let path_only = url.split('?').next().unwrap_or(url);
-    if path_only.starts_with("/_pylon/build/") && cfg.fn_ops.is_some() {
-        return true;
-    }
-    if cfg.offline.is_some()
-        && matches!(
-            path_only,
-            "/pylon-sw.js" | "/manifest.webmanifest" | offline::BUILD_VERSION_PATH
-        )
+    // Files of the client build. Until a build exists, these requests can
+    // start one, so they count like any other request.
+    if path_only.starts_with("/_pylon/build/")
+        || (cfg.offline.is_some()
+            && matches!(path_only, "/pylon-sw.js" | offline::BUILD_VERSION_PATH))
     {
+        return cfg.fn_ops.is_some()
+            && CLIENT_BUNDLE_READY.load(std::sync::atomic::Ordering::Acquire);
+    }
+    if cfg.offline.is_some() && path_only == "/manifest.webmanifest" {
         return true;
     }
     if resolve_safe(&public_dir(), path_only).is_some() {
@@ -1576,12 +1579,13 @@ pub fn try_handle(
         && cfg.offline.is_some()
     {
         let outdir = match cfg.fn_ops.as_ref() {
-            Some(fn_ops) => {
-                if let Err(e) = warm_client_bundle(fn_ops, &derive_app_dir(&cfg.ssr_routes)) {
+            Some(fn_ops) => match client_bundle(fn_ops, &derive_app_dir(&cfg.ssr_routes)) {
+                Ok(outdir) => Some(outdir),
+                Err(e) => {
                     tracing::warn!("{path_only} unavailable (client build failed): {e}");
+                    None
                 }
-                cached_bundle_outdir().lock().unwrap().clone()
-            }
+            },
             None => None,
         };
         if path_only == offline::BUILD_VERSION_PATH {
@@ -2138,10 +2142,11 @@ fn serve_build_in_progress(request: Request, cors_origin: &str) -> Result<(), Re
 }
 
 /// Status page shown when the frontend build failed at startup.
-/// Includes the diagnostic message so the operator can see what
-/// broke without grepping logs. Returns 500 (not 503) because this
+/// Shows the diagnostic message in dev mode only: it holds file paths and
+/// source text, and any visitor can ask for this page. Returns 500 (not 503) because this
 /// is a permanent error until the deploy is fixed.
 fn serve_build_failed(request: Request, msg: &str, cors_origin: &str) -> Result<(), Request> {
+    let msg = build_failure_for_visitors("the frontend", msg, is_dev_mode());
     let body = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -2164,7 +2169,7 @@ fn serve_build_failed(request: Request, msg: &str, cors_origin: &str) -> Result<
   </div>
 </body>
 </html>"#,
-        html_escape(msg)
+        html_escape(&msg)
     );
     let response = Response::from_data(body.into_bytes())
         .with_status_code(500u16)
@@ -2207,17 +2212,25 @@ fn serve_from_disk(
             Err(_) => return Err(request),
         };
         let ct = content_type_for(&file_path);
+        let extra = if ct.starts_with("text/html") {
+            document_headers()
+        } else {
+            Vec::new()
+        };
         // Range-aware (206 + Accept-Ranges) — same as public/. Hashed assets
         // (Vite emits ?v= and chunk-hash filenames) can be cached aggressively,
         // but keep a conservative one-hour public cache as the default so a
         // deploy bump is picked up on the next load; operators can front a CDN.
-        respond_static_reader(
+        let etag = file.entity_tag();
+        respond_reader_with_headers(
             request,
             file,
             length,
             ct,
             "public, max-age=3600",
+            etag.as_deref(),
             cors_origin,
+            extra,
         );
         return Ok(());
     }
@@ -2235,7 +2248,7 @@ fn serve_from_disk(
         Ok(b) => b,
         Err(_) => return Err(request),
     };
-    let response = Response::from_data(bytes)
+    let mut response = Response::from_data(bytes)
         .with_status_code(200)
         .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
         .with_header(
@@ -2250,8 +2263,34 @@ fn serve_from_disk(
             // shows stale UI until the browser cache expires.
             Header::from_bytes("Cache-Control", "no-cache, must-revalidate").unwrap(),
         );
+    for header in document_headers() {
+        response = response.with_header(header);
+    }
     let _ = respond(request, response);
     Ok(())
+}
+
+/// The headers of an HTML file from the frontend directory: the framing
+/// rule of a rendered page (its own origin only, or the origins in
+/// `PYLON_FRAME_ANCESTORS`), and no content-type guessing.
+fn document_headers() -> Vec<Header> {
+    vec![
+        frame_header(configured_frame_ancestors()),
+        Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+    ]
+}
+
+/// Who may show an app page in a frame. `ancestors` comes from
+/// [`parse_frame_ancestors`]; `X-Frame-Options` cannot name an origin.
+fn frame_header(ancestors: Option<&str>) -> Header {
+    match ancestors {
+        Some(list) => Header::from_bytes(
+            "Content-Security-Policy",
+            format!("frame-ancestors 'self' {list}"),
+        ),
+        None => Header::from_bytes("X-Frame-Options", "SAMEORIGIN"),
+    }
+    .unwrap()
 }
 
 /// Dev mode: proxy the request to a Vite-like dev server. Used by
@@ -2719,6 +2758,7 @@ fn resolve_design_viewer_auth(
         tenant_id: None,
         roles: vec![],
         is_guest: false,
+        elevated: false,
     };
     if viewer.is_empty() || viewer.eq_ignore_ascii_case("anon") {
         return anonymous;
@@ -2732,6 +2772,13 @@ fn resolve_design_viewer_auth(
     let tenant = session_tenant.or_else(|| {
         cfg.orgs.as_ref().filter(|o| o.enabled()).and_then(|o| {
             o.list_for_user(viewer)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "[design] reading the orgs of the viewer failed: {}",
+                        e.message
+                    );
+                    Vec::new()
+                })
                 .into_iter()
                 .next()
                 .map(|(org, _)| org.id)
@@ -2752,6 +2799,7 @@ fn resolve_design_viewer_auth(
         tenant_id: ctx.tenant_id.clone(),
         roles: ctx.roles.clone(),
         is_guest: ctx.is_guest,
+        elevated: false,
     }
 }
 
@@ -2840,9 +2888,13 @@ fn serve_via_ssr_rpc(
         (None, None) => request.url().to_string(),
     };
     let (path_only, query) = match url.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (url.clone(), String::new()),
+        Some((p, q)) => (p, q.to_string()),
+        None => (url.as_str(), String::new()),
     };
+    // `//blog` and `/blog/` match the same route as `/blog` and share its
+    // cache entry, so they render the same page: `props.url`, the canonical
+    // link and the social links all come from this path.
+    let path_only = crate::ssr_cache::normalize_pathname(path_only);
 
     // Headers + cookies forwarded to the page so layout/auth can
     // render. Cookies are parsed out as a separate map (Set-Cookie-
@@ -3000,6 +3052,8 @@ fn serve_via_ssr_rpc(
     // so the chunk tee would only collect HTML we are about to throw away — the
     // markdown path builds its own cache buffer from the converted bytes.
     let design_render = design.is_some();
+    // Taken before the render reads its data. See `ssr_cache::put`.
+    let render_start = crate::ssr_cache::RenderStart::now();
     let tee_buf: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> =
         if bucket_eligible && md.is_none() && !design_render {
             Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
@@ -3197,7 +3251,13 @@ fn serve_via_ssr_rpc(
             // Compressed when the client accepts it and BREACH does not apply
             // (see ssr_stream_encoding). Each streamed chunk is flushed through
             // the encoder, so the page still paints boundary by boundary.
-            let encoding = ssr_stream_encoding(cfg, &request, &matched.params, &page_headers);
+            let encoding = ssr_stream_encoding(
+                cfg,
+                &request,
+                &matched.params,
+                initial_status == Some(404),
+                &page_headers,
+            );
             if ssr_body_compressible(&page_headers) {
                 add_vary_accept_encoding(&mut response_headers);
             }
@@ -3258,6 +3318,7 @@ fn serve_via_ssr_rpc(
     // hot path; best-effort. When not eligible the handle is simply dropped.
     if let Some(buf) = tee_buf.or(md_cache_body) {
         maybe_cache_render(
+            &render_start,
             &matched.route.path,
             &path_only,
             cacheable_eligible,
@@ -3280,7 +3341,7 @@ fn serve_via_ssr_rpc(
         // fallback, as in `maybe_cache_render`.
         let _ = render_handle.join();
         if err_rx.try_recv().is_err() {
-            crate::ssr_cache::remove(&matched.route.path, &path_only, &cache_vary);
+            crate::ssr_cache::remove(&render_start, &matched.route.path, &path_only, &cache_vary);
         }
     }
     Ok(())
@@ -3819,6 +3880,7 @@ fn finished_render_supersedes_stored_page(
 /// when it provably earned it. Fail-closed at every gate — a render that read
 /// auth, set a cookie, returned non-200, or errored mid-body is never stored.
 fn maybe_cache_render(
+    render_start: &crate::ssr_cache::RenderStart,
     route_path: &str,
     pathname: &str,
     // True when THIS request is cookie-anonymous (the anon read gate). The anon
@@ -3853,7 +3915,7 @@ fn maybe_cache_render(
         return;
     }
     if supersedes {
-        crate::ssr_cache::remove(route_path, pathname, anon_vary);
+        crate::ssr_cache::remove(render_start, route_path, pathname, anon_vary);
     }
     let (revalidate_secs, vary) = match plan {
         Some((s, CacheWriteLane::Bucket)) => (s, bucket_vary),
@@ -3867,22 +3929,13 @@ fn maybe_cache_render(
     // pylonsync.com launch incident). serve_via_ssr_rpc builds the bundle
     // before dispatch, so this only fires on its build-failed fallthrough —
     // which must stay servable, but never cacheable.
-    if cached_bundle_outdir()
-        .lock()
-        .map(|c| c.is_none())
-        .unwrap_or(true)
-    {
+    if !CLIENT_BUNDLE_READY.load(std::sync::atomic::Ordering::Acquire) {
         tracing::debug!(
             route = %route_path,
             "SSR cache write skipped: client bundle not built"
         );
         return;
     }
-    // Single-flight: skip if another request is already writing this key.
-    let _claim = match crate::ssr_cache::try_claim_write(route_path, pathname, vary) {
-        Some(c) => c,
-        None => return,
-    };
     let body = match buf.lock() {
         Ok(b) => b.clone(),
         Err(_) => return,
@@ -3894,6 +3947,7 @@ fn maybe_cache_render(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     crate::ssr_cache::put(
+        render_start,
         route_path,
         pathname,
         vary,
@@ -4664,12 +4718,14 @@ fn ssr_body_compressible(page_headers: &std::collections::HashMap<String, String
 /// attacker chose lets the attacker learn the secret from response sizes.
 /// A request with credentials (the session cookie or an Authorization
 /// header) may render that user's secrets, so it is compressed only when
-/// the URL carries no attacker-chosen input: no query string and no dynamic
-/// route segment. Anonymous requests have no secret to leak.
+/// the URL carries no attacker-chosen input: no query string, no dynamic
+/// route segment, and a path that matches a page (`not_found` is the render
+/// for any other path). Anonymous requests have no secret to leak.
 fn ssr_stream_encoding(
     cfg: &FrontendConfig,
     request: &Request,
     params: &std::collections::HashMap<String, String>,
+    not_found: bool,
     page_headers: &std::collections::HashMap<String, String>,
 ) -> Option<crate::compress::Encoding> {
     if !ssr_body_compressible(page_headers) {
@@ -4685,7 +4741,7 @@ fn ssr_stream_encoding(
             .url()
             .split_once('?')
             .is_some_and(|(_, q)| !q.is_empty());
-        if has_query || !params.is_empty() {
+        if not_found || has_query || !params.is_empty() {
             return None;
         }
     }
@@ -5011,10 +5067,7 @@ fn build_ssr_response_headers(
     }
     match ancestors {
         Some(list) if !has(&out, "Content-Security-Policy") => {
-            let value = format!("frame-ancestors 'self' {list}");
-            if let Ok(h) = Header::from_bytes("Content-Security-Policy", value.as_bytes()) {
-                out.push(h);
-            }
+            out.push(frame_header(Some(list)));
         }
         _ => {}
     }
@@ -5200,7 +5253,14 @@ pub fn app_rate_limit_html() -> Option<String> {
     if let Some(s) = CACHE.get() {
         return Some(s.clone());
     }
-    let outdir = cached_bundle_outdir().lock().ok()?.clone()?;
+    // Before the lock: a build in progress holds it, and a 429 does not wait.
+    if !CLIENT_BUNDLE_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let outdir = match &*cached_client_bundle().lock().ok()? {
+        ClientBundle::Built(outdir) => outdir.clone(),
+        _ => return None,
+    };
     let html = std::fs::read_to_string(outdir.join("rate-limit.html")).ok()?;
     let _ = CACHE.set(html.clone());
     Some(html)
@@ -5340,23 +5400,115 @@ fn ssr_render_error_response(
     resp
 }
 
-/// Memoized bundle outdir. The first request triggers `Bun.build`
-/// via the `bundle_client` RPC; subsequent requests stream files
-/// out of the cached directory. Phase 1.5e: cached for the process
-/// lifetime — file-watcher invalidation (Phase 1.5f) will clear
-/// this on app/ changes.
-fn cached_bundle_outdir() -> &'static std::sync::Mutex<Option<std::path::PathBuf>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<std::path::PathBuf>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+/// The client build of this process.
+enum ClientBundle {
+    /// No build yet, or an `app/` change made the last one stale.
+    Missing,
+    /// The directory with the built files.
+    Built(std::path::PathBuf),
+    /// The last build failed. The next one starts at `retry_at`; until then
+    /// every request gets `error`, so visitors cannot keep the server
+    /// building.
+    Failed {
+        error: String,
+        retry_at: std::time::Instant,
+    },
+}
+
+/// How long a failed client build is not tried again.
+const CLIENT_BUILD_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// The same when no build ran because the function runner was not up.
+const CLIENT_BUILD_RUNNER_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Held for as long as a build runs, so requests that arrive together share
+/// one build.
+fn cached_client_bundle() -> &'static std::sync::Mutex<ClientBundle> {
+    static CACHE: std::sync::Mutex<ClientBundle> = std::sync::Mutex::new(ClientBundle::Missing);
+    &CACHE
+}
+
+/// True while [`cached_client_bundle`] holds a finished build. Read without
+/// waiting for a build in progress.
+static CLIENT_BUNDLE_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn set_client_bundle(cache: &mut ClientBundle, bundle: ClientBundle) {
+    CLIENT_BUNDLE_READY.store(
+        matches!(bundle, ClientBundle::Built(_)),
+        std::sync::atomic::Ordering::Release,
+    );
+    *cache = bundle;
+}
+
+/// Forget the client build, or its failure. The next request builds.
+fn clear_client_bundle() {
+    set_client_bundle(
+        &mut cached_client_bundle().lock().unwrap(),
+        ClientBundle::Missing,
+    );
+}
+
+/// The directory of the client build, built now when there is none.
+fn client_bundle(
+    fn_ops: &std::sync::Arc<dyn pylon_router::FnOps>,
+    app_dir: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut cache = cached_client_bundle().lock().unwrap();
+    match &*cache {
+        ClientBundle::Built(outdir) => return Ok(outdir.clone()),
+        ClientBundle::Failed { error, retry_at } if std::time::Instant::now() < *retry_at => {
+            return Err(error.clone());
+        }
+        _ => {}
+    }
+    match fn_ops.bundle_client(app_dir) {
+        Ok(paths) => {
+            tracing::info!(
+                outdir = %paths.outdir,
+                manifest = %paths.manifest_path,
+                "SSR client bundle built"
+            );
+            let outdir = std::path::PathBuf::from(paths.outdir);
+            set_client_bundle(&mut cache, ClientBundle::Built(outdir.clone()));
+            Ok(outdir)
+        }
+        Err(e) => {
+            tracing::error!(code = %e.code, message = %e.message, "SSR client bundle failed");
+            let wait = if e.code.starts_with("RUNNER_") {
+                CLIENT_BUILD_RUNNER_RETRY
+            } else {
+                CLIENT_BUILD_RETRY
+            };
+            let error = format!("{}: {}", e.code, e.message);
+            set_client_bundle(
+                &mut cache,
+                ClientBundle::Failed {
+                    error: error.clone(),
+                    retry_at: std::time::Instant::now() + wait,
+                },
+            );
+            Err(error)
+        }
+    }
+}
+
+/// What a visitor reads about a failed build of `what`. The build's message
+/// names files and quotes source, so only dev mode shows it. The log has it in
+/// every mode.
+fn build_failure_for_visitors(what: &str, message: &str, dev: bool) -> String {
+    if dev {
+        message.to_string()
+    } else {
+        format!("The build of {what} failed. The server log has the reason.")
+    }
 }
 
 /// Record `dir` as the built client bundle. For tests whose renderer is a
 /// stub: a render is stored in the page cache only when a bundle exists.
 #[doc(hidden)]
 pub fn set_client_bundle_outdir_for_test(dir: std::path::PathBuf) {
-    if let Ok(mut outdir) = cached_bundle_outdir().lock() {
-        *outdir = Some(dir);
+    if let Ok(mut cache) = cached_client_bundle().lock() {
+        set_client_bundle(&mut cache, ClientBundle::Built(dir));
     }
 }
 
@@ -5365,10 +5517,8 @@ pub fn set_client_bundle_outdir_for_test(dir: std::path::PathBuf) {
 /// so a fresh artifact deploy doesn't run the cold `Bun.build` on the first
 /// user request.
 ///
-/// It populates the SAME `cached_bundle_outdir` the asset route uses and
-/// holds that lock across the build exactly like `serve_pylon_client_bundle`
-/// does — so a request that races boot serializes on this mutex and finds the
-/// finished result instead of triggering a SECOND build. The build also
+/// A request that races boot waits for this build and uses its result
+/// (see [`client_bundle`]). The build also
 /// writes `.pylon/client-build/manifest.json`, which the SSR render path's
 /// `getManifest` reads directly, so that path stays cheap too. Returns the
 /// bundler error (for logging) when the build fails; the lazy first-request
@@ -5377,18 +5527,7 @@ pub fn warm_client_bundle(
     fn_ops: &std::sync::Arc<dyn pylon_router::FnOps>,
     app_dir: &str,
 ) -> Result<(), String> {
-    let mut cache = cached_bundle_outdir().lock().unwrap();
-    if cache.is_some() {
-        // A real request already built it between boot and now — nothing to do.
-        return Ok(());
-    }
-    match fn_ops.bundle_client(app_dir) {
-        Ok(paths) => {
-            *cache = Some(std::path::PathBuf::from(paths.outdir));
-            Ok(())
-        }
-        Err(e) => Err(format!("{}: {}", e.code, e.message)),
-    }
+    client_bundle(fn_ops, app_dir).map(|_| ())
 }
 
 /// True from boot until the SSR warm-up finishes (see [`warm_ssr`]): while
@@ -5616,7 +5755,7 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     // stale hash: invalidate the memo, then rebuild synchronously. The rebuild
     // re-memoizes the cache and rewrites `client-build/manifest.json` (read by
     // the SSR render path), keeping the reloaded HTML + its assets coherent.
-    *cached_bundle_outdir().lock().unwrap() = None;
+    clear_client_bundle();
     warm_client_bundle(&fn_ops, &app_dir)
         .map_err(|e| format!("client bundle rebuild failed: {e}"))?;
     ping_dev_reload_clients();
@@ -5759,49 +5898,34 @@ fn serve_pylon_client_bundle(
     };
 
     // Acquire the outdir — build on first miss.
-    let mut cache = cached_bundle_outdir().lock().unwrap();
-    if cache.is_none() {
-        let app_dir = derive_app_dir(&cfg.ssr_routes);
-        match fn_ops.bundle_client(&app_dir) {
-            Ok(paths) => {
-                tracing::info!(
-                    outdir = %paths.outdir,
-                    manifest = %paths.manifest_path,
-                    "SSR client bundle built"
-                );
-                *cache = Some(std::path::PathBuf::from(paths.outdir));
+    let outdir = match client_bundle(&fn_ops, &derive_app_dir(&cfg.ssr_routes)) {
+        Ok(outdir) => outdir,
+        Err(error) => {
+            let detail = build_failure_for_visitors("the client bundle", &error, is_dev_mode());
+            let mut body = String::from("// Pylon client bundle failed to build:\n");
+            for line in detail.lines() {
+                body.push_str("// ");
+                body.push_str(line);
+                body.push('\n');
             }
-            Err(e) => {
-                drop(cache);
-                tracing::error!(
-                    code = %e.code,
-                    message = %e.message,
-                    "SSR client bundle failed"
-                );
-                let body = format!(
-                    "// Pylon client bundle failed to build:\n// {}: {}\n",
-                    e.code, e.message
-                );
-                let response = Response::from_data(body.into_bytes())
-                    .with_status_code(500u16)
-                    .with_header(
-                        Header::from_bytes("Content-Type", "application/javascript; charset=utf-8")
-                            .unwrap(),
-                    )
-                    .with_header(
-                        Header::from_bytes(
-                            "Access-Control-Allow-Origin",
-                            cors_origin.as_bytes().to_vec(),
-                        )
+            let response = Response::from_data(body.into_bytes())
+                .with_status_code(500u16)
+                .with_header(
+                    Header::from_bytes("Content-Type", "application/javascript; charset=utf-8")
                         .unwrap(),
-                    );
-                let _ = respond(request, response);
-                return Ok(());
-            }
+                )
+                .with_header(
+                    Header::from_bytes(
+                        "Access-Control-Allow-Origin",
+                        cors_origin.as_bytes().to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            let _ = respond(request, response);
+            return Ok(());
         }
-    }
-    let outdir = cache.clone().unwrap();
-    drop(cache);
+    };
 
     // Extract the path component after `/_pylon/build/`. Anything
     // containing `..`, NUL, or backslash gets rejected — we don't
@@ -5832,7 +5956,7 @@ fn serve_pylon_client_bundle(
         Ok(p) => p,
         Err(_) => {
             // Invalidate cache so the next request rebuilds.
-            *cached_bundle_outdir().lock().unwrap() = None;
+            clear_client_bundle();
             let body = b"// bundle outdir missing\n".to_vec();
             let response = Response::from_data(body)
                 .with_status_code(500u16)
@@ -6116,6 +6240,7 @@ fn resolve_request_auth(
         tenant_id: None,
         roles: vec![],
         is_guest: false,
+        elevated: false,
     };
     let (Some(store), Some(cookie_cfg)) = (cfg.session_store.as_ref(), cfg.cookie_config.as_ref())
     else {
@@ -6150,6 +6275,7 @@ fn resolve_request_auth(
         tenant_id: ctx.tenant_id.clone(),
         roles: ctx.roles.clone(),
         is_guest: ctx.is_guest,
+        elevated: false,
     }
 }
 
@@ -6990,9 +7116,102 @@ mod tests {
             display: "standalone".into(),
             routes: vec![],
         })));
-        for path in ["/pylon-sw.js", "/manifest.webmanifest", "/_pylon/version"] {
-            assert!(is_static_asset_request(&offline, path), "{path}");
+        assert!(is_static_asset_request(&offline, "/manifest.webmanifest"));
+
+        // A request for a file of the client build can start a build, so it
+        // counts until a finished build exists.
+        let mut built = offline;
+        built.fn_ops = Some(std::sync::Arc::new(FailingBuild::default()));
+        let files = [
+            "/pylon-sw.js",
+            "/_pylon/version",
+            "/_pylon/build/chunk-abcd1234.js",
+        ];
+        clear_client_bundle();
+        for path in files {
+            assert!(!is_static_asset_request(&built, path), "{path}");
         }
+        set_client_bundle_outdir_for_test(tmp.path().join("bundle"));
+        for path in files {
+            assert!(is_static_asset_request(&built, path), "{path}");
+        }
+        clear_client_bundle();
+    }
+
+    /// A runner whose client build fails.
+    #[derive(Default)]
+    struct FailingBuild {
+        builds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl pylon_router::FnOps for FailingBuild {
+        fn get_fn(&self, _name: &str) -> Option<pylon_functions::registry::FnDef> {
+            None
+        }
+
+        fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef> {
+            vec![]
+        }
+
+        fn call(
+            &self,
+            _fn_name: &str,
+            _args: serde_json::Value,
+            _auth: pylon_functions::protocol::AuthInfo,
+            _on_stream: Option<pylon_functions::runner::StreamCallback>,
+            _request: Option<pylon_functions::protocol::RequestInfo>,
+            _stream_id: Option<String>,
+        ) -> Result<
+            (serde_json::Value, pylon_functions::trace::FnTrace),
+            pylon_functions::runner::FnCallError,
+        > {
+            unreachable!("no function calls")
+        }
+
+        fn recent_traces(&self, _limit: usize) -> Vec<pylon_functions::trace::FnTrace> {
+            vec![]
+        }
+
+        fn bundle_client(
+            &self,
+            _app_dir: &str,
+        ) -> Result<pylon_functions::runner::BundleClientPaths, pylon_functions::runner::FnCallError>
+        {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(pylon_functions::runner::FnCallError {
+                code: "BUNDLE_CLIENT_FAILED".into(),
+                message: "/srv/app/page.tsx: unexpected token".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_failed_client_build_is_not_repeated_for_every_request() {
+        clear_client_bundle();
+        let runner = std::sync::Arc::new(FailingBuild::default());
+        let fn_ops: std::sync::Arc<dyn pylon_router::FnOps> = runner.clone();
+        let builds = || runner.builds.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            assert!(client_bundle(&fn_ops, "app").is_err());
+            assert!(warm_client_bundle(&fn_ops, "app").is_err());
+        }
+        assert_eq!(builds(), 1);
+        // A source change builds at once.
+        clear_client_bundle();
+        assert!(client_bundle(&fn_ops, "app").is_err());
+        assert_eq!(builds(), 2);
+        clear_client_bundle();
+    }
+
+    #[test]
+    fn a_visitor_reads_the_build_message_in_dev_mode_only() {
+        let message = "/srv/app/page.tsx: unexpected token";
+        assert_eq!(
+            build_failure_for_visitors("the frontend", message, true),
+            message
+        );
+        assert!(!build_failure_for_visitors("the frontend", message, false).contains("/srv"));
     }
 
     #[test]
@@ -8640,7 +8859,16 @@ mod tests {
         let anon_vary = [("lane".to_string(), "anon".to_string())];
         let bucket_vary = [("lane".to_string(), "bucket".to_string())];
         let html = vec![("content-type".to_string(), "text/html".to_string())];
-        crate::ssr_cache::put(rp, rp, &anon_vary, 200, &html, b"<html>anon</html>", 60);
+        crate::ssr_cache::put(
+            &crate::ssr_cache::RenderStart::now(),
+            rp,
+            rp,
+            &anon_vary,
+            200,
+            &html,
+            b"<html>anon</html>",
+            60,
+        );
 
         let finish = |status: u16, headers: &[(&str, &str)], failed: bool| {
             let page_headers: std::collections::HashMap<String, String> = headers
@@ -8654,6 +8882,7 @@ mod tests {
                     .unwrap();
             }
             maybe_cache_render(
+                &crate::ssr_cache::RenderStart::now(),
                 rp,
                 rp,
                 true,
@@ -8681,15 +8910,22 @@ mod tests {
         assert_eq!(bucket.body, b"<html>bucket</html>");
 
         // A later 404 leaves the bucket entry; it removes only the anonymous one.
-        crate::ssr_cache::put(rp, rp, &anon_vary, 200, &html, b"<html>anon</html>", 60);
+        crate::ssr_cache::put(
+            &crate::ssr_cache::RenderStart::now(),
+            rp,
+            rp,
+            &anon_vary,
+            200,
+            &html,
+            b"<html>anon</html>",
+            60,
+        );
         finish(404, &[], false);
         assert!(crate::ssr_cache::get(rp, rp, &anon_vary).is_none());
 
         std::env::remove_var("PYLON_SSR_CACHE_ROOT");
         std::env::remove_var("PYLON_ARTIFACT_ID");
-        if let Ok(mut outdir) = cached_bundle_outdir().lock() {
-            *outdir = None;
-        }
+        clear_client_bundle();
     }
 
     #[test]
@@ -8775,7 +9011,16 @@ mod tests {
         // process-wide in-memory cache layer can't collide with the ssr_cache
         // module's own tests under a parallel runner.
         let rp = "/__stale_oe__";
-        crate::ssr_cache::put(rp, rp, &[], 200, &headers, b"<html>old</html>", 0);
+        crate::ssr_cache::put(
+            &crate::ssr_cache::RenderStart::now(),
+            rp,
+            rp,
+            &[],
+            200,
+            &headers,
+            b"<html>old</html>",
+            0,
+        );
 
         // Cacheable-eligible + a stale entry exists → it's a valid fallback,
         // and it's the STALE entry (the whole point of stale-on-error).

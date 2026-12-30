@@ -24,7 +24,8 @@ type Counters = Mutex<HashMap<(AuthBucket, String), Counter>>;
 /// Auth endpoint families with distinct rate limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBucket {
-    /// `/api/auth/password/login`, `/api/auth/password/change`,
+    /// `/api/auth/password/login` (per IP address only, see
+    /// [`AuthRateLimiter::reserve_password`]), `/api/auth/password/change`,
     /// `/api/auth/totp/*` and the proof of `/api/auth/email/change/request` —
     /// credential guesses. Strictest cap.
     Login,
@@ -57,15 +58,64 @@ pub enum AuthBucket {
     /// per-app guest quota for everyone else. Per-IP only: a guest has
     /// no account to key on.
     GuestIssue,
-    /// `/api/auth/passkey/login/begin` — public endpoint that stores a
-    /// challenge in the in-process `PasskeyStore` for five minutes.
-    /// Per-IP only: login begin has no account yet.
+    /// `/api/auth/passkey/login/begin` and `/api/auth/passkey/register/begin`
+    /// — each stores a challenge for five minutes. Login begin has no account
+    /// yet and counts per IP. The account key of a registration is the user.
     ChallengeIssue,
+    /// `/api/auth/sso/discover` — a sign-in form asks it for the address a
+    /// person typed. Per IP only; loose, since an office shares one address.
+    SsoDiscover,
     /// `POST /api/auth/orgs/:id/invites` — a signed-in user sends mail to an
     /// address they choose. The account key is the sender. Looser than
     /// `Send`: a team is invited in one sitting.
     Invite,
+    /// The same route, per address that gets the invite, whoever sends it.
+    /// It has no limit per IP of its own.
+    InviteRecipient,
+    /// `POST /api/billing/checkout` — each request makes objects at Stripe.
+    /// The account key is the user.
+    Checkout,
+    /// `/studio/login`, per IP address.
+    StudioLogin,
+    /// Wrong passwords for one account from one client network.
+    PasswordNetwork,
+    /// Wrong passwords for one account from all networks.
+    PasswordAccount,
+    /// Wrong passwords from one browser that signed in to the account before
+    /// (see [`crate::known_browser`]).
+    PasswordKnownBrowser,
 }
+
+/// The form that a password is for. Each one has its own counters, so an app
+/// user named like a Studio operator does not lock the operator out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordForm {
+    App,
+    Studio,
+}
+
+/// One password to check, for [`AuthRateLimiter::reserve_password`].
+#[derive(Debug, Clone, Copy)]
+pub struct PasswordAttempt<'a> {
+    pub form: PasswordForm,
+    pub ip: &'a str,
+    /// The address or user name that was typed.
+    pub account: &'a str,
+    /// The id of the browser, when its [`crate::known_browser`] cookie is
+    /// valid for this account.
+    pub known_browser: Option<&'a str>,
+}
+
+/// Too many wrong passwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordLimit {
+    pub retry_after_secs: u64,
+    /// The environment variable that changes the limit.
+    pub setting: &'static str,
+}
+
+const LOGIN_ACCOUNT_PER_HOUR: &str = "PYLON_AUTH_LOGIN_ACCOUNT_PER_HOUR";
+const LOGIN_NETWORK_PER_HOUR: &str = "PYLON_AUTH_LOGIN_NETWORK_PER_HOUR";
 
 impl AuthBucket {
     /// `(per_ip_limit_per_min, per_account_limit_per_hour)`.
@@ -81,12 +131,18 @@ impl AuthBucket {
     fn caps(&self) -> (u32, u32) {
         let (ip_env, acct_env, ip_default, acct_default) = match self {
             // 5 logins/min/IP, 30/hr/account.
-            Self::Login => (
-                "PYLON_AUTH_LOGIN_IP_PER_MIN",
-                "PYLON_AUTH_LOGIN_ACCOUNT_PER_HOUR",
-                5,
-                30,
-            ),
+            Self::Login => ("PYLON_AUTH_LOGIN_IP_PER_MIN", LOGIN_ACCOUNT_PER_HOUR, 5, 30),
+            Self::StudioLogin => return (env_cap("PYLON_AUTH_LOGIN_IP_PER_MIN", 5), 0),
+            // 30 wrong passwords/hr per account and network, and per known
+            // browser. An app that raised the limit per account keeps it.
+            Self::PasswordNetwork | Self::PasswordKnownBrowser => {
+                return (
+                    0,
+                    env_cap(LOGIN_NETWORK_PER_HOUR, env_cap(LOGIN_ACCOUNT_PER_HOUR, 30)),
+                );
+            }
+            // 300 wrong passwords/hr per account from all networks.
+            Self::PasswordAccount => return (0, env_cap(LOGIN_ACCOUNT_PER_HOUR, 300)),
             // 3 sends/min/IP, 10/hr/email — protects SMS/email spend.
             Self::Send => (
                 "PYLON_AUTH_SEND_IP_PER_MIN",
@@ -115,6 +171,17 @@ impl AuthBucket {
                 30,
                 100,
             ),
+            // 5 invites/hr to one address, from all orgs together.
+            Self::InviteRecipient => {
+                return (u32::MAX, env_cap("PYLON_AUTH_INVITE_RECIPIENT_PER_HOUR", 5));
+            }
+            // 30 checkouts/min/IP, 60/hr per user.
+            Self::Checkout => (
+                "PYLON_BILLING_CHECKOUT_IP_PER_MIN",
+                "PYLON_BILLING_CHECKOUT_ACCOUNT_PER_HOUR",
+                30,
+                60,
+            ),
             // Matches Verify; a legit user retries a handful of times.
             // Per-account cap doesn't apply: nonce issuance has no
             // account binding (the address is attacker-chosen).
@@ -127,10 +194,16 @@ impl AuthBucket {
             Self::GuestIssue => {
                 return (env_cap("PYLON_AUTH_GUEST_IP_PER_MIN", 120), 0);
             }
-            // Matches Verify: a passkey sign-in begins once per attempt.
-            Self::ChallengeIssue => {
-                return (env_cap("PYLON_AUTH_CHALLENGE_IP_PER_MIN", 30), 0);
+            Self::SsoDiscover => {
+                return (env_cap("PYLON_AUTH_SSO_DISCOVER_IP_PER_MIN", 120), 0);
             }
+            // Matches Verify: a passkey sign-in begins once per attempt.
+            Self::ChallengeIssue => (
+                "PYLON_AUTH_CHALLENGE_IP_PER_MIN",
+                "PYLON_AUTH_CHALLENGE_ACCOUNT_PER_HOUR",
+                30,
+                100,
+            ),
         };
         (env_cap(ip_env, ip_default), env_cap(acct_env, acct_default))
     }
@@ -291,6 +364,58 @@ impl AuthRateLimiter {
         Ok(reservation)
     }
 
+    /// Take a place for one password check. Call [`Reservation::keep`] when
+    /// the password is wrong and drop the place when it is right, so correct
+    /// sign-ins do not count.
+    ///
+    /// Wrong passwords count per account and client network, and per account
+    /// for all networks together. A browser that signed in to the account
+    /// before has a counter of its own instead, so other people's wrong
+    /// passwords do not block it.
+    pub fn reserve_password(
+        &self,
+        attempt: PasswordAttempt<'_>,
+    ) -> Result<Reservation<'_>, PasswordLimit> {
+        self.reserve_password_at(attempt, now_secs())
+    }
+
+    fn reserve_password_at(
+        &self,
+        attempt: PasswordAttempt<'_>,
+        now: u64,
+    ) -> Result<Reservation<'_>, PasswordLimit> {
+        self.sweep_expired(now);
+        let account = format!("{:?}\n{}", attempt.form, attempt.account);
+        let network = ip_network(attempt.ip);
+        let limits = match attempt.known_browser {
+            Some(id) => vec![(
+                AuthBucket::PasswordKnownBrowser,
+                format!("{account}\n{id}"),
+                LOGIN_NETWORK_PER_HOUR,
+            )],
+            None => vec![
+                (
+                    AuthBucket::PasswordNetwork,
+                    format!("{account}\n{network}"),
+                    LOGIN_NETWORK_PER_HOUR,
+                ),
+                (AuthBucket::PasswordAccount, account, LOGIN_ACCOUNT_PER_HOUR),
+            ],
+        };
+        let mut reservation = Reservation { places: Vec::new() };
+        for (bucket, key, setting) in limits {
+            let (_, cap) = bucket.caps();
+            let key = (bucket, account_key_digest(&key));
+            reservation
+                .take(&self.per_account, key, ACCOUNT_WINDOW_SECS, cap, now)
+                .map_err(|retry_after_secs| PasswordLimit {
+                    retry_after_secs,
+                    setting,
+                })?;
+        }
+        Ok(reservation)
+    }
+
     /// Drop the windows that have ended, at most once a minute (the check
     /// that does it pays one pass over each map).
     fn sweep_expired(&self, now: u64) {
@@ -392,6 +517,19 @@ pub fn ip_key(ip: &str) -> String {
     }
 }
 
+/// The client network of `ip`: the /24 of an IPv4 address, the /64 of an IPv6
+/// address.
+fn ip_network(ip: &str) -> String {
+    let key = ip_key(ip);
+    match key.parse::<std::net::Ipv4Addr>() {
+        Ok(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        Err(_) => key,
+    }
+}
+
 /// Whether `ip` is a loopback, private (RFC 1918), link-local, or IPv6
 /// unique-local address: the address of a proxy or a shared NAT, not of
 /// one client on the internet.
@@ -407,6 +545,70 @@ pub fn is_non_public_ip(ip: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Cloudflare's published edge ranges (https://www.cloudflare.com/ips/,
+/// read 2026-09-28).
+const CLOUDFLARE_V4: &[([u8; 4], u8)] = &[
+    ([173, 245, 48, 0], 20),
+    ([103, 21, 244, 0], 22),
+    ([103, 22, 200, 0], 22),
+    ([103, 31, 4, 0], 22),
+    ([141, 101, 64, 0], 18),
+    ([108, 162, 192, 0], 18),
+    ([190, 93, 240, 0], 20),
+    ([188, 114, 96, 0], 20),
+    ([197, 234, 240, 0], 22),
+    ([198, 41, 128, 0], 17),
+    ([162, 158, 0, 0], 15),
+    ([104, 16, 0, 0], 13),
+    ([104, 24, 0, 0], 14),
+    ([172, 64, 0, 0], 13),
+    ([131, 0, 72, 0], 22),
+];
+const CLOUDFLARE_V6: &[([u16; 8], u8)] = &[
+    ([0x2400, 0xcb00, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2606, 0x4700, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2803, 0xf800, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2405, 0xb500, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2405, 0x8100, 0, 0, 0, 0, 0, 0], 32),
+    ([0x2a06, 0x98c0, 0, 0, 0, 0, 0, 0], 29),
+    ([0x2c0f, 0xf248, 0, 0, 0, 0, 0, 0], 32),
+];
+
+/// Whether `ip` is in one of Cloudflare's edge ranges. An IPv4-mapped IPv6
+/// address is checked as IPv4.
+pub fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let addr = u32::from(v4);
+            CLOUDFLARE_V4.iter().any(|(net, bits)| {
+                let mask = u32::MAX.checked_shl(32 - u32::from(*bits)).unwrap_or(0);
+                addr & mask == u32::from(std::net::Ipv4Addr::from(*net)) & mask
+            })
+        }
+        std::net::IpAddr::V6(v6) => {
+            let addr = u128::from(v6);
+            CLOUDFLARE_V6.iter().any(|(net, bits)| {
+                let mask = u128::MAX.checked_shl(128 - u32::from(*bits)).unwrap_or(0);
+                addr & mask == u128::from(std::net::Ipv6Addr::from(*net)) & mask
+            })
+        }
+    }
+}
+
+/// Whether many clients can share `ip`: a loopback or private address (a
+/// reverse proxy) or a Cloudflare edge address.
+pub fn is_shared_address(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    is_non_public_ip(&ip.to_string()) || ip.is_unspecified() || is_cloudflare_ip(ip)
 }
 
 /// Count one request for `key`. `Ok` is the start of its window. `Err` is the
@@ -483,6 +685,60 @@ mod tests {
         }
         drop(old);
         assert!(rl.reserve_at(bucket, "4.4.4.4", None, 200).is_err());
+    }
+
+    #[test]
+    fn wrong_passwords_block_a_network_and_not_the_owner() {
+        let rl = AuthRateLimiter::new();
+        fn at<'a>(ip: &'a str, known_browser: Option<&'a str>) -> PasswordAttempt<'a> {
+            PasswordAttempt {
+                form: PasswordForm::App,
+                ip,
+                account: "ada@example.com",
+                known_browser,
+            }
+        }
+        // Correct passwords do not count.
+        for _ in 0..100 {
+            drop(rl.reserve_password_at(at("203.0.113.1", None), 100).ok());
+        }
+        let wrong = |ip: &str| rl.reserve_password_at(at(ip, None), 100).map(|r| r.keep());
+        for n in 0..30 {
+            assert_eq!(wrong(&format!("203.0.113.{n}")), Ok(()));
+        }
+        let full = wrong("203.0.113.200").unwrap_err();
+        assert_eq!(full.setting, "PYLON_AUTH_LOGIN_NETWORK_PER_HOUR");
+        // A refused attempt takes no place of the total.
+        for _ in 0..50 {
+            assert!(wrong("203.0.113.200").is_err());
+        }
+        assert_eq!(wrong("198.51.100.1"), Ok(()));
+
+        // Other networks use up the total. A known browser goes on.
+        for n in 0..269u32 {
+            assert_eq!(wrong(&format!("10.{}.{}.1", n / 200, n % 200)), Ok(()));
+        }
+        let full = wrong("192.0.2.1").unwrap_err();
+        assert_eq!(full.setting, "PYLON_AUTH_LOGIN_ACCOUNT_PER_HOUR");
+        for _ in 0..30 {
+            let place = rl.reserve_password_at(at("192.0.2.1", Some("b1")), 100);
+            place.ok().expect("own counter").keep();
+        }
+        assert!(rl
+            .reserve_password_at(at("192.0.2.1", Some("b1")), 100)
+            .is_err());
+        assert!(rl
+            .reserve_password_at(at("192.0.2.1", Some("b2")), 100)
+            .is_ok());
+        // Studio has its own counters.
+        let studio = PasswordAttempt {
+            form: PasswordForm::Studio,
+            ..at("203.0.113.1", None)
+        };
+        assert!(rl.reserve_password_at(studio, 100).is_ok());
+        assert!(rl
+            .reserve_password_at(at("192.0.2.1", None), 100 + ACCOUNT_WINDOW_SECS)
+            .is_ok());
     }
 
     #[test]

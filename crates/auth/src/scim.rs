@@ -1,37 +1,25 @@
-//! SCIM 2.0 — System for Cross-domain Identity Management.
+//! SCIM 2.0 (System for Cross-domain Identity Management, RFC 7644): the
+//! wire types, the mapping of attributes to User fields, and the parsing of
+//! PATCH operations and filters. The routes are in `pylon-router`
+//! (`routes/scim.rs`).
 //!
-//! Lets enterprise IdPs (Okta, Azure AD, Workday, Rippling) auto-
-//! provision users into pylon-managed apps. The IdP POSTs to
-//! `/scim/v2/Users` to create a user, GETs `/scim/v2/Users/<id>`
-//! to read, PATCHes to update, DELETEs to deactivate. Same shape
-//! for `/scim/v2/Groups`.
+//! An identity provider (Okta, Azure AD, OneLogin) creates, updates and
+//! deactivates users with it. The requests carry the static bearer token
+//! `PYLON_SCIM_TOKEN`.
 //!
-//! **Status: library + HTTP endpoints (Users only).** Pylon ships
-//! `POST /scim/v2/Users`, `GET /scim/v2/Users` (with `userName eq`
-//! filter support), `GET /scim/v2/Users/{id}`, `PATCH /scim/v2/Users/{id}`,
-//! `PUT /scim/v2/Users/{id}`, `DELETE /scim/v2/Users/{id}` (soft),
-//! plus the SCIM service-discovery trio at
-//! `/scim/v2/{ServiceProviderConfig, Schemas, ResourceTypes}` that
-//! Okta + Azure AD probe on connect. Groups + array-path PATCH
-//! filters (`emails[primary eq true].value`) deferred — most IdPs
-//! work without those.
+//! Mapping:
+//!   - `userName`, or the primary email → `email`
+//!   - `displayName`, `name` → `displayName`
+//!   - `active` → `scimActive` (see [`crate::account_status`] for what a
+//!     deactivated account can no longer do)
+//!   - `externalId` → `scimExternalId`
+//!   - `id` → `scimId`
 //!
-//! Auth: SCIM endpoints accept a static bearer token configured via
-//! `PYLON_SCIM_TOKEN`. IdPs configure this once when they connect.
-//!
-//! Spec: <https://datatracker.ietf.org/doc/html/rfc7644>
-//!
-//! Pylon's SCIM mapping:
-//!   - SCIM `userName` → User row's `email`
-//!   - SCIM `name.formatted` → User row's `displayName`
-//!   - SCIM `active=false` → soft-delete (set `deletedAt` on User row;
-//!     app decides whether to hard-delete)
-//!
-//! The endpoint wiring lives in `routes/auth.rs`. This module just
-//! provides the request/response type definitions and the
-//! field-level mapping helpers.
+//! Groups, Bulk, array-filter PATCH paths and the full filter grammar are not
+//! implemented.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// SCIM User schema (subset). Most IdPs send a much fuller object
 /// — pylon ignores anything we don't model. `extra` captures it
@@ -47,8 +35,15 @@ pub struct ScimUser {
     pub user_name: String,
     /// Whether the IdP considers this user active. `false` is the
     /// soft-delete signal.
-    #[serde(default = "default_active")]
+    #[serde(default = "default_active", deserialize_with = "active_flag")]
     pub active: bool,
+    /// The identity provider's own identifier of the user.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "externalId"
+    )]
+    pub external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<ScimName>,
     /// First email is treated as primary if `primary` flag missing.
@@ -74,6 +69,21 @@ fn default_active() -> bool {
     true
 }
 
+fn active_flag<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    parse_active(&Value::deserialize(value)?).map_err(serde::de::Error::custom)
+}
+
+/// `active` is a boolean. Some identity providers send it as the string
+/// `"True"` or `"False"`.
+fn parse_active(value: &Value) -> Result<bool, String> {
+    match value {
+        Value::Bool(active) => Ok(*active),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err("`active` must be true or false".into()),
+    }
+}
+
 fn default_user_schemas() -> Vec<String> {
     vec!["urn:ietf:params:scim:schemas:core:2.0:User".into()]
 }
@@ -92,6 +102,20 @@ pub struct ScimName {
     pub family_name: Option<String>,
 }
 
+impl ScimName {
+    /// `formatted`, else the given and the family name.
+    pub fn full(&self) -> Option<String> {
+        if let Some(formatted) = &self.formatted {
+            return Some(formatted.clone());
+        }
+        let parts: Vec<&str> = [&self.given_name, &self.family_name]
+            .into_iter()
+            .filter_map(|part| part.as_deref())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScimEmail {
     pub value: String,
@@ -105,14 +129,7 @@ impl ScimUser {
     /// Pull the primary email — `primary=true` first, else the first
     /// element, else fall back to `userName`.
     pub fn primary_email(&self) -> String {
-        let email = self
-            .emails
-            .iter()
-            .find(|e| e.primary == Some(true))
-            .map(|e| e.value.as_str())
-            .or_else(|| self.emails.first().map(|e| e.value.as_str()))
-            .unwrap_or(&self.user_name);
-        crate::normalize_email(email)
+        crate::normalize_email(primary(&self.emails).unwrap_or(&self.user_name))
     }
 
     /// Best-effort display name — `displayName` first, else
@@ -121,19 +138,10 @@ impl ScimUser {
         if let Some(d) = &self.display_name {
             return d.clone();
         }
-        if let Some(name) = &self.name {
-            if let Some(f) = &name.formatted {
-                return f.clone();
-            }
-            let parts: Vec<&str> = [&name.given_name, &name.family_name]
-                .iter()
-                .filter_map(|o| o.as_deref())
-                .collect();
-            if !parts.is_empty() {
-                return parts.join(" ");
-            }
-        }
-        self.user_name.clone()
+        self.name
+            .as_ref()
+            .and_then(ScimName::full)
+            .unwrap_or_else(|| self.user_name.clone())
     }
 }
 
@@ -157,23 +165,37 @@ impl ScimError {
             detail: Some(detail.to_string()),
         }
     }
+
+    /// The `scimType` keyword of RFC 7644 §3.12, for example `uniqueness`.
+    pub fn kind(mut self, scim_type: &str) -> Self {
+        self.scim_type = Some(scim_type.to_string());
+        self
+    }
 }
 
 /// SCIM list response (RFC 7644 §3.4.2).
 #[derive(Debug, Clone, Serialize)]
 pub struct ScimListResponse<T> {
     pub schemas: Vec<String>,
+    /// How many users match, on all pages.
     #[serde(rename = "totalResults")]
-    pub total_results: usize,
+    pub total_results: u64,
+    /// The 1-based position of the first user of this page.
+    #[serde(rename = "startIndex")]
+    pub start_index: u64,
+    #[serde(rename = "itemsPerPage")]
+    pub items_per_page: usize,
     #[serde(rename = "Resources")]
     pub resources: Vec<T>,
 }
 
 impl<T> ScimListResponse<T> {
-    pub fn new(resources: Vec<T>) -> Self {
+    pub fn page(resources: Vec<T>, start_index: u64, total_results: u64) -> Self {
         Self {
             schemas: vec!["urn:ietf:params:scim:api:messages:2.0:ListResponse".into()],
-            total_results: resources.len(),
+            total_results,
+            start_index,
+            items_per_page: resources.len(),
             resources,
         }
     }
@@ -189,105 +211,161 @@ pub struct ScimPatchRequest {
     pub operations: Vec<ScimPatchOp>,
 }
 
-/// One operation inside a SCIM PATCH. The `op` field is one of
-/// "add" / "replace" / "remove" (case-insensitive per RFC 7644). The
-/// `path` field is a SCIM attribute name with optional dot-nested
-/// sub-attribute (`name.formatted`). For "remove" `value` is absent.
-/// Pylon doesn't yet model array-filter paths (`emails[primary eq
-/// true].value`); patches that use them get an OperationNotSupported
-/// SCIM error from the route handler.
+/// One operation inside a SCIM PATCH. `op` is "add", "replace" or "remove"
+/// in any letter case. `path` names an attribute; without one, `value` is an
+/// object of attributes (RFC 7644 §3.5.2.3).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScimPatchOp {
     pub op: String,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
-    pub value: Option<serde_json::Value>,
+    pub value: Option<Value>,
 }
 
-/// Map a PATCH operation onto Pylon's User row fields. Returns the
-/// `(column, value)` pair to feed into a `DataStore::update` call,
-/// or `Err` for unsupported paths so the route can surface a
-/// SCIM-shaped error instead of silently dropping the op.
+/// A value for a field of the User row.
+pub type FieldUpdate = (&'static str, Value);
+
+const USER_SCHEMA_PREFIX: &str = "urn:ietf:params:scim:schemas:core:2.0:user:";
+
+/// The User row values that a PATCH operation sets.
 ///
-/// Supported paths (case-insensitive on the SCIM side, lowercased
-/// for the column lookup):
-///   - `userName`              → `email`
-///   - `displayName`           → `displayName`
-///   - `name.formatted`        → `displayName` (most IdPs send this
-///                               instead of the top-level field)
-///   - `active`                → `scimActive` (bool)
-///   - `externalId`            → `scimExternalId`
-///
-/// Anything else returns Err with the offending path so the caller
-/// can build a 400 ScimError.
-pub fn patch_op_to_field_update(
-    op: &ScimPatchOp,
-) -> Result<(&'static str, serde_json::Value), String> {
-    let raw_path = op.path.as_deref().unwrap_or_default();
-    // Reject path-filter syntax (`emails[primary eq true].value`)
-    // outright — the route surfaces this to the IdP as a typed
-    // SCIM error. Implementing it properly needs a full filter
-    // parser; deferring keeps the MVP shape predictable.
-    if raw_path.contains('[') {
-        return Err(format!(
-            "array-filter PATCH paths not supported: {raw_path}"
-        ));
-    }
-    let column = match raw_path.to_ascii_lowercase().as_str() {
-        "username" => "email",
-        "displayname" | "name.formatted" => "displayName",
-        "active" => "scimActive",
-        "externalid" => "scimExternalId",
-        other => {
-            return Err(format!("unsupported PATCH path: {other}"));
-        }
-    };
+/// Supported attributes, in any letter case: `userName`, `displayName`,
+/// `name`, `name.formatted`, `emails`, `active` and `externalId`. A path that
+/// names another attribute is an error. An operation without a path may hold
+/// other attributes next to these; they are ignored.
+pub fn patch_op_updates(op: &ScimPatchOp) -> Result<Vec<FieldUpdate>, String> {
     let kind = op.op.to_ascii_lowercase();
-    let value = match kind.as_str() {
-        "remove" => serde_json::Value::Null,
-        "add" | "replace" => op
-            .value
-            .clone()
-            .ok_or_else(|| format!("PATCH {kind} requires a value"))?,
-        other => return Err(format!("unknown PATCH op: {other}")),
-    };
-    // Sign-in looks an address up in its normalized form.
-    let value = match value {
-        serde_json::Value::String(email) if column == "email" => {
-            crate::normalize_email(&email).into()
+    if !matches!(kind.as_str(), "add" | "replace" | "remove") {
+        return Err(format!("unknown PATCH op: {}", op.op));
+    }
+    let path = op.path.as_deref().map(str::trim).unwrap_or_default();
+    if path.contains('[') {
+        return Err(format!("array-filter PATCH paths not supported: {path}"));
+    }
+    if kind == "remove" {
+        if path.is_empty() {
+            return Err("PATCH remove requires a path".into());
         }
-        other => other,
-    };
-    Ok((column, value))
+        return match attribute(path).as_str() {
+            "displayname" | "name" | "name.formatted" => Ok(vec![("displayName", Value::Null)]),
+            "externalid" => Ok(vec![("scimExternalId", Value::Null)]),
+            "username" | "emails" | "active" => {
+                Err(format!("`{path}` is required and cannot be removed"))
+            }
+            _ => Err(format!("unsupported PATCH path: {path}")),
+        };
+    }
+    let value = op
+        .value
+        .as_ref()
+        .ok_or_else(|| format!("PATCH {kind} requires a value"))?;
+    if !path.is_empty() {
+        return attribute_update(&attribute(path), value)?
+            .map(|update| vec![update])
+            .ok_or_else(|| format!("unsupported PATCH path: {path}"));
+    }
+    let attributes = value
+        .as_object()
+        .ok_or("a PATCH operation without a path needs an object value")?;
+    let mut updates = Vec::new();
+    for (name, value) in attributes {
+        updates.extend(attribute_update(&attribute(name), value)?.map(|u| (attribute(name), u)));
+    }
+    if updates.is_empty() {
+        return Err("the PATCH operation has no supported attribute".into());
+    }
+    // As in a POST: the primary email wins over `userName`, and `displayName`
+    // over `name`.
+    updates.sort_by_key(|(name, _)| matches!(name.as_str(), "emails" | "displayname"));
+    Ok(updates.into_iter().map(|(_, update)| update).collect())
 }
 
-/// Parse a SCIM filter string into the subset Pylon supports.
-///
-/// Real SCIM filters (RFC 7644 §3.4.2.2) are an expression grammar
-/// with `and`/`or`/`not`, comparators (`eq`/`ne`/`co`/`sw`/`ew`/`gt`/
-/// `lt`/`pr`), and parenthesization. Implementing the full grammar
-/// is a multi-day project; instead pylon recognizes the ONE shape
-/// IdPs actually emit during day-to-day provisioning:
-///
-///   `userName eq "<value>"`     — user-existence probe before POST
-///
-/// Everything else returns None so the route falls through to an
-/// unfiltered list. Operators who need full filter support can
-/// open an issue; the 90% case (Okta, Azure AD, Workday all check
-/// userName equality first) is handled.
-pub fn parse_username_eq_filter(filter: &str) -> Option<String> {
-    let trimmed = filter.trim();
-    // Case-insensitive prefix match on `userName eq`. SCIM
-    // attribute names are case-insensitive per RFC 7643.
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower.strip_prefix("username eq ")?;
-    // Find the same offset in the original (preserves case of the
-    // quoted value, though for emails it doesn't matter).
-    let value_part = &trimmed[trimmed.len() - rest.len()..];
-    // Value must be quoted with double-quotes.
-    let value = value_part.strip_prefix('"')?.strip_suffix('"')?;
-    Some(value.to_string())
+/// An attribute name in lower case, without the User schema in front of it.
+fn attribute(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix(USER_SCHEMA_PREFIX) {
+        Some(rest) => rest.to_string(),
+        None => name,
+    }
+}
+
+/// `None` for an attribute that Pylon does not keep.
+fn attribute_update(name: &str, value: &Value) -> Result<Option<FieldUpdate>, String> {
+    Ok(Some(match name {
+        "username" => ("email", email(value)?),
+        "emails" => {
+            let emails: Vec<ScimEmail> = serde_json::from_value(value.clone())
+                .map_err(|_| "`emails` must be a list of objects with a `value`".to_string())?;
+            let primary = primary(&emails).ok_or("`emails` must not be empty")?;
+            ("email", email(&primary.into())?)
+        }
+        "displayname" | "name.formatted" => ("displayName", optional_text(name, value)?),
+        "name" => {
+            let parts: ScimName = serde_json::from_value(value.clone())
+                .map_err(|_| "`name` must be an object of strings".to_string())?;
+            match parts.full() {
+                Some(full) => ("displayName", full.into()),
+                None => return Ok(None),
+            }
+        }
+        "active" => ("scimActive", parse_active(value)?.into()),
+        "externalid" => ("scimExternalId", optional_text(name, value)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn optional_text(name: &str, value: &Value) -> Result<Value, String> {
+    match value {
+        Value::String(_) | Value::Null => Ok(value.clone()),
+        _ => Err(format!("`{name}` must be a string")),
+    }
+}
+
+/// The address in the form that sign-in looks up.
+fn email(value: &Value) -> Result<Value, String> {
+    let address = crate::normalize_email(value.as_str().unwrap_or_default());
+    if !crate::is_plausible_email(&address) {
+        return Err("`userName` and `emails` must hold an email address".into());
+    }
+    Ok(address.into())
+}
+
+/// The primary email, else the first.
+fn primary(emails: &[ScimEmail]) -> Option<&str> {
+    emails
+        .iter()
+        .find(|e| e.primary == Some(true))
+        .or_else(|| emails.first())
+        .map(|e| e.value.as_str())
+}
+
+/// The filters of `GET /Users` that Pylon supports: the lookups an identity
+/// provider makes before it creates or updates a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScimFilter {
+    UserName(String),
+    ExternalId(String),
+    Id(String),
+}
+
+/// Parse `<attribute> eq "<value>"`. `None` for any other filter.
+pub fn parse_filter(filter: &str) -> Option<ScimFilter> {
+    // A `+` that stands for a space arrives as it is.
+    let space = |c: char| c == ' ' || c == '+';
+    let (name, rest) = filter.trim().split_once(space)?;
+    let (comparator, value) = rest.trim_start_matches(space).split_once(space)?;
+    if !comparator.eq_ignore_ascii_case("eq") {
+        return None;
+    }
+    // The value is a JSON string (RFC 7644 §3.4.2.2).
+    let value: String = serde_json::from_str(value.trim_start_matches(space)).ok()?;
+    match attribute(name).as_str() {
+        "username" => Some(ScimFilter::UserName(value)),
+        "externalid" => Some(ScimFilter::ExternalId(value)),
+        "id" => Some(ScimFilter::Id(value)),
+        _ => None,
+    }
 }
 
 /// Validate a bearer token against `PYLON_SCIM_TOKEN`. Returns
@@ -318,6 +396,7 @@ mod tests {
             id: Some("scim-1".into()),
             user_name: "alice@example.com".into(),
             active: true,
+            external_id: None,
             name: Some(ScimName {
                 formatted: Some("Alice Liddell".into()),
                 given_name: Some("Alice".into()),
@@ -352,8 +431,8 @@ mod tests {
             value: Some("Bob@Example.COM".into()),
         };
         assert_eq!(
-            patch_op_to_field_update(&op),
-            Ok(("email", "bob@example.com".into()))
+            patch_op_updates(&op),
+            Ok(vec![("email", "bob@example.com".into())])
         );
     }
 
@@ -405,102 +484,147 @@ mod tests {
     }
 
     #[test]
-    fn list_response_serializes_with_totalResults() {
-        let list = ScimListResponse::new(vec![alice()]);
-        let json = serde_json::to_string(&list).unwrap();
-        assert!(json.contains("\"totalResults\":1"));
-        assert!(json.contains("\"Resources\""));
+    fn list_response_names_the_page_and_the_total() {
+        let json = serde_json::to_value(ScimListResponse::page(vec![alice()], 3, 7)).unwrap();
+        assert_eq!(json["totalResults"], 7);
+        assert_eq!(json["startIndex"], 3);
+        assert_eq!(json["itemsPerPage"], 1);
+        assert_eq!(json["Resources"][0]["userName"], "alice@example.com");
+    }
+
+    fn patch(op: &str, path: Option<&str>, value: Value) -> Result<Vec<FieldUpdate>, String> {
+        patch_op_updates(&ScimPatchOp {
+            op: op.into(),
+            path: path.map(Into::into),
+            value: (!value.is_null()).then_some(value),
+        })
     }
 
     #[test]
-    fn patch_op_replace_username_maps_to_email() {
-        let op = ScimPatchOp {
-            op: "replace".into(),
-            path: Some("userName".into()),
-            value: Some(serde_json::json!("new@example.com")),
-        };
-        let (col, val) = patch_op_to_field_update(&op).unwrap();
-        assert_eq!(col, "email");
-        assert_eq!(val, serde_json::json!("new@example.com"));
-    }
-
-    #[test]
-    fn patch_op_replace_name_formatted_maps_to_displayName() {
-        // Okta + Azure AD both send name.formatted instead of the
-        // top-level `displayName` field.
-        let op = ScimPatchOp {
-            op: "Replace".into(),
-            path: Some("name.formatted".into()),
-            value: Some(serde_json::json!("Alice Liddell")),
-        };
-        let (col, val) = patch_op_to_field_update(&op).unwrap();
-        assert_eq!(col, "displayName");
-        assert_eq!(val, serde_json::json!("Alice Liddell"));
-    }
-
-    #[test]
-    fn patch_op_replace_active_handles_bool() {
-        // IdPs use `active=false` for the deactivate flow.
-        let op = ScimPatchOp {
-            op: "replace".into(),
-            path: Some("active".into()),
-            value: Some(serde_json::json!(false)),
-        };
-        let (col, val) = patch_op_to_field_update(&op).unwrap();
-        assert_eq!(col, "scimActive");
-        assert_eq!(val, serde_json::json!(false));
-    }
-
-    #[test]
-    fn patch_op_remove_emits_null() {
-        let op = ScimPatchOp {
-            op: "remove".into(),
-            path: Some("displayName".into()),
-            value: None,
-        };
-        let (col, val) = patch_op_to_field_update(&op).unwrap();
-        assert_eq!(col, "displayName");
-        assert!(val.is_null());
-    }
-
-    #[test]
-    fn patch_op_unsupported_path_errors() {
-        let op = ScimPatchOp {
-            op: "replace".into(),
-            path: Some("addresses".into()),
-            value: Some(serde_json::json!([])),
-        };
-        let err = patch_op_to_field_update(&op).unwrap_err();
-        assert!(err.contains("unsupported"));
-    }
-
-    #[test]
-    fn patch_op_array_filter_path_rejected() {
-        let op = ScimPatchOp {
-            op: "replace".into(),
-            path: Some(r#"emails[primary eq true].value"#.into()),
-            value: Some(serde_json::json!("new@example.com")),
-        };
-        let err = patch_op_to_field_update(&op).unwrap_err();
-        assert!(err.contains("array-filter"));
-    }
-
-    #[test]
-    fn parse_username_eq_filter_extracts_value() {
-        // The exact shape Okta + Azure AD probe with.
+    fn a_path_names_one_field() {
+        let one = |path, value| patch("Replace", Some(path), value).unwrap();
         assert_eq!(
-            parse_username_eq_filter(r#"userName eq "alice@example.com""#),
-            Some("alice@example.com".to_string())
+            one("name.formatted", "Alice Liddell".into()),
+            [("displayName", "Alice Liddell".into())]
         );
-        // Case-insensitive attribute name per RFC 7643.
         assert_eq!(
-            parse_username_eq_filter(r#"USERNAME EQ "bob@example.com""#),
-            Some("bob@example.com".to_string())
+            one("externalId", "00u1".into()),
+            [("scimExternalId", "00u1".into())]
         );
-        // Anything else returns None — caller falls through to
-        // unfiltered list.
-        assert_eq!(parse_username_eq_filter("active eq true"), None);
-        assert_eq!(parse_username_eq_filter(r#"userName co "alice""#), None);
+        assert_eq!(
+            one(
+                "urn:ietf:params:scim:schemas:core:2.0:User:active",
+                false.into()
+            ),
+            [("scimActive", false.into())]
+        );
+        assert_eq!(
+            one("emails", serde_json::json!([{"value": "New@Example.com"}])),
+            [("email", "new@example.com".into())]
+        );
+        assert_eq!(
+            patch("remove", Some("displayName"), Value::Null).unwrap(),
+            [("displayName", Value::Null)]
+        );
+    }
+
+    #[test]
+    fn an_operation_without_a_path_sets_every_known_attribute() {
+        // Okta deactivates a user this way.
+        assert_eq!(
+            patch("replace", None, serde_json::json!({"active": false})).unwrap(),
+            [("scimActive", false.into())]
+        );
+        let all = patch(
+            "Add",
+            None,
+            serde_json::json!({
+                "active": "False",
+                "userName": "login@example.com",
+                "emails": [{"value": "main@example.com", "primary": true}],
+                "name": {"givenName": "Al", "familyName": "Li"},
+                "title": "Engineer",
+            }),
+        )
+        .unwrap();
+        let last = |field| all.iter().rev().find(|(name, _)| *name == field).unwrap();
+        assert_eq!(last("scimActive").1, false);
+        assert_eq!(last("email").1, "main@example.com");
+        assert_eq!(last("displayName").1, "Al Li");
+        assert!(patch("replace", None, serde_json::json!({"title": "x"})).is_err());
+        assert!(patch("replace", None, "x".into()).is_err());
+    }
+
+    #[test]
+    fn active_is_true_or_false() {
+        let active = |value| patch("replace", Some("active"), value);
+        assert_eq!(
+            active("False".into()).unwrap(),
+            [("scimActive", false.into())]
+        );
+        assert_eq!(
+            active("true".into()).unwrap(),
+            [("scimActive", true.into())]
+        );
+        for wrong in [serde_json::json!("no"), 0.into(), serde_json::json!({})] {
+            assert!(active(wrong).is_err());
+        }
+        assert!(patch("remove", Some("active"), Value::Null).is_err());
+        let user = |active: Value| {
+            serde_json::from_value::<ScimUser>(
+                serde_json::json!({"userName": "a@b.co", "active": active}),
+            )
+        };
+        assert!(!user("False".into()).unwrap().active);
+        assert!(user(Value::Null).is_err());
+    }
+
+    #[test]
+    fn what_cannot_be_applied_is_an_error() {
+        let refused = |op, path, value| patch(op, Some(path), value).unwrap_err();
+        assert!(refused("replace", "addresses", serde_json::json!([])).contains("unsupported"));
+        assert!(refused(
+            "replace",
+            r#"emails[primary eq true].value"#,
+            "new@example.com".into()
+        )
+        .contains("array-filter"));
+        assert!(refused("replace", "userName", "".into()).contains("email address"));
+        assert!(refused("replace", "userName", 5.into()).contains("email address"));
+        assert!(refused("remove", "userName", Value::Null).contains("required"));
+        assert!(refused("move", "active", true.into()).contains("unknown"));
+        assert!(refused("replace", "displayName", 5.into()).contains("string"));
+    }
+
+    #[test]
+    fn filters_are_one_equality() {
+        let user_name = |v: &str| Some(ScimFilter::UserName(v.into()));
+        // What Okta and Azure AD send.
+        assert_eq!(
+            parse_filter(r#"userName eq "alice@example.com""#),
+            user_name("alice@example.com")
+        );
+        assert_eq!(
+            parse_filter(r#"USERNAME+EQ+"bob+1@example.com""#),
+            user_name("bob+1@example.com")
+        );
+        assert_eq!(
+            parse_filter(r#"externalId eq "00u1""#),
+            Some(ScimFilter::ExternalId("00u1".into()))
+        );
+        assert_eq!(
+            parse_filter(r#"id eq "u_1""#),
+            Some(ScimFilter::Id("u_1".into()))
+        );
+        for other in [
+            "active eq true",
+            r#"userName co "alice""#,
+            r#"userName eq "a" or userName eq "b""#,
+            "userName eq alice",
+            "",
+        ] {
+            assert_eq!(parse_filter(other), None, "{other}");
+        }
     }
 
     #[test]

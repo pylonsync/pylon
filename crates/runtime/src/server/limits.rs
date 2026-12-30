@@ -25,7 +25,9 @@ use crate::metrics::Metrics;
 /// quarter of the slots, so fewer slots refuse an ordinary page load.
 const DEFAULT_DISPATCH_CAP: usize = 256;
 const DEFAULT_DISPATCH_PER_IP_CAP: u32 = 64;
-const DEFAULT_STREAM_PER_IP_CAP: u32 = 16;
+/// An office behind one address shares it. Function streams also have a cap for
+/// each user.
+const DEFAULT_STREAM_PER_IP_CAP: u32 = 64;
 
 /// The concurrency caps of one server.
 pub(super) struct HttpCaps {
@@ -37,6 +39,8 @@ pub(super) struct HttpCaps {
     pub(super) stream: usize,
     /// `PYLON_STREAM_PER_IP_MAX`
     pub(super) stream_per_ip: u32,
+    pub(super) dispatch_per_ip_configured: bool,
+    pub(super) stream_per_ip_configured: bool,
 }
 
 impl HttpCaps {
@@ -50,7 +54,8 @@ impl HttpCaps {
     fn resolve(cores: usize, var: impl Fn(&str) -> Option<String>) -> Self {
         let configured_dispatch: Option<usize> = parsed(var("PYLON_HTTP_INFLIGHT_MAX"));
         let dispatch = configured_dispatch.unwrap_or(DEFAULT_DISPATCH_CAP);
-        let dispatch_per_ip = parsed(var("PYLON_HTTP_PER_IP_MAX"))
+        let set_dispatch_per_ip: Option<u32> = parsed(var("PYLON_HTTP_PER_IP_MAX"));
+        let dispatch_per_ip = set_dispatch_per_ip
             .unwrap_or(DEFAULT_DISPATCH_PER_IP_CAP)
             // One client never holds more than a quarter of the slots.
             .min((dispatch / 4).max(1) as u32);
@@ -58,13 +63,15 @@ impl HttpCaps {
         // follows the machine size.
         let default_stream = 4 * configured_dispatch.unwrap_or((cores * 16).clamp(32, 256));
         let stream = parsed(var("PYLON_STREAM_INFLIGHT_MAX")).unwrap_or(default_stream);
-        let stream_per_ip =
-            parsed(var("PYLON_STREAM_PER_IP_MAX")).unwrap_or(DEFAULT_STREAM_PER_IP_CAP);
+        let set_stream_per_ip: Option<u32> = parsed(var("PYLON_STREAM_PER_IP_MAX"));
+        let stream_per_ip = set_stream_per_ip.unwrap_or(DEFAULT_STREAM_PER_IP_CAP);
         Self {
             dispatch,
             dispatch_per_ip,
             stream,
             stream_per_ip,
+            dispatch_per_ip_configured: set_dispatch_per_ip.is_some(),
+            stream_per_ip_configured: set_stream_per_ip.is_some(),
         }
     }
 }
@@ -80,6 +87,26 @@ pub(super) struct DispatchLimiter {
     pub(super) global_cap: usize,
     /// Per-IP cap reuses the streaming limiter's pattern.
     per_ip: Arc<crate::ip_limit::IpConnCounter>,
+    /// Requests whose worker reads the body at the client's speed. They get
+    /// at most half of the slots, so slow uploads leave room for the rest.
+    streamed_bodies: Arc<crate::ip_limit::ConnSlots>,
+}
+
+/// The slots of one request.
+pub(super) struct DispatchSlots {
+    _global: GlobalSlot,
+    _client: crate::ip_limit::IpConnGuard,
+    _body: Option<crate::ip_limit::ConnSlot>,
+}
+
+/// A per-address counter. The default cap does not apply to an address that
+/// many users share; a cap the operator set applies to every address.
+fn per_client(cap: u32, configured: bool) -> crate::ip_limit::IpConnCounter {
+    if configured {
+        crate::ip_limit::IpConnCounter::new(cap)
+    } else {
+        crate::ip_limit::IpConnCounter::for_clients(cap)
+    }
 }
 
 impl DispatchLimiter {
@@ -87,17 +114,29 @@ impl DispatchLimiter {
         Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             global_cap: caps.dispatch,
-            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(caps.dispatch_per_ip)),
+            per_ip: Arc::new(per_client(
+                caps.dispatch_per_ip,
+                caps.dispatch_per_ip_configured,
+            )),
+            streamed_bodies: crate::ip_limit::ConnSlots::new(
+                (caps.dispatch / 2).max(1),
+                per_client(
+                    (caps.dispatch_per_ip / 2).max(1),
+                    caps.dispatch_per_ip_configured,
+                ),
+            ),
         })
     }
 
-    /// Try to acquire one global slot + one per-IP slot. Returns a guard
-    /// pair on success (both drop on worker thread completion → both slots
-    /// release). Returns None if either cap is hit — caller responds 503.
+    /// Try to acquire one global slot + one per-IP slot, and a body slot when
+    /// the worker reads the request body from the connection. The slots free
+    /// when the returned value drops. Returns None if a cap is hit — caller
+    /// responds 503.
     pub(super) fn acquire(
         self: &Arc<Self>,
         ip: std::net::IpAddr,
-    ) -> Option<(GlobalSlot, crate::ip_limit::IpConnGuard)> {
+        streamed_body: bool,
+    ) -> Option<DispatchSlots> {
         // Optimistic increment then check — race vs check-then-increment
         // would let `cap+1` requests in before any of them sees the cap.
         let prev = self
@@ -119,7 +158,16 @@ impl DispatchLimiter {
                 return None;
             }
         };
-        Some((global, ip_guard))
+        let body = if streamed_body {
+            Some(self.streamed_bodies.acquire(ip).ok()?)
+        } else {
+            None
+        };
+        Some(DispatchSlots {
+            _global: global,
+            _client: ip_guard,
+            _body: body,
+        })
     }
 
     /// Current in-flight count — used in /health/deep + tests.
@@ -169,7 +217,10 @@ impl StreamLimiter {
         Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             global_cap: caps.stream,
-            per_ip: Arc::new(crate::ip_limit::IpConnCounter::new(caps.stream_per_ip)),
+            per_ip: Arc::new(per_client(
+                caps.stream_per_ip,
+                caps.stream_per_ip_configured,
+            )),
         })
     }
 
@@ -194,6 +245,127 @@ impl StreamLimiter {
 
     pub(super) fn in_flight(&self) -> usize {
         self.in_flight.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// One stream's place under both caps. Threads that work for the same stream
+/// share it, and it frees when the last one ends.
+pub(super) type StreamSlot = Arc<(StreamGlobalSlot, crate::ip_limit::IpConnGuard)>;
+
+/// The readers of the resumable streams, each with its [`StreamSlot`].
+#[derive(Default)]
+pub(super) struct StreamReaders {
+    by_stream: std::sync::Mutex<std::collections::HashMap<String, Vec<Arc<Reader>>>>,
+}
+
+struct Reader {
+    client: std::net::IpAddr,
+    /// None once another reader has taken its place.
+    slot: std::sync::Mutex<Option<StreamSlot>>,
+}
+
+/// One reader's place. Dropping it frees the slot.
+pub(super) struct ReaderPlace {
+    readers: Arc<StreamReaders>,
+    stream_id: String,
+    reader: Arc<Reader>,
+}
+
+impl StreamReaders {
+    /// A reader with a slot it already has.
+    pub(super) fn add(
+        self: &Arc<Self>,
+        stream_id: &str,
+        ip: std::net::IpAddr,
+        slot: StreamSlot,
+    ) -> ReaderPlace {
+        let mut by_stream = self.by_stream.lock().unwrap_or_else(|p| p.into_inner());
+        self.insert(&mut by_stream, stream_id, ip, slot)
+    }
+
+    /// A slot of its own for a reader, or at a cap, the one of a reader of
+    /// the same stream at the same address, which then ends. A client whose
+    /// network changed or stopped can so resume before the server sees that
+    /// its earlier connection is gone.
+    pub(super) fn attach(
+        self: &Arc<Self>,
+        limiter: &Arc<StreamLimiter>,
+        stream: &crate::stream_hub::StreamEntry,
+        stream_id: &str,
+        ip: std::net::IpAddr,
+    ) -> Option<ReaderPlace> {
+        let mut by_stream = self.by_stream.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = match limiter.acquire(ip) {
+            Some(slot) => Arc::new(slot),
+            None => {
+                let client = crate::ip_limit::client_key(ip);
+                let slot = by_stream
+                    .get(stream_id)?
+                    .iter()
+                    .filter(|r| r.client == client)
+                    .find_map(|r| r.take_slot())?;
+                stream.wake();
+                slot
+            }
+        };
+        Some(self.insert(&mut by_stream, stream_id, ip, slot))
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        by_stream: &mut std::collections::HashMap<String, Vec<Arc<Reader>>>,
+        stream_id: &str,
+        ip: std::net::IpAddr,
+        slot: StreamSlot,
+    ) -> ReaderPlace {
+        let reader = Arc::new(Reader {
+            client: crate::ip_limit::client_key(ip),
+            slot: std::sync::Mutex::new(Some(slot)),
+        });
+        by_stream
+            .entry(stream_id.to_string())
+            .or_default()
+            .push(Arc::clone(&reader));
+        ReaderPlace {
+            readers: Arc::clone(self),
+            stream_id: stream_id.to_string(),
+            reader,
+        }
+    }
+}
+
+impl Reader {
+    fn take_slot(&self) -> Option<StreamSlot> {
+        self.slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+impl ReaderPlace {
+    /// Whether another reader has the slot now.
+    fn is_lost(&self) -> bool {
+        self.reader
+            .slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+    }
+}
+
+impl Drop for ReaderPlace {
+    fn drop(&mut self) {
+        let mut by_stream = self
+            .readers
+            .by_stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(readers) = by_stream.get_mut(&self.stream_id) {
+            readers.retain(|r| !Arc::ptr_eq(r, &self.reader));
+            if readers.is_empty() {
+                by_stream.remove(&self.stream_id);
+            }
+        }
+        // Under the lock, so an `attach` sees the reader or its free slot.
+        self.reader.take_slot();
     }
 }
 
@@ -229,9 +401,23 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
     status: u16,
 ) -> Result<(), crate::http_transport::Request> {
     let slot = match stream_limiter.acquire(peer_ip) {
-        Some(g) => g,
+        Some(g) => Arc::new(g),
         None => return Err(request),
     };
+    stream_response_with_slot(request, response, slot, metrics, method, status);
+    Ok(())
+}
+
+/// [`spawn_streaming_response`] for a caller that already has its slot,
+/// because it starts the work that fills the body first.
+pub(super) fn stream_response_with_slot<R: std::io::Read + Send + 'static>(
+    request: crate::http_transport::Request,
+    response: crate::http_transport::Response<R>,
+    slot: StreamSlot,
+    metrics: Arc<Metrics>,
+    method: String,
+    status: u16,
+) {
     let _ = std::thread::Builder::new()
         .name("pylon-stream".into())
         .stack_size(256 * 1024)
@@ -240,7 +426,6 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
             let _ = request.respond(response);
             metrics.record_request(&method, status);
         });
-    Ok(())
 }
 
 /// How often every WebSocket's credential is re-checked (and expired
@@ -381,8 +566,8 @@ impl StreamWatch {
 ///
 /// The stream stops when the caller's session ends.
 ///
-/// Holds a StreamLimiter slot for the connection's lifetime. Returns
-/// `Err(request)` when the limiter is at cap (caller answers 503).
+/// Holds `place` for the connection's lifetime, and ends when another reader
+/// takes it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_hub_sse(
     request: crate::http_transport::Request,
@@ -397,15 +582,10 @@ pub(super) fn spawn_hub_sse(
     legacy_quiet: bool,
     watch: StreamWatch,
     method: &'static str,
-    stream_limiter: &Arc<StreamLimiter>,
-    peer_ip: std::net::IpAddr,
+    place: ReaderPlace,
     metrics: Arc<Metrics>,
     cors_origin: String,
-) -> Result<(), crate::http_transport::Request> {
-    let slot = match stream_limiter.acquire(peer_ip) {
-        Some(g) => g,
-        None => return Err(request),
-    };
+) {
     let mut headers = vec![
         crate::http_transport::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
         crate::http_transport::Header::from_bytes("Cache-Control", "no-cache").unwrap(),
@@ -438,13 +618,17 @@ pub(super) fn spawn_hub_sse(
         false,
     ) else {
         metrics.record_request(method, 200);
-        return Ok(());
+        return;
     };
+    // A client that leaves while nothing is sent frees its slot at once.
+    body.when_done({
+        let entry = Arc::clone(&entry);
+        move || entry.wake()
+    });
     let _ = std::thread::Builder::new()
         .name("pylon-fn-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let _slot = slot;
             let prelude = if legacy_quiet { "" } else { "retry: 1000\n\n" };
             if body.send(prelude.as_bytes()).is_err() {
                 metrics.record_request(method, 200);
@@ -454,9 +638,10 @@ pub(super) fn spawn_hub_sse(
             loop {
                 let next =
                     hub.wait_frames(&entry, after, std::time::Duration::from_secs(15), || {
-                        watch.has_ended()
+                        watch.has_ended() || body.is_closed() || place.is_lost()
                     });
                 match next {
+                    crate::stream_hub::WaitOutcome::Stopped if !watch.has_ended() => break,
                     crate::stream_hub::WaitOutcome::Stopped => {
                         let frame = format!(
                             "event: error\ndata: {}\n\n",
@@ -471,26 +656,17 @@ pub(super) fn spawn_hub_sse(
                         break;
                     }
                     crate::stream_hub::WaitOutcome::Frames(frames, ended) => {
-                        let mut out = String::new();
+                        let mut out = Vec::new();
                         for f in &frames {
-                            out.push_str(&format!("id: {}\n", f.seq));
+                            out.extend_from_slice(format!("id: {}\n", f.seq).as_bytes());
                             if let Some(ev) = &f.event {
-                                out.push_str(&format!("event: {ev}\n"));
+                                crate::sse_frame::push_event(&mut out, ev);
                             }
-                            // SSE framing: each newline in the payload
-                            // becomes its own `data:` line; the client
-                            // rejoins with '\n'. (The old path emitted
-                            // one raw `data: <chunk>` line, so a chunk
-                            // containing a newline broke the frame.)
-                            for line in f.data.split('\n') {
-                                out.push_str("data: ");
-                                out.push_str(line);
-                                out.push('\n');
-                            }
-                            out.push('\n');
+                            crate::sse_frame::push_data(&mut out, f.data.as_bytes());
+                            out.push(b'\n');
                             after = f.seq;
                         }
-                        if body.send(out.as_bytes()).is_err() {
+                        if body.send(&out).is_err() {
                             break; // client gone — buffer lives on
                         }
                         if ended {
@@ -531,7 +707,6 @@ pub(super) fn spawn_hub_sse(
             }
             metrics.record_request(method, 200);
         });
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +858,9 @@ mod http_caps_tests {
     fn a_one_core_machine_serves_a_page_load_from_one_address() {
         let limiter = DispatchLimiter::new(&caps(1, &[]));
         let ip = "203.0.113.7".parse().unwrap();
-        let held: Vec<_> = (0..PAGE_LOAD_BURST).map(|_| limiter.acquire(ip)).collect();
+        let held: Vec<_> = (0..PAGE_LOAD_BURST)
+            .map(|_| limiter.acquire(ip, false))
+            .collect();
         assert!(held.iter().all(Option::is_some));
     }
 
@@ -701,6 +878,37 @@ mod http_caps_tests {
             ],
         );
         assert_eq!((raised.dispatch, raised.dispatch_per_ip), (100, 25));
+    }
+
+    #[test]
+    fn slow_uploads_leave_slots_for_other_requests() {
+        let limiter = DispatchLimiter::new(&caps(1, &[("PYLON_HTTP_INFLIGHT_MAX", "8")]));
+        // Behind a proxy with no client address, everyone has this one.
+        let proxy = "127.0.0.1".parse().unwrap();
+        let uploads: Vec<_> = (0..8)
+            .filter_map(|_| limiter.acquire(proxy, true))
+            .collect();
+        assert_eq!(uploads.len(), 4);
+        let rest: Vec<_> = (0..8)
+            .filter_map(|_| limiter.acquire(proxy, false))
+            .collect();
+        assert_eq!(rest.len(), 4);
+    }
+
+    #[test]
+    fn a_shared_address_has_a_per_client_cap_only_when_it_is_set() {
+        let proxy = "10.0.0.1".parse().unwrap();
+        let held = |vars: &[(&str, &str)]| {
+            let limiter = DispatchLimiter::new(&caps(1, vars));
+            (0..200)
+                .map(|_| limiter.acquire(proxy, false))
+                .collect::<Vec<_>>()
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count()
+        };
+        assert_eq!(held(&[]), 200);
+        assert_eq!(held(&[("PYLON_HTTP_PER_IP_MAX", "10")]), 10);
     }
 
     #[test]

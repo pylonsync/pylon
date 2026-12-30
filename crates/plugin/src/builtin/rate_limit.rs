@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::{Plugin, PluginError, RequestMeta};
+use pylon_auth::rate_limit::ip_key;
 use pylon_auth::AuthContext;
 
 /// Rate limiting plugin. Limits requests per IP/user within a time window.
@@ -22,7 +23,18 @@ pub struct RateLimitPlugin {
     max_authed: u32,
     max_anon: u32,
     window: Duration,
-    counters: Mutex<HashMap<String, (u32, Instant)>>,
+    counters: Mutex<Counters>,
+    max_keys: usize,
+}
+
+/// Callers counted at once. An entry takes about 100 bytes.
+const MAX_KEYS: usize = 100_000;
+
+struct Counters {
+    /// The requests of each caller and the start of its window.
+    by_key: HashMap<String, (u32, Instant)>,
+    /// When the entries with an ended window were last removed.
+    swept_at: Instant,
 }
 
 impl RateLimitPlugin {
@@ -41,7 +53,11 @@ impl RateLimitPlugin {
             max_authed,
             max_anon,
             window,
-            counters: Mutex::new(HashMap::new()),
+            counters: Mutex::new(Counters {
+                by_key: HashMap::new(),
+                swept_at: Instant::now(),
+            }),
+            max_keys: MAX_KEYS,
         }
     }
 
@@ -58,7 +74,28 @@ impl RateLimitPlugin {
         let mut counters = self.counters.lock().unwrap();
         let now = Instant::now();
 
-        let entry = counters.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(counters.swept_at) > self.window {
+            let window = self.window;
+            counters
+                .by_key
+                .retain(|_, (_, start)| now.duration_since(*start) <= window);
+            counters.swept_at = now;
+        }
+        // With no room for a new caller, count it with the other new ones
+        // of its tier until the next sweep.
+        let counted = if counters.by_key.len() < self.max_keys || counters.by_key.contains_key(key)
+        {
+            key
+        } else if key.starts_with("user:") {
+            "user:"
+        } else {
+            "ip:"
+        };
+
+        let entry = counters
+            .by_key
+            .entry(counted.to_string())
+            .or_insert((0, now));
 
         // Reset if window expired.
         if now.duration_since(entry.1) > self.window {
@@ -90,7 +127,7 @@ impl RateLimitPlugin {
     pub fn check_request(&self, user_id: Option<&str>, peer_ip: &str) -> Result<(), PluginError> {
         let key = match user_id {
             Some(u) if !u.is_empty() => format!("user:{u}"),
-            _ if !peer_ip.is_empty() => format!("ip:{peer_ip}"),
+            _ if !peer_ip.is_empty() => format!("ip:{}", ip_key(peer_ip)),
             _ => "__anon__".to_string(),
         };
         self.check(&key)
@@ -201,6 +238,44 @@ mod tests {
         // Anon caller from a fresh IP gets the tighter cap.
         assert!(plugin.check_request(None, "2.2.2.2").is_ok());
         assert!(plugin.check_request(None, "2.2.2.2").is_err());
+    }
+
+    #[test]
+    fn ended_windows_are_removed() {
+        let window = Duration::from_millis(20);
+        let plugin = RateLimitPlugin::new(5, window);
+        for i in 0..50 {
+            plugin
+                .check_request(None, &format!("198.51.100.{i}"))
+                .unwrap();
+        }
+        std::thread::sleep(window * 2);
+        plugin.check_request(None, "203.0.113.1").unwrap();
+        assert_eq!(plugin.counters.lock().unwrap().by_key.len(), 1);
+    }
+
+    #[test]
+    fn a_full_table_counts_new_callers_together() {
+        let mut plugin = RateLimitPlugin::new(2, Duration::from_secs(60));
+        plugin.max_keys = 2;
+        assert!(plugin.check_request(None, "198.51.100.1").is_ok());
+        assert!(plugin.check_request(None, "198.51.100.2").is_ok());
+        assert!(plugin.check_request(None, "198.51.100.3").is_ok());
+        assert!(plugin.check_request(None, "198.51.100.4").is_ok());
+        assert!(plugin.check_request(None, "198.51.100.5").is_err());
+        // A caller that has an entry keeps its own count.
+        assert!(plugin.check_request(None, "198.51.100.1").is_ok());
+        // Signed-in callers do not share the entry of addresses.
+        assert!(plugin.check_request(Some("alice"), "").is_ok());
+        assert!(plugin.counters.lock().unwrap().by_key.len() <= 4);
+    }
+
+    #[test]
+    fn one_ipv6_network_is_one_caller() {
+        let plugin = RateLimitPlugin::new(1, Duration::from_secs(60));
+        assert!(plugin.check_request(None, "2001:db8:1:2::1").is_ok());
+        assert!(plugin.check_request(None, "2001:db8:1:2::2").is_err());
+        assert!(plugin.check_request(None, "2001:db8:1:3::1").is_ok());
     }
 
     #[test]

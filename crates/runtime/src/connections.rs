@@ -665,19 +665,21 @@ impl ConnectionManager {
         };
 
         // `Flow::decode` reads this back at the callback.
-        self.state_backend.put(
-            &state_token,
-            &pylon_auth::OAuthState {
-                provider: def.provider.clone(),
-                callback_url: flow.encode(),
-                error_callback_url: callback,
-                pkce_verifier,
-                handoff_binding: flow.started_by.binding.clone(),
-                client_binding: None,
-                guest_binding: None,
-                expires_at,
-            },
-        );
+        self.state_backend
+            .put(
+                &state_token,
+                &pylon_auth::OAuthState {
+                    provider: def.provider.clone(),
+                    callback_url: flow.encode(),
+                    error_callback_url: callback,
+                    pkce_verifier,
+                    handoff_binding: flow.started_by.binding.clone(),
+                    client_binding: None,
+                    guest_binding: None,
+                    expires_at,
+                },
+            )
+            .map_err(ConnectionError::StorageFailed)?;
         Ok(url)
     }
 

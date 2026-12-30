@@ -16,7 +16,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dropReplacedHeadTags, headTagKeys, mergeMetadata } from "./ssr-runtime";
+import { applyAutoSocialImages, dropReplacedHeadTags, headTagKeys, mergeMetadata } from "./ssr-runtime";
 
 const SSR_RUNTIME = join(import.meta.dir, "ssr-runtime.ts");
 const PKG_NODE_MODULES = join(import.meta.dir, "..", "node_modules");
@@ -248,4 +248,24 @@ describe("mergeMetadata", () => {
       twitter: { image: "/b.png" },
     });
   });
+});
+
+test("a request path never replaces the host of a relative URL", () => {
+  const before = process.env.PYLON_DEV_MODE;
+  process.env.PYLON_DEV_MODE = "1";
+  try {
+    for (const path of ["//elsewhere.test/a", "/a", "/\\elsewhere.test/a"]) {
+      const metadata = applyAutoSocialImages(
+        "app/none/page",
+        { host: "localhost:4321" },
+        { canonical: "", openGraph: { image: "/og.png", url: "b" } },
+        path,
+      );
+      expect(new URL(metadata!.openGraph!.image!).host).toBe("localhost:4321");
+      expect(new URL(metadata!.openGraph!.url!).host).toBe("localhost:4321");
+    }
+  } finally {
+    if (before === undefined) delete process.env.PYLON_DEV_MODE;
+    else process.env.PYLON_DEV_MODE = before;
+  }
 });

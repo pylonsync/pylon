@@ -213,7 +213,8 @@ describe("handleDataRoute (end-to-end import + serialize)", () => {
       sent.find((m) => m.type === "render_chunk").data,
       "base64",
     ).toString("utf8");
-    expect(body).toContain("boom");
+    expect(body).toMatch(/Reference: [0-9a-f]{8}/);
+    expect(body).not.toContain("boom");
     expect(sent.some((m) => m.type === "render_done")).toBe(true);
   });
 });

@@ -87,6 +87,7 @@ export default {
   expect(frames.find((f) => f.type === "auth_op")).toEqual({
     type: "auth_op",
     call_id: "c_pt",
+    op_id: "c_pt#1",
     op: "provider_token",
     provider: "stack0",
     user_id: null,
@@ -167,6 +168,7 @@ export default {
   expect(frames.find((f) => f.type === "auth_op")).toEqual({
     type: "auth_op",
     call_id: "c_v",
+    op_id: "c_v#1",
     op: "verify_oidc_token",
     token: "tok_good",
   });

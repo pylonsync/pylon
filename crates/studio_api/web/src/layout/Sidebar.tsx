@@ -27,6 +27,7 @@ import { getExtensionLayoutSlot } from "@/lib/extensions";
 import { onLinkClick, pushUrl } from "@/lib/navigation";
 import { MANIFEST } from "@/lib/pylon";
 import { routeToPath } from "@/lib/route";
+import { signOut } from "@/lib/sign-out";
 import type { SidebarFooter, StudioConfig } from "@/lib/studio-config";
 import { COLOR_SCHEMES, colorScheme, type ColorSchemeChoice } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -276,9 +277,7 @@ function AccountMenu({
 					</MenuRadioGroup>
 				</MenuGroup>
 				<MenuSeparator />
-				{/* A full page load: /studio/logout ends the session on the server
-				    and redirects to the sign-in page. */}
-				<MenuItem render={<a href="/studio/logout" />}>
+				<MenuItem onClick={signOut}>
 					<LogOut />
 					Sign out
 				</MenuItem>

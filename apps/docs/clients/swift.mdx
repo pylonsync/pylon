@@ -220,7 +220,8 @@ let unsubscribe = store.subscribe {
 }
 defer { unsubscribe() }
 
-// Identity flips (sign-in, tenant switch) reset the replica automatically
+// Call this after a sign-in or sign-out. A change of user or tenant resets
+// the replica. Queued writes stay with their user.
 await engine.notifySessionChanged()
 ```
 
@@ -250,6 +251,10 @@ let secondPage = try await query.loadMore()
 let allRows = await query.data()
 let hasMore = await query.hasMorePages()
 ```
+
+The server can answer with fewer rows than the limit while more rows follow. `loadMore()` reads on until the page is full or there are no more rows. `engine.loadPage` returns one server page: use `has_more`, not the number of rows, to find the end.
+
+The query drops its rows and calls its subscribers when another user or organization is signed in. `PylonInfiniteQuery` then loads the first page again.
 
 ## Files
 
@@ -319,11 +324,14 @@ import Loro
 let crdtDoc = PylonLoroDoc(entity: "Document", rowId: "doc_42")
 await crdtDoc.attach(to: engine)
 
-let textContainer = crdtDoc.doc.getText(id: "body")
-try textContainer.insert(pos: 0, s: "Hello, world!")
+// The text of a `crdt: "text"` field. "" until the first snapshot arrives.
+let body = crdtDoc.string("body")
 
-// Local edits sync to other clients automatically via the binary CRDT channel.
+// Another user signed in: `crdtDoc.doc` is a new, empty document.
+crdtDoc.onReplaced = { /* read crdtDoc again */ }
 ```
+
+The document receives the edits of other clients. The Swift SDK does not send edits made in it. To change the field, write the row with `engine.update`.
 
 The CRDT logic isn't reimplemented in Swift. `loro-swift` wraps the same Rust core as the JS `loro-crdt` package, so convergence is identical across platforms by construction.
 
@@ -352,12 +360,17 @@ Run on every manifest change. Add to your build script.
 - `rows(entity, row_id, data)` — the server's version of each row. Writes not yet on the server are not saved here; on start, the engine applies the queued writes over these rows again.
 - `cursors(key, last_seq)` — sync cursor
 - `mutations(id, payload)` — offline write queue
+- `meta(key, value)` — the tag that names the user of the stored rows
 
 WAL mode for concurrent reads while writes happen. All access serialized through a `DispatchQueue` so async callers don't hold a sync lock across `await`.
 
 The write queue saves changes as deltas (`IncrementalMutationQueuePersistence.saveChanges`): an entry this build cannot decode stays in the table. The table keeps the queue's order: a changed entry is updated in place. The queue saves nothing until it has read the stored queue, and the read waits for earlier saves to finish. A write made before or during that read returns after the read and a save that includes it. Saves run one at a time; changes made while a save runs are written together by the next one.
 
 If a save fails, the queue keeps the entries in memory and saves them again after 1 second (doubling up to 30 seconds), or sooner with the next change. Stopping the engine cancels the retry. A save already running finishes; if it fails, its writes stay in memory only, and the same engine saves them when it starts again, after it reads the stored queue. An entry that cannot be encoded as JSON (a NaN, for example) stays in memory only and does not block the others. If the read fails, writes stay in memory and the queue records what changed; the next successful read saves those changes.
+
+The engine saves the tag before it saves rows. On start it shows the stored rows at once, and compares the tag with the first session answer. Rows of another user, and rows without a tag, are deleted, and the engine pulls again. When the server's last session answer for the stored token named another user than the tag, the engine does not show the rows before the session answer. While the engine does not know who is signed in, new rows stay in memory and are saved after the session answer. A custom `SyncPersistence` must implement `saveIdentity` and `loadIdentity` to keep its rows across a restart. Without them, the engine pulls all rows again on each start.
+
+A write is sent only as the user who made it. A guest's write is sent as an account only when the sign-in merged that guest into the account. A write made right after the client stores a new session token belongs to that token's user, and is sent when the server has named the user. A stored write whose user is not known stays stored. It is not shown and not sent. When another account signs in, the failed writes of the earlier user are deleted.
 
 A wipe on an identity change replaces the whole table with the queue, so it also deletes entries this build cannot decode. The table has one writer (the app's process), so nothing stored since the wipe belongs to anyone else.
 
