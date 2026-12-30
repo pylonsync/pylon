@@ -705,20 +705,33 @@ mod tests {
     }
 
     /// The parser stops at the DTD, before it reads the declarations. The ones
-    /// here are not valid, so a parser that read them would report a malformed
-    /// document instead.
+    /// here are not valid: a parser that read them would report a second error,
+    /// which gives `XmlParserDidNotStop`.
     #[test]
     fn untrusted_xml_parser_does_not_read_the_declarations_of_a_dtd() {
         use samael::crypto::parse_untrusted_xml;
+        let error = |xml: &[u8]| format!("{:?}", parse_untrusted_xml(xml).err().expect("refused"));
+
         let xml = "<!-- c --><!DOCTYPE a [ <!ENTITY <!ATTLIST %% ]><a/>";
         let utf16: Vec<u8> = std::iter::once(0xfeff_u16)
             .chain(xml.encode_utf16())
             .flat_map(u16::to_le_bytes)
             .collect();
         for bytes in [xml.as_bytes(), utf16.as_slice()] {
-            let err = parse_untrusted_xml(bytes).err().expect("DTD");
-            assert!(format!("{err:?}").contains("XmlDtdForbidden"), "{err:?}");
+            let err = error(bytes);
+            assert!(err.contains("XmlDtdForbidden"), "{err}");
         }
+
+        // An error before the DTD, or in its name, turns the DTD callback off.
+        for xml in [
+            r#"<!DOCTYPE [ <!ENTITY e "x"> <!ENTITY e2 bad> ]><a/>"#,
+            r#"<!-- a -- b --><!DOCTYPE a [ <!ENTITY e2 bad> ]><a/>"#,
+            r#"<?xml version="1.0" bad?><!DOCTYPE a [ <!ENTITY e2 bad> ]><a/>"#,
+        ] {
+            let err = error(xml.as_bytes());
+            assert!(err.contains("XmlMalformed"), "{xml}: {err}");
+        }
+
         // The text of a DTD inside the document is only text.
         assert!(parse_untrusted_xml("<a><![CDATA[<!DOCTYPE a []>]]></a>").is_ok());
     }
