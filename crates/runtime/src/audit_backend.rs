@@ -27,6 +27,9 @@ const PG_APPEND_CHUNK: usize = 500;
 
 pub struct SqliteAuditBackend {
     conn: Arc<Mutex<Connection>>,
+    /// Set once the index that `prune_before` reads exists. Only an app that
+    /// sets a retention period pays for that index.
+    prune_index: std::sync::atomic::AtomicBool,
 }
 
 impl SqliteAuditBackend {
@@ -96,6 +99,7 @@ impl SqliteAuditBackend {
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            prune_index: Default::default(),
         })
     }
 }
@@ -186,6 +190,31 @@ impl AuditBackend for SqliteAuditBackend {
             .map_err(|e| format!("audit query failed: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("audit query failed: {e}"))
+    }
+
+    fn prune_before(&self, cutoff: u64, limit: usize) -> Result<usize, String> {
+        use std::sync::atomic::Ordering;
+        let c = self
+            .conn
+            .lock()
+            .map_err(|_| "audit store lock poisoned".to_string())?;
+        if !self.prune_index.load(Ordering::Acquire) {
+            c.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS {SQLITE_TABLE}_created_idx
+                    ON {SQLITE_TABLE}(created_at);"
+            ))
+            .map_err(|e| format!("audit prune index: {e}"))?;
+            self.prune_index.store(true, Ordering::Release);
+        }
+        c.execute(
+            &format!(
+                "DELETE FROM {SQLITE_TABLE} WHERE rowid IN (
+                    SELECT rowid FROM {SQLITE_TABLE} WHERE created_at < ?1
+                    ORDER BY created_at LIMIT ?2)"
+            ),
+            rusqlite::params![cutoff.min(i64::MAX as u64) as i64, limit as i64],
+        )
+        .map_err(|e| format!("audit prune failed: {e}"))
     }
 
     fn find_for_tenant(&self, tenant_id: &str, limit: usize) -> Vec<AuditEvent> {
@@ -300,6 +329,8 @@ mod pg {
 
     pub struct PostgresAuditBackend {
         conn: std::sync::Arc<PgPool>,
+        /// See `SqliteAuditBackend::prune_index`.
+        prune_index: std::sync::atomic::AtomicBool,
     }
 
     impl PostgresAuditBackend {
@@ -331,7 +362,10 @@ mod pg {
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_entity_idx
                         ON {PG_TABLE}(entity, entity_id, created_at DESC);"
             ))?;
-            Ok(Self { conn })
+            Ok(Self {
+                conn,
+                prune_index: Default::default(),
+            })
         }
     }
 
@@ -468,6 +502,32 @@ mod pg {
             Ok(rows.iter().map(pg_row_to_event).collect())
         }
 
+        fn prune_before(&self, cutoff: u64, limit: usize) -> Result<usize, String> {
+            use std::sync::atomic::Ordering;
+            if !self.prune_index.load(Ordering::Acquire) {
+                self.conn.create_schema(&format!(
+                    "CREATE INDEX IF NOT EXISTS {PG_TABLE}_created_idx
+                        ON {PG_TABLE}(created_at);"
+                ))?;
+                self.prune_index.store(true, Ordering::Release);
+            }
+            // Servers that prune at the same time skip each other's rows.
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "DELETE FROM {PG_TABLE} WHERE id IN (
+                                SELECT id FROM {PG_TABLE} WHERE created_at < $1
+                                ORDER BY created_at LIMIT $2
+                                FOR UPDATE SKIP LOCKED)"
+                        ),
+                        &[&(cutoff.min(i64::MAX as u64) as i64), &(limit as i64)],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| format!("audit prune failed: {e}"))
+        }
+
         fn find_for_tenant(&self, tenant_id: &str, limit: usize) -> Vec<AuditEvent> {
             let bounded = limit.min(10_000) as i64;
             let rows = match self.conn.with_client(|c| {
@@ -579,6 +639,53 @@ mod tests {
             Some("password")
         );
         assert!(got[0].success);
+    }
+
+    /// Old events go first, in batches, and the rest stay.
+    fn check_prune(b: Box<dyn AuditBackend>, tenant: &str) {
+        // Other tests write to the same Postgres table.
+        while b.prune_before(3_000, 10_000).unwrap() > 0 {}
+        for i in 0..1_500u64 {
+            let mut e = AuditEventBuilder::new(AuditAction::SignIn)
+                .tenant(tenant)
+                .build();
+            e.created_at = 1_000 + i;
+            b.try_append(&e).unwrap();
+        }
+        assert_eq!(b.prune_before(1_100, 10).unwrap(), 10);
+        assert_eq!(b.find_for_tenant(tenant, 5_000).len(), 1_490);
+        let store = pylon_auth::audit::AuditStore::with_backend(b);
+        assert_eq!(store.prune_before(2_498).unwrap(), 1_488);
+        let left: Vec<u64> = store
+            .find_for_tenant(tenant, 10)
+            .iter()
+            .map(|e| e.created_at)
+            .collect();
+        assert_eq!(left, [2_499, 2_498]);
+        assert_eq!(store.prune_before(2_498).unwrap(), 0);
+        assert_eq!(store.prune_before(2_500).unwrap(), 2);
+    }
+
+    #[test]
+    fn sqlite_prunes_old_events() {
+        check_prune(Box::new(SqliteAuditBackend::in_memory().unwrap()), "t1");
+    }
+
+    #[test]
+    fn postgres_prunes_old_events() {
+        let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+            return;
+        };
+        let pool = pylon_storage::pg_datastore::PgPool::connect(
+            &url,
+            2,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        check_prune(
+            Box::new(PostgresAuditBackend::with_pool(pool).unwrap()),
+            "prune_test",
+        );
     }
 
     #[test]

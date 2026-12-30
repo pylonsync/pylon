@@ -176,7 +176,10 @@ echo "→ world3d: pylon shards build, pylon start app.ts"
 cp "$WORLD/shards/island.wasm" "$TMP/island.wasm.committed"
 (cd "$WORLD" && "$PYLON" shards build)
 serve "$WORLD" app.ts world3d
-(cd "$ROOT/packages/realtime" && PYLON_WORLD3D_E2E="localhost:$PORT" bun test src/world3d.e2e.test.ts)
+(cd "$ROOT/packages/realtime" && PYLON_WORLD3D_E2E="localhost:$PORT" bun test src/world3d.e2e.test.ts) || {
+	cat "$TMP/world3d.log" >&2
+	exit 1
+}
 stop
 
 echo "→ the C# client's live queries: examples/todo-app (Todo rows readable only by their owner)"

@@ -174,18 +174,9 @@ pub fn load_credentials() -> io::Result<Option<Credentials>> {
 /// Creates the parent directory if it doesn't exist.
 pub fn save_credentials(creds: &Credentials) -> io::Result<()> {
     let path = credentials_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let json =
         serde_json::to_string_pretty(creds).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    fs::write(&tmp, json)?;
-    // Lock the temp file down before the rename, so the credentials are
-    // never briefly readable under their final name.
-    pylon_kernel::secret_file::restrict_to_owner(&tmp)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    pylon_kernel::secret_file::replace(&path, json.as_bytes())
 }
 
 /// Delete stored credentials. Idempotent — returns Ok(false) if the

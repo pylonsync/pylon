@@ -283,8 +283,8 @@ export function connectShard<TSnapshot = unknown, TInput = unknown>(
   const now = options.now ?? (() => performance.now());
   let currentShard = shardId;
   // The ticket a transfer frame carried. Used until the new shard sends a
-  // frame (then a ticket function takes over), and for good with a fixed
-  // `ticket`, which names the old shard.
+  // frame (then a ticket function takes over), and until it expires without
+  // a function: a fixed `ticket` names the old shard.
   let transferTicket: string | null = null;
   let link: Link | null = null;
   // Each WebTransport attempt's number; a newer attempt or a close makes an
@@ -396,10 +396,10 @@ export function connectShard<TSnapshot = unknown, TInput = unknown>(
     const source = options.ticket;
     // A transfer's ticket that expired before the client got through: a
     // ticket function gives a new one; a fixed ticket still works for the
-    // shard it names.
+    // shard it names; with neither, the client connects with its session.
     if (transferTicket !== null && ticketExpired(transferTicket)) {
       transferTicket = null;
-      if (typeof source !== "function" && currentShard !== shardId) {
+      if (typeof source === "string" && source !== "" && currentShard !== shardId) {
         dispatchError(
           new Error(
             `the ticket for shard ${currentShard} expired before the client reconnected; pass a ticket function to get new ones`,
@@ -581,7 +581,10 @@ export function connectShard<TSnapshot = unknown, TInput = unknown>(
         const notice = decodeShardPayload(frame.codec, frame.payload) as ShardTransferNotice;
         const previous = currentShard;
         currentShard = notice.shard;
-        transferTicket = notice.ticket;
+        // An empty ticket means the server cannot issue one: a ticket
+        // function gives it, else the client connects without a ticket (a
+        // fixed one names the old shard).
+        transferTicket = notice.ticket === "" && typeof options.ticket === "function" ? null : notice.ticket;
         // A new shard, or this one started on another machine (a deploy):
         // its ticks, acks, and entities start over.
         clock.reset();

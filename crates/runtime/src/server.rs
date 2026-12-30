@@ -25,8 +25,12 @@ mod client_ip;
 mod cluster_wiring;
 mod context;
 mod crdt_subscribe;
+mod deep_health;
+mod deleted_users;
+mod fn_calls;
 mod http_security;
 mod limits;
+mod metrics_view;
 mod routes;
 mod shutdown;
 mod studio;
@@ -299,7 +303,7 @@ fn start_server(
     // `PYLON_HOST` narrows the interfaces for every port (HTTP, WS, SSE,
     // shard WS). `pylon dev` sets it to loopback; unset means all.
     let listen_scope = crate::listen::ListenScope::from_env()?;
-    let mut server = build_http_server(port, &listen_scope)?;
+    let server = build_http_server(port, &listen_scope)?;
 
     // Stash a handle so `request_shutdown()` can unblock the loop.
     set_server_handle(&server);
@@ -346,6 +350,7 @@ fn start_server(
             panic!("PYLON_SECRET is set but invalid: {msg}");
         }
     }
+    check_auth_settings()?;
     let auth_stores = build_auth_stores(
         runtime.db_path().as_deref(),
         session_lifetime,
@@ -377,6 +382,7 @@ fn start_server(
             members.is_member(tenant, user)
         }));
     }
+    crate::provisioned_accounts::install(&runtime, &session_store);
     let siwe = auth_stores.siwe;
     let phone_codes = auth_stores.phone_codes;
     let passkeys = auth_stores.passkeys;
@@ -428,6 +434,7 @@ fn start_server(
     ws_hub.set_crdt_private_history(Arc::new(move |entity| {
         privacy_runtime.upgrade().is_none_or(|runtime| {
             pylon_http::DataStore::has_private_crdt_history(runtime.as_ref(), entity)
+                .unwrap_or(true)
         })
     }));
     let sse_hub = SseHub::new(
@@ -783,7 +790,7 @@ fn start_server(
     {
         let jq = Arc::clone(&job_queue);
         workflow_engine.set_kick_hook(Box::new(move |workflow_id: &str, delay_secs: u64| {
-            let id = jq.enqueue_with_options(
+            let job = jq.new_job(
                 "pylon.workflow.advance",
                 serde_json::json!({ "workflow_id": workflow_id }),
                 crate::jobs::Priority::Normal,
@@ -793,10 +800,11 @@ fn start_server(
                 // hiccups.
                 2,
                 "default",
+                None,
             );
-            if id.is_empty() {
+            if let Err(e) = jq.enqueue_unless_waiting(job) {
                 tracing::warn!(
-                    "[workflows] failed to enqueue advance for {workflow_id} — it will wait for the next wake tick"
+                    "[workflows] failed to enqueue advance for {workflow_id} — it will wait for the next wake tick: {e}"
                 );
             }
         }));
@@ -892,26 +900,12 @@ fn start_server(
         .unwrap_or(3600);
     let ai_rate_limiter = Arc::new(RateLimiter::new(ai_rl_max, ai_rl_window));
 
-    // Periodically drop idle per-IP buckets from the rate limiters. `check()`
-    // prunes timestamps within each bucket, but only `cleanup()` removes the
-    // now-empty IP keys — without this the bucket map grows one entry per
-    // distinct client IP forever. The scheduler reads its task list each tick,
-    // so registering after `start()` (the limiters are built post-start) works.
-    {
-        let rl = Arc::clone(&rate_limiter);
-        let frl = Arc::clone(&fn_rate_limiter);
-        let arl = Arc::clone(&ai_rate_limiter);
-        let _ = scheduler.schedule(
-            "pylon.ratelimit.cleanup",
-            "*/10 * * * *",
-            Arc::new(move |_job| {
-                rl.cleanup();
-                frl.cleanup();
-                arl.cleanup();
-                JobResult::Success
-            }),
-        );
-    }
+    // An older server on the same database queues this job. The limiters
+    // clean themselves.
+    job_queue.register(
+        "pylon.ratelimit.cleanup",
+        Arc::new(|_job| JobResult::Success),
+    );
 
     // LlmClient built once at boot — env reads + ureq agent
     // construction (with connection pooling) happen here. The route
@@ -986,6 +980,14 @@ fn start_server(
         },
     });
     ws_hub.set_auth_resolver(Arc::clone(&ws_auth));
+    {
+        let sessions = Arc::downgrade(&session_store);
+        crate::shard_tickets::set_session_check(move |user_id| {
+            sessions
+                .upgrade()
+                .is_some_and(|s| !s.list_for_user(user_id).is_empty())
+        });
+    }
     // A connection keeps the identity it authenticated with. When a session
     // ends (sign-out, revocation, password change, expiry), here or on
     // another machine, the connections that used it are ended; the client
@@ -1000,12 +1002,19 @@ fn start_server(
     {
         let live = Arc::downgrade(&live_connections);
         let bus = Arc::clone(&cluster_bus);
+        let relay = crate::relay_access_end::RelayAccessEnd::for_runtime(&runtime);
         session_store.on_session_end(Arc::new(move |user_ids: &[String], how| {
             let Some(live) = live.upgrade() else {
                 return;
             };
             live.sessions_ended(user_ids);
-            if how == pylon_auth::SessionEnd::Revoked && bus.is_active() {
+            if how != pylon_auth::SessionEnd::Revoked {
+                return;
+            }
+            if let Some(relay) = &relay {
+                relay.access_ended(user_ids);
+            }
+            if bus.is_active() {
                 bus.publish(&pylon_cluster::Envelope::sessions_ended(
                     bus.instance_id(),
                     user_ids,
@@ -1017,6 +1026,7 @@ fn start_server(
         let live = Arc::downgrade(&live_connections);
         let sessions = Arc::downgrade(&session_store);
         let verification = Arc::downgrade(&verification);
+        let magic_codes = Arc::downgrade(&magic_codes);
         let mut last_token_purge = std::time::Instant::now();
         let _ = std::thread::Builder::new()
             .name("pylon-revalidate".into())
@@ -1024,9 +1034,12 @@ fn start_server(
             .spawn(move || loop {
                 std::thread::sleep(WS_REVALIDATE_INTERVAL);
                 if last_token_purge.elapsed() >= TOKEN_PURGE_INTERVAL {
-                    match verification.upgrade() {
-                        Some(verification) => verification.purge_expired(),
-                        None => return,
+                    match (verification.upgrade(), magic_codes.upgrade()) {
+                        (Some(verification), Some(magic_codes)) => {
+                            verification.purge_expired();
+                            magic_codes.purge_expired();
+                        }
+                        _ => return,
                     }
                     last_token_purge = std::time::Instant::now();
                 }
@@ -1056,12 +1069,22 @@ fn start_server(
         // notifier so a subscriber whose entity-read permission is
         // revoked mid-session stops receiving frames immediately.
         .with_policy(Arc::clone(&policy_engine))
-        .with_live_connections(Arc::clone(&live_connections)),
+        .with_live_connections(Arc::clone(&live_connections))
+        .with_user_deleted(end_deleted_users(
+            &runtime,
+            &session_store,
+            &api_keys,
+            &passkeys,
+            &verification,
+            &account_store,
+            &trusted_devices,
+        )),
     );
     // Writes made on the runtime itself (auth routes, the org store) are
     // logged and broadcast like entity API writes.
     let change_notifier = Arc::clone(&fn_notifier);
     runtime.capture_changes(&change_log, &change_notifier);
+    crate::provisioned_accounts::normalize_addresses(&runtime);
     // Room events that start outside an HTTP request (a WS close, the
     // idle sweep) go through this notifier, so they reach the same room
     // subscribers, on every machine, as the /api/rooms routes.
@@ -1274,6 +1297,24 @@ fn start_server(
         );
     }
 
+    // Delete audit events older than PYLON_AUDIT_RETENTION_DAYS. Without the
+    // setting, the audit log keeps every event.
+    if let Some(days) = pylon_auth::audit::retention_days()? {
+        let audit = Arc::clone(&audit);
+        let _ = scheduler.schedule(
+            "pylon.audit.prune",
+            "17 * * * *",
+            Arc::new(move |_job| match audit.prune_older_than(days) {
+                Ok(0) => JobResult::Success,
+                Ok(deleted) => {
+                    tracing::info!("[audit] deleted {deleted} events older than {days} days");
+                    JobResult::Success
+                }
+                Err(e) => JobResult::Failure(e),
+            }),
+        );
+    }
+
     // Shards call functions and write entity fields (issue #33). The host
     // holds the functions weakly: they hold the host for ctx.shards. Writes
     // take the entity API's pipeline, with the request loop's notifier.
@@ -1326,6 +1367,13 @@ fn start_server(
         // `ctx.audit.*` and the post-commit flush of events a mutation
         // buffered write to the same store as auth events.
         ops.set_audit_store(Arc::clone(&audit));
+        ops.set_job_identity_check(crate::job_identity::check(
+            Arc::clone(&runtime),
+            Arc::clone(&account_store),
+            org_resync.clone(),
+            orgs.enabled(),
+            jwt_secret().is_some(),
+        ));
         for runner in ops.pool.runners() {
             let store = Arc::clone(&audit);
             runner.set_audit_op_hook(Box::new(move |req, auth| {
@@ -1394,6 +1442,7 @@ fn start_server(
                     tenant_id: None,
                     roles: Vec::new(),
                     is_guest: false,
+                    elevated: false,
                 };
                 ops_for_wf
                     .call(
@@ -1612,13 +1661,13 @@ fn start_server(
     // The app's platform (tenant) domains, refreshed from the control plane:
     // which origins are trusted for them, and the sessions made on them.
     // No-op on self-host (PYLON_CLOUD_URL / PYLON_DOMAINS_TOKEN unset).
+    let own_origin = pylon_router::public_url::PublicOriginConfig::from_env();
+    if let Some(warning) = own_origin.missing_origin_warning().filter(|_| !is_dev) {
+        tracing::warn!("[pylon] {warning}");
+    }
     crate::tenant_hosts::start(
         &session_store,
-        crate::tenant_hosts::OwnHosts::new(
-            &pylon_router::public_url::PublicOriginConfig::from_env(),
-            &combined,
-            &cookie_config,
-        ),
+        crate::tenant_hosts::OwnHosts::new(&own_origin, &combined, &cookie_config),
     );
     // The app's own public origin (PYLON_PUBLIC_URL) is always trusted:
     // it's the origin this server advertises for its OAuth callbacks and
@@ -2003,12 +2052,15 @@ fn start_server(
         ai_rate_limiter,
         llm_client_route,
         stream_limiter,
+        call_limiter: StreamLimiter::new(&http_caps),
+        stream_readers: Default::default(),
+        running_calls: fn_calls::RunningCalls::from_env(),
         stream_hub,
         frontend_config,
         base_allow_credentials: allow_credentials,
         is_dev,
-        trust_proxy_hops,
         start_time,
+        deep_health: deep_health::DeepHealth::default(),
         port,
     });
     // Use recv() in a loop instead of incoming_requests() so we can share
@@ -2049,20 +2101,14 @@ fn start_server(
                 Ok(rq) => rq,
                 Err(_) => {
                     // recv() errors on either an intentional `unblock()`
-                    // (shutdown) or tiny_http giving up its accept loop and
-                    // dropping the listener after ~64 consecutive accept
-                    // errors (an EINVAL / connection-reset storm on the `[::]`
+                    // (shutdown) or the accept loops giving up after many
+                    // accept errors in a row (an EINVAL storm on the `[::]`
                     // dual-stack socket). The former: start closing. The
-                    // latter: rebuild the listener so the server keeps serving
-                    // instead of silently going dark.
+                    // latter: bind the port again.
                     if SHUTDOWN.load(Ordering::Relaxed) {
                         continue;
                     }
-                    // None: a shutdown was requested mid-rebuild.
-                    if let Some(new_server) = rebuild_with_retry(port, &listen_scope) {
-                        set_server_handle(&new_server);
-                        server = new_server;
-                    }
+                    rebind_with_retry(&server, port, &listen_scope);
                     continue;
                 }
             }
@@ -2084,33 +2130,33 @@ fn start_server(
             &request,
             server_ctx.wasm_shards.as_ref().and_then(|h| h.machine_id()),
         );
-        let dispatch_peer_ip_str = shard_forwarded_ip
-            .clone()
-            .unwrap_or_else(|| resolve_client_ip(&request, trust_proxy_hops));
+        let dispatch_peer_ip_str =
+            request_client_ip(&request, shard_forwarded_ip.as_deref(), trust_proxy_hops);
         let dispatch_peer_ip: std::net::IpAddr = dispatch_peer_ip_str
             .parse()
             .unwrap_or_else(|_| std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)));
-        let limiter_guards = match dispatch_limiter.acquire(dispatch_peer_ip) {
-            Some(g) => g,
-            None => {
-                let body = json_error(
-                    "OVERLOADED",
-                    "Server is at its per-IP or global concurrency cap. Retry shortly.",
-                );
-                let response = with_security_headers(
-                    Response::from_string(&body)
-                        .with_status_code(503u16)
-                        .with_header(
-                            Header::from_bytes("Content-Type", "application/json").unwrap(),
-                        )
-                        .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
-                );
-                let method_str = request.method().as_str().to_string();
-                let _ = request.respond(response);
-                server_ctx.metrics.record_request(&method_str, 503);
-                continue;
-            }
-        };
+        let limiter_guards =
+            match dispatch_limiter.acquire(dispatch_peer_ip, request.has_streamed_body()) {
+                Some(g) => g,
+                None => {
+                    let body = json_error(
+                        "OVERLOADED",
+                        "Server is at its per-IP or global concurrency cap. Retry shortly.",
+                    );
+                    let response = with_security_headers(
+                        Response::from_string(&body)
+                            .with_status_code(503u16)
+                            .with_header(
+                                Header::from_bytes("Content-Type", "application/json").unwrap(),
+                            )
+                            .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
+                    );
+                    let method_str = request.method().as_str().to_string();
+                    let _ = request.respond(response);
+                    server_ctx.metrics.record_request(&method_str, 503);
+                    continue;
+                }
+            };
 
         // Per-request handler thread. Each request runs on its own worker with
         // a single `Arc::clone(&server_ctx)` instead of cloning individual
@@ -2165,21 +2211,12 @@ fn start_server(
     // design and would always hit the drain_timeout. If they outlive
     // the cap, they get killed alongside the process; that's
     // acceptable for a graceful-shutdown signal vs. SIGKILL.
-    // Jobs in the shared Postgres queue outlive this process (another
-    // machine, or this one after the restart, runs them), and a job
-    // scheduled for later is pending for good: only the in-memory queue's
-    // jobs are waited for.
-    let pending_here = || {
-        if server_ctx.job_queue.is_distributed() {
-            0
-        } else {
-            server_ctx.job_queue.stats().pending
-        }
-    };
+    let jobs = &server_ctx.job_queue;
+    jobs.drain();
     while start.elapsed() < drain_timeout {
-        let pending_jobs = pending_here();
+        let pending_jobs = jobs.left_to_drain();
         let in_flight_http = dispatch_limiter.in_flight();
-        if pending_jobs == 0 && in_flight_http == 0 {
+        if pending_jobs == 0 && in_flight_http == 0 && crate::email_queue::pending() == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2187,16 +2224,21 @@ fn start_server(
 
     let elapsed = start.elapsed();
     let final_in_flight = dispatch_limiter.in_flight();
-    let final_pending = pending_here();
+    let final_pending = jobs.left_to_drain();
     let final_streams = server_ctx.stream_limiter.in_flight();
+    let final_calls = server_ctx.call_limiter.in_flight();
     tracing::warn!(
-        "Drain complete in {:.1}s (timeout {}s, in-flight http={}, pending jobs={}, streams={})",
+        "Drain complete in {:.1}s (timeout {}s, in-flight http={}, unfinished jobs={}, streams={}, streaming calls={})",
         elapsed.as_secs_f32(),
         drain_timeout.as_secs(),
         final_in_flight,
         final_pending,
         final_streams,
+        final_calls,
     );
+
+    jobs.stop_starting();
+    jobs.leave_running();
 
     // The requests that finished during the drain are in the request log;
     // write them, so the next process has them.

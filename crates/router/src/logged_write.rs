@@ -390,7 +390,7 @@ impl DataStore for RecordingStore<'_> {
         self.inner.query_graph(query)
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         self.inner.has_private_crdt_history(entity)
     }
 
@@ -617,7 +617,7 @@ pub fn transact_logged(
 /// Answers policy `exists(...)` from a store: true when a row of `entity`
 /// matches every condition. Fails closed: a condition whose value is null
 /// (almost always a policy that names a field the request does not have)
-/// and any store error answer false.
+/// answers false, and a store error is returned, which denies the rule.
 pub struct StoreResolver<'a>(pub &'a dyn DataStore);
 
 impl pylon_policy::PolicyDataResolver for StoreResolver<'_> {
@@ -625,7 +625,7 @@ impl pylon_policy::PolicyDataResolver for StoreResolver<'_> {
         &self,
         entity: &str,
         conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-    ) -> bool {
+    ) -> Result<bool, pylon_policy::LookupError> {
         use pylon_policy::ExistsOp;
         let mut eq_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
             std::collections::HashMap::new();
@@ -637,7 +637,7 @@ impl pylon_policy::PolicyDataResolver for StoreResolver<'_> {
             match op {
                 ExistsOp::Eq => {
                     if value.is_null() {
-                        return false;
+                        return Ok(false);
                     }
                     eq_map.entry(col).or_default().push(value.clone());
                 }
@@ -677,7 +677,17 @@ impl pylon_policy::PolicyDataResolver for StoreResolver<'_> {
         filter.insert("$limit".to_string(), serde_json::json!(1));
         self.0
             .exists_matching(entity, &serde_json::Value::Object(filter))
-            .unwrap_or(false)
+            .map_err(|e| pylon_policy::LookupError {
+                permanent: matches!(
+                    e.code.as_str(),
+                    "ENTITY_NOT_FOUND"
+                        | "UNKNOWN_COLUMN"
+                        | "INVALID_COLUMN"
+                        | "INVALID_QUERY"
+                        | "PG_REJECTED"
+                ),
+                message: format!("{}: {}", e.code, e.message),
+            })
     }
 }
 

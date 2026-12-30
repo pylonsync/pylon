@@ -145,11 +145,16 @@ misconfigurations before a single byte hits the disk.
 
 ## AAD binding
 
-Every cell binds `("pylon-aead-v1:", entity, "\0", field_name)` as
-additional authenticated data on the AEAD seal. An attacker who copies
+Every write binds `("pylon-aead-v1:", entity, "\0", field_name, "\0", row_id)`
+as additional authenticated data on the AEAD seal. An attacker who copies
 a ciphertext blob from one (row, column) to another in the DB file
 cannot make decryption succeed because the tag check fails when the AAD
 mismatches.
+
+Releases up to 0.22.110 did not bind the row id when an update, or an insert
+without a client id, wrote the value. Such values still decrypt. To bind them,
+run one rotation pass (`POST /api/admin/encryption/rotate`, below) after every
+server runs the new release. The pass seals them again with the current key.
 
 ## Known gaps
 

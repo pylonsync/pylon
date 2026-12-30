@@ -118,8 +118,9 @@ pub trait DataStore: Send + Sync {
     fn manifest(&self) -> &pylon_kernel::AppManifest;
 
     /// Stored CRDT history can remain private after a schema field is removed.
-    fn has_private_crdt_history(&self, _entity: &str) -> bool {
-        false
+    /// Where nothing can report an error, a failed check counts as private.
+    fn has_private_crdt_history(&self, _entity: &str) -> Result<bool, DataError> {
+        Ok(false)
     }
 
     /// Per-operation privilege signal from the caller. The function
@@ -702,6 +703,8 @@ pub trait DataStore: Send + Sync {
     /// - `NOT_SUPPORTED` — entity is `crdt: false` (LWW opt-out) or
     ///   the backend doesn't implement CRDT mode.
     /// - `CRDT_DECODE_FAILED` — bytes weren't a valid Loro update.
+    /// - `CRDT_DOC_TOO_LARGE` — the document with its history is at the size
+    ///   limit.
     /// - `CRDT_MISSING_EDITS` — the update builds on edits that the stored
     ///   document does not hold. Nothing of it is kept.
     /// - Storage failures from the underlying SQLite write.

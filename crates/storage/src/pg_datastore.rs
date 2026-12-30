@@ -445,12 +445,7 @@ impl PostgresDataStore {
         let mut tx = crate::pg_exec::CachedTransaction::new(tx);
         match body(&mut tx) {
             Ok(value) => {
-                tx.commit().map_err(|e| {
-                    E::from(DataError {
-                        code: "PG_COMMIT_FAILED".into(),
-                        message: format!("COMMIT failed: {e}"),
-                    })
-                })?;
+                tx.commit().map_err(|e| E::from(commit_error(e)))?;
                 Ok(value)
             }
             Err(e) => {
@@ -604,12 +599,7 @@ impl PostgresDataStore {
         };
         match body(&store) {
             Ok(value) => {
-                store.commit().map_err(|e| {
-                    E::from(DataError {
-                        code: "PG_COMMIT_FAILED".into(),
-                        message: format!("COMMIT failed: {e}"),
-                    })
-                })?;
+                store.commit().map_err(|e| E::from(commit_error(e)))?;
                 Ok(value)
             }
             Err(e) => {
@@ -618,6 +608,48 @@ impl PostgresDataStore {
                 Err(e)
             }
         }
+    }
+}
+
+/// The error of a failed COMMIT. After an `ERROR` from Postgres the
+/// transaction is rolled back, and the code tells whether it can pass if
+/// tried again. A lost connection, or a `FATAL` that ends it, can come after
+/// the commit: `PG_COMMIT_FAILED`.
+fn commit_error(e: postgres::Error) -> DataError {
+    use postgres::error::Severity;
+    let severity = e.as_db_error().and_then(|db| db.parsed_severity());
+    if severity == Some(Severity::Error) {
+        return pg_tx_store::pg_err_to_data(e);
+    }
+    DataError {
+        code: "PG_COMMIT_FAILED".into(),
+        message: format!("COMMIT failed: {e}"),
+    }
+}
+
+impl PostgresDataStore {
+    /// `query_filtered`, passing each row to `take` as it arrives. An error
+    /// of `take` ends the read.
+    pub fn query_filtered_while(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        take: &mut dyn FnMut(&serde_json::Value) -> Result<(), crate::StorageError>,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        let ent = self
+            .manifest
+            .entities
+            .iter()
+            .find(|e| e.name == entity)
+            .ok_or_else(|| DataError {
+                code: "ENTITY_NOT_FOUND".into(),
+                message: format!("Unknown entity: \"{entity}\""),
+            })?;
+        let columns: Vec<String> = ent.fields.iter().map(|f| f.name.clone()).collect();
+
+        let mut conn = self.checkout()?;
+        conn.query_filtered_while(entity, filter, &columns, take)
+            .map_err(Self::map_err)
     }
 }
 
@@ -916,20 +948,7 @@ impl DataStore for PostgresDataStore {
         entity: &str,
         filter: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, DataError> {
-        let ent = self
-            .manifest
-            .entities
-            .iter()
-            .find(|e| e.name == entity)
-            .ok_or_else(|| DataError {
-                code: "ENTITY_NOT_FOUND".into(),
-                message: format!("Unknown entity: \"{entity}\""),
-            })?;
-        let columns: Vec<String> = ent.fields.iter().map(|f| f.name.clone()).collect();
-
-        let mut conn = self.checkout()?;
-        conn.query_filtered(entity, filter, &columns)
-            .map_err(Self::map_err)
+        self.query_filtered_while(entity, filter, &mut |_| Ok(()))
     }
 
     fn query_filtered_with_row_filter(
@@ -997,6 +1016,7 @@ impl DataStore for PostgresDataStore {
             message: "Graph query must be a JSON object".into(),
         })?;
         let mut results = serde_json::Map::new();
+        let mut budget = crate::graph::GraphBudget::from_env();
         for (entity_name, opts) in obj {
             // Validate entity exists up front so the error matches the
             // SQLite path (`ENTITY_NOT_FOUND` not `PG_QUERY_FAILED`).
@@ -1015,15 +1035,22 @@ impl DataStore for PostgresDataStore {
 
             // Fetch each relation once for all selected parents.
             let rows = if let Some(include) = opts.get("include").and_then(|v| v.as_object()) {
-                crate::pg_graph::expand_includes(rows, ent, include, |relation, keys| {
-                    let mut conn = self.checkout()?;
-                    crate::pg_graph::fetch_relation(
-                        conn.client_mut(),
-                        &self.manifest,
-                        relation,
-                        keys,
-                    )
-                })
+                crate::pg_graph::expand_includes(
+                    rows,
+                    ent,
+                    include,
+                    &mut budget,
+                    |relation, keys, limit| {
+                        let mut conn = self.checkout()?;
+                        crate::pg_graph::fetch_relation(
+                            conn.client_mut(),
+                            &self.manifest,
+                            relation,
+                            keys,
+                            limit,
+                        )
+                    },
+                )?
             } else {
                 rows
             };
@@ -1248,6 +1275,49 @@ mod tests {
                 .health_probe(Duration::from_millis(100))
                 .expect_err("a full pool is unhealthy");
             assert!(err.contains("no free database connection"), "{err}");
+        }
+    }
+
+    /// A COMMIT that Postgres refused did not store anything. One that ended
+    /// with the connection perhaps did. Env-gated: PYLON_TEST_PG_URL.
+    #[test]
+    fn a_failed_commit_is_told_from_an_unknown_one() {
+        let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+            eprintln!("skipping: PYLON_TEST_PG_URL not set");
+            return;
+        };
+        for (action, code) in [
+            (
+                "RAISE EXCEPTION 'x' USING ERRCODE = '40001'",
+                "PG_TX_QUERY_FAILED",
+            ),
+            (
+                "RAISE EXCEPTION 'x' USING ERRCODE = '53200'",
+                "PG_TX_QUERY_FAILED",
+            ),
+            ("RAISE EXCEPTION 'x' USING ERRCODE = '23505'", "PG_REJECTED"),
+            (
+                "PERFORM pg_terminate_backend(pg_backend_pid())",
+                "PG_COMMIT_FAILED",
+            ),
+        ] {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            // The trigger runs in the COMMIT.
+            client
+                .batch_execute(&format!(
+                    "CREATE TEMP TABLE commit_test (id int);
+                     CREATE FUNCTION pg_temp.commit_test() RETURNS trigger AS $$
+                     BEGIN {action}; RETURN NULL; END $$ LANGUAGE plpgsql;
+                     CREATE CONSTRAINT TRIGGER commit_test AFTER INSERT ON commit_test
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     EXECUTE FUNCTION pg_temp.commit_test();"
+                ))
+                .unwrap();
+            let mut tx = client.transaction().unwrap();
+            tx.execute("INSERT INTO commit_test VALUES (1)", &[])
+                .unwrap();
+            let err = commit_error(tx.commit().unwrap_err());
+            assert_eq!(err.code, code, "{action}: {}", err.message);
         }
     }
 

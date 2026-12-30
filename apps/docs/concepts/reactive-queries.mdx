@@ -153,3 +153,19 @@ the result to its connected client.
   When the runtime is not available (no `functions/` directory), the
   hook receives a `REACTIVE_UNAVAILABLE` error push, and the consumer
   can fall back to a one-shot fetch.
+- The handlers of one user (or one address, without a sign-in) use at most
+  half of the workers at a time, so the re-runs of one user do not hold back
+  the others. `PYLON_REACTIVE_WORKERS` sets the number of workers.
+
+A subscription above one of these limits gets a `REACTIVE_LIMIT` error:
+
+| Limit | Default | Setting |
+|---|---|---|
+| Subscriptions of one connection | 256 | none |
+| Subscriptions of one user or address | 5,000 | `PYLON_REACTIVE_MAX_SUBSCRIPTIONS` |
+| Size of the arguments of one subscription | 64 KB | `PYLON_REACTIVE_MAX_ARGS_BYTES` |
+| Size of all arguments of one user or address | 16 MB | `PYLON_REACTIVE_MAX_BYTES` |
+
+A user can add 600 subscriptions a minute (`PYLON_REACTIVE_SUBSCRIBE_PER_MIN`).
+The subscriptions that a client sends again after a reconnect have a separate
+limit, 10 times higher.

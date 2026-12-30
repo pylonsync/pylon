@@ -105,7 +105,19 @@ Dismiss a failed write after the user has seen it:
 engine.dismissWrite(w.id); // false when no failed write has that id
 ```
 
-A write is sent only as the user who made it, or as the account a guest signs in to. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
+A write is sent only as the user who made it. A guest's write is sent as an account only when the sign-in merged that guest into the account (`merged_guest_id` in `/api/auth/me`). With a server that does not send `merged_guest_id`, the engine counts a guest as merged when it saw the guest's session become the account's. Otherwise the write stays queued.
+
+Each push names the user it is for. When the server resolves the request to another user, it applies nothing and answers `SESSION_CHANGED`. The engine then keeps the writes and reads the session again.
+
+A write made right after the app stores a new session token belongs to that token's user. It is shown at once, and is sent when the server has named the user. If the app stores another user's token before that, the write is hidden and waits until its own token is used again.
+
+After a sign-in that sets only a cookie, call `engine.notifySessionChanged()`. A write made after that call belongs to the user that the next session answer names.
+
+A write made before the engine knew who was signed in, and without a token, belongs to the user that the first session answer names. If the app stops before the answer, the write waits until the app uses the token it was made with. A write made without a token, or stored by version 0.22.110 or older before the first session answer, cannot be matched to a user after a restart. The engine keeps it stored, does not show it in `outbox()`, and does not send it.
+
+When the server cannot apply a write now, it answers `pending` with `retry_after_ms`. `insert`, `update` and `delete` then return, and the write stays in the queue. The engine sends it again after that time, and waits longer after each attempt, up to 60 seconds.
+
+`retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
 
 Rows written offline stay on screen after a reload: the saved replica holds only the server's rows, and on start the engine applies the pending writes from the saved queue over them again.
 
@@ -123,6 +135,15 @@ console.log(query.data); // first 40
 query.subscribe(() => render());
 query.reset(); // start over
 ```
+
+`loadPage` reads one page. Pass `after: null` for the first page and the returned `nextCursor` for the next one:
+
+```typescript
+const page = await engine.loadPage("Post", { limit: 20, after: null });
+const next = await engine.loadPage("Post", { limit: 20, after: page.nextCursor });
+```
+
+The server can answer with fewer rows than the limit while more rows follow. `createInfiniteQuery` and `loadPage` with `after` read on until the page is full or there are no more rows. Use `hasMore`, not the number of rows, to find the end. With `order`, pages use an offset instead of a cursor.
 
 ## Hydration
 
@@ -246,7 +267,13 @@ A pull that fails with a network error, 408, 429 or a 5xx is retried with the sa
 
 ### SSE (fallback)
 
-`transport: "sse"` connects to `http://host:port+2/events` (port + 2). The server emits one JSON `ChangeEvent` per `data:` line.
+`transport: "sse"` connects to `/events` on the scheme and host of `baseUrl`. When `baseUrl` has a port, the engine uses that port + 2. Set `sseUrl` when the endpoint has another address:
+
+```typescript
+new SyncEngine({ baseUrl: "https://api.example.com", transport: "sse", sseUrl: "https://live.example.com/events" });
+```
+
+The server emits one JSON `ChangeEvent` per `data:` line.
 
 Use SSE when:
 
@@ -313,7 +340,13 @@ For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different pers
 
 A custom `ReplicaPersistence` stores queued writes when it implements `mutationPersistence()`, which returns a `MutationQueuePersistence` (`saveAll` and `loadAll`). Without it, queued writes stay in memory and an app kill loses them. `AsyncStorageReplicaPersistence` implements it.
 
-Only one tab writes the stored queue: the multi-tab leader. A follower reads the stored queue once at start, to show the writes waiting in it, and never saves it. It keeps its own writes in memory and forwards them to the leader, and its `insert`/`update`/`delete` resolve once the leader reports that a save holding them succeeded. A tab that becomes leader reads the stored queue, adds the writes it holds in memory, and saves them. A write it holds as pending that the stored queue records as applied or rejected (the earlier leader got the answer and closed first) takes that result; rejected writes are rolled back newest first. Followers forward their pending writes again to a new leader; the leader answers a write it already has a result for with that result. When a follower's identity changes, it clears the writes it holds and asks the leader to read the session at once; the leader's reset for the new identity covers every tab. Stored writes keep their owner, and a push drops the ones that belong to another signed-in user. `outbox()` lists only the writes and uploads that would be sent for the signed-in user: their own, a guest's after that guest signs in, and those whose owner is not known yet.
+The stored replica has a tag that names its user. The engine saves the tag before it saves rows. On start it shows the stored rows at once, and compares the tag with the first session answer. Rows of another user, and rows without a tag, are deleted, and the engine pulls again. While the engine does not know who is signed in, new rows stay in memory and are saved after the session answer. A custom `ReplicaPersistence` must keep the tag (`saveIdentity` and `loadIdentity`). `clear()` must delete the rows, the cursor, and the tag.
+
+Two things can name the user before the session answers: the server's last session answer for the token in use (the engine stores a hash of the token with the user id, under `pylon_identity` or `pylon:<appName>:identity`), and, without a token, the user in a server-rendered page. When that user is not the one in the tag, the engine does not show the stored rows. It shows them after the session answer if they are that user's.
+
+Only the leader tab writes the stored replica. Followers keep their rows in memory and get changes from the leader.
+
+Only one tab writes the stored queue: the multi-tab leader. A follower reads the stored queue once at start, to show the writes waiting in it, and never saves it. It keeps its own writes in memory and forwards them to the leader, and its `insert`/`update`/`delete` resolve once the leader reports that a save holding them succeeded. A tab that becomes leader reads the stored queue, adds the writes it holds in memory, and saves them. A write it holds as pending that the stored queue records as applied or rejected (the earlier leader got the answer and closed first) takes that result; rejected writes are rolled back newest first. Followers forward their pending writes again to a new leader; the leader answers a write it already has a result for with that result. When a follower's identity changes, it clears the writes it holds and asks the leader to read the session at once; the leader's reset for the new identity covers every tab. Stored writes keep their owner, and a push drops the ones that belong to another signed-in user. `outbox()` lists only the writes and uploads that would be sent for the signed-in user: their own, a merged guest's, and those whose owner is not known yet. When another account signs in, the failed writes of the earlier user are deleted.
 
 The leader claims the stored queue before it reads it. The IndexedDB backend records the leader as the `queueWriter` and reads the queue in one transaction, and each save checks that record in its own transaction. Two tabs can lead at once until the election settles. Then the saves of the tab that claimed first are refused: it keeps its writes in memory, claims the queue again after 1 second if it still leads, and otherwise forwards them to the leader. A custom backend that several tabs or processes share must implement `claim()`, which records the backend as the only writer and returns the stored queue in one atomic step. After another backend claims the queue, its `saveAll` and `saveChanges` must write nothing and throw `QueueWriterChangedError`. A backend without `claim()` must have one writer.
 
@@ -328,12 +361,18 @@ A backend may also implement `saveChanges(upserts, removedIds)`, one ordered, at
 ## Resetting
 
 ```typescript
-// Drop everything — useful for sign-out flows
+// After your own sign-in or sign-out code stored or removed the token
+await engine.sessionReplaced();
+
+// Drop the rows only
 await engine.resetReplica();
-// then re-pull or re-start
 ```
 
-`resetReplica()` clears the in-memory store, sets the cursor to 0, and persists both. Doesn't trigger a pull — the caller decides when.
+`sessionReplaced()` removes the rows of the earlier user, reads the session, and pulls. Queued writes and uploads stay. The engine sends the ones of the signed-in user and of a guest that the sign-in merged, deletes the ones of another account, and keeps the rest until their user signs in. `setSessionToken(token)` in `@pylonsync/react` stores the token and calls it.
+
+`resetReplica()` clears the rows and sets the cursor to 0, in memory and in storage. Queued writes stay, and show over the new rows. It does not pull. `resetReplica({ wipeMutations: true })` also deletes the queued writes.
+
+`createInfiniteQuery` and `useInfiniteQuery` drop their rows when another user or organization is signed in. The hook then loads the first page again.
 
 ## Configuration reference
 

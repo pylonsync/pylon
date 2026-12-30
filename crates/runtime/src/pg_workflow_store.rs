@@ -1,9 +1,14 @@
 //! Shared Postgres persistence and leases for workflow instances.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use pylon_storage::pg_datastore::PgPool;
+
+use crate::workflow_store::SaveError;
 
 use crate::workflows::{
     BufferedEvent, EventDelivery, StatusFilter, StepResult, StepStatus, WorkflowCounts,
@@ -11,8 +16,22 @@ use crate::workflows::{
 };
 
 const WORKFLOW_COLUMNS: &str = "id,name,input,status,output,error,created_at,started_at,\
-     completed_at,wake_at,waiting_for,current_step,max_retries,key,wait_deadline,cancel_reason";
+     completed_at,wake_at,waiting_for,current_step,max_retries,key,wait_deadline,cancel_reason,\
+     encoded";
 const TERMINAL: &str = "('Completed','Failed','Cancelled')";
+
+/// `encoded`: the texts and JSON of the run can be encoded (see [`ENCODED`]).
+const ROW_ENCODED: i16 = 1;
+/// `encoded`: `cancel_reason` can be.
+const REASON_ENCODED: i16 = 2;
+
+/// Added to `lease_expires_at` of a run that `needs_decoder`. Such a run
+/// always has a lease token, `''` when it is free. Servers up to 0.22.110
+/// take a run whose lease is NULL or in the past, so they never take one with
+/// values that they cannot read.
+const LEASE_SHIFT: &str = "(CASE WHEN needs_decoder THEN 1099511627776 ELSE 0 END)";
+/// The lease of a free run that `needs_decoder`.
+const SHIFTED_FREE: i64 = 1 << 40;
 
 const WORKFLOW_SCHEMA_LOCK_ID: i64 = 0x5059_5746;
 
@@ -77,7 +96,12 @@ impl PgWorkflowStore {
                 ALTER TABLE _pylon_workflows
                     ADD COLUMN IF NOT EXISTS key TEXT,
                     ADD COLUMN IF NOT EXISTS wait_deadline BIGINT,
-                    ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+                    ADD COLUMN IF NOT EXISTS cancel_reason TEXT,
+                    ADD COLUMN IF NOT EXISTS encoded SMALLINT NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS needs_decoder BOOLEAN NOT NULL DEFAULT false,
+                    ADD COLUMN IF NOT EXISTS decoder_token TEXT;
+                ALTER TABLE _pylon_workflow_steps
+                    ADD COLUMN IF NOT EXISTS encoded BOOLEAN NOT NULL DEFAULT false;
                 CREATE UNIQUE INDEX IF NOT EXISTS _pylon_workflows_active_key_idx
                     ON _pylon_workflows (name, key)
                     WHERE key IS NOT NULL
@@ -94,6 +118,8 @@ impl PgWorkflowStore {
                     data JSONB NOT NULL,
                     received_at BIGINT NOT NULL
                 );
+                ALTER TABLE _pylon_workflow_events
+                    ADD COLUMN IF NOT EXISTS encoded BOOLEAN NOT NULL DEFAULT false;
                 CREATE INDEX IF NOT EXISTS _pylon_workflow_events_wf_idx
                     ON _pylon_workflow_events (workflow_id, event, seq);",
             )?;
@@ -101,15 +127,24 @@ impl PgWorkflowStore {
         })
     }
 
-    pub fn save(&self, workflow: &WorkflowInstance) -> Result<(), String> {
+    pub fn save(&self, workflow: &WorkflowInstance) -> Result<(), SaveError> {
         self.save_inner(workflow, None)
     }
 
-    pub fn save_owned(&self, workflow: &WorkflowInstance, token: &str) -> Result<(), String> {
+    pub fn save_owned(&self, workflow: &WorkflowInstance, token: &str) -> Result<(), SaveError> {
         self.save_inner(workflow, Some(token))
     }
 
-    fn save_inner(&self, workflow: &WorkflowInstance, token: Option<&str>) -> Result<(), String> {
+    fn save_inner(
+        &self,
+        workflow: &WorkflowInstance,
+        token: Option<&str>,
+    ) -> Result<(), SaveError> {
+        let texts = StoredTexts::of(workflow);
+        // An older server must not run it when a step alone is encoded, too.
+        let needs_decoder = texts.encoded || workflow.steps.iter().any(step_needs_encoding);
+        let encoded = if texts.encoded { ROW_ENCODED } else { 0 };
+        let (free_token, free_until) = free_lease(needs_decoder);
         let status = workflow_status_to_str(&workflow.status);
         let created_at = parse_stamp_i64(&workflow.created_at);
         let started_at = workflow.started_at.as_deref().map(parse_stamp_i64);
@@ -125,7 +160,7 @@ impl PgWorkflowStore {
             .iter()
             .map(|&seq| seq.min(i64::MAX as u64) as i64)
             .collect();
-        let saved = self.pool.with_client(|client| {
+        let save = |client: &mut postgres::Client| -> Result<bool, postgres::Error> {
             let mut tx = client.transaction()?;
             let changed = if let Some(token) = token {
                 tx.execute(
@@ -133,26 +168,33 @@ impl PgWorkflowStore {
                          name=$2,input=$3,status=$4,output=$5,error=$6,created_at=$7,
                          started_at=$8,completed_at=$9,wake_at=$10,waiting_for=$11,
                          current_step=$12,max_retries=$13,key=$15,wait_deadline=$16,
-                         cancel_reason=$17,version=version+1
+                         cancel_reason=$17,encoded=$18,
+                         needs_decoder=needs_decoder OR $19,
+                         lease_expires_at=lease_expires_at
+                             + CASE WHEN $19 AND NOT needs_decoder THEN $20::BIGINT ELSE 0 END,
+                         version=version+1
                      WHERE id=$1 AND lease_token=$14 AND status <> 'Cancelled'",
                     &[
                         &workflow.id,
-                        &workflow.name,
-                        &workflow.input,
+                        &texts.name,
+                        &texts.input,
                         &status,
-                        &workflow.output,
-                        &workflow.error,
+                        &texts.output,
+                        &texts.error,
                         &created_at,
                         &started_at,
                         &completed_at,
                         &wake_at,
-                        &workflow.waiting_for,
+                        &texts.waiting_for,
                         &current_step,
                         &max_retries,
                         &token,
-                        &workflow.key,
+                        &texts.key,
                         &wait_deadline,
-                        &workflow.cancel_reason,
+                        &texts.cancel_reason,
+                        &encoded,
+                        &needs_decoder,
+                        &SHIFTED_FREE,
                     ],
                 )?
             } else {
@@ -160,8 +202,9 @@ impl PgWorkflowStore {
                     "INSERT INTO _pylon_workflows
                      (id,name,input,status,output,error,created_at,started_at,completed_at,
                       wake_at,waiting_for,current_step,max_retries,key,wait_deadline,
-                      cancel_reason)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                      cancel_reason,encoded,needs_decoder,lease_token,lease_expires_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+                             $17,$18,$19,$20)
                      ON CONFLICT (id) DO UPDATE SET
                          name=EXCLUDED.name,input=EXCLUDED.input,status=EXCLUDED.status,
                          output=EXCLUDED.output,error=EXCLUDED.error,
@@ -170,25 +213,38 @@ impl PgWorkflowStore {
                          current_step=EXCLUDED.current_step,max_retries=EXCLUDED.max_retries,
                          key=EXCLUDED.key,wait_deadline=EXCLUDED.wait_deadline,
                          cancel_reason=EXCLUDED.cancel_reason,
+                         encoded=EXCLUDED.encoded,
+                         needs_decoder=_pylon_workflows.needs_decoder OR EXCLUDED.needs_decoder,
+                         lease_token=CASE
+                             WHEN EXCLUDED.needs_decoder AND NOT _pylon_workflows.needs_decoder
+                             THEN EXCLUDED.lease_token ELSE _pylon_workflows.lease_token END,
+                         lease_expires_at=CASE
+                             WHEN EXCLUDED.needs_decoder AND NOT _pylon_workflows.needs_decoder
+                             THEN EXCLUDED.lease_expires_at
+                             ELSE _pylon_workflows.lease_expires_at END,
                          version=_pylon_workflows.version+1
                      WHERE _pylon_workflows.status <> 'Cancelled'",
                     &[
                         &workflow.id,
-                        &workflow.name,
-                        &workflow.input,
+                        &texts.name,
+                        &texts.input,
                         &status,
-                        &workflow.output,
-                        &workflow.error,
+                        &texts.output,
+                        &texts.error,
                         &created_at,
                         &started_at,
                         &completed_at,
                         &wake_at,
-                        &workflow.waiting_for,
+                        &texts.waiting_for,
                         &current_step,
                         &max_retries,
-                        &workflow.key,
+                        &texts.key,
                         &wait_deadline,
-                        &workflow.cancel_reason,
+                        &texts.cancel_reason,
+                        &encoded,
+                        &needs_decoder,
+                        &free_token,
+                        &free_until,
                     ],
                 )?
             };
@@ -212,11 +268,21 @@ impl PgWorkflowStore {
             }
             tx.commit()?;
             Ok(true)
-        })?;
-        if !saved {
-            return Err("workflow lease is no longer owned or the run was cancelled".into());
-        }
-        Ok(())
+        };
+        let saved = self.pool.with_client(|client| match save(client) {
+            Err(e) if refuses_value(&e) => Ok(Err(e)),
+            other => other.map(Ok),
+        });
+        let (refused, message) = match saved {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => (
+                false,
+                "workflow lease is no longer owned or the run was cancelled".to_string(),
+            ),
+            Ok(Err(e)) => (true, format!("PG statement failed: {e}")),
+            Err(message) => (false, message),
+        };
+        Err(SaveError { refused, message })
     }
 
     pub fn load(&self, id: &str) -> Result<Option<WorkflowInstance>, String> {
@@ -264,23 +330,31 @@ impl PgWorkflowStore {
         let created_at = parse_stamp_i64(&workflow.created_at);
         let max_retries = workflow.max_retries.min(i32::MAX as u32) as i32;
         let status = workflow_status_to_str(&workflow.status);
+        let texts = StoredTexts::of(workflow);
+        let encoded = if texts.encoded { ROW_ENCODED } else { 0 };
+        let (free_token, free_until) = free_lease(texts.encoded);
         // Two tries: the conflicting run can finish between the insert
         // and the lookup, which frees the key.
         for _ in 0..2 {
             let outcome = self.pool.with_client(|client| {
                 let inserted = client.execute(
                     "INSERT INTO _pylon_workflows
-                     (id,name,input,status,created_at,current_step,max_retries,key)
-                     VALUES ($1,$2,$3,$4,$5,0,$6,$7)
+                     (id,name,input,status,created_at,current_step,max_retries,key,
+                      encoded,needs_decoder,lease_token,lease_expires_at)
+                     VALUES ($1,$2,$3,$4,$5,0,$6,$7,$8,$9,$10,$11)
                      ON CONFLICT DO NOTHING",
                     &[
                         &workflow.id,
-                        &workflow.name,
-                        &workflow.input,
+                        &texts.name,
+                        &texts.input,
                         &status,
                         &created_at,
                         &max_retries,
-                        &workflow.key,
+                        &texts.key,
+                        &encoded,
+                        &texts.encoded,
+                        &free_token,
+                        &free_until,
                     ],
                 )?;
                 if inserted == 1 {
@@ -291,7 +365,7 @@ impl PgWorkflowStore {
                         "SELECT id FROM _pylon_workflows
                          WHERE name=$1 AND key=$2 AND status NOT IN {TERMINAL}"
                     ),
-                    &[&workflow.name, &workflow.key],
+                    &[&texts.name, &texts.key],
                 )?;
                 Ok(existing.map(|row| Some(row.get::<_, String>(0))))
             })?;
@@ -315,6 +389,8 @@ impl PgWorkflowStore {
         max_buffered: usize,
     ) -> Result<EventDelivery, String> {
         let now = now_secs_i64();
+        let (event, data) = (encode_text(event), encode_json(data));
+        let encoded = is_encoded(&event) || data.is_encoded();
         let max_buffered = max_buffered.min(i64::MAX as usize) as i64;
         let outcome = self.pool.with_client(|client| {
             let mut tx = client.transaction()?;
@@ -323,9 +399,13 @@ impl PgWorkflowStore {
             // this insert against a concurrent cancel: an event never
             // lands after the cancel commits.
             let Some(row) = tx.query_opt(
-                "SELECT status, waiting_for, wait_deadline FROM _pylon_workflows
+                "SELECT status, waiting_for, wait_deadline,
+                        needs_decoder OR lease_token IS NULL
+                            OR lease_token IS NOT DISTINCT FROM decoder_token
+                            OR lease_expires_at < $2
+                 FROM _pylon_workflows
                  WHERE id=$1 FOR UPDATE",
-                &[&id],
+                &[&id, &now],
             )?
             else {
                 return Ok(Err(format!("Workflow '{id}' not found")));
@@ -350,14 +430,33 @@ impl PgWorkflowStore {
                     "Workflow has {max_buffered} buffered events; it must consume some before more can be sent"
                 )));
             }
+            if encoded {
+                if !row.get::<_, bool>(3) {
+                    return Ok(Err(format!(
+                        "Workflow '{id}' runs on an older server that cannot read a NUL \
+                         character (U+0000). Send the event again."
+                    )));
+                }
+                // A server that reads the event keeps its lease.
+                tx.execute(
+                    "UPDATE _pylon_workflows
+                     SET needs_decoder=true,
+                         lease_token=CASE WHEN lease_token=decoder_token
+                             THEN lease_token ELSE '' END,
+                         lease_expires_at=$2 + CASE WHEN lease_token=decoder_token
+                             THEN lease_expires_at ELSE 0 END
+                     WHERE id=$1 AND NOT needs_decoder",
+                    &[&id, &SHIFTED_FREE],
+                )?;
+            }
             tx.execute(
-                "INSERT INTO _pylon_workflow_events (workflow_id,event,data,received_at)
-                 VALUES ($1,$2,$3,$4)",
-                &[&id, &event, data, &now],
+                "INSERT INTO _pylon_workflow_events (workflow_id,event,data,received_at,encoded)
+                 VALUES ($1,$2,$3,$4,$5)",
+                &[&id, &event, &data, &now, &encoded],
             )?;
             tx.commit()?;
             let delivered = status == WorkflowStatus::WaitingForEvent
-                && waiting_for.as_deref() == Some(event)
+                && waiting_for.as_deref() == Some(&*event)
                 && wait_deadline.is_none_or(|d| now <= d);
             Ok(Ok(EventDelivery {
                 delivered,
@@ -378,11 +477,22 @@ impl PgWorkflowStore {
             let mut tx = client.transaction()?;
             for event in events {
                 let received_at = parse_stamp_i64(&event.received_at);
+                let (name, data) = (encode_text(&event.event), encode_json(&event.data));
+                let encoded = is_encoded(&name) || data.is_encoded();
                 tx.execute(
-                    "INSERT INTO _pylon_workflow_events (workflow_id,event,data,received_at)
-                     VALUES ($1,$2,$3,$4)",
-                    &[&id, &event.event, &event.data, &received_at],
+                    "INSERT INTO _pylon_workflow_events
+                     (workflow_id,event,data,received_at,encoded)
+                     VALUES ($1,$2,$3,$4,$5)",
+                    &[&id, &name, &data, &received_at, &encoded],
                 )?;
+                if encoded {
+                    tx.execute(
+                        "UPDATE _pylon_workflows
+                         SET needs_decoder=true,lease_token='',lease_expires_at=$2
+                         WHERE id=$1 AND NOT needs_decoder",
+                        &[&id, &SHIFTED_FREE],
+                    )?;
+                }
             }
             tx.commit()
         })
@@ -397,16 +507,22 @@ impl PgWorkflowStore {
     /// from a driver that still holds the lease (see `save_inner`).
     pub fn cancel(&self, id: &str, reason: Option<&str>, now: u64) -> Result<bool, String> {
         let now = now.min(i64::MAX as u64) as i64;
+        let reason = reason.map(encode_text);
+        let encoded = if reason.as_deref().is_some_and(is_encoded) {
+            REASON_ENCODED
+        } else {
+            0
+        };
         let outcome = self.pool.with_client(|client| {
             let changed = client.execute(
                 &format!(
                     "UPDATE _pylon_workflows
                      SET status='Cancelled',completed_at=$2,cancel_reason=$3,
                          waiting_for=NULL,wait_deadline=NULL,wake_at=NULL,
-                         version=version+1
+                         encoded=encoded | $4,version=version+1
                      WHERE id=$1 AND status NOT IN {TERMINAL}"
                 ),
-                &[&id, &now, &reason],
+                &[&id, &now, &reason, &encoded],
             )?;
             if changed == 1 {
                 return Ok(Ok(true));
@@ -435,6 +551,8 @@ impl PgWorkflowStore {
             None => (None, false),
         };
         let limit = limit.min(i64::MAX as usize) as i64;
+        let name = filter.name.as_deref().map(encode_text);
+        let key = filter.key.as_deref().map(encode_text);
         self.pool.with_client(|client| {
             let rows = client.query(
                 &format!(
@@ -446,7 +564,7 @@ impl PgWorkflowStore {
                      ORDER BY created_at DESC, id DESC
                      LIMIT $5"
                 ),
-                &[&status, &active, &filter.name, &filter.key, &limit],
+                &[&status, &active, &name, &key, &limit],
             )?;
             let mut workflows: Vec<_> = rows.iter().map(row_to_workflow).collect();
             load_history(client, &mut workflows, include_steps, true)?;
@@ -524,13 +642,17 @@ impl PgWorkflowStore {
         self.pool.with_client(|client| {
             client
                 .execute(
-                    "UPDATE _pylon_workflows
-                     SET lease_owner=$2,lease_token=$3,
-                         lease_expires_at=EXTRACT(EPOCH FROM clock_timestamp())::BIGINT+$4
-                     WHERE id=$1 AND (
-                         lease_token IS NULL OR
-                         lease_expires_at < EXTRACT(EPOCH FROM clock_timestamp())::BIGINT
-                     )",
+                    &format!(
+                        "UPDATE _pylon_workflows
+                         SET lease_owner=$2,lease_token=$3,decoder_token=$3,
+                             lease_expires_at=
+                                 EXTRACT(EPOCH FROM clock_timestamp())::BIGINT+$4+{LEASE_SHIFT}
+                         WHERE id=$1 AND (
+                             lease_token IS NULL OR
+                             lease_expires_at-{LEASE_SHIFT}
+                                 < EXTRACT(EPOCH FROM clock_timestamp())::BIGINT
+                         )"
+                    ),
                     &[&id, &self.owner, &token, &lease_secs],
                 )
                 .map(|n| n == 1)
@@ -542,9 +664,12 @@ impl PgWorkflowStore {
         self.pool.with_client(|client| {
             client
                 .execute(
-                    "UPDATE _pylon_workflows
-                     SET lease_expires_at=EXTRACT(EPOCH FROM clock_timestamp())::BIGINT+$3
-                     WHERE id=$1 AND lease_token=$2",
+                    &format!(
+                        "UPDATE _pylon_workflows
+                         SET lease_expires_at=
+                             EXTRACT(EPOCH FROM clock_timestamp())::BIGINT+$3+{LEASE_SHIFT}
+                         WHERE id=$1 AND lease_token=$2"
+                    ),
                     &[&id, &token, &lease_secs],
                 )
                 .map(|n| n == 1)
@@ -556,9 +681,11 @@ impl PgWorkflowStore {
             client
                 .execute(
                     "UPDATE _pylon_workflows
-                     SET lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL
+                     SET lease_owner=NULL,decoder_token=NULL,
+                         lease_token=CASE WHEN needs_decoder THEN '' END,
+                         lease_expires_at=CASE WHEN needs_decoder THEN $3::BIGINT END
                      WHERE id=$1 AND lease_token=$2",
-                    &[&id, &token],
+                    &[&id, &token, &SHIFTED_FREE],
                 )
                 .map(|n| n == 1)
         })
@@ -580,6 +707,197 @@ impl PgWorkflowStore {
                 )
                 .map(|n| n as usize)
         })
+    }
+}
+
+/// Postgres does not store U+0000 in TEXT or JSONB. A text with one is stored
+/// as `ENCODED` and the text, with U+0000 as `ESCAPE` and `0`, and `ESCAPE` as
+/// `ESCAPE` and `1`. Other text is stored as it is. The `encoded` column of a
+/// row says whether to look for `ENCODED`: older servers stored every text as
+/// it is and leave the column at its default.
+const ENCODED: &str = "\u{FDD0}nul:";
+const ESCAPE: char = '\u{FDD0}';
+
+fn needs_encoding(text: &str) -> bool {
+    text.contains('\0') || is_encoded(text)
+}
+
+fn is_encoded(text: &str) -> bool {
+    text.starts_with(ENCODED)
+}
+
+fn step_needs_encoding(step: &StepResult) -> bool {
+    needs_encoding(&step.name)
+        || step.error.as_deref().is_some_and(needs_encoding)
+        || step.output.as_ref().is_some_and(json_needs_encoding)
+}
+
+/// The lease columns of a new run that no server holds.
+fn free_lease(needs_decoder: bool) -> (Option<&'static str>, Option<i64>) {
+    if needs_decoder {
+        (Some(""), Some(SHIFTED_FREE))
+    } else {
+        (None, None)
+    }
+}
+
+fn encode_text(text: &str) -> Cow<'_, str> {
+    if !needs_encoding(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + ENCODED.len() + 8);
+    out.push_str(ENCODED);
+    for c in text.chars() {
+        match c {
+            '\0' => out.extend([ESCAPE, '0']),
+            ESCAPE => out.extend([ESCAPE, '1']),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `encoded` is the column of the row that holds the text.
+fn decode_text(text: String, encoded: bool) -> String {
+    let Some(text) = text.strip_prefix(ENCODED).filter(|_| encoded) else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let decoded = match (c, chars.peek()) {
+            (ESCAPE, Some('0')) => '\0',
+            (ESCAPE, Some('1')) => ESCAPE,
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        chars.next();
+        out.push(decoded);
+    }
+    out
+}
+
+/// A JSON parameter. `Cow<Value>` has no `ToSql` of its own.
+#[derive(Debug)]
+struct JsonParam<'a>(Cow<'a, Value>);
+
+impl JsonParam<'_> {
+    fn is_encoded(&self) -> bool {
+        matches!(self.0, Cow::Owned(_))
+    }
+}
+
+impl postgres::types::ToSql for JsonParam<'_> {
+    fn to_sql(
+        &self,
+        ty: &postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.0.as_ref().to_sql(ty, out)
+    }
+
+    fn accepts(ty: &postgres::types::Type) -> bool {
+        <Value as postgres::types::ToSql>::accepts(ty)
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
+fn json_needs_encoding(value: &Value) -> bool {
+    match value {
+        Value::String(s) => needs_encoding(s),
+        Value::Array(items) => items.iter().any(json_needs_encoding),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| needs_encoding(k) || json_needs_encoding(v)),
+        _ => false,
+    }
+}
+
+fn encode_json(value: &Value) -> JsonParam<'_> {
+    if json_needs_encoding(value) {
+        let encode = |s: String| encode_text(&s).into_owned();
+        JsonParam(Cow::Owned(map_strings(value.clone(), &encode)))
+    } else {
+        JsonParam(Cow::Borrowed(value))
+    }
+}
+
+fn decode_json(value: Value, encoded: bool) -> Value {
+    if encoded {
+        map_strings(value, &|text| decode_text(text, true))
+    } else {
+        value
+    }
+}
+
+/// `value` with `f` applied to each string and object key.
+fn map_strings(value: Value, f: &dyn Fn(String) -> String) -> Value {
+    match value {
+        Value::String(s) => Value::String(f(s)),
+        Value::Array(items) => items.into_iter().map(|v| map_strings(v, f)).collect(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(k, v)| (f(k), map_strings(v, f)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// The values of a run as they are stored.
+struct StoredTexts<'a> {
+    name: Cow<'a, str>,
+    input: JsonParam<'a>,
+    output: Option<JsonParam<'a>>,
+    error: Option<Cow<'a, str>>,
+    waiting_for: Option<Cow<'a, str>>,
+    key: Option<Cow<'a, str>>,
+    cancel_reason: Option<Cow<'a, str>>,
+    /// One of the values is encoded.
+    encoded: bool,
+}
+
+impl<'a> StoredTexts<'a> {
+    fn of(workflow: &'a WorkflowInstance) -> Self {
+        let mut texts = Self {
+            name: encode_text(&workflow.name),
+            input: encode_json(&workflow.input),
+            output: workflow.output.as_ref().map(encode_json),
+            error: workflow.error.as_deref().map(encode_text),
+            waiting_for: workflow.waiting_for.as_deref().map(encode_text),
+            key: workflow.key.as_deref().map(encode_text),
+            cancel_reason: workflow.cancel_reason.as_deref().map(encode_text),
+            encoded: false,
+        };
+        let optional = [
+            &texts.error,
+            &texts.waiting_for,
+            &texts.key,
+            &texts.cancel_reason,
+        ];
+        texts.encoded = is_encoded(&texts.name)
+            || texts.input.is_encoded()
+            || texts.output.as_ref().is_some_and(JsonParam::is_encoded)
+            || optional
+                .iter()
+                .any(|t| t.as_deref().is_some_and(is_encoded));
+        texts
+    }
+}
+
+/// Whether Postgres refuses the value of a statement, so that the same
+/// statement fails each time: a bad or too large value, or a constraint.
+fn refuses_value(e: &postgres::Error) -> bool {
+    match e.code() {
+        Some(state) => ["22", "23", "54"].contains(&&state.code()[..2]),
+        // The client could not write the value into a message.
+        None => {
+            let text = e.to_string();
+            text.starts_with("error serializing parameter")
+                || text.starts_with("error encoding message")
+        }
     }
 }
 
@@ -664,42 +982,57 @@ fn insert_step_batch<C: pylon_storage::pg_exec::PgConn>(
                 step.completed_at.as_deref().map(parse_stamp_i64),
                 step.duration_ms.map(|v| v.min(i64::MAX as u64) as i64),
                 step.retry_count.min(i32::MAX as u32) as i32,
+                encode_text(&step.name),
+                step.output.as_ref().map(encode_json),
+                step.error.as_deref().map(encode_text),
+                step_needs_encoding(step),
             )
         })
         .collect();
     let mut sql = String::from(
         "INSERT INTO _pylon_workflow_steps
          (workflow_id,step_index,step_id,name,status,output,error,started_at,
-          completed_at,duration_ms,retry_count) VALUES ",
+          completed_at,duration_ms,retry_count,encoded) VALUES ",
     );
     let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> =
-        Vec::with_capacity(steps.len() * 11);
-    for (i, (step, (index, status, started_at, completed_at, duration_ms, retry_count))) in
-        steps.iter().zip(&converted).enumerate()
-    {
+        Vec::with_capacity(steps.len() * 12);
+    for (i, (step, converted)) in steps.iter().zip(&converted).enumerate() {
+        let (
+            index,
+            status,
+            started_at,
+            completed_at,
+            duration_ms,
+            retry_count,
+            name,
+            output,
+            error,
+            encoded,
+        ) = converted;
         if i > 0 {
             sql.push(',');
         }
         sql.push('(');
-        for column in 0..11 {
+        for column in 0..12 {
             if column > 0 {
                 sql.push(',');
             }
-            write!(sql, "${}", i * 11 + column + 1).unwrap();
+            write!(sql, "${}", i * 12 + column + 1).unwrap();
         }
         sql.push(')');
         params.extend_from_slice(&[
             &workflow_id,
             index,
             &step.step_id,
-            &step.name,
+            name,
             status,
-            &step.output,
-            &step.error,
+            output,
+            error,
             started_at,
             completed_at,
             duration_ms,
             retry_count,
+            encoded,
         ]);
     }
     tx.execute(&sql, &params)?;
@@ -729,12 +1062,12 @@ fn load_history<C: pylon_storage::pg_exec::PgConn>(
             }
             client.query_each(
                 "SELECT step_id,name,status,output,error,started_at,completed_at,
-                    duration_ms,retry_count,workflow_id
+                    duration_ms,retry_count,encoded,workflow_id
              FROM _pylon_workflow_steps WHERE workflow_id = ANY($1::text[])
              ORDER BY workflow_id,step_index",
                 &[&ids],
                 &mut |row| {
-                    let id: &str = row.get(9);
+                    let id: &str = row.get(10);
                     if let Some(&index) = indexes.get(id) {
                         workflows[index].steps.push(row_to_step(&row));
                     }
@@ -746,11 +1079,11 @@ fn load_history<C: pylon_storage::pg_exec::PgConn>(
                 workflow.pending_events.clear();
             }
             client.query_each(
-                "SELECT seq,event,data,received_at,workflow_id FROM _pylon_workflow_events
+                "SELECT seq,event,data,received_at,encoded,workflow_id FROM _pylon_workflow_events
              WHERE workflow_id = ANY($1::text[]) ORDER BY workflow_id,seq",
                 &[&ids],
                 &mut |row| {
-                    let id: &str = row.get(4);
+                    let id: &str = row.get(5);
                     if let Some(&index) = indexes.get(id) {
                         workflows[index].pending_events.push(row_to_event(&row));
                     }
@@ -768,7 +1101,7 @@ fn load_steps(
     client
         .query(
             "SELECT step_id,name,status,output,error,started_at,completed_at,
-                    duration_ms,retry_count
+                    duration_ms,retry_count,encoded
              FROM _pylon_workflow_steps WHERE workflow_id=$1 ORDER BY step_index",
             &[&workflow_id],
         )
@@ -781,7 +1114,7 @@ fn load_events(
 ) -> Result<Vec<BufferedEvent>, postgres::Error> {
     client
         .query(
-            "SELECT seq,event,data,received_at FROM _pylon_workflow_events
+            "SELECT seq,event,data,received_at,encoded FROM _pylon_workflow_events
              WHERE workflow_id=$1 ORDER BY seq",
             &[&workflow_id],
         )
@@ -789,10 +1122,11 @@ fn load_events(
 }
 
 fn row_to_event(row: &postgres::Row) -> BufferedEvent {
+    let encoded = row.get(4);
     BufferedEvent {
         seq: row.get::<_, i64>(0).max(0) as u64,
-        event: row.get(1),
-        data: row.get(2),
+        event: decode_text(row.get(1), encoded),
+        data: decode_json(row.get(2), encoded),
         received_at: stamp(row.get(3)),
     }
 }
@@ -806,36 +1140,43 @@ fn now_secs_i64() -> i64 {
 }
 
 fn row_to_workflow(row: &postgres::Row) -> WorkflowInstance {
+    let flags: i16 = row.get(16);
+    let encoded = flags & ROW_ENCODED != 0;
+    let text = |text| decode_text(text, encoded);
+    let json = |json| decode_json(json, encoded);
     WorkflowInstance {
         id: row.get(0),
-        name: row.get(1),
-        input: row.get(2),
+        name: text(row.get(1)),
+        input: json(row.get(2)),
         status: workflow_status_from_str(row.get::<_, String>(3).as_str()),
-        output: row.get(4),
-        error: row.get(5),
+        output: row.get::<_, Option<_>>(4).map(json),
+        error: row.get::<_, Option<_>>(5).map(text),
         created_at: stamp(row.get(6)),
         started_at: row.get::<_, Option<i64>>(7).map(stamp),
         completed_at: row.get::<_, Option<i64>>(8).map(stamp),
         wake_at: row.get::<_, Option<i64>>(9).map(|v| v.max(0) as u64),
-        waiting_for: row.get(10),
+        waiting_for: row.get::<_, Option<_>>(10).map(text),
         current_step: row.get::<_, i64>(11).max(0) as usize,
         max_retries: row.get::<_, i32>(12).max(0) as u32,
         steps: Vec::new(),
-        key: row.get(13),
+        key: row.get::<_, Option<_>>(13).map(text),
         wait_deadline: row.get::<_, Option<i64>>(14).map(|v| v.max(0) as u64),
         pending_events: Vec::new(),
-        cancel_reason: row.get(15),
+        cancel_reason: row
+            .get::<_, Option<_>>(15)
+            .map(|text| decode_text(text, flags != 0)),
         consumed_events: Vec::new(),
     }
 }
 
 fn row_to_step(row: &postgres::Row) -> StepResult {
+    let encoded = row.get(9);
     StepResult {
         step_id: row.get(0),
-        name: row.get(1),
+        name: decode_text(row.get(1), encoded),
         status: step_status_from_str(row.get::<_, String>(2).as_str()),
-        output: row.get(3),
-        error: row.get(4),
+        output: row.get::<_, Option<_>>(3).map(|v| decode_json(v, encoded)),
+        error: row.get::<_, Option<_>>(4).map(|v| decode_text(v, encoded)),
         started_at: row.get::<_, Option<i64>>(5).map(stamp),
         completed_at: row.get::<_, Option<i64>>(6).map(stamp),
         duration_ms: row.get::<_, Option<i64>>(7).map(|v| v.max(0) as u64),
@@ -944,6 +1285,193 @@ mod tests {
             cancel_reason: None,
             consumed_events: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stored_text_round_trips() {
+        for text in [
+            "",
+            "plain",
+            "a\0b",
+            "\0\0",
+            "\u{FDD0}",
+            "\u{FDD0}0\0\u{FDD0}1",
+            "\u{FDD0}nul:a",
+            "\u{FDD0}nul:\0",
+        ] {
+            let stored = encode_text(text);
+            assert!(!stored.contains('\0'));
+            assert_eq!(decode_text(stored.into_owned(), true), text);
+            // A row that an older server stored.
+            assert_eq!(decode_text(text.into(), false), text);
+        }
+        assert_eq!(encode_text("\u{FDD0}0"), "\u{FDD0}0");
+        assert!(matches!(encode_text("plain"), Cow::Borrowed(_)));
+        let json = serde_json::json!({ "k\0": ["a\0", { "b": "\u{FDD0}0" }], "n": 1.5 });
+        let stored = encode_json(&json).0.into_owned();
+        assert!(!stored.to_string().contains("\\u0000"));
+        assert_eq!(decode_json(stored, true), json);
+        assert_eq!(decode_json(json.clone(), false), json);
+        assert!(matches!(
+            encode_json(&serde_json::json!([1])).0,
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// What a 0.22.110 server runs to take a run.
+    fn old_server_takes(pool: &PgPool, id: &str) -> bool {
+        pool.with_client(|client| {
+            client.execute(
+                "UPDATE _pylon_workflows
+                 SET lease_owner='old',lease_token='old',
+                     lease_expires_at=EXTRACT(EPOCH FROM clock_timestamp())::BIGINT+30
+                 WHERE id=$1 AND (lease_token IS NULL OR
+                     lease_expires_at < EXTRACT(EPOCH FROM clock_timestamp())::BIGINT)",
+                &[&id],
+            )
+        })
+        .unwrap()
+            == 1
+    }
+
+    #[test]
+    fn a_run_of_an_older_server_reads_back_unchanged() {
+        let Some(pool) = test_pool() else {
+            return;
+        };
+        let id = format!("wf_{}", pylon_cluster::new_instance_id());
+        let store = PgWorkflowStore::open(Arc::clone(&pool), "new".into()).unwrap();
+        let text = "\u{FDD0}0\u{FDD0}1";
+        let input = serde_json::json!({ text: [text] });
+        // The columns that 0.22.110 writes.
+        pool.with_client(|client| {
+            client.execute(
+                "INSERT INTO _pylon_workflows (id,name,input,status,output,error,created_at,
+                     waiting_for,key,cancel_reason)
+                 VALUES ($1,$2,$3,'WaitingForEvent',$3,$2,1,$2,$1::TEXT || $2::TEXT,$2)",
+                &[&id, &text, &input],
+            )?;
+            client.execute(
+                "INSERT INTO _pylon_workflow_steps
+                     (workflow_id,step_index,step_id,name,status,output,error)
+                 VALUES ($1,0,'s',$2,'Completed',$3,$2)",
+                &[&id, &text, &input],
+            )?;
+            client.execute(
+                "INSERT INTO _pylon_workflow_events (workflow_id,event,data,received_at)
+                 VALUES ($1,$2,$3,1)",
+                &[&id, &text, &input],
+            )
+        })
+        .unwrap();
+        let check = |waits: bool| {
+            let run = store.load(&id).unwrap().unwrap();
+            assert_eq!(run.name, text);
+            assert_eq!((&run.input, run.output.as_ref()), (&input, Some(&input)));
+            for value in [&run.error, &run.cancel_reason] {
+                assert_eq!(value.as_deref(), Some(text));
+            }
+            assert_eq!(run.key.as_deref(), Some(&*format!("{id}{text}")));
+            assert_eq!(run.waiting_for.is_some(), waits);
+            assert_eq!(run.steps[0].name, text);
+            assert_eq!(run.steps[0].output.as_ref(), Some(&input));
+            assert_eq!(run.pending_events[0].event, text);
+            assert_eq!(run.pending_events[0].data, input);
+            run
+        };
+        let mut run = check(true);
+        // Saved by this server, it still reads the same, here and there.
+        store.save(&run).unwrap();
+        check(true);
+        assert!(store.has_due_work(&id, 2).unwrap());
+        assert!(old_server_takes(&pool, &id));
+        assert!(!store.try_acquire(&id, "new", 30).unwrap());
+        assert!(store.release(&id, "old").unwrap());
+        // With a NUL in it, too.
+        run.waiting_for = None;
+        run.steps.push(StepResult {
+            name: "\0".into(),
+            ..run.steps[0].clone()
+        });
+        store.save(&run).unwrap();
+        assert_eq!(check(false).steps[1].name, "\0");
+        store.cancel(&id, Some("x"), 1).unwrap();
+        assert_eq!(check_reason(&store, &id), "x");
+    }
+
+    fn check_reason(store: &PgWorkflowStore, id: &str) -> String {
+        store.load(id).unwrap().unwrap().cancel_reason.unwrap()
+    }
+
+    #[test]
+    fn an_older_server_does_not_take_a_run_that_it_cannot_read() {
+        let Some(pool) = test_pool() else {
+            return;
+        };
+        let store = PgWorkflowStore::open(Arc::clone(&pool), "new".into()).unwrap();
+        let new_run = || {
+            let mut run = test_workflow(format!("wf_{}", pylon_cluster::new_instance_id()));
+            run.status = WorkflowStatus::Pending;
+            run
+        };
+        let nul = serde_json::json!("a\0");
+        // Only this server takes it: free, leased, after a crash, released.
+        let only_here = |id: &str| {
+            assert!(!old_server_takes(&pool, id));
+            assert!(store.try_acquire(id, "t1", 30).unwrap());
+            assert!(!store.try_acquire(id, "t2", 30).unwrap());
+            assert!(store.heartbeat(id, "t1", 30).unwrap());
+            assert!(!old_server_takes(&pool, id));
+            assert!(!store.try_acquire(id, "t2", 30).unwrap());
+            assert!(store.heartbeat(id, "t1", 0).unwrap());
+            std::thread::sleep(Duration::from_millis(1100));
+            assert!(!old_server_takes(&pool, id));
+            assert!(store.try_acquire(id, "t2", 30).unwrap());
+            assert!(store.release(id, "t2").unwrap());
+            assert!(!old_server_takes(&pool, id));
+            assert!(store.try_acquire(id, "t3", 30).unwrap());
+        };
+
+        // The value is there from the start.
+        let mut run = new_run();
+        run.input = nul.clone();
+        store.insert_new(&run).unwrap();
+        only_here(&run.id);
+
+        // A step gives the value.
+        let mut run = new_run();
+        store.insert_new(&run).unwrap();
+        assert!(store.try_acquire(&run.id, "t0", 30).unwrap());
+        run.steps[0].output = Some(nul.clone());
+        store.save_owned(&run, "t0").unwrap();
+        assert!(!store.try_acquire(&run.id, "t1", 30).unwrap());
+        assert!(store.release(&run.id, "t0").unwrap());
+        only_here(&run.id);
+
+        // An event brings the value.
+        let run = new_run();
+        store.insert_new(&run).unwrap();
+        assert!(store.try_acquire(&run.id, "t0", 30).unwrap());
+        store.push_event(&run.id, "e", &nul, 10).unwrap();
+        assert!(!store.try_acquire(&run.id, "t1", 30).unwrap());
+        assert!(store.release(&run.id, "t0").unwrap());
+        only_here(&run.id);
+        assert_eq!(
+            store.load(&run.id).unwrap().unwrap().pending_events[0].data,
+            nul
+        );
+
+        // While an older server runs it, such an event is refused.
+        let run = new_run();
+        store.insert_new(&run).unwrap();
+        assert!(old_server_takes(&pool, &run.id));
+        assert!(store.push_event(&run.id, "e", &nul, 10).is_err());
+        store
+            .push_event(&run.id, "e", &serde_json::json!("a"), 10)
+            .unwrap();
+        assert!(store.release(&run.id, "old").unwrap());
+        store.push_event(&run.id, "e", &nul, 10).unwrap();
+        only_here(&run.id);
     }
 
     struct CountingReads<'a> {
@@ -1126,7 +1654,7 @@ mod tests {
                 _: &str,
                 params: &[&(dyn postgres::types::ToSql + Sync)],
             ) -> Result<u64, postgres::Error> {
-                let rows = params.len() / 11;
+                let rows = params.len() / 12;
                 self.0.push(rows);
                 Ok(rows as u64)
             }
@@ -1212,8 +1740,9 @@ mod tests {
         );
         let mut bad = workflow.clone();
         bad.output = Some(serde_json::json!("must roll back"));
-        bad.steps[STEP_BATCH_ROWS].name = "invalid\0text".into();
-        assert!(store.save(&bad).is_err());
+        // The engine makes step ids, so they are not encoded.
+        bad.steps[STEP_BATCH_ROWS].step_id = "invalid\0text".into();
+        assert!(store.save(&bad).unwrap_err().refused);
         assert_eq!(
             serde_json::to_value(store.load(&id).unwrap().unwrap()).unwrap(),
             serde_json::to_value(&original).unwrap()

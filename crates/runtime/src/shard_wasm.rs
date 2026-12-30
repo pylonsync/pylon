@@ -1375,6 +1375,20 @@ impl SimState for WasmSim {
         inner.status(status, "pylon_apply_input")
     }
 
+    fn tick_time(&self) -> Option<pylon_realtime::TickTime> {
+        let inner = self.inner.borrow();
+        let state = inner.store.data();
+        Some(pylon_realtime::TickTime {
+            // The previous operation's time does not count for the tick.
+            used: if inner.in_tick {
+                state.spent
+            } else {
+                Duration::ZERO
+            },
+            budget: state.budget,
+        })
+    }
+
     fn on_message(&mut self, message: &pylon_realtime::ShardMessage) {
         let inner = self.inner.get_mut();
         let Some(m) = inner.exports.messages.clone() else {

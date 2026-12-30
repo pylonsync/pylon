@@ -42,6 +42,15 @@ Roles are checked with the `auth.hasRole("x")` / `auth.hasAnyRole("a", "b")` fun
 
 If a policy is omitted, that action is denied by default.
 
+### Answers to a denied request
+
+- A row that the caller cannot read gets the same answer as a row that does not exist: `404`, or `NOT_FOUND` for a change in `/api/sync/push`. This applies to a read, an update, a delete, and `/api/lookup`.
+- A row that the caller can read but cannot change gets `403 POLICY_DENIED`. The message does not contain the policy. The server log names it.
+- When the rule refuses the caller for every row of the entity, the answer can be `403 POLICY_DENIED`.
+- When the server cannot read the data that a rule needs, it answers `503 POLICY_CHECK_FAILED`. The client can send the request again. A change in `/api/sync/push` stays queued. A read or a write that meets a temporary database error, such as a lost connection or a timeout, gets `503` in the same way.
+- A failed policy read never hides or removes a row. A sync read stops before the row and continues from there at the next request. A live connection closes, and the client connects again and reads the changes that it missed.
+- When the server can never read the data that a rule names (for example, the rule names a field that does not exist), the rule denies the request. The server log names the cause.
+
 ## Operators
 
 The policy language is deliberately tiny. The complete operator set is:

@@ -198,6 +198,11 @@ Only server code can do this. The calling action must be `internal: true` (no cl
 
 Options: `model` (subject to the server's allowlist), `maxSteps` (default 64; reaching the cap fails the run instead of looping forever), `maxTokens`, `auth` (`"user"` default; agents require a signed-in caller so runs always have an owner; server code names one with `ctx.agents.run`), `timeout` (default 600s idle).
 
+Two options bound what a long conversation costs:
+
+- `maxInputChars` (default 32,768) is the longest `input` a client can send. Longer input fails with `AGENT_INPUT_TOO_LONG`. Input that server code passes to `ctx.agents.run` has no limit.
+- `maxHistoryChars` (default 400,000, about 100,000 tokens) is how much of the transcript goes to the model. Above it, the oldest complete turns are left out. They stay in `AgentMessage`, and the newest turn is always sent whole.
+
 `maxSteps` bounds one invocation, including the extra turns steering adds to it. The run row's `steps` counts every invocation and is not capped — read it to budget a long-lived conversation.
 
 ## Failure semantics

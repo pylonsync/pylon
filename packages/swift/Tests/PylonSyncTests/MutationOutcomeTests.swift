@@ -129,10 +129,17 @@ final class MutationOutcomeTests: XCTestCase {
 
     func testWipeFailsAWaitingWrite() async throws {
         let queue = MutationQueue()
-        let id = await queue.add(ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        let id = await queue.add(
+            ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]), owner: "u1", ownerKnown: true)
+        // Its owner is not known: it stays queued, and its caller goes on.
+        let kept = await queue.add(ClientChange(entity: "Note", row_id: "n2", kind: .insert, data: [:]))
         async let wait: Void = queue.waitForOutcome(id)
+        async let keptWait: Void = queue.waitForOutcome(kept)
         try await Task.sleep(nanoseconds: 20_000_000)
         await queue.wipeAll()
+        try await keptWait
+        let left = await queue.all().map(\.id)
+        XCTAssertEqual(left, [kept])
         do {
             try await wait
             XCTFail("a discarded write must fail its waiter")

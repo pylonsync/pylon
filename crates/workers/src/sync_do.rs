@@ -28,6 +28,13 @@
 //!   A push carries it, and a push from a lower run than the highest one
 //!   accepted is refused with 410: a stopped server's last batch cannot
 //!   replace the server that started after it.
+//! - `POST /sync/end` (machine, HMAC) — `{"app":…, "users":[…],
+//!   "at_ms":…}`. The access of these users changed: a sign-out, a revoked
+//!   session or key, a changed role. Closes their client sockets with 4401
+//!   and refuses auth blobs issued at or before `at_ms`.
+//! - `POST /sync/redact` (machine, HMAC) — `{"app":…}`. A user was
+//!   purged: drops the row data of every stored event. Clients that are
+//!   behind get 4410 and pull from the server.
 //! - `POST /sync/push` (machine, HMAC) — `{"events":[ChangeEvent…]}`
 //!   with RAW `data`/`prev_data`. Delivered in number order, filtered per
 //!   subscriber, then kept in the ring ([`DeliveryOrder`]). An event above
@@ -47,8 +54,8 @@
 //!   Pylon Cloud transport for changes, presence, sessions, and CRDT frames.
 //!
 //! Auth blobs expire (default 15 min): the fan-out path closes expired
-//! sockets with 4401 so clients re-handshake against the machine —
-//! that's the staleness bound on revoked roles.
+//! sockets with 4401 so clients re-handshake against the machine. That
+//! bounds the access of a user whose `/sync/end` did not arrive.
 //!
 //! Everything here is async with ZERO `block_on` — `block_on` on
 //! wasm32 can't yield to the JS event loop and hangs at runtime even
@@ -65,11 +72,11 @@ use worker::{
 };
 
 use crate::relay_core::{
-    cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, parse_pending_key,
-    pending_key, run_is_replaced, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
-    CLUSTER_RING_CAPACITY, RING_CAPACITY,
+    cluster_event_key, ended_key, event_key, parse_cluster_event_key, parse_event_key,
+    parse_pending_key, pending_key, run_is_replaced, Admitted, ClusterRing, DeliveryOrder,
+    EndedAccess, EventRing, RelayFilter, CLUSTER_RING_CAPACITY, ENDED_KEY_PREFIX, RING_CAPACITY,
 };
-use pylon_auth::relay_blob::RelayAuthClaims;
+use pylon_auth::relay_blob::{AccessEnd, RelayAuthClaims};
 use pylon_cluster::{Envelope, RelayFrame};
 use pylon_sync::ChangeEvent;
 
@@ -77,6 +84,9 @@ use pylon_sync::ChangeEvent;
 const CLOSE_TOKEN_EXPIRED: u16 = 4401;
 const CLOSE_RESYNC_REQUIRED: u16 = 4410;
 const CLOSE_CLUSTER_RESYNC_REQUIRED: u16 = 4411;
+/// Reason sent with [`CLOSE_TOKEN_EXPIRED`] when `POST /sync/end` ended the
+/// access behind a socket.
+const ACCESS_CHANGED: &str = "the access of this user changed";
 /// The server does not use the relay for this app: sync over its socket.
 const CLOSE_RELAY_DISABLED: u16 = 4409;
 
@@ -129,6 +139,9 @@ pub struct PylonSync {
     /// storage under `conn:<id>` so a wake can re-resolve a socket.
     conns: RefCell<HashMap<String, RelayAuthClaims>>,
     conn_counter: RefCell<u32>,
+    /// When each user's access last changed (`POST /sync/end`), stored
+    /// under `end:{user}`.
+    ended: RefCell<EndedAccess>,
     hydrated: RefCell<bool>,
     /// The app's server has disabled the relay (`POST /sync/disable`).
     disabled: RefCell<bool>,
@@ -153,6 +166,7 @@ impl DurableObject for PylonSync {
             cluster_ring: RefCell::new(ClusterRing::default()),
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
+            ended: RefCell::new(EndedAccess::default()),
             hydrated: RefCell::new(false),
             disabled: RefCell::new(false),
             manifest_digest: RefCell::new(None),
@@ -167,7 +181,9 @@ impl DurableObject for PylonSync {
         match (method, path.as_str()) {
             (Method::Post, "/sync/manifest") => self.handle_manifest(&mut req).await,
             (Method::Post, "/sync/disable") => self.handle_disable(&mut req).await,
+            (Method::Post, "/sync/end") => self.handle_end(&mut req).await,
             (Method::Post, "/sync/run") => self.handle_run(&mut req).await,
+            (Method::Post, "/sync/redact") => self.handle_redact(&mut req).await,
             (Method::Post, "/sync/push") => self.handle_push(&mut req).await,
             (Method::Post, "/sync/cluster/push") => self.handle_cluster_push(&mut req).await,
             (Method::Get, "/sync/cluster/ws") => self.handle_cluster_ws(&req).await,
@@ -210,6 +226,10 @@ impl DurableObject for PylonSync {
                 if let Some(claims) = self.claims_for(&ws).await {
                     if claims.exp <= now_secs() {
                         let _ = ws.close(Some(CLOSE_TOKEN_EXPIRED), Some("relay token expired"));
+                        return Ok(());
+                    }
+                    if self.ended.borrow().refuses(&claims) {
+                        let _ = ws.close(Some(CLOSE_TOKEN_EXPIRED), Some(ACCESS_CHANGED));
                         return Ok(());
                     }
                     self.replay_since(&ws, &claims, since);
@@ -315,6 +335,7 @@ impl PylonSync {
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
         let conns: RefCell<Vec<(String, RelayAuthClaims)>> = RefCell::new(Vec::new());
+        let ended: RefCell<Vec<(String, u64)>> = RefCell::new(Vec::new());
         map.for_each(&mut |value, key| {
             let Some(key_str) = key.as_string() else {
                 return;
@@ -371,6 +392,10 @@ impl PylonSync {
                         cluster_frames.borrow_mut().push(frame);
                     }
                 }
+            } else if let Some(user) = key_str.strip_prefix(ENDED_KEY_PREFIX) {
+                if let Ok(at) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    ended.borrow_mut().push((user.to_string(), at));
+                }
             } else if let Some(id) = key_str.strip_prefix("conn:") {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
                     if let Ok(claims) = serde_json::from_str::<RelayAuthClaims>(&s) {
@@ -399,6 +424,7 @@ impl PylonSync {
         *self.retired_epochs.borrow_mut() = retired_epochs.into_inner();
         *self.run_next.borrow_mut() = run_next.into_inner();
         *self.run.borrow_mut() = run.into_inner();
+        *self.ended.borrow_mut() = EndedAccess::hydrate(ended.into_inner());
         let mut storage = self.state.storage();
         for seq in obsolete {
             storage.delete(&pending_key(seq)).await?;
@@ -617,6 +643,116 @@ impl PylonSync {
         };
         self.state.storage().put(RUN_NEXT_KEY, run + 1).await?;
         Response::from_json(&serde_json::json!({ "run": run }))
+    }
+
+    /// End the access of the named users: close their client sockets and
+    /// refuse the auth blobs issued up to now. A client that may still
+    /// connect gets a new blob from the server.
+    async fn handle_end(&self, req: &mut Request) -> Result<Response> {
+        let app = routed_app(req);
+        let body = match self.verified_body(req, &app).await {
+            Ok(b) => b,
+            Err(resp) => return Ok(resp),
+        };
+        let end: AccessEnd = match serde_json::from_str(&body) {
+            Ok(e) => e,
+            Err(e) => return Response::error(format!("bad end payload: {e}"), 400),
+        };
+        if end.app != app {
+            return Response::error("end app mismatch", 403);
+        }
+        let now_ms = Date::now().as_millis();
+        // In memory before the first await, so a handshake that runs during
+        // the storage writes is refused.
+        let moved = self
+            .ended
+            .borrow_mut()
+            .record(&end.users, end.at_ms, now_ms);
+        let mut closed = 0usize;
+        for ws in self.state.get_websockets() {
+            let Some(id) = conn_id_of(&self.state, &ws) else {
+                continue;
+            };
+            let refused = self
+                .conns
+                .borrow()
+                .get(&id)
+                .is_some_and(|claims| self.ended.borrow().refuses(claims));
+            if refused {
+                let _ = ws.close(Some(CLOSE_TOKEN_EXPIRED), Some(ACCESS_CHANGED));
+                self.conns.borrow_mut().remove(&id);
+                closed += 1;
+            }
+        }
+        let pruned = self.ended.borrow_mut().prune(now_ms);
+        let mut storage = self.state.storage();
+        for (user, at_ms) in moved {
+            storage.put(&ended_key(&user), at_ms).await?;
+        }
+        for user in pruned {
+            storage.delete(&ended_key(&user)).await?;
+        }
+        Response::from_json(&serde_json::json!({ "ok": true, "closed": closed }))
+    }
+
+    /// Drop the row data this relay stores. The server's log is the only
+    /// place that knows which events hold a purged user's data, and it still
+    /// has every other event, so the relay keeps none.
+    async fn handle_redact(&self, req: &mut Request) -> Result<Response> {
+        let app = routed_app(req);
+        let body = match self.verified_body(req, &app).await {
+            Ok(b) => b,
+            Err(resp) => return Ok(resp),
+        };
+        #[derive(serde::Deserialize)]
+        struct Redact {
+            #[serde(default)]
+            app: String,
+        }
+        let redact: Redact = match serde_json::from_str(&body) {
+            Ok(r) => r,
+            Err(e) => return Response::error(format!("bad redact payload: {e}"), 400),
+        };
+        if redact.app != app {
+            return Response::error("redact app mismatch", 403);
+        }
+        let delivered = self.order.borrow().through();
+        let held = self.order.borrow_mut().drop_held();
+        let through = self.order.borrow().through();
+        if through != delivered {
+            self.end_client_sockets("a change did not reach the relay");
+        }
+        let dropped = match through {
+            Some(through) => self.ring.borrow_mut().reset(through),
+            None => self.ring.borrow_mut().clear(),
+        };
+        let floor = self.ring.borrow().floor();
+        let frames = self.cluster_ring.borrow_mut().drop_row_data();
+        let mut storage = self.state.storage();
+        // The positions first: after a restart in between, a stored event at
+        // or below them is not delivered again.
+        if let Some(through) = through {
+            storage.put(THROUGH_KEY, through).await?;
+        }
+        storage.put(RING_FLOOR_KEY, floor).await?;
+        storage.delete(DEADLINE_KEY).await?;
+        storage.delete_alarm().await?;
+        for seq in &held {
+            storage.delete(&pending_key(*seq)).await?;
+        }
+        for seq in &dropped {
+            storage.delete(&event_key(*seq)).await?;
+        }
+        for frame in &frames {
+            let json = serde_json::to_string(frame)?;
+            storage
+                .put(&cluster_event_key(frame.relay_seq), json)
+                .await?;
+        }
+        Response::from_json(&serde_json::json!({
+            "ok": true,
+            "dropped": held.len() + dropped.len() + frames.len(),
+        }))
     }
 
     async fn handle_disable(&self, req: &mut Request) -> Result<Response> {
@@ -1139,6 +1275,12 @@ impl PylonSync {
         let Some(claims) = claims else {
             return Response::error("relay token rejected", 401);
         };
+        if self.ended.borrow().refuses(&claims) {
+            return Response::error(
+                "the access of this user changed; get a new relay token",
+                401,
+            );
+        }
 
         // Connection id: wall-millis + per-instance counter. DOs are
         // single-threaded, so two upgrades can't race the counter; a

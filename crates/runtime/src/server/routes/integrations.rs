@@ -112,6 +112,19 @@ fn client_llm_refusal(ctx: &ServerContext, authed: &AuthedRequest) -> Option<(u1
     ))
 }
 
+/// The last event of an AI stream that failed. The provider's text can name
+/// the account, the model and its quota, so it goes to the log.
+fn ai_stream_error(detail: &str) -> serde_json::Value {
+    let id = format!("{:016x}", rand::random::<u64>());
+    tracing::warn!("[ai] /api/ai/stream provider error id={id} detail={detail}");
+    serde_json::json!({"error": {
+        "code": "AI_PROVIDER_ERROR",
+        "message": "The AI provider returned an error.",
+        "type": "stream_error",
+        "request_id": id,
+    }})
+}
+
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
@@ -684,7 +697,7 @@ pub(super) fn try_handle(
                 }
             }
         }
-        let req_obj: crate::llm::LlmCompleteRequest = match serde_json::from_value(parsed) {
+        let mut req_obj: crate::llm::LlmCompleteRequest = match serde_json::from_value(parsed) {
             Ok(r) => r,
             Err(e) => {
                 let err = json_error(
@@ -710,6 +723,9 @@ pub(super) fn try_handle(
                 return None;
             }
         };
+        if !auth_ctx.is_admin {
+            client.limit_client_request(&mut req_obj);
+        }
         let (status, body) = match client.complete(req_obj) {
             Ok(resp) => (200u16, serde_json::to_string(&resp).unwrap_or_default()),
             Err(e) => {
@@ -928,41 +944,47 @@ pub(super) fn try_handle(
         // data to the client as chunks arrive from the AI provider.
         let (tx, streaming_body) = bounded_stream(FINITE_STREAM_BUFFER_CAPACITY);
 
-        // Spawn the provider request on a background thread. Each chunk
-        // is formatted as an SSE event and pushed through the channel.
-        std::thread::spawn(move || {
-            let result = proxy.stream_completion(&messages, &mut |chunk| {
-                let sse = format!(
-                    "data: {}
+        let Some(slot) = stream_limiter.acquire(dispatch_peer_ip).map(Arc::new) else {
+            let body = json_error(
+                "STREAM_OVERLOADED",
+                "Server is at its streaming concurrency cap. Retry shortly.",
+            );
+            let resp = with_security_headers(
+                Response::from_string(&body)
+                    .with_status_code(503u16)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
+            );
+            let _ = request.respond(resp);
+            mt.record_request("POST", 503);
+            return None;
+        };
 
-",
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {"content": chunk}}]
-                    })
-                );
-                let _ = tx.send(sse.into_bytes());
+        // Spawn the provider request on a background thread. Each chunk
+        // is formatted as an SSE event and pushed through the channel. The
+        // thread holds the stream slot too: the provider request can outlast
+        // the client by one read.
+        let provider_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let _slot = provider_slot;
+            let event = |value: serde_json::Value| {
+                let mut frame = Vec::new();
+                crate::sse_frame::push_data(&mut frame, value.to_string().as_bytes());
+                frame.push(b'\n');
+                frame
+            };
+            let result = proxy.stream_completion(&messages, &mut |chunk| {
+                tx.send(event(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": chunk}}]
+                })))
+                .is_ok()
             });
 
             // Send a final event indicating completion or error.
-            match result {
-                Ok(_) => {
-                    let _ = tx.send(
-                        b"data: [DONE]
-
-"
-                        .to_vec(),
-                    );
-                }
-                Err(e) => {
-                    let err_event = format!(
-                        "data: {}
-
-",
-                        serde_json::json!({"error": {"message": e, "type": "stream_error"}})
-                    );
-                    let _ = tx.send(err_event.into_bytes());
-                }
-            }
+            let _ = tx.send(match result {
+                Ok(()) => b"data: [DONE]\n\n".to_vec(),
+                Err(e) => event(ai_stream_error(&e)),
+            });
             // tx is dropped here, which causes StreamingBody::read to return 0 (EOF).
         });
 
@@ -982,30 +1004,36 @@ pub(super) fn try_handle(
             None, // unknown content length = chunked transfer
             None,
         ));
-        if let Err(request) = spawn_streaming_response(
+        stream_response_with_slot(
             request,
             response,
-            &stream_limiter,
-            dispatch_peer_ip,
+            slot,
             Arc::clone(mt),
             "POST".to_string(),
             200,
-        ) {
-            let body = json_error(
-                "STREAM_OVERLOADED",
-                "Server is at its streaming concurrency cap. Retry shortly.",
-            );
-            let resp = with_security_headers(
-                Response::from_string(&body)
-                    .with_status_code(503u16)
-                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-                    .with_header(Header::from_bytes("Retry-After", "1").unwrap()),
-            );
-            let _ = request.respond(resp);
-            mt.record_request("POST", 503);
-        }
+        );
         return None;
     }
 
     Some(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_stream_error;
+
+    #[test]
+    fn a_failed_ai_stream_does_not_show_the_provider_text() {
+        let event = ai_stream_error("org-acme exceeded its quota for model-x");
+        assert_eq!(event["error"]["code"], "AI_PROVIDER_ERROR");
+        assert_eq!(
+            event["error"]["request_id"].as_str().map(str::len),
+            Some(16)
+        );
+        let text = event.to_string();
+        assert!(
+            !text.contains("acme") && !text.contains("model-x"),
+            "{text}"
+        );
+    }
 }

@@ -47,26 +47,41 @@ pub fn signing_secret() -> &'static [u8] {
             }
         }
         let path = std::path::Path::new(".pylon").join("file-url-secret");
-        if let Ok(existing) = std::fs::read(&path) {
-            if existing.len() >= 32 {
-                return existing;
-            }
-        }
-        let fresh: Vec<u8> = {
-            use ring::rand::SecureRandom;
-            let mut buf = vec![0u8; 32];
-            // Fill errors only on catastrophic RNG failure; fall back to a
-            // time-derived value rather than a fixed one.
-            if ring::rand::SystemRandom::new().fill(&mut buf).is_err() {
-                buf = format!("{:?}", std::time::SystemTime::now()).into_bytes();
-            }
-            buf
-        };
-        if std::fs::create_dir_all(".pylon").is_ok() && std::fs::write(&path, &fresh).is_ok() {
-            let _ = pylon_kernel::secret_file::restrict_to_owner(&path);
-        }
-        fresh
+        stored_secret(&path).unwrap_or_else(|e| {
+            tracing::error!(
+                "[files] the secret for signed file URLs could not be stored at {}: {e}. Signed URLs stop working when the server restarts. Set PYLON_JWT_SECRET, or make the directory writable.",
+                path.display()
+            );
+            random_secret()
+        })
     })
+}
+
+const SECRET_BYTES: usize = 32;
+
+fn stored_secret(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use pylon_kernel::secret_file;
+    let stored = secret_file::load_or_create(path, || Ok(random_secret()))?;
+    if let Some(e) = &stored.not_private {
+        tracing::warn!(
+            "[files] other users of this machine may be able to read {}: its permissions could not be changed: {e}. Give the file mode 0400 or 0600.",
+            path.display()
+        );
+    }
+    if stored.secret.len() >= SECRET_BYTES {
+        return Ok(stored.secret);
+    }
+    // A file cut short is too weak to sign with.
+    let fresh = random_secret();
+    secret_file::replace(path, &fresh)?;
+    Ok(fresh)
+}
+
+fn random_secret() -> Vec<u8> {
+    use rand::RngCore;
+    let mut secret = vec![0u8; SECRET_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    secret
 }
 
 fn mac_hex(secret: &[u8], asset_id: &str, exp: u64) -> String {
@@ -151,6 +166,20 @@ mod tests {
     use super::*;
 
     const SECRET: &[u8] = b"test-secret-please-ignore";
+
+    #[test]
+    fn the_stored_secret_is_kept_and_a_short_one_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".pylon").join("secret");
+        let first = stored_secret(&path).unwrap();
+        assert_eq!(first.len(), SECRET_BYTES);
+        assert_eq!(stored_secret(&path).unwrap(), first);
+        std::fs::write(&path, b"short").unwrap();
+        let second = stored_secret(&path).unwrap();
+        assert_eq!(second.len(), SECRET_BYTES);
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+        assert!(stored_secret(&path.join("below-a-file")).is_err());
+    }
 
     #[test]
     fn round_trip_verifies_until_expiry() {

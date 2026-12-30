@@ -339,17 +339,37 @@ pub fn canonical_datetime(s: &str) -> Option<String> {
 /// Generate a lex-sortable, monotonic-ish unique ID.
 ///
 /// Format: 32 hex chars of `as_nanos()` (zero-padded) followed by 8 hex chars
-/// of a per-process atomic counter. The counter prevents collisions when two
+/// of a per-process atomic counter that starts at a random number, so nobody
+/// can work out the id the server makes next. The counter prevents collisions when two
 /// inserts hit the same nanosecond and — critically — keeps order stable: an
 /// id minted at the same nanosecond is monotonically greater than the
 /// previous one. Width is fixed at 40 chars so lexicographic comparison
 /// matches creation order, which is what cursor pagination relies on.
 pub fn generate_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    use std::sync::OnceLock;
+    static COUNTER: OnceLock<AtomicU32> = OnceLock::new();
     let ts = now_epoch_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Starting in the lower half leaves two billion ids before a wrap.
+    let seq = COUNTER
+        .get_or_init(|| AtomicU32::new(random_u32() >> 1))
+        .fetch_add(1, Ordering::Relaxed);
     format!("{ts:032x}{seq:08x}")
+}
+
+/// A random number from the keys the standard library seeds its hash maps
+/// with, which come from the operating system.
+#[cfg(not(target_arch = "wasm32"))]
+fn random_u32() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    (hasher.finish() >> 32) as u32
+}
+
+/// The standard library has no random source on this target.
+#[cfg(target_arch = "wasm32")]
+fn random_u32() -> u32 {
+    (js_sys::Math::random() * f64::from(u32::MAX)) as u32
 }
 
 /// Returns true if a user-provided file ID is safe to use as a path component.
@@ -393,6 +413,35 @@ pub fn effective_query_limit(client_limit: Option<u64>) -> u64 {
     client_limit.map(|n| n.min(cap)).unwrap_or(cap)
 }
 
+/// Refuse an aggregate with more groups than [`query_max_limit`]. The query
+/// reads one group more than the limit, so a cut result is never returned as
+/// if it were complete.
+pub fn check_group_count(groups: usize) -> Result<(), String> {
+    let limit = query_max_limit();
+    if groups as u64 > limit {
+        return Err(format!(
+            "The aggregate has more than {limit} groups. Add a \"where\" or group by fewer values, or raise PYLON_QUERY_MAX_LIMIT."
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a string or key inside `value` holds the NUL character.
+/// Postgres stores it in no text or JSON column.
+pub fn holds_nul(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(map) => map.iter().any(|(k, v)| k.contains('\0') || holds_nul(v)),
+        _ => false,
+    }
+}
+
+/// Longest text a `$like` filter takes. The database compares the pattern
+/// with every row, and the cost grows with the length of the pattern.
+pub const LIKE_MAX_BYTES: usize = 1_000;
+
 /// Check the operators of one field in a query filter, such as
 /// `{ "$gt": 3, "$lt": 9 }`. Every backend's query builder calls this.
 ///
@@ -420,6 +469,11 @@ pub fn check_filter_operators(
         if let Some(expected) = expected {
             return Err(format!(
                 "\"{operator}\" in the filter on \"{field}\" takes {expected}"
+            ));
+        }
+        if operator == "$like" && value.as_str().is_some_and(|s| s.len() > LIKE_MAX_BYTES) {
+            return Err(format!(
+                "\"$like\" in the filter on \"{field}\" takes at most {LIKE_MAX_BYTES} bytes"
             ));
         }
     }
@@ -483,6 +537,7 @@ mod tests {
             serde_json::json!({ "$in": null }),
             serde_json::json!({ "$in": "a" }),
             serde_json::json!({ "$like": null }),
+            serde_json::json!({ "$like": "x".repeat(LIKE_MAX_BYTES + 1) }),
             serde_json::json!({ "$gt": 1, "nested": 2 }),
         ] {
             assert!(check(refused.clone()).is_err(), "{refused}");
@@ -491,6 +546,8 @@ mod tests {
             serde_json::json!({ "$in": [] }),
             serde_json::json!({ "$gt": 1, "$lte": null }),
             serde_json::json!({ "$not": null, "$like": "x" }),
+            serde_json::json!({ "$like": "x".repeat(LIKE_MAX_BYTES) }),
+            serde_json::json!({ "$eq": "x".repeat(LIKE_MAX_BYTES + 1) }),
         ] {
             assert!(check(accepted.clone()).is_ok(), "{accepted}");
         }
@@ -614,6 +671,19 @@ mod tests {
             s.len() >= 20,
             "now_iso must be a full RFC3339 timestamp, got {s:?}"
         );
+    }
+
+    #[test]
+    fn the_id_counter_starts_at_a_random_number_and_rises() {
+        let seq = |id: &str| u32::from_str_radix(&id[32..], 16).unwrap();
+        let (first, second) = (generate_id(), generate_id());
+        assert_eq!(first.len(), 40);
+        assert!(seq(&second) > seq(&first));
+        // Two of the three starts being equal has a chance of 1 in a billion.
+        let starts = [random_u32(), random_u32(), random_u32()];
+        assert!(starts.windows(2).all(|w| w[0] != w[1]), "{starts:?}");
+        // Other tests make at most some thousand ids in this process.
+        assert!(seq(&first) > 100_000, "the counter started near zero");
     }
 
     #[test]

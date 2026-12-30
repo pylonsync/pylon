@@ -209,3 +209,28 @@ fn short_eager_response_reader_fails_instead_of_sending_truncated_206() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn a_streaming_response_learns_that_its_client_left_with_nothing_to_send() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut stream = server
+        .recv()
+        .unwrap()
+        .into_streaming_response(StatusCode(200), vec![], None, false)
+        .unwrap();
+    let (gone_tx, gone) = std::sync::mpsc::channel();
+    stream.when_done(move || gone_tx.send(()).unwrap());
+    stream.send(b"hello").unwrap();
+    client.read_exact(&mut [0u8; 12]).unwrap();
+    assert!(gone.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(!stream.is_closed());
+
+    drop(client);
+    gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(stream.is_closed());
+}

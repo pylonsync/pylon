@@ -1,5 +1,6 @@
 //! Studio shell HTML, operator access/elevation helpers, and one-time Studio launch tickets.
 
+use crate::http_transport::{Header, Response};
 use crate::Runtime;
 
 /// The frame of the Studio pages that the server renders itself: sign in, no
@@ -248,6 +249,22 @@ mod studio_shell_path_tests {
         // `starts_with("/studio")` 404'd legitimate app pages.
         for p in ["/studios", "/studio-tour", "/studiox/y", "/", "/api/studio"] {
             assert!(!is_studio_shell_path(p), "{p} belongs to the app");
+        }
+    }
+
+    #[test]
+    fn only_the_shared_modules_may_be_cached() {
+        for p in [
+            "/studio",
+            "/studio/",
+            "/studio?tab=1",
+            "/studio/e/User",
+            "/studio/extensions.js?v=2",
+        ] {
+            assert!(super::is_private_studio_path(p), "{p}");
+        }
+        for p in ["/studio/modules/react.js", "/studios", "/"] {
+            assert!(!super::is_private_studio_path(p), "{p}");
         }
     }
 
@@ -651,10 +668,38 @@ pub(super) fn studio_no_access_html() -> String {
         r##"<div class="card">
   <h1>Studio access denied</h1>
   <p>Your account is signed in, but it is not an admin of this Pylon.</p>
-  <a class="btn" href="/studio/logout">Sign out</a>
+  <form method="POST" action="/studio/logout"><button type="submit">Sign out</button></form>
   <p class="hint">To get access, ask the person who runs this Pylon to make your account an admin.</p>
 </div>"##,
     )
+}
+
+/// The page at `GET /studio/logout`. Its form ends the session.
+pub(super) fn studio_logout_html() -> String {
+    studio_page_html(
+        "Pylon Studio &middot; sign out",
+        r##"<form class="card" method="POST" action="/studio/logout">
+  <h1>Sign out of Studio</h1>
+  <button type="submit">Sign out</button>
+</form>"##,
+    )
+}
+
+/// Security headers for a Studio reply, and `no-store`: the page names every
+/// entity, field and function of the app, so no cache may keep it.
+pub(super) fn studio_response<R: std::io::Read>(response: Response<R>) -> Response<R> {
+    crate::server::with_security_headers(response)
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+
+/// Every Studio path except `/studio/modules/`, whose files are the same for
+/// every app and hold no data.
+pub(super) fn is_private_studio_path(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url);
+    path == "/studio"
+        || path
+            .strip_prefix("/studio/")
+            .is_some_and(|rest| !rest.starts_with("modules/"))
 }
 
 /// Tiny URL-decoder for form-encoded field values.

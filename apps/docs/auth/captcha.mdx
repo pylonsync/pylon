@@ -1,6 +1,6 @@
 ---
 title: CAPTCHA
-description: "Gate magic-code send, password register, phone send-code, and magic-link send with hCaptcha, Cloudflare Turnstile, or reCAPTCHA."
+description: "Gate magic-code send, password register, password reset, phone send-code, and magic-link send with hCaptcha, Cloudflare Turnstile, or reCAPTCHA."
 ---
 
 Magic-code and password sign-in attract abuse. Bot networks spam send-code to every known email to phish, run credential-stuffing dictionaries against `/password/login`, or use up SMS quotas through `/phone/send-code`. Pylon's built-in CAPTCHA gate protects those endpoints. Set one env var pair, and Pylon blocks unauthenticated bots before they reach the rate limiter.
@@ -19,16 +19,18 @@ When `PYLON_CAPTCHA_PROVIDER` + `PYLON_CAPTCHA_SECRET` are both set, these endpo
 | --- | --- | --- |
 | `/api/auth/magic/send` | POST | Bot can send-code-spam every email in a list to phish or harvest |
 | `/api/auth/password/register` | POST | Trivial account creation → spam content / abuse fanout |
+| `/api/auth/password/reset/request` | POST | Bot can send reset mails to every email in a list |
 | `/api/auth/phone/send-code` | POST | Burns Twilio (or other SMS provider) quotas |
-| `/api/auth/magic-link/send` | POST | Same as magic/send but for password-reset links |
+| `/api/auth/magic-link/send` | POST | Same as magic/send, with a link |
 
-When the env vars are unset, Pylon skips the gate. Existing apps keep working unchanged.
+When no `PYLON_CAPTCHA_*` variable is set, Pylon skips the gate. When only some of them are set, or a value is wrong, the server does not start, and the error names the variable.
 
 ## Configuration
 
 ```bash
 PYLON_CAPTCHA_PROVIDER=hcaptcha     # hcaptcha | turnstile | cloudflare | recaptcha | google
 PYLON_CAPTCHA_SECRET=0xCAPTCHA_secret_from_provider_dashboard
+PYLON_CAPTCHA_MIN_SCORE=0.5         # optional, reCAPTCHA v3 only: 0 to 1
 ```
 
 Provider aliases:
@@ -72,6 +74,8 @@ The client-side public site key lives in your frontend; the server-side secret l
 ```
 
 For Turnstile, the form input is `cf-turnstile-response`; for reCAPTCHA it's `g-recaptcha-response`. All three map to a single `captchaToken` field in the request to Pylon.
+
+In `@pylonsync/client`, `sendMagicLink(email, captchaToken)`, `passwordRegister({ ..., captchaToken })` and `requestPasswordReset(email, captchaToken)` send the token. `<ForgotPassword captchaToken={...} />` passes it on.
 
 ## Verify behavior
 

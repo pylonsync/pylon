@@ -65,6 +65,8 @@ pub trait SessionHandoffBackend: Send + Sync {
     /// Atomic compare-and-consume: the record when it exists and has not
     /// expired, removing it in either case.
     fn take(&self, key: &str, now_unix_secs: u64) -> Option<SessionHandoff>;
+    /// Remove every record of `user_id`. Returns how many there were.
+    fn revoke_for_user(&self, user_id: &str) -> Result<usize, String>;
 }
 
 /// In-memory backend: tests, dev, and single-process deployments.
@@ -90,6 +92,13 @@ impl SessionHandoffBackend for InMemorySessionHandoffBackend {
     fn take(&self, key: &str, now_unix_secs: u64) -> Option<SessionHandoff> {
         let record = self.records.lock().unwrap().remove(key)?;
         (record.expires_at > now_unix_secs).then_some(record)
+    }
+
+    fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut records = self.records.lock().unwrap();
+        let before = records.len();
+        records.retain(|_, record| record.user_id != user_id);
+        Ok(before - records.len())
     }
 }
 
@@ -187,6 +196,13 @@ impl SessionHandoffStore {
             },
         );
         code
+    }
+
+    /// Void every code of `user_id` that was not redeemed yet. For whatever
+    /// ends all of the user's sessions: a code is a session that is about to
+    /// start.
+    pub fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+        self.backend.revoke_for_user(user_id)
     }
 
     /// Redeem `code` on a request to `request_host` (the `Host` header),
@@ -392,6 +408,9 @@ mod tests {
             fn take(&self, _key: &str, _now: u64) -> Option<SessionHandoff> {
                 None
             }
+            fn revoke_for_user(&self, _user_id: &str) -> Result<usize, String> {
+                Ok(0)
+            }
         }
         let spy = std::sync::Arc::new(Spy(Mutex::new(Vec::new())));
         struct Shared(std::sync::Arc<Spy>);
@@ -402,6 +421,9 @@ mod tests {
             fn take(&self, key: &str, now: u64) -> Option<SessionHandoff> {
                 self.0.take(key, now)
             }
+            fn revoke_for_user(&self, user_id: &str) -> Result<usize, String> {
+                self.0.revoke_for_user(user_id)
+            }
         }
         let store = SessionHandoffStore::with_backend(Box::new(Shared(spy.clone())));
         let code = store.create("u", AccountLink::default(), "a.com", "https://a.com/", None);
@@ -410,6 +432,27 @@ mod tests {
         assert_ne!(keys[0], code);
         assert_eq!(keys[0].len(), 64);
         assert!(!keys[0].contains("hoff_"));
+    }
+
+    #[test]
+    fn a_voided_code_is_refused_and_other_users_keep_theirs() {
+        let store = SessionHandoffStore::new();
+        let code = |user| {
+            store.create(
+                user,
+                AccountLink::default(),
+                "a.com",
+                "https://a.com/",
+                None,
+            )
+        };
+        let (mine, other) = (code("u_1"), code("u_2"));
+        assert_eq!(store.revoke_for_user("u_1"), Ok(1));
+        assert_eq!(
+            store.redeem(&mine, "a.com", None),
+            Err(HandoffError::Invalid)
+        );
+        assert!(store.redeem(&other, "a.com", None).is_ok());
     }
 
     #[test]

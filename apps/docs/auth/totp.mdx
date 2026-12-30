@@ -9,6 +9,7 @@ Pylon ships RFC 6238 TOTP in the binary. It works with Google Authenticator, 1Pa
 
 - **HOTP** (RFC 4226) uses SHA-1 HMAC with 6 digits. Every authenticator app implements this mode.
 - **TOTP** (RFC 6238) uses a 30-second step with a ±1 step tolerance window on verify. Codes near the rollover boundary still validate.
+- **One use per code.** Pylon accepts each code once, on every server and after a restart. For two actions in a row (for example, verify and then new backup codes), the user waits for the next code.
 - **160-bit secret**, base32-encoded for the provisioning URL.
 
 ## Endpoints
@@ -101,7 +102,7 @@ curl -X POST https://your-app/api/auth/totp/enroll \
   -d '{"code": "123456"}'
 ```
 
-The working secret stays until the user confirms the new one. `/totp/verify` accepts codes of the old secret until then, so a user who closes the page keeps their 2FA. The first code of the new secret completes the change, and the old secret stops working. The new secret expires after 1 hour, and it does not work if the old one was replaced or removed in the meantime (`409 TOTP_RACE`). Backup codes stay the same.
+The working secret stays until the user confirms the new one. `/totp/verify` accepts codes of the old secret until then, so a user who closes the page keeps their 2FA. The first code of the new secret completes the change, and the old secret stops working. The new secret expires after 1 hour, and it does not work if the old one was replaced or removed in the meantime (`409 TOTP_RACE`). Backup codes stay the same. The user's [trusted devices](/auth/trusted-devices) end.
 
 Errors:
 
@@ -140,7 +141,7 @@ Failure modes:
 | --- | --- | --- |
 | 400 | `TOTP_NOT_ENROLLED` | Call `/totp/enroll` first |
 | 401 | `AUTH_REQUIRED` | The session ended. Sign in again |
-| 401 | `INVALID_TOTP_CODE` | Wrong code (or wrong backup code) |
+| 401 | `INVALID_TOTP_CODE` | Wrong code (or wrong backup code), or a code that was used already |
 | 429 | `RATE_LIMITED` | Per-account rate limit hit; `retry_after_secs` in the response |
 | 500 | `TOTP_BAD_SECRET` | Stored seed corrupt or `PYLON_TOTP_ENCRYPTION_KEY` missing |
 | 500 | `TOTP_CONSUME_FAILED` | The store could not consume the backup code atomically |
@@ -178,7 +179,7 @@ curl -X POST https://your-app/api/auth/totp/disable \
   -d '{"code": "123456"}'
 ```
 
-Disabling requires the current code. Pylon wipes `totpSecret`, `totpVerified`, and `totpBackupCodes` from the user row.
+Disabling requires the current code. Pylon wipes `totpSecret`, `totpVerified`, and `totpBackupCodes` from the user row, and ends the user's [trusted devices](/auth/trusted-devices).
 
 ## At-rest encryption
 

@@ -5,6 +5,7 @@
 // forever, and a reload while signed out pushed the held writes as the
 // anonymous caller.
 
+import { fingerprint } from "./storage";
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test } from "bun:test";
 
@@ -180,41 +181,34 @@ describe("mutation owner", () => {
     internals.isMultiTabLeader = false;
     internals.broadcastToTabs = () => {};
     const hooks = internals.multiTabHooks();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    let started = false;
-    const realClear = persistence.clear.bind(persistence);
-    persistence.clear = async () => {
-      started = true;
-      await gate;
-      return realClear();
-    };
+    // The leader clears the storage the tabs share, never a follower: its
+    // clear could take rows the leader stored since.
+    await persistence.saveRow("Deal", "d0", { id: "d0" });
     hooks.onResetReceived(false);
-    while (!started) await new Promise((r) => setTimeout(r, 1));
     hooks.onAppliedReceived(
       [{ seq: 3, entity: "Deal", row_id: "d1", kind: "insert", data: { id: "d1" }, timestamp: "" }],
       { last_seq: 3 },
     );
-    release();
     await new Promise((r) => setTimeout(r, 50));
     expect(engine.store.list("Deal")).toHaveLength(1);
     expect(engine.getCursor().last_seq).toBe(3);
+    expect((await persistence.loadSnapshot()).entities.Deal).toEqual([{ id: "d0" }]);
     engine.stop();
     persistence.connection?.close();
   });
 
   test("an update from a follower tab keeps its session owner when forwarded", async () => {
-    const engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const engine = new SyncEngine({ baseUrl: "http://test.invalid", token: "t", persist: false, multiTab: false });
     const internals = engine as unknown as {
       isMultiTabLeader: boolean;
       broadcastToTabs: (p: unknown) => void;
-      multiTabHooks: () => { onSessionReceived: (s: unknown) => void };
+      multiTabHooks: () => { onSessionReceived: (s: unknown, mark: string) => void };
       sessionChain: Promise<void>;
     };
     internals.isMultiTabLeader = false;
     const sent: { type?: string; ops?: PendingMutation[] }[] = [];
     internals.broadcastToTabs = (p) => sent.push(p as { type?: string });
-    internals.multiTabHooks().onSessionReceived(session("uA"));
+    internals.multiTabHooks().onSessionReceived(session("uA"), fingerprint("t"));
     await internals.sessionChain;
     void engine.insert("Note", { title: "draft" });
     await new Promise((r) => setTimeout(r, 0));

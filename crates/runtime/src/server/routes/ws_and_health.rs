@@ -81,7 +81,9 @@ pub(super) fn try_handle(
                         .with_status_code(308u16)
                         .with_header(
                             Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap(),
-                        ),
+                        )
+                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+                        .with_header(Header::from_bytes("Vary", "Host, X-Forwarded-Host").unwrap()),
                 );
                 let _ = request.respond(response);
                 mt.record_request(method.as_str(), 308);
@@ -170,7 +172,7 @@ pub(super) fn try_handle(
                 machine_id,
                 address,
                 fly_replay,
-            } = host.locate(&shard_id)
+            } = crate::shard_route::locate(host.as_ref(), &shard_id, dispatch_peer_ip)
             {
                 let upgrade = request.headers().iter().any(|h| {
                     h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket")
@@ -183,15 +185,12 @@ pub(super) fn try_handle(
                     None
                 } else if upgrade {
                     match crate::shard_ws::admit_main_port(dispatch_peer_ip) {
-                        Some(g) => Some(Box::new(g)),
-                        None => {
+                        Ok(g) => Some(Box::new(g)),
+                        Err(message) => {
                             let _ = request.respond(
-                                    Response::from_string(json_error(
-                                        "TOO_MANY_CONNECTIONS",
-                                        "Too many shard connections from this address (PYLON_SHARD_WS_MAX_PER_IP)",
-                                    ))
+                                Response::from_string(json_error("TOO_MANY_CONNECTIONS", message))
                                     .with_status_code(429u16),
-                                );
+                            );
                             mt.record_request(&method_str, 429);
                             return None;
                         }
@@ -302,15 +301,13 @@ pub(super) fn try_handle(
             mt.record_request("GET", 400);
             return None;
         };
-        let Some(guard) = crate::shard_ws::admit_main_port(dispatch_peer_ip) else {
-            respond_json(
-                request,
-                429,
-                "TOO_MANY_CONNECTIONS",
-                "Too many shard connections from this address (PYLON_SHARD_WS_MAX_PER_IP)",
-            );
-            mt.record_request("GET", 429);
-            return None;
+        let guard = match crate::shard_ws::admit_main_port(dispatch_peer_ip) {
+            Ok(guard) => guard,
+            Err(message) => {
+                respond_json(request, 429, "TOO_MANY_CONNECTIONS", message);
+                mt.record_request("GET", 429);
+                return None;
+            }
         };
         let headers: Vec<(String, String)> = request
             .headers()
@@ -418,6 +415,25 @@ pub(super) fn try_handle(
                 mt.record_request("GET", 403);
                 return None;
             }
+            let slot = match ws_hub.admission().admit(&dispatch_peer_ip_str) {
+                Ok(slot) => slot,
+                Err(refused) => {
+                    let response = with_security_headers(
+                        Response::from_string(json_error(refused.code, &refused.message))
+                            .with_status_code(refused.status)
+                            .with_header(
+                                Header::from_bytes("Content-Type", "application/json").unwrap(),
+                            )
+                            .with_header(
+                                Header::from_bytes("Retry-After", refused.retry_after.to_string())
+                                    .unwrap(),
+                            ),
+                    );
+                    let _ = request.respond(response);
+                    mt.record_request("GET", refused.status);
+                    return None;
+                }
+            };
             let hub = Arc::clone(ws_hub);
             let auth = Arc::clone(ws_auth);
             let fetcher = snapshot_fetcher.clone();
@@ -436,6 +452,7 @@ pub(super) fn try_handle(
                         Some(fetcher),
                         Some(reactive),
                         Some(rooms_bridge),
+                        slot,
                     );
                 })
                 .ok();
@@ -495,21 +512,38 @@ pub(super) fn try_handle(
 
     if url == "/health/deep" && method == Method::Get {
         let uptime = start_time.elapsed().as_secs();
-        let probe = match fn_ops_ref.as_deref() {
-            Some(ops) => ops.pool.health_probe(std::time::Duration::from_secs(2)),
-            None => Ok(()), // no runtime configured = nothing to probe
-        }
-        // The database too: a pool that cannot hand out a connection
-        // fails every request while the listener still answers /health.
-        .and_then(|()| match rt.pg_shared_pool() {
-            Some(pool) => pool
-                .health_probe(std::time::Duration::from_secs(2))
-                .map_err(|e| format!("database: {e}")),
-            None => Ok(()),
+        let probe = ctx.deep_health.check(|| {
+            match fn_ops_ref.as_deref() {
+                Some(ops) => ops.pool.health_probe(std::time::Duration::from_secs(2)),
+                None => Ok(()), // no runtime configured = nothing to probe
+            }
+            // The database too: a pool that cannot hand out a connection
+            // fails every request while the listener still answers /health.
+            .and_then(|()| match rt.pg_shared_pool() {
+                Some(pool) => pool
+                    .health_probe(std::time::Duration::from_secs(2))
+                    .map_err(|e| format!("database: {e}")),
+                None => Ok(()),
+            })
         });
         let (status, runtime_status, reason) = match probe {
             Ok(()) => (200u16, "ok", String::new()),
-            Err(msg) => (503u16, "degraded", msg),
+            Err(reason) => {
+                let operator = dev_admin_open
+                    || verify_admin_or_metrics_auth(
+                        &request,
+                        admin_token.as_deref(),
+                        &cookie_config,
+                        &session_store,
+                        &account_store,
+                        runtime.as_ref(),
+                    );
+                (
+                    503u16,
+                    "degraded",
+                    deep_health::reason_for(operator, reason),
+                )
+            }
         };
         let body = serde_json::json!({
             "status": runtime_status,

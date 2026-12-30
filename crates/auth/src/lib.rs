@@ -7,6 +7,7 @@
 // the same shape so the Workers (wasm32) build of pylon-router
 // + pylon-workers ends up with the auth-flow routes returning
 // typed 503s instead of failing to compile.
+pub mod account_status;
 pub mod audit;
 pub mod code_policy;
 pub mod cookie;
@@ -20,6 +21,7 @@ pub mod relay_blob;
 pub mod scim;
 pub mod session_handoff;
 pub mod session_host;
+pub mod session_issuer;
 pub mod sms_templates;
 pub mod trusted_device;
 pub mod trusted_mint;
@@ -34,6 +36,8 @@ pub mod captcha;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod email;
 pub mod integrations;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod known_browser;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_id_token;
 #[cfg(not(target_arch = "wasm32"))]
@@ -471,7 +475,11 @@ fn resolve_bearer(
             api_keys.verify_without_touch(token)
         };
         return match verified {
-            Ok(key) => Ok(AuthContext::from_api_key(key.user_id, key.id, key.scopes)),
+            Ok(key) => {
+                require_active(sessions, &key.user_id)?;
+                Ok(AuthContext::from_api_key(key.user_id, key.id, key.scopes))
+            }
+            Err(api_key::ApiKeyVerifyError::Storage) => Err(CREDENTIAL_CHECK_FAILED),
             Err(_) => Err("INVALID_API_KEY"),
         };
     }
@@ -480,7 +488,10 @@ fn resolve_bearer(
         match (jwt_secret, jwt_issuer) {
             (Some(secret), Some(issuer)) if !secret.is_empty() => {
                 return match jwt::verify(token, secret.as_bytes(), Some(issuer)) {
-                    Ok(claims) => jwt_auth_context(claims, sessions, used).ok_or("INVALID_JWT"),
+                    Ok(claims) => {
+                        require_active(sessions, &claims.sub)?;
+                        jwt_auth_context(claims, sessions, used).ok_or("INVALID_JWT")
+                    }
                     Err(_) => Err("INVALID_JWT"),
                 };
             }
@@ -490,6 +501,22 @@ fn resolve_bearer(
     }
 
     Ok(sessions.resolve_for(Some(token), used))
+}
+
+/// What [`resolve_bearer_token`] answers when it could not read what it needs
+/// to check a credential. Nothing is known about the credential: a transport
+/// answers "try again", not "signed out".
+pub const CREDENTIAL_CHECK_FAILED: &str = "CREDENTIAL_CHECK_FAILED";
+
+/// Refuse a credential that is not a session while its account is deactivated
+/// or cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn require_active(sessions: &SessionStore, user_id: &str) -> Result<(), &'static str> {
+    match sessions.account_status(user_id) {
+        account_status::AccountStatus::Active => Ok(()),
+        account_status::AccountStatus::Deactivated => Err("ACCOUNT_DEACTIVATED"),
+        account_status::AccountStatus::Unknown => Err(CREDENTIAL_CHECK_FAILED),
+    }
 }
 
 /// The identity a verified JWT stands for, or `None` when the session it was
@@ -598,9 +625,31 @@ pub struct Session {
     /// the app's own hosts, which works on every host. See [`session_host`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_host: Option<HostBinding>,
+    /// Who made this session for the user. `None` when the user signed in.
+    /// See [`session_issuer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// The guest whose rows move to this user. It starts with
+    /// [`MERGE_PENDING`] until every row has moved: see
+    /// [`Session::merged_guest`] and [`Session::pending_guest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_guest_id: Option<String>,
 }
 
+const MERGE_PENDING: &str = "pending:";
+
 impl Session {
+    /// The guest whose rows have all moved to this user.
+    pub fn merged_guest(&self) -> Option<&str> {
+        let guest = self.merged_guest_id.as_deref()?;
+        (!guest.starts_with(MERGE_PENDING)).then_some(guest)
+    }
+
+    /// The guest whose rows still have to move to this user.
+    pub fn pending_guest(&self) -> Option<&str> {
+        self.merged_guest_id.as_deref()?.strip_prefix(MERGE_PENDING)
+    }
+
     /// Default session lifetime: 30 days.
     pub const DEFAULT_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -628,6 +677,8 @@ impl Session {
             is_guest: false,
             second_factor_at: None,
             bound_host: None,
+            issuer: None,
+            merged_guest_id: None,
         }
     }
 
@@ -1719,12 +1770,15 @@ fn url_encode(s: &str) -> String {
 /// typical internet latency.
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The most time one request can take, with its reply. A provider that sends
+/// its reply slowly does not hold the caller longer.
+const HTTP_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(not(target_arch = "wasm32"))]
 fn ureq_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(HTTP_TIMEOUT)
-        .timeout_read(HTTP_TIMEOUT)
-        .timeout_write(HTTP_TIMEOUT)
+        .timeout(HTTP_TOTAL_TIMEOUT)
         .user_agent("pylon/0.1")
         .build()
 }
@@ -2152,8 +2206,9 @@ pub struct OAuthState {
 /// Postgres backend so a restart in the middle of an OAuth handshake
 /// doesn't leave the user with "invalid state" on the callback.
 pub trait OAuthStateBackend: Send + Sync {
-    /// Persist a state record under `token`.
-    fn put(&self, token: &str, state: &OAuthState);
+    /// Persist a state record under `token`, and remove expired records that
+    /// no callback took. `Err` when the record was not stored.
+    fn put(&self, token: &str, state: &OAuthState) -> Result<(), String>;
     /// Atomic compare-and-consume: returns the stored record if the
     /// token exists and hasn't expired, then removes it. Returning
     /// `None` means either the token never existed or it has already
@@ -2181,11 +2236,12 @@ impl Default for InMemoryOAuthBackend {
 }
 
 impl OAuthStateBackend for InMemoryOAuthBackend {
-    fn put(&self, token: &str, state: &OAuthState) {
-        self.states
-            .lock()
-            .unwrap()
-            .insert(token.to_string(), state.clone());
+    fn put(&self, token: &str, state: &OAuthState) -> Result<(), String> {
+        let now = pylon_kernel::util::now_epoch_secs();
+        let mut states = self.states.lock().unwrap();
+        states.retain(|_, s| s.expires_at > now);
+        states.insert(token.to_string(), state.clone());
+        Ok(())
     }
     fn take(&self, token: &str, now_unix_secs: u64) -> Option<OAuthState> {
         let mut s = self.states.lock().unwrap();
@@ -2231,7 +2287,12 @@ impl OAuthStateStore {
     /// Caller is responsible for validating `callback_url` and
     /// `error_callback_url` against the trusted-origins allowlist
     /// BEFORE calling this — the store trusts what it's given.
-    pub fn create(&self, provider: &str, callback_url: &str, error_callback_url: &str) -> String {
+    pub fn create(
+        &self,
+        provider: &str,
+        callback_url: &str,
+        error_callback_url: &str,
+    ) -> Result<String, String> {
         self.create_with_pkce(provider, callback_url, error_callback_url, None)
     }
 
@@ -2244,7 +2305,7 @@ impl OAuthStateStore {
         callback_url: &str,
         error_callback_url: &str,
         pkce_verifier: Option<String>,
-    ) -> String {
+    ) -> Result<String, String> {
         self.create_with_binding(
             provider,
             callback_url,
@@ -2270,7 +2331,7 @@ impl OAuthStateStore {
         handoff_binding: Option<String>,
         client_binding: Option<String>,
         guest_binding: Option<String>,
-    ) -> String {
+    ) -> Result<String, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let token = generate_token();
         let now = SystemTime::now()
@@ -2287,8 +2348,8 @@ impl OAuthStateStore {
             guest_binding,
             expires_at: now + 600,
         };
-        self.backend.put(&token, &state);
-        token
+        self.backend.put(&token, &state)?;
+        Ok(token)
     }
 
     /// Validate and consume a state token. Returns the stored record
@@ -2539,9 +2600,12 @@ pub trait MagicCodeBackend: Send + Sync {
     /// Delete the code of `email` iff it is `code`. `Ok(true)` for exactly
     /// one of several callers with the same code.
     fn consume(&self, email: &str, code: &str) -> Result<bool, String>;
-    /// Persist an attempts++ on the existing record without touching
-    /// other fields.
-    fn bump_attempts(&self, email: &str);
+    /// Add one attempt to the code of `email` iff it is still `code`, has not
+    /// expired at `now` and has fewer than `max` attempts. One step.
+    /// `Ok(false)`: nothing changed.
+    fn take_attempt(&self, email: &str, code: &str, max: u32, now: u64) -> Result<bool, String>;
+    /// Delete the codes that expired at or before `now`.
+    fn purge_expired(&self, now: u64) -> Result<u64, String>;
     /// Every stored code, for the Studio "Auth tables" view.
     fn load_all(&self) -> Vec<MagicCode>;
 }
@@ -2594,10 +2658,22 @@ impl MagicCodeBackend for InMemoryMagicCodeBackend {
         codes.remove(email);
         Ok(true)
     }
-    fn bump_attempts(&self, email: &str) {
-        if let Some(c) = self.codes.lock().unwrap().get_mut(email) {
-            c.attempts = c.attempts.saturating_add(1);
-        }
+    fn take_attempt(&self, email: &str, code: &str, max: u32, now: u64) -> Result<bool, String> {
+        let mut codes = self.codes.lock().unwrap();
+        let Some(c) = codes
+            .get_mut(email)
+            .filter(|c| c.code == code && c.expires_at > now && c.attempts < max)
+        else {
+            return Ok(false);
+        };
+        c.attempts += 1;
+        Ok(true)
+    }
+    fn purge_expired(&self, now: u64) -> Result<u64, String> {
+        let mut codes = self.codes.lock().unwrap();
+        let before = codes.len();
+        codes.retain(|_, c| c.expires_at > now);
+        Ok((before - codes.len()) as u64)
     }
     fn load_all(&self) -> Vec<MagicCode> {
         self.codes.lock().unwrap().values().cloned().collect()
@@ -2771,6 +2847,19 @@ impl MagicCodeStore {
         self.backend.load_all()
     }
 
+    /// Delete expired codes. The server calls it on a timer: a code that
+    /// nobody types in stays in the backend otherwise.
+    pub fn purge_expired(&self) {
+        if let Err(e) = self.backend.purge_expired(now_secs()) {
+            tracing::warn!("[auth] removing expired sign-in codes failed: {e}");
+        }
+    }
+
+    /// The limits and the durable ledger behind this store.
+    pub fn guard(&self) -> &code_policy::CodeGuard {
+        &self.guard
+    }
+
     /// Forget the live code of `email`.
     pub fn discard(&self, email: &str) {
         self.backend.remove(email);
@@ -2842,7 +2931,14 @@ impl MagicCodeStore {
             attempts: stored.attempts,
         };
         let source = code_policy::source_of(peer_ip);
-        match self.guard.guess(key, source.as_deref(), live, &code, now) {
+        let take_attempt = || {
+            self.backend
+                .take_attempt(slot, &stored.code, MAX_ATTEMPTS, now)
+        };
+        match self
+            .guard
+            .guess(key, source.as_deref(), live, &code, now, take_attempt)
+        {
             Guess::Correct => match self.backend.consume(slot, &code) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(MagicCodeError::NotFound),
@@ -2852,15 +2948,11 @@ impl MagicCodeStore {
                 }
             },
             Guess::Refused => Err(MagicCodeError::TooManyAttempts),
-            Guess::Wrong { counted } => {
-                if counted {
-                    self.backend.bump_attempts(slot);
-                    if stored.attempts + 1 >= MAX_ATTEMPTS {
-                        return Err(MagicCodeError::TooManyAttempts);
-                    }
-                }
-                Err(MagicCodeError::BadCode)
+            Guess::Failed => Err(MagicCodeError::Storage),
+            Guess::Wrong { counted } if counted && stored.attempts + 1 >= MAX_ATTEMPTS => {
+                Err(MagicCodeError::TooManyAttempts)
             }
+            Guess::Wrong { .. } => Err(MagicCodeError::BadCode),
         }
     }
 }
@@ -2898,6 +2990,8 @@ pub enum SessionChange {
     SecondFactor(u64),
     /// Another user, who has not proved a second factor.
     User(String),
+    /// The guest whose rows moved to the user of the session.
+    MergedGuest(String),
 }
 
 impl SessionChange {
@@ -2910,6 +3004,7 @@ impl SessionChange {
                 session.user_id = user_id.clone();
                 session.second_factor_at = None;
             }
+            Self::MergedGuest(guest_id) => session.merged_guest_id = Some(guest_id.clone()),
         }
     }
 }
@@ -2965,6 +3060,17 @@ pub trait SessionBackend: Send + Sync {
     /// [`rotate`](Self::rotate) at the same time either finds no row, or its
     /// new row is removed here.
     fn remove_by_id(&self, user_id: &str, id: &str) -> Result<Option<String>, String>;
+    /// Remove the sessions whose [`Session::issuer`] is `issuer`. Returns the
+    /// token and the user id of each. Backends override it with one statement.
+    fn remove_issued_by(&self, issuer: &str) -> Result<Vec<(String, String)>, String> {
+        let mut removed = Vec::new();
+        for session in self.load_all()? {
+            if session.issuer.as_deref() == Some(issuer) && self.remove(&session.token)? {
+                removed.push((session.token, session.user_id));
+            }
+        }
+        Ok(removed)
+    }
     /// Remove several sessions. Backends override it with one statement;
     /// the default removes them one at a time.
     fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
@@ -3082,6 +3188,8 @@ pub struct SessionStore {
     tenant_check: std::sync::RwLock<Option<TenantMembershipCheck>>,
     /// See [`SessionStore::set_tenant_host_lookup`].
     tenant_hosts: std::sync::RwLock<Option<TenantHostLookup>>,
+    /// See [`SessionStore::set_account_check`].
+    account_check: std::sync::RwLock<Option<account_status::AccountCheck>>,
 }
 
 /// `(tenant_id, user_id) -> is a member`. The runtime installs one backed by
@@ -3121,6 +3229,7 @@ impl SessionStore {
             end_listeners: Mutex::new(Vec::new()),
             tenant_check: std::sync::RwLock::new(None),
             tenant_hosts: std::sync::RwLock::new(None),
+            account_check: std::sync::RwLock::new(None),
         }
     }
 
@@ -3222,12 +3331,13 @@ impl SessionStore {
     /// everywhere either removes the new session with the rest, or has
     /// already removed the parent by then.
     pub fn create_from(&self, parent: &str) -> Option<Session> {
-        let started_by = self.get_stored(parent)?;
+        let started_by = self.get_current(parent)?;
         let user_id = started_by.user_id;
         let mut session = self.store_new(Session {
             second_factor_at: started_by.second_factor_at,
             created_at: started_by.created_at,
             bound_host: started_by.bound_host,
+            issuer: started_by.issuer,
             ..Session::with_lifetime(user_id.clone(), self.default_lifetime_secs)
         });
         let parent = self.get_stored(parent).filter(|p| p.user_id == user_id);
@@ -3282,7 +3392,7 @@ impl SessionStore {
     pub fn get(&self, token: &str) -> Option<Session> {
         self.cached(token)
             .or_else(|| self.get_stored(token))
-            .map(|session| self.with_checked_tenant(session))
+            .and_then(|session| self.usable(session))
     }
 
     /// [`SessionStore::get`] that always reads the stored session. For a
@@ -3290,7 +3400,7 @@ impl SessionStore {
     /// credential to its user.
     pub fn get_current(&self, token: &str) -> Option<Session> {
         self.get_stored(token)
-            .map(|session| self.with_checked_tenant(session))
+            .and_then(|session| self.usable(session))
     }
 
     /// Look up a session of `user_id` by its [`Session::id`].
@@ -3408,6 +3518,13 @@ impl SessionStore {
         None
     }
 
+    /// The session as a caller may use it now, or `None` when its account is
+    /// deactivated. While the account cannot be read the session works: a
+    /// deactivation removes the stored sessions as well.
+    fn usable(&self, session: Session) -> Option<Session> {
+        (!self.is_deactivated(&session)).then(|| self.with_checked_tenant(session))
+    }
+
     /// The active tenant was checked when it was selected, but membership
     /// can end afterwards. Check it on every lookup, outside the sessions
     /// lock (the check reads the database), and hand back the session
@@ -3483,7 +3600,7 @@ impl SessionStore {
             let Some(old) = self.get_stored(old_token) else {
                 return Ok(None);
             };
-            if !self.accepts(&old, used) {
+            if !self.accepts(&old, used) || self.is_deactivated(&old) {
                 return Ok(None);
             }
             if let Some(refreshed) = self.replace(&old, used)? {
@@ -3513,6 +3630,8 @@ impl SessionStore {
             second_factor_at: old.second_factor_at,
             created_at: old.created_at,
             bound_host: old.bound_host.clone().or_else(|| self.binding_for(used)),
+            issuer: old.issuer.clone(),
+            merged_guest_id: old.merged_guest_id.clone(),
             ..Session::with_lifetime(old.user_id.clone(), self.default_lifetime_secs)
         };
         // Only the caller that replaces the old row keeps the new session.
@@ -3534,6 +3653,7 @@ impl SessionStore {
                 new.device = stored.device.clone();
                 new.tenant_id = stored.tenant_id.clone();
                 new.second_factor_at = stored.second_factor_at;
+                new.merged_guest_id = stored.merged_guest_id.clone();
             }
             cache.remove(old_token);
             // A revocation by id may already have removed the new token.
@@ -3703,6 +3823,19 @@ impl SessionStore {
     /// when it has ended.
     pub fn mark_second_factor(&self, token: &str) -> Result<bool, String> {
         self.change(token, SessionChange::SecondFactor(now_secs()))
+    }
+
+    /// Record that the rows of the guest `guest_id` are about to move to the
+    /// user of this session. `Ok(false)` when the session is gone.
+    pub fn mark_pending_guest(&self, token: &str, guest_id: &str) -> Result<bool, String> {
+        let pending = format!("{MERGE_PENDING}{guest_id}");
+        self.change(token, SessionChange::MergedGuest(pending))
+    }
+
+    /// Record that the rows of the guest `guest_id` moved to the user of this
+    /// session. `Ok(false)` when the session is gone.
+    pub fn mark_merged_guest(&self, token: &str, guest_id: &str) -> Result<bool, String> {
+        self.change(token, SessionChange::MergedGuest(guest_id.to_string()))
     }
 
     /// Switch the session's active tenant (organization). `None` clears it.
@@ -4849,8 +4982,17 @@ mod tests {
             fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
                 self.0.consume(email, code)
             }
-            fn bump_attempts(&self, email: &str) {
-                self.0.bump_attempts(email)
+            fn take_attempt(
+                &self,
+                email: &str,
+                code: &str,
+                max: u32,
+                now: u64,
+            ) -> Result<bool, String> {
+                self.0.take_attempt(email, code, max, now)
+            }
+            fn purge_expired(&self, now: u64) -> Result<u64, String> {
+                self.0.purge_expired(now)
             }
             fn load_all(&self) -> Vec<MagicCode> {
                 self.0.load_all()
@@ -5935,7 +6077,9 @@ mod tests {
     #[test]
     fn oauth_state_store_create_and_validate() {
         let store = OAuthStateStore::new();
-        let token = store.create("google", "https://app/cb", "https://app/login");
+        let token = store
+            .create("google", "https://app/cb", "https://app/login")
+            .unwrap();
         let rec = store.validate(&token, "google").expect("valid first time");
         assert_eq!(rec.callback_url, "https://app/cb");
         assert_eq!(rec.error_callback_url, "https://app/login");
@@ -5946,7 +6090,9 @@ mod tests {
     #[test]
     fn oauth_state_store_wrong_provider_rejected() {
         let store = OAuthStateStore::new();
-        let token = store.create("google", "https://app/cb", "https://app/cb");
+        let token = store
+            .create("google", "https://app/cb", "https://app/cb")
+            .unwrap();
         assert!(store.validate(&token, "github").is_none());
     }
 

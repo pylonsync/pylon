@@ -35,10 +35,10 @@ import {
   saveState,
   SEVERITIES,
 } from "./notes";
-import { PASS_KEY, passExpired, readPass, reviewLabel } from "./pass";
+import { NEXT_PASS_KEY, PASS_KEY, type PassInfo, passExpired, readPass, reviewLabel } from "./pass";
 import { isPaused, ownFrame, pauseMotion, resumeMotion } from "./pause";
 import { captureShot } from "./shot";
-import { clearShots, deleteShot, getShot, putShot } from "./shot-store";
+import { adoptOldShots, clearShots, deleteExpiredShots, deleteShot, getShot, putShot } from "./shot-store";
 import { TOOLBAR_CSS } from "./toolbar-css";
 
 const HOST_ID = "pylon-review-host";
@@ -121,17 +121,86 @@ interface Draft {
   selectedText: string | null;
 }
 
+/** Gives `state` the screenshots that an older toolbar stored for its notes. */
+function adoptShots(state: ReviewState, until: number): Promise<void> {
+  const numbers = state.notes.filter((note) => note.hasShot).map((note) => note.n);
+  return adoptOldShots(state.id, numbers, until);
+}
+
+/** Deletes the notes and screenshots of the review under `pass`, and the pass. */
+function dropReview(pass: string | null): void {
+  try {
+    if (pass) {
+      const state = loadState(sessionStorage, pass);
+      void adoptShots(state, 0).then(() => clearShots(state.id));
+    }
+    clearState(sessionStorage);
+    sessionStorage.removeItem(PASS_KEY);
+  } catch {
+    // Already gone.
+  }
+}
+
+/** A bar that asks whether the pass from the URL replaces the review of this tab. */
+function askToSwitch(root: ShadowRoot, current: PassInfo, next: PassInfo, answer: (change: boolean) => void): void {
+  const start = el("button", { class: "link" }, "Start the new review");
+  start.addEventListener("click", () => answer(true));
+  const keep = el("button", { class: "link" }, "Keep this review");
+  keep.addEventListener("click", () => answer(false));
+  const who = next.person ? `${next.name} as ${next.person}` : next.name;
+  root.append(
+    el(
+      "div",
+      { class: "bar expired", role: "alertdialog", "aria-label": "Start a new review?" },
+      el("span", {}, `This link starts a review of ${who}. You are in a review of ${current.name}. A new review deletes the notes that you did not send.`),
+      keep,
+      start,
+    ),
+  );
+}
+
 export function startReview(): void {
   if (document.getElementById(HOST_ID)) return;
   let pass: string | null = null;
+  let nextPass: string | null = null;
   try {
     pass = sessionStorage.getItem(PASS_KEY);
+    nextPass = sessionStorage.getItem(NEXT_PASS_KEY);
   } catch {
     return;
+  }
+  const next = readPass(nextPass);
+  if (nextPass) {
+    const held = readPass(pass);
+    const useNext = () => {
+      dropReview(pass);
+      sessionStorage.setItem(PASS_KEY, nextPass);
+      sessionStorage.removeItem(NEXT_PASS_KEY);
+    };
+    if (!next || passExpired(next, Date.now())) {
+      sessionStorage.removeItem(NEXT_PASS_KEY);
+    } else if (!held || passExpired(held, Date.now())) {
+      useNext();
+      pass = nextPass;
+    } else {
+      const host = el("div", { id: HOST_ID });
+      host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
+      const root = host.attachShadow({ mode: "open" });
+      root.append(el("style", {}, TOOLBAR_CSS));
+      document.documentElement.append(host);
+      askToSwitch(root, held, next, (change) => {
+        if (change) useNext();
+        else sessionStorage.removeItem(NEXT_PASS_KEY);
+        host.remove();
+        startReview();
+      });
+      return;
+    }
   }
   const info = readPass(pass);
   if (!pass || !info) return;
   const reviewPass: string = pass;
+  const passEnds = info.exp * 1000;
 
   const host = el("div", { id: HOST_ID });
   host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
@@ -140,18 +209,15 @@ export function startReview(): void {
   document.documentElement.append(host);
 
   if (passExpired(info, Date.now())) {
-    try {
-      sessionStorage.removeItem(PASS_KEY);
-    } catch {
-      // Already gone.
-    }
+    dropReview(reviewPass);
     const close = el("button", { class: "icon", "aria-label": "Close" }, icon("close"));
     close.addEventListener("click", () => host.remove());
     root.append(el("div", { class: "bar expired", role: "status" }, "This review link has expired. Open the app again from Stack0 to review it.", close));
     return;
   }
 
-  let state: ReviewState = loadState(sessionStorage);
+  let state: ReviewState = loadState(sessionStorage, reviewPass);
+  const shotsReady = adoptShots(state, passEnds).then(() => deleteExpiredShots(Date.now()));
   let commenting = false;
   let pinsHidden = false;
   let settingsOpen = false;
@@ -193,7 +259,7 @@ export function startReview(): void {
   }
 
   function persist(): void {
-    saveState(sessionStorage, state);
+    saveState(sessionStorage, reviewPass, state);
   }
 
   // ---- Console errors from here on, kept across the pages of the review ----
@@ -285,7 +351,7 @@ export function startReview(): void {
   function removeNote(n: number): void {
     state = { ...state, notes: state.notes.filter((note) => note.n !== n) };
     live.delete(n);
-    void deleteShot(n);
+    void deleteShot(state.id, n);
     persist();
     renderPins();
     render();
@@ -407,7 +473,7 @@ export function startReview(): void {
     confirm = null;
     state = { ...state, notes: [] };
     live.clear();
-    void clearShots();
+    void clearShots(state.id);
     persist();
     message = null;
     renderPins();
@@ -605,7 +671,7 @@ export function startReview(): void {
     host.style.visibility = "hidden";
     const shot = await captureShot(d.box, note.n, host, colorOf(note));
     host.style.visibility = "";
-    const stored = shot.ok ? await putShot(note.n, shot.dataUrl) : false;
+    const stored = shot.ok ? await putShot(state.id, note.n, shot.dataUrl, passEnds) : false;
     const patch: Partial<ReviewNote> = shot.ok ? (stored ? { hasShot: true } : { shotError: "could not keep the screenshot" }) : { shotError: shot.reason };
     state = { ...state, notes: state.notes.map((n) => (n.n === note.n ? { ...n, ...patch } : n)) };
     persist();
@@ -664,7 +730,8 @@ export function startReview(): void {
         busy = `Uploading screenshots ${i + 1} of ${waiting.length}`;
         render();
         const note = waiting[i];
-        const image = await getShot(note.n);
+        await shotsReady;
+        const image = await getShot(state.id, note.n);
         let patch: Partial<ReviewNote>;
         if (!image) {
           patch = { hasShot: false, shotError: "the screenshot was lost" };
@@ -690,9 +757,9 @@ export function startReview(): void {
       const { ok, data } = await postJson("/_pylon/review/notes", body);
       if (!ok) throw new Error(errorText(data, "The notes did not send. Try again."));
       const sent = state.notes.length;
-      state = { notes: [], consoleErrors: [] };
+      await clearShots(state.id);
+      state = { ...state, notes: [], consoleErrors: [] };
       live.clear();
-      await clearShots();
       persist();
       message = { text: `Sent ${plural(sent, "note", "notes")}.`, href: typeof data.threadUrl === "string" ? data.threadUrl : undefined };
       commenting = false;
@@ -722,13 +789,7 @@ export function startReview(): void {
     console.error = originalError;
     window.removeEventListener("error", onError);
     window.removeEventListener("unhandledrejection", onRejection);
-    clearState(sessionStorage);
-    void clearShots();
-    try {
-      sessionStorage.removeItem(PASS_KEY);
-    } catch {
-      // Already gone.
-    }
+    dropReview(reviewPass);
     host.remove();
   }
 

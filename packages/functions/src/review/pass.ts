@@ -6,6 +6,8 @@
 
 /** sessionStorage key for the pass, shared with the loader. */
 export const PASS_KEY = "pylon:review-pass";
+/** sessionStorage key for a different pass that came in the URL, until the person answers. */
+export const NEXT_PASS_KEY = "pylon:review-pass-next";
 /** URL parameter that carries the pass when a person opens the app to review it. */
 export const PASS_PARAM = "stack0_review";
 

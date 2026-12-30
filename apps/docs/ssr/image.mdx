@@ -155,7 +155,7 @@ Each entry is `host` or `host/pathPrefix`:
 | `cdn.example.com/users/` | only paths starting with `/users/` |
 | `*.example.com` | one-level wildcard: matches `foo.example.com`, not `foo.bar.example.com` |
 
-Without this environment variable, any `src` starting with `http://` or `https://` returns 400. This prevents SSRF. It stops random visitors from making your server fetch arbitrary internal URLs.
+Without this environment variable, any `src` starting with `http://` or `https://` returns 404. This prevents SSRF. It stops random visitors from making your server fetch arbitrary internal URLs.
 
 ### Source size cap
 
@@ -189,7 +189,9 @@ See the `unoptimized` prop below.
 
 ### Local file source
 
-A `src` starting with `/` resolves under the frontend directory (`PYLON_FRONTEND_DIR` or `<app>/web/dist`). Pylon always rejects path traversal: it canonicalizes the path and checks the prefix, so `..` segments and symlinks that point outside the directory return 400.
+A `src` starting with `/` resolves under the frontend directory (`PYLON_FRONTEND_DIR` or `<app>/web/dist`). Pylon always rejects path traversal: it canonicalizes the path and checks the prefix, so `..` segments and symlinks that point outside the directory do not resolve.
+
+When Pylon cannot serve the source, the response is 404 with the text "the image is not available", whatever the cause. The cause is in the server log, and in the response in `pylon dev`.
 
 ### Bypassing the optimizer per-image
 
@@ -238,8 +240,10 @@ Tail latency is bounded by the encoder. Cache hits are bounded by your disk. For
 | `PYLON_IMAGE_MAX_BYTES` | `26214400` (25MB) | Source byte cap. |
 | `PYLON_IMAGE_MAX_PIXELS` | `40000000` (40M, ~24MP) | Decoded pixel cap. Pixel-bomb protection. |
 | `PYLON_IMAGE_FETCH_TIMEOUT_MS` | `15000` | Remote-source fetch timeout. |
+| `PYLON_IMAGE_CACHE_MAX_BYTES` | `536870912` (512MB) | Size of the image cache on disk. |
+| `PYLON_IMAGE_CACHE_MAX_ENTRIES` | `20000` | Number of files in the image cache. |
 
-The cache lives at `<cwd>/.pylon/.cache/images/`. Delete it to force regeneration. There is no LRU eviction yet. Content-addressed entries are append-only, so the cache grows with the variety of (src, width, quality, format) combinations you serve. In production this is rarely a problem: the full set of a site's images is usually under 1GB. A `pylon cache clean` command will arrive when it matters.
+The cache lives at `<cwd>/.pylon/.cache/images/`. Delete it to force regeneration. When the cache is over `PYLON_IMAGE_CACHE_MAX_BYTES` or `PYLON_IMAGE_CACHE_MAX_ENTRIES`, Pylon deletes the entries that were written first.
 
 ## Differences from Next.js's `<Image>`
 

@@ -24,6 +24,7 @@ public final class PylonInfiniteQuery<T: Decodable & Sendable>: ObservableObject
     @Published public private(set) var error: Error?
 
     private let query: InfiniteQuery<T>
+    private var generation = 0
     private var unsubscribe: (() -> Void)?
 
     public init(engine: SyncEngine, entity: String, pageSize: Int = 20) {
@@ -37,17 +38,29 @@ public final class PylonInfiniteQuery<T: Decodable & Sendable>: ObservableObject
     }
 
     private func start() async {
+        generation = await query.generation()
         let cancel = await query.subscribe { [weak self] in
             // Immutable copy of the weak binding — Swift 6 strict
             // concurrency rejects capturing the mutable weak `self`
             // var directly in the Task closure.
             let observed = self
             Task { @MainActor in
-                await observed?.refresh()
+                await observed?.changed()
             }
         }
         unsubscribe = cancel
         await loadMore()
+    }
+
+    /// The rows changed, or another user or organization is signed in: the
+    /// query is empty then, and its first page is loaded again.
+    private func changed() async {
+        await refresh()
+        let now = await query.generation()
+        if now != generation {
+            generation = now
+            await loadMore()
+        }
     }
 
     private func refresh() async {

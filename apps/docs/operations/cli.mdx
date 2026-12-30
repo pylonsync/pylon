@@ -199,9 +199,9 @@ The copy includes:
 - the auth state, jobs, workflow runs, CRDT documents and the change log
 - the search index, which it fills on Postgres
 
-`--to` defaults to `DATABASE_URL`. `--manifest` defaults to `pylon.manifest.json`. The copy refuses a database that already has rows. It reads the SQLite files and does not change them.
+`--to` defaults to `DATABASE_URL`. `--manifest` defaults to `pylon.manifest.json`. `--remove-nul` copies text and JSON without the NUL character (U+0000), which Postgres cannot store, and reports how many values it changed. It copies nothing when two keys of a JSON object would become the same key, and names the row. Without it, the copy reports each such value. In an entity with `crdt: true`, the edit history of a changed row still holds the character: set that field again after the copy. The copy refuses a database that already has rows. It reads the SQLite files and does not change them.
 
-To copy when the server starts, set `PYLON_IMPORT_FROM_SQLITE=/data/pylon.db` together with a Postgres `DATABASE_URL`. The server copies the data before it accepts requests. If the copy fails, the server does not start, and it writes the error to `_pylon_sqlite_import_failures`. Later starts find the finished copy and skip it.
+To copy when the server starts, set `PYLON_IMPORT_FROM_SQLITE=/data/pylon.db` together with a Postgres `DATABASE_URL`. The server copies the data before it accepts requests. If the copy fails, the server does not start, and it writes the error to `_pylon_sqlite_import_failures`. Later starts find the finished copy and skip it. `PYLON_IMPORT_REMOVE_NUL=1` does the same as `--remove-nul`.
 
 ## Data browser
 
@@ -263,6 +263,8 @@ pylon jobs --status retrying --queue mail --limit 200
 
 Reads `/admin/jobs` on the project's machine through Stack0 Cloud. Owner / admin only. A cron that stopped writing shows up here as a failed row with its function name and error.
 
+A job is dead when its last retry fails, or when the server stopped 5 times while it ran. A restart or deploy that stops the server cleanly does not count. Dead jobs are kept for 7 days, and only the newest 1,000 of them.
+
 ## Cache server
 
 `pylon cache` runs the Pylon cache and pub/sub as a separate HTTP server, by default on port 6380. `--resp-port 6379` also starts a server that `redis-cli` can use.
@@ -273,9 +275,11 @@ Without a token, the server listens on `localhost` only. To reach it from other 
 PYLON_CACHE_REQUIRE_TOKEN=<token> pylon cache --http-bind 0.0.0.0
 ```
 
-Clients then send `Authorization: Bearer <token>`. With a token and no `--http-bind`, the server listens on every interface. The server does not answer web pages: it refuses every request with an `Origin` header.
+The token needs at least 16 characters. Clients then send `Authorization: Bearer <token>`. With a token and no `--http-bind`, the server listens on every interface. The server does not answer web pages: it refuses every request with an `Origin` header.
 
-The Redis-protocol server listens on `127.0.0.1`. `--bind <addr>` and `--bind-all` need a password, from `--requirepass` or `PYLON_RESP_REQUIREPASS`.
+The Redis-protocol server listens on `127.0.0.1`. `--bind <addr>` and `--bind-all` need a password of at least 16 characters, from `--requirepass` or `PYLON_RESP_REQUIREPASS`. The server takes 1,024 connections, and 256 from one address. A command can have 64 MB (`PYLON_RESP_MAX_FRAME_BYTES`).
+
+Both servers refuse an address for a minute after 30 wrong secrets.
 
 ## JSON mode
 

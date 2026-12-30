@@ -40,12 +40,13 @@ pub(crate) fn handle(
     // intersection — exposing aggregates for row-scoped data leaks
     // "how many X does tenant Y have" even if individual hits were
     // filtered. Check the policy expression for row dependencies.
-    let aggregate_safe = matches!(
-        ctx.policy_engine
-            .check_entity_read_aggregate(entity_name, ctx.auth_ctx),
-        pylon_policy::PolicyResult::Allowed
-    );
-    if !aggregate_safe {
+    let aggregate = ctx
+        .policy_engine
+        .check_entity_read_aggregate(entity_name, ctx.auth_ctx);
+    if aggregate.is_lookup_failure() {
+        return Some(crate::mutate::denied_response(entity_name, &aggregate));
+    }
+    if !aggregate.is_allowed() {
         return Some((
             403,
             json_error(
@@ -61,25 +62,19 @@ pub(crate) fn handle(
     }
     Some(match ctx.store.search(entity_name, &query_json) {
         Ok(mut result) => {
-            // Belt-and-suspenders per-hit filter. With aggregate_safe
+            // Belt-and-suspenders per-hit filter. With the check
             // above, the policy already allows "anyone who passes the
             // auth check" — should be a no-op here, but guards against
-            // future relaxations of the aggregate_safe gate.
+            // future relaxations of that check.
             if let Some(hits) = result.get_mut("hits").and_then(|v| v.as_array_mut()) {
                 let manifest = ctx.store.manifest();
                 let auth_user = &manifest.auth.user;
-                let projected: Vec<serde_json::Value> = std::mem::take(hits)
+                let readable = match crate::readable_rows(ctx, entity_name, std::mem::take(hits)) {
+                    Ok(rows) => rows,
+                    Err(failed) => return Some(failed),
+                };
+                let projected: Vec<serde_json::Value> = readable
                     .into_iter()
-                    .filter(|hit| {
-                        matches!(
-                            ctx.policy_engine.check_entity_read(
-                                entity_name,
-                                ctx.auth_ctx,
-                                Some(hit)
-                            ),
-                            pylon_policy::PolicyResult::Allowed
-                        )
-                    })
                     // Wire projection — hits are full rows straight off the
                     // entity table, so `server_only` fields (and the User
                     // row's passwordHash) must be stripped here exactly like
@@ -96,8 +91,7 @@ pub(crate) fn handle(
             let status = match e.code.as_str() {
                 "ENTITY_NOT_FOUND" => 404,
                 "SEARCH_NOT_CONFIGURED" | "INVALID_QUERY" => 400,
-                "SEARCH_INDEX_BUILDING" => 503,
-                _ => 500,
+                code => crate::store_failure_status(code),
             };
             (status, json_error(&e.code, &e.message))
         }

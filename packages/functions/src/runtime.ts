@@ -65,6 +65,7 @@ import { AGENT_INVOCATION, isAgentDefinition } from "./agent";
 import { makeRequireMember } from "./member";
 import { isBuiltResponse, response } from "./response";
 import { isDevMode } from "./ssr-runtime";
+import { errorDigest, hasPublicMessage, hiddenErrorText, hostError } from "./error-text";
 import { validateArgs } from "./validators";
 import { serverBundle } from "./server-bundle";
 import { fenceStdout, writeFrame } from "./stdout-fence";
@@ -108,7 +109,46 @@ interface ResultMessage {
 // ---------------------------------------------------------------------------
 
 function send(msg: Record<string, unknown>): void {
-  writeFrame(JSON.stringify(msg));
+  writeFrame(wellFormed(JSON.stringify(msg)));
+}
+
+/**
+ * Replace each half of a broken surrogate pair with U+FFFD, as every UTF-8
+ * encoder does. `JSON.stringify` writes such a half as a `\ud8xx` escape,
+ * which the host's parser refuses. An escaped backslash is matched first, so
+ * the text `\ud800` that an app wrote itself stays as it is.
+ *
+ * Throws when this makes two keys of one object the same: the host would keep
+ * only one of the two values.
+ */
+function wellFormed(json: string): string {
+  if (!json.includes("\\ud")) return json;
+  const fixed = replaceHalfPairs(json);
+  if (fixed !== json) refuseEqualKeys(JSON.parse(json));
+  return fixed;
+}
+
+function replaceHalfPairs(json: string): string {
+  return json.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/g, (m) => (m === "\\\\" ? m : "\ufffd"));
+}
+
+/** Loops, so a deeply nested value does not fill the stack. */
+function refuseEqualKeys(root: unknown): void {
+  const rest = [root];
+  while (rest.length > 0) {
+    const value = rest.pop();
+    if (typeof value !== "object" || value === null) continue;
+    const children = Object.values(value);
+    for (const child of children) rest.push(child);
+    if (Array.isArray(value)) continue;
+    const keys = new Set(Object.keys(value).map((key) => replaceHalfPairs(JSON.stringify(key))));
+    if (keys.size < children.length) {
+      throw Object.assign(
+        new Error("Two keys of an object differ only in broken characters (half of a surrogate pair)."),
+        { code: "VALUE_NOT_READABLE" },
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,12 +156,10 @@ function send(msg: Record<string, unknown>): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Pending RPCs keyed by op_id (with a fallback to call_id for legacy hosts
- * that don't echo op_id). Each in-flight host → TS RPC gets its own
- * op_id so two concurrent DB ops from the same handler —
- * `Promise.all([ctx.db.get(a), ctx.db.get(b)])` — don't collide on the
- * outer call_id. Scheduler/runFn replies still route by call_id (one
- * outstanding per call is correct for those).
+ * Pending RPCs, keyed by op_id. Each request has its own id and the host puts
+ * it on the reply, so a reply settles its own request or nothing: concurrent
+ * requests of one handler stay apart, and a reply that arrives after its
+ * request timed out is dropped.
  */
 const pendingRpcs = new Map<
   string,
@@ -129,6 +167,8 @@ const pendingRpcs = new Map<
     resolve: (data: unknown) => void;
     reject: (err: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
+    /** The type of the request. */
+    request: string;
   }
 >();
 
@@ -167,6 +207,33 @@ function cancelledError(callId: string): Error {
 /** Throw when the host has cancelled this call — RPC entry gate. */
 function throwIfCancelled(callId: string): void {
   if (cancelledCalls.has(callId)) throw cancelledError(callId);
+  if (outOfSyncCalls.has(callId)) {
+    const err = new Error("An earlier request of this call got no reply in time");
+    (err as { code?: string }).code = "RPC_OUT_OF_SYNC";
+    throw err;
+  }
+}
+
+/**
+ * True when the host puts the op_id on every reply. A host from before that
+ * leaves it out for the requests of {@link rpc}.
+ */
+const HOST_ECHOES_OP_IDS = process.env.PYLON_RPC_OP_IDS === "1";
+
+/** The request of {@link rpc} that waits for its reply, per call. */
+const currentRpc = new Map<string, string>();
+
+/**
+ * Calls that gave up on a request to a host that leaves out op ids. Its late
+ * reply would look like the reply to the next request, so the call sends no
+ * more requests.
+ */
+const outOfSyncCalls = new Set<string>();
+
+function markOutOfSync(callId: string): void {
+  if (HOST_ECHOES_OP_IDS) return;
+  outOfSyncCalls.add(callId);
+  setTimeout(() => outOfSyncCalls.delete(callId), CANCEL_TOMBSTONE_MS).unref?.();
 }
 
 let opSeq = 0;
@@ -316,15 +383,13 @@ function dispatch(line: string): void {
     if (sink) sink(ev.event);
   } else if (msg.type === "result") {
     const res = msg as unknown as ResultMessage & { op_id?: string };
-    // Prefer op_id when the host sent it. Fall back to call_id for replies
-    // that don't have one (scheduler / runFn) and for legacy hosts (e.g.
-    // pre-0.22.96 hosts replying to files_op without op_id). When an op_id-less
-    // reply arrives with no direct call_id entry, settle the call's single
-    // pending non-streaming op_id RPC if unambiguous; if multiple ops are in
-    // flight concurrently, ignore it so we never settle the wrong op.
-    let key = res.op_id ?? res.call_id;
+    // A reply without an op_id comes from an older host. It answers the
+    // call's waiting `rpc()` request. When there is none, it settles the
+    // call's single pending request (a files_op on a host before 0.22.96),
+    // or nothing when several wait.
+    let key = res.op_id ?? currentRpc.get(res.call_id) ?? res.call_id;
     let pending = pendingRpcs.get(key);
-    if (!pending && res.op_id == null) {
+    if (!pending && res.op_id == null && !outOfSyncCalls.has(res.call_id)) {
       const prefix = `${res.call_id}#`;
       let matchedKey: string | undefined;
       let count = 0;
@@ -344,12 +409,24 @@ function dispatch(line: string): void {
     pendingRpcs.delete(key);
     clearTimeout(pending.timeout);
     if (res.error) {
-      const err = new Error(res.error.message);
-      (err as any).code = res.error.code;
-      pending.reject(err);
+      pending.reject(hostError(pending.request, res.error.code, res.error.message));
     } else {
       pending.resolve(res.data);
     }
+  }
+}
+
+/** Send one request of a call. */
+function sendRequest(callId: string, opId: string, msg: Record<string, unknown>): void {
+  try {
+    // The ids come first, so the host finds them in a frame it cannot read.
+    send({ type: msg.type, call_id: callId, op_id: opId, ...msg });
+  } catch (err) {
+    // Nothing was sent, so no reply comes.
+    const pending = pendingRpcs.get(opId);
+    pendingRpcs.delete(opId);
+    clearTimeout(pending?.timeout);
+    pending?.reject(err as Error);
   }
 }
 
@@ -377,8 +454,8 @@ function rpcDb(
         );
       }
     }, limit);
-    pendingRpcs.set(opId, { resolve, reject, timeout });
-    send({ ...msg, call_id: callId, op_id: opId });
+    pendingRpcs.set(opId, { resolve, reject, timeout, request: String(msg.type) });
+    sendRequest(callId, opId, msg);
   });
 }
 
@@ -451,6 +528,7 @@ function rpcStreaming(
         reject(err);
       },
       timeout: setTimeout(fail, limit),
+      request: String(msg.type),
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     pendingRpcs.set(opId, entry);
@@ -466,7 +544,7 @@ function rpcStreaming(
         /* handler-side callback error; the stream continues */
       }
     });
-    send({ ...msg, call_id: callId, op_id: opId });
+    sendRequest(callId, opId, msg);
   });
 }
 
@@ -496,20 +574,16 @@ function llmCancelledError(signal?: AbortSignal): Error {
 }
 
 /**
- * Tail of the in-order queue of legacy (call_id-keyed) RPCs, per call.
+ * Tail of the in-order queue of {@link rpc} requests, per call.
  * See {@link rpc} for why these serialize.
  */
 const rpcQueues = new Map<string, Promise<unknown>>();
 
 /**
- * RPC for non-db protocol replies (scheduler.runAfter, elevate, email,
- * nested function calls, etc.). These reply frames carry no op_id, so
- * only one can be in flight per call_id — but instead of rejecting a
- * second request (the old "concurrent RPC attempted on same call_id"
- * error), requests QUEUE: each one waits for the previous request on
- * the same call_id to settle, then sends. The host drains a per-call
- * channel strictly in order, so wire order == call order and the
- * replies can't cross.
+ * RPC for non-db requests (scheduler.runAfter, elevate, email, nested
+ * function calls, etc.). Requests QUEUE: each one waits for the previous
+ * request on the same call_id to settle, then sends. The host drains a
+ * per-call channel strictly in order, so wire order == call order.
  *
  * This is what makes an un-awaited `ctx.auth.elevate(...)` followed by
  * `ctx.scheduler.runAfter(...)` behave correctly: the elevate frame is
@@ -533,21 +607,26 @@ function rpc(callId: string, msg: Record<string, unknown>): Promise<unknown> {
     .then(
       () =>
         new Promise((resolve, reject) => {
+          // The call can be cancelled while its request waits in the queue.
+          throwIfCancelled(callId);
+          const opId = nextOpId(callId);
           const limit = rpcTimeoutFor(callId);
           const timeout = setTimeout(() => {
-            if (pendingRpcs.has(callId)) {
-              pendingRpcs.delete(callId);
+            if (pendingRpcs.delete(opId)) {
+              markOutOfSync(callId);
               reject(
                 new Error(
-                  `RPC timed out after ${limit}ms (call_id=${callId})`,
+                  `RPC timed out after ${limit}ms (call_id=${callId} op_id=${opId})`,
                 ),
               );
             }
           }, limit);
-          pendingRpcs.set(callId, { resolve, reject, timeout });
-          send({ ...msg, call_id: callId });
+          pendingRpcs.set(opId, { resolve, reject, timeout, request: String(msg.type) });
+          currentRpc.set(callId, opId);
+          sendRequest(callId, opId, msg);
         }),
-    );
+    )
+    .finally(() => currentRpc.delete(callId));
   rpcQueues.set(callId, run);
   // Drop the queue entry once this tail settles (if nothing chained
   // after it) so the map doesn't hold one entry per call_id forever.
@@ -581,9 +660,8 @@ export function buildDbReader(callId: string, ssrRead = false): DbReader {
  * Query-function caller for SSR `serverData.fn(name, args)`. Sends the same
  * `run_fn` frame `ctx.runQuery` uses, on the render's call_id — the host's
  * render loop executes the query with the PAGE's auth context (anonymous on
- * public pages) and rejects anything that isn't a query. Legacy rpc() (no
- * op_id) is correct here: concurrent calls queue settle-chained on the one
- * call_id, matching how ctx.runQuery behaves inside a function.
+ * public pages) and rejects anything that isn't a query. Concurrent calls
+ * queue on the one call_id, as ctx.runQuery does inside a function.
  */
 /** The most bytes one request body to a service instance may hold. */
 const SERVICE_BODY_MAX_BYTES = 16 * 1024 * 1024;
@@ -2067,45 +2145,36 @@ async function runCall(msg: CallMessage): Promise<void> {
     // the redaction logging: CALL_CANCELLED is the expected way a
     // cancelled handler unwinds, not an app error worth a stack trace).
     if (cancelledCalls.has(msg.call_id)) return;
-    // Redact. Handler errors historically shipped raw `err.message` to the
-    // caller, which leaked DB error text, stack-trace-looking strings, and
-    // internal concurrency-invariant messages. Authors can still surface a
-    // caller-safe message by throwing with an explicit `code` AND a message
-    // they're willing to disclose: `ctx.error(code, message)` uses that
-    // pattern. Anything else gets a generic message; the full error is
-    // logged to stderr where the operator can see it.
-    const hasExplicitCode = typeof err?.code === "string" && err.code.length > 0;
-    if (hasExplicitCode) {
+    // The caller reads the message of an error that is meant for it (see
+    // error-text.ts). In dev mode the developer is the caller and reads all of
+    // them.
+    const code = typeof err?.code === "string" && err.code.length > 0 ? err.code : null;
+    const text = typeof err?.message === "string" ? err.message : "";
+    if (hasPublicMessage(err)) {
+      send({ type: "error", call_id: msg.call_id, code, message: text || "Handler error" });
+      return;
+    }
+    const reference = errorDigest(err);
+    console.error(
+      `[functions] unhandled error in ${msg.fn_name} (${msg.call_id}, reference ${reference}):`,
+      err,
+    );
+    const dev = isDevMode() && text.length > 0;
+    if (code) {
       send({
         type: "error",
         call_id: msg.call_id,
-        code: err.code,
-        message:
-          typeof err.message === "string" && err.message.length > 0
-            ? err.message
-            : "Handler error",
+        code,
+        message: dev ? text : hiddenErrorText(err, reference),
       });
     } else {
-      // No explicit code — assume it's an unexpected Error/thrown value.
-      // Log the real error to stderr (server operator visible) and return
-      // a safe placeholder to the client. In DEV the real message (and
-      // top stack frame) rides along: the developer debugging a 500 IS
-      // the operator, and hiding the reason from the HTTP response just
-      // sends them (or their agent) digging through server logs for
-      // something we already know. Production responses stay masked.
-      console.error(
-        `[functions] unhandled error in ${msg.fn_name} (${msg.call_id}):`,
-        err,
-      );
-      const devDetail =
-        isDevMode() && typeof err?.message === "string" && err.message.length > 0
-          ? ` (dev): ${err.message}${firstStackFrame(err)}`
-          : "";
       send({
         type: "error",
         call_id: msg.call_id,
         code: "HANDLER_ERROR",
-        message: `Internal handler error${devDetail}`,
+        message: dev
+          ? `Internal handler error (dev): ${text}${firstStackFrame(err)}`
+          : `Internal handler error. Reference: ${reference}`,
       });
     }
   } finally {

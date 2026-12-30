@@ -97,12 +97,33 @@ export function elementPath(el: Element): string {
 
 /** The element's visible text, whitespace collapsed, at most `max` characters. */
 export function elementText(el: Element, max = 300): string {
+  // The text of these is a form value or code.
+  if (/^(textarea|script|style|template|noscript)$/i.test(el.tagName)) return "";
   const text = ((el as HTMLElement).innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim();
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-/** The element's outer HTML with long attribute values and children cut, at most `max` characters. */
+/** Elements whose content the page does not show. */
+const NOT_SHOWN = 'script, style, template, noscript, input[type="hidden" i]';
+/** Attributes that hold a form value, a document, a secret or code. */
+const NOT_SENT = /^(value|srcdoc|nonce|on.*)$/i;
+
+/**
+ * The element's outer HTML, at most `max` characters, without what the page
+ * does not show: hidden inputs, scripts, form values and inline handlers.
+ * The copy is made in a document of its own, so it loads nothing and runs no
+ * custom element code.
+ */
 export function elementHtml(el: Element, max = 2000): string {
-  const html = el.outerHTML.replace(/\s+/g, " ");
+  const copy = el.ownerDocument.implementation.createHTMLDocument("").importNode(el, true);
+  for (const node of Array.from(copy.querySelectorAll(NOT_SHOWN))) node.remove();
+  if (copy.matches(NOT_SHOWN)) copy.replaceChildren();
+  for (const node of [copy, ...Array.from(copy.querySelectorAll("*"))]) {
+    if (node.tagName.toLowerCase() === "textarea") node.replaceChildren();
+    for (const attr of Array.from(node.attributes)) {
+      if (NOT_SENT.test(attr.name)) node.removeAttribute(attr.name);
+    }
+  }
+  const html = copy.outerHTML.replace(/\s+/g, " ");
   return html.length > max ? `${html.slice(0, max - 1)}…` : html;
 }

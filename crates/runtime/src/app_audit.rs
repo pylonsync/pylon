@@ -443,6 +443,7 @@ mod tests {
             tenant_id: tenant.map(str::to_string),
             roles: Vec::new(),
             is_guest: false,
+            elevated: false,
         }
     }
 

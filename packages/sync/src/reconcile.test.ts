@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { SyncEngine, type ChangeEvent, type Row } from "./index";
+import { SyncEngine, type ChangeEvent, type ResolvedSession, type Row } from "./index";
 
 // ---------------------------------------------------------------------------
 // Minimal fetch stub + in-memory persistence shim so the tests exercise
@@ -534,78 +534,62 @@ describe("SyncEngine replica identity guard", () => {
   // against — so the engine tags the persisted replica with its owner and
   // wipes on a cold-start mismatch. (Privacy leak + "my data vanished"
   // class found in the ai-chat / ai-studio templates.)
-  function resolveAs(engine: SyncEngine, userId: string | null): void {
-    engine.session.observeSession({
-      userId,
-      tenantId: null,
-      isAdmin: false,
-      roles: [],
-    });
+  type Internals = {
+    _hadCachedReplica: boolean;
+    _replicaIdentity: string | null | undefined;
+    bootstrapping: boolean;
+    applySessionTransition(next: ResolvedSession, broadcast: boolean): Promise<void>;
+  };
+  /** An engine that loaded a stored replica tagged `tag`, before its first
+   *  session answer. */
+  function cached(tag: string | null | undefined): { engine: SyncEngine; internals: Internals } {
+    const engine = makeEngine();
+    seedStore(engine, "Note", [{ id: "n1", title: "stored" }]);
+    const internals = engine as unknown as Internals;
+    internals._hadCachedReplica = true;
+    internals._replicaIdentity = tag;
+    internals.bootstrapping = true;
+    return { engine, internals };
   }
+  const user = (userId: string | null): ResolvedSession => ({
+    userId,
+    tenantId: null,
+    isAdmin: false,
+    roles: [],
+  });
 
   test("wipes the replica when a DIFFERENT user is resolved on reload", async () => {
-    const engine = makeEngine();
-    seedStore(engine, "Note", [{ id: "n1", title: "A's private note" }]);
-    (engine as unknown as { _hadCachedReplica: boolean })._hadCachedReplica = true;
-    (engine as unknown as { _replicaIdentity: string })._replicaIdentity = "user_A";
-    resolveAs(engine, "user_B");
-
-    await (engine as unknown as { guardReplicaIdentity(): Promise<void> }).guardReplicaIdentity();
-
+    const { engine, internals } = cached("user_A");
+    await internals.applySessionTransition(user("user_B"), false);
     expect(engine.store.list("Note").length).toBe(0);
   });
 
   test("keeps the replica when the SAME user is resolved", async () => {
-    const engine = makeEngine();
-    seedStore(engine, "Note", [{ id: "n1", title: "mine" }]);
-    (engine as unknown as { _hadCachedReplica: boolean })._hadCachedReplica = true;
-    (engine as unknown as { _replicaIdentity: string })._replicaIdentity = "user_A";
-    resolveAs(engine, "user_A");
-
-    await (engine as unknown as { guardReplicaIdentity(): Promise<void> }).guardReplicaIdentity();
-
+    const { engine, internals } = cached("user_A");
+    await internals.applySessionTransition(user("user_A"), false);
     expect(engine.store.list("Note").length).toBe(1);
   });
 
-  test("keeps an UNTAGGED (pre-fix) replica — conservative, no mass re-download", async () => {
-    const engine = makeEngine();
-    seedStore(engine, "Note", [{ id: "n1", title: "legacy" }]);
-    (engine as unknown as { _hadCachedReplica: boolean })._hadCachedReplica = true;
-    // undefined = a replica written before this fix shipped; can't prove a
-    // mismatch, so don't wipe (the tag gets written this run for next time).
-    (engine as unknown as { _replicaIdentity: undefined })._replicaIdentity = undefined;
-    resolveAs(engine, "user_B");
-
-    await (engine as unknown as { guardReplicaIdentity(): Promise<void> }).guardReplicaIdentity();
-
-    expect(engine.store.list("Note").length).toBe(1);
+  test("wipes stored rows that no user is recorded for", async () => {
+    const { engine, internals } = cached(undefined);
+    await internals.applySessionTransition(user("user_B"), false);
+    expect(engine.store.list("Note").length).toBe(0);
   });
 
   // The guard wipes rows but keeps queued writes: each write carries its
-  // owner, and push sends a guest's writes after the guest signs in and
-  // discards another user's (mutation-owner.test.ts).
+  // owner, and push discards another user's (mutation-owner.test.ts).
   test("an identity change across a reload keeps queued writes for the owner check", async () => {
-    const cases: ReadonlyArray<readonly [string, string, boolean]> = [
-      ["guest_123", "user_B", false],
-      ["user_A", "user_B", false],
-    ];
-    for (const [prev, now, expectWipeMutations] of cases) {
-      const engine = makeEngine();
-      seedStore(engine, "Note", [{ id: "n1" }]);
-      (engine as unknown as { _hadCachedReplica: boolean })._hadCachedReplica = true;
-      (engine as unknown as { _replicaIdentity: string })._replicaIdentity = prev;
-      resolveAs(engine, now);
-
-      let captured: { wipeMutations?: boolean } | undefined;
-      const orig = engine.resetReplica.bind(engine);
-      engine.resetReplica = ((opts: { wipeMutations?: boolean } = {}) => {
-        captured = opts;
-        return orig(opts);
-      }) as typeof engine.resetReplica;
-
-      await (engine as unknown as { guardReplicaIdentity(): Promise<void> }).guardReplicaIdentity();
-
-      expect(captured?.wipeMutations).toBe(expectWipeMutations);
+    // A guest's write waits; another account's is discarded by the push.
+    for (const [prev, kept] of [["guest_123", ["guest_123"]], ["user_A", []]] as const) {
+      const { engine, internals } = cached(prev);
+      engine.mutations.add(
+        { entity: "Note", row_id: "n2", kind: "insert", data: { id: "n2" } },
+        undefined,
+        prev,
+      );
+      await internals.applySessionTransition(user("user_B"), false);
+      expect(engine.store.list("Note")).toEqual([]);
+      expect(engine.mutations.pending().map((m) => m.owner)).toEqual([...kept]);
     }
   });
 });

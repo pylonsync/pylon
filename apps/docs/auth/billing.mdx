@@ -36,6 +36,8 @@ export const User = entity("User", {
 });
 ```
 
+Clients cannot write `stripeCustomerId`: a write from a client fails with `403 FORBIDDEN_FIELD`. The billing routes, server functions and the admin token can write it.
+
 ## Creating a Checkout Session
 
 ```bash
@@ -63,19 +65,34 @@ The client redirects the browser to `url`. Stripe handles card collection, 3DS, 
 
 Fields:
 
-- **`priceIds`** (required) — array of Stripe Price ids to add as line items.
-- **`mode`** — `"subscription"` (default) or `"payment"` for one-shot purchases.
+- **`priceIds`** (required) — array of Stripe Price ids to add as line items. Each one must be in `PYLON_STRIPE_CHECKOUT_PRICES`.
+- **`mode`** — `"subscription"` (default) or `"payment"` for one-shot purchases. Other values are refused.
 - **`successUrl`** — defaults to `/billing/success`.
 - **`cancelUrl`** — defaults to `/billing/cancel`.
 
-On the first `/checkout` for a user, Pylon calls Stripe's API to create a Customer record from the user's email. It then writes the new `cus_...` id to `User.stripeCustomerId`. Later calls reuse that id.
+On the first `/checkout` for a user, Pylon calls Stripe's API to create a Customer record from the user's email. It then writes the new `cus_...` id to `User.stripeCustomerId`. Later calls reuse that id. When Pylon cannot store the id, the checkout fails and nobody pays.
+
+## Prices users can buy
+
+A Stripe account can have prices that are not for everyone, such as old or internal ones. List the prices that users can buy:
+
+```bash
+PYLON_STRIPE_CHECKOUT_PRICES=price_1ABCxyz,price_1DEFuvw
+```
+
+Without this list, `/checkout` answers `503 CHECKOUT_PRICES_NOT_CONFIGURED`. Pylon 0.22.110 and earlier accept any price: set the list before you update the server, and checkout keeps working.
 
 Errors:
 
 | Status | Code | Reason |
 | --- | --- | --- |
-| 401 | `AUTH_REQUIRED` | Caller isn't signed in |
-| 400 | `MISSING_PRICES` | `priceIds` array is empty or absent |
+| 401 | `AUTH_REQUIRED` | Caller isn't signed in, is a guest, or has no User row |
+| 400 | `MISSING_PRICES` | `priceIds` array is empty or absent, or holds something other than strings |
+| 400 | `PRICE_NOT_ALLOWED` | A price is not in `PYLON_STRIPE_CHECKOUT_PRICES` |
+| 400 | `INVALID_MODE` | `mode` is not `subscription` or `payment` |
+| 429 | `RATE_LIMITED` | More than 30 checkouts a minute from one IP address or 60 an hour for one user. `PYLON_BILLING_CHECKOUT_IP_PER_MIN` and `PYLON_BILLING_CHECKOUT_ACCOUNT_PER_HOUR` change the limits |
+| 500 | `STRIPE_CUSTOMER_FIELD_MISSING` | The User entity has no `stripeCustomerId` field |
+| 503 | `CHECKOUT_PRICES_NOT_CONFIGURED` | `PYLON_STRIPE_CHECKOUT_PRICES` is not set |
 | 501 | `STRIPE_NOT_CONFIGURED` | `PYLON_STRIPE_API_KEY` is not set |
 | 502 | `STRIPE_FAILED` | Stripe's API returned an error (customer create OR checkout create) |
 
@@ -115,6 +132,7 @@ Errors:
 
 ```bash
 PYLON_STRIPE_API_KEY=sk_live_...               # required — enables /checkout
+PYLON_STRIPE_CHECKOUT_PRICES=price_1,price_2   # required — the prices /checkout accepts
 PYLON_STRIPE_WEBHOOK_SECRET=whsec_...          # required — enables /webhook
 ```
 
@@ -124,6 +142,7 @@ Use `sk_test_...` and `whsec_test_...` in dev. Stripe's CLI (`stripe listen --fo
 
 - **Webhook signature verification is mandatory.** Pylon refuses to process unverified events. There is no `WEBHOOK_INSECURE_SKIP_SIGNATURE` flag. The `Stripe-Signature` header is HMAC-SHA256-verified using `PYLON_STRIPE_WEBHOOK_SECRET` and the request body's exact bytes.
 - **Replay protection** comes from the timestamp and tolerance check in Stripe's signature format.
+- **The caller can only buy listed prices.** Pylon checks each price id against `PYLON_STRIPE_CHECKOUT_PRICES` before it calls Stripe.
 - **Customer id binds to user_id** — checkout always pulls the Stripe customer from the caller's row, never accepts a caller-supplied `customerId`. A user can't trigger checkout against another user's Stripe customer.
 - **Failed Stripe API calls return 502, not 500** — the caller gets a clear "upstream issue" signal instead of a generic server error.
 

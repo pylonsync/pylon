@@ -9,8 +9,8 @@
 //!
 //! Wire flow:
 //!   1. Frontend asks `/api/auth/siwe/nonce?address=0x…` →
-//!      pylon generates a random nonce, stashes it server-side
-//!      keyed by address (5-min expiry, single-use).
+//!      pylon generates a random nonce and stores it with the
+//!      address (5-min expiry, single-use).
 //!   2. Frontend builds the EIP-4361 message including the nonce,
 //!      `domain`, `uri`, `chain_id`, etc., and asks the wallet
 //!      to `personal_sign` it.
@@ -59,7 +59,8 @@ pub struct SiweMessage {
 pub enum SiweError {
     Malformed,
     NonceMismatch,
-    NonceMissing,
+    /// The nonce store could not be read or written.
+    StoreUnavailable,
     DomainMismatch,
     Expired,
     NotYetValid,
@@ -71,8 +72,8 @@ impl std::fmt::Display for SiweError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Malformed => "SIWE message malformed",
-            Self::NonceMismatch => "nonce doesn't match issued challenge",
-            Self::NonceMissing => "no challenge issued for this address",
+            Self::NonceMismatch => "nonce is unknown, expired or already used",
+            Self::StoreUnavailable => "could not check the nonce",
             Self::DomainMismatch => "domain doesn't match expected origin",
             Self::Expired => "message expiration_time has passed",
             Self::NotYetValid => "not_before is in the future",
@@ -82,103 +83,103 @@ impl std::fmt::Display for SiweError {
     }
 }
 
-/// Pluggable storage for per-address SIWE nonces.
+/// Storage for issued SIWE nonces. An address can have several live nonces.
 pub trait SiweNonceBackend: Send + Sync {
+    /// Store a nonce for the address, next to the ones it already has.
     fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String>;
-    fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
-    fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
-    /// Atomically consume the unexpired nonce for `address_lower` iff it
-    /// matches `expected_nonce`, leaving any newer replacement nonce intact.
-    fn take_matching(&self, address_lower: &str, expected_nonce: &str, now_unix_secs: u64) -> bool;
-    fn prune_expired(&self, cutoff_unix_secs: u64);
+    /// Whether the nonce was issued for the address and is still valid.
+    fn is_pending(
+        &self,
+        address_lower: &str,
+        nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<bool, String>;
+    /// Use up the nonce in one step. True for exactly one caller, and only
+    /// while the nonce is valid.
+    fn take_matching(
+        &self,
+        address_lower: &str,
+        nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<bool, String>;
+    /// Remove nonces that expired at or before the cutoff.
+    fn prune_expired(&self, cutoff_unix_secs: u64) -> Result<(), String>;
 }
 
+#[derive(Default)]
 pub struct InMemorySiweNonceBackend {
-    nonces: Mutex<HashMap<String, (String, u64)>>, // addr → (nonce, expires_at)
+    /// (address, nonce) to expiry.
+    nonces: Mutex<HashMap<(String, String), u64>>,
 }
 
-impl Default for InMemorySiweNonceBackend {
-    fn default() -> Self {
-        Self {
-            nonces: Mutex::new(HashMap::new()),
-        }
+impl InMemorySiweNonceBackend {
+    fn nonces(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), u64>> {
+        self.nonces.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl SiweNonceBackend for InMemorySiweNonceBackend {
     fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String> {
-        self.nonces
-            .lock()
-            .map_err(|e| format!("mutex poisoned: {e}"))?
-            .insert(address_lower.to_string(), (nonce.to_string(), expires_at));
+        self.nonces()
+            .insert((address_lower.to_string(), nonce.to_string()), expires_at);
         Ok(())
     }
 
-    fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
-        let map = self.nonces.lock().unwrap();
-        let (nonce, exp) = map.get(address_lower)?;
-        if *exp <= now_unix_secs {
-            return None;
-        }
-        Some(nonce.clone())
+    fn is_pending(
+        &self,
+        address_lower: &str,
+        nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<bool, String> {
+        Ok(self
+            .nonces()
+            .get(&(address_lower.to_string(), nonce.to_string()))
+            .is_some_and(|exp| *exp > now_unix_secs))
     }
 
-    fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
-        let mut map = self.nonces.lock().unwrap();
-        let (nonce, exp) = map.get(address_lower)?.clone();
-        if exp <= now_unix_secs {
-            return None;
+    fn take_matching(
+        &self,
+        address_lower: &str,
+        nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<bool, String> {
+        let key = (address_lower.to_string(), nonce.to_string());
+        let mut nonces = self.nonces();
+        let pending = nonces.get(&key).is_some_and(|exp| *exp > now_unix_secs);
+        if pending {
+            nonces.remove(&key);
         }
-        map.remove(address_lower);
-        Some(nonce)
+        Ok(pending)
     }
 
-    fn take_matching(&self, address_lower: &str, expected_nonce: &str, now_unix_secs: u64) -> bool {
-        let mut map = self.nonces.lock().unwrap();
-        let matches = map.get(address_lower).is_some_and(|(nonce, exp)| {
-            *exp > now_unix_secs
-                && crate::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes())
-        });
-        if matches {
-            map.remove(address_lower);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn prune_expired(&self, cutoff_unix_secs: u64) {
-        if let Ok(mut nonces) = self.nonces.lock() {
-            nonces.retain(|_, (_, exp)| *exp > cutoff_unix_secs);
-        }
+    fn prune_expired(&self, cutoff_unix_secs: u64) -> Result<(), String> {
+        self.nonces().retain(|_, exp| *exp > cutoff_unix_secs);
+        Ok(())
     }
 }
 
-/// Per-address pending nonce (issued at /siwe/nonce, consumed at
-/// /siwe/verify). Single-use, 5-min TTL.
+/// Pending nonces, issued at /siwe/nonce and used up at /siwe/verify.
 pub struct NonceStore {
     backend: Box<dyn SiweNonceBackend>,
 }
 
-/// How long after a nonce's TTL we still keep it in the map. This
-/// preserves the nonce-bombing protection (an attacker who reuses an
-/// expired nonce must NOT be able to free the slot — otherwise they
-/// could repeatedly invalidate a victim's pending challenge by
-/// re-posting an expired version of it). After grace, the entry is
-/// safe to evict: any in-flight verify would also have observed it as
-/// expired, so the attacker class has timed out too.
-const CLEANUP_GRACE_SECS: u64 = 600;
+/// How long a nonce is valid.
+const NONCE_TTL_SECS: u64 = 5 * 60;
 
-/// How often the background sweeper runs. Hash-map growth between
-/// sweeps is bounded by `issue_rate * 5min` which is small even under
-/// attack (the rate limiter on the issue endpoint caps incoming rate).
+/// How often expired nonces are removed. The rate limit on the nonce route
+/// bounds how many collect in between.
 const CLEANUP_INTERVAL_SECS: u64 = 300;
 
+/// Whether `address` is an Ethereum address: `0x` and 40 hex digits.
+pub fn is_address(address: &str) -> bool {
+    address
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl NonceStore {
-    /// Build a new in-memory store and spawn a background sweeper that drops
-    /// expired entries past their grace window. Returns `Arc<Self>` so
-    /// the sweeper thread can hold a `Weak<Self>` — when all strong
-    /// refs drop, the sweeper observes upgrade-failure and exits.
+    /// An in-memory store with a background sweeper for expired nonces. The
+    /// sweeper stops when the last reference to the store is dropped.
     pub fn new() -> Arc<Self> {
         Self::with_backend(Box::new(InMemorySiweNonceBackend::default()))
     }
@@ -195,61 +196,42 @@ impl NonceStore {
         store
     }
 
-    /// Mint + stash a nonce for `address`. Overwrites any existing
-    /// nonce for that address (reissue is fine — only one in-flight
-    /// challenge per address). Returns an error if the backing store
-    /// fails to persist the nonce.
+    /// Issue a nonce for `address`. Nonces issued earlier stay valid: anyone
+    /// can ask for a nonce for any address, so a new one must not cancel the
+    /// owner's sign-in.
     pub fn issue(&self, address: &str) -> Result<String, String> {
         use rand::RngCore;
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut bytes);
-        // EIP-4361 says nonce is `[A-Za-z0-9]{8,}`. Hex-encode our
-        // random bytes (32 chars) — well within the allowed alphabet.
-        let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let key = address.to_ascii_lowercase();
-        let expires_at = now_secs() + 5 * 60;
-        self.backend.put(&key, &nonce, expires_at)?;
+        // EIP-4361 asks for `[A-Za-z0-9]{8,}`.
+        let nonce = bytes_to_hex(&bytes);
+        self.backend.put(
+            &address.to_ascii_lowercase(),
+            &nonce,
+            now_secs() + NONCE_TTL_SECS,
+        )?;
         Ok(nonce)
     }
 
-    /// Consume the stored nonce for `address` (single-use). Returns
-    /// `None` for unknown OR expired entries — but DOESN'T remove an
-    /// expired entry early (an attacker repeatedly posting expired
-    /// nonces would otherwise burn the slot and DoS legitimate
-    /// retries).
-    pub fn take(&self, address: &str) -> Option<String> {
-        let key = address.to_ascii_lowercase();
-        self.backend.take(&key, now_secs())
+    /// Whether `nonce` was issued for `address` and is still valid. Does not
+    /// use it up.
+    pub fn is_pending(&self, address: &str, nonce: &str) -> Result<bool, String> {
+        self.backend
+            .is_pending(&address.to_ascii_lowercase(), nonce, now_secs())
     }
 
-    /// Atomically consume the pending nonce for `address` iff it matches
-    /// `expected_nonce` and has not expired. If a newer nonce was issued in
-    /// the meantime, returns `false` and leaves the replacement intact.
-    pub fn take_matching(&self, address: &str, expected_nonce: &str) -> bool {
-        let key = address.to_ascii_lowercase();
-        self.backend.take_matching(&key, expected_nonce, now_secs())
+    /// Use up `nonce` if it was issued for `address` and is still valid.
+    /// True for exactly one caller.
+    pub fn take_matching(&self, address: &str, nonce: &str) -> Result<bool, String> {
+        self.backend
+            .take_matching(&address.to_ascii_lowercase(), nonce, now_secs())
     }
 
-    /// Peek at the pending nonce WITHOUT consuming it. Used by the
-    /// verify path so a wrong-nonce / bad-signature attempt doesn't
-    /// burn the legit nonce (Wave-5 codex P1: nonce-bombing DoS).
-    /// Returns `None` for unknown / expired entries.
-    pub fn peek(&self, address: &str) -> Option<String> {
-        let key = address.to_ascii_lowercase();
-        self.backend.peek(&key, now_secs())
-    }
-
-    /// Drop entries whose expiry + grace window is in the past.
-    ///
-    /// The grace window matters: `take`/`peek` already treat an entry
-    /// as expired the moment `now > exp`, but we deliberately keep
-    /// the slot around so an attacker can't free it by posting an
-    /// already-expired nonce (see `expired_take_does_not_remove_slot`).
-    /// After `exp + CLEANUP_GRACE_SECS` no honest client could still
-    /// be racing on that slot, so it's safe to evict.
+    /// Remove expired nonces.
     pub fn cleanup_expired(&self) {
-        let cutoff = now_secs().saturating_sub(CLEANUP_GRACE_SECS);
-        self.backend.prune_expired(cutoff);
+        if let Err(e) = self.backend.prune_expired(now_secs()) {
+            tracing::warn!("[siwe] could not remove expired nonces: {e}");
+        }
     }
 }
 
@@ -290,7 +272,7 @@ pub fn parse_message(text: &str) -> Result<SiweMessage, SiweError> {
         .ok_or(SiweError::Malformed)?
         .to_string();
     let address = lines.next().ok_or(SiweError::Malformed)?.trim().to_string();
-    if !address.starts_with("0x") || address.len() != 42 {
+    if !is_address(&address) {
         return Err(SiweError::Malformed);
     }
 
@@ -428,12 +410,8 @@ pub fn parse_message(text: &str) -> Result<SiweMessage, SiweError> {
 /// nonce, expiration, not-before. Use [`verify`] to also check the
 /// signature.
 ///
-/// **Wave-5 codex P1 fix**: this function now PEEKS the nonce
-/// instead of consuming it. The caller (typically [`verify`]) must
-/// call [`NonceStore::take`] separately AFTER full success to
-/// actually consume. Otherwise an attacker who knows the victim's
-/// pending nonce can burn it by submitting any-old garbage to the
-/// verify endpoint, DoSing the legit user's sign-in.
+/// This does not use up the nonce, so a message with a bad signature
+/// cannot spend a nonce of the address it names.
 pub fn validate_message(
     nonces: &NonceStore,
     message: &SiweMessage,
@@ -442,10 +420,10 @@ pub fn validate_message(
     if message.domain != expected_domain {
         return Err(SiweError::DomainMismatch);
     }
-    let issued = nonces
-        .peek(&message.address)
-        .ok_or(SiweError::NonceMissing)?;
-    if issued != message.nonce {
+    if !nonces
+        .is_pending(&message.address, &message.nonce)
+        .map_err(store_unavailable)?
+    {
         return Err(SiweError::NonceMismatch);
     }
     if let Some(exp) = &message.expiration_time {
@@ -459,6 +437,11 @@ pub fn validate_message(
         }
     }
     Ok(())
+}
+
+fn store_unavailable(e: String) -> SiweError {
+    tracing::error!("[siwe] nonce store failed: {e}");
+    SiweError::StoreUnavailable
 }
 
 /// Validate the message + verify the signature, returning the
@@ -479,10 +462,12 @@ pub fn verify(
     if !recovered.eq_ignore_ascii_case(&message.address) {
         return Err(SiweError::AddressMismatch);
     }
-    // Consume the signed nonce atomically ONLY now that everything else has
-    // passed. Matching on `message.nonce` guarantees a concurrent reissue of
-    // a newer nonce is neither accepted for the old signature nor deleted.
-    if !nonces.take_matching(&message.address, &message.nonce) {
+    // Every other check passed, so use up the nonce. Of two requests with the
+    // same message, one gets it.
+    if !nonces
+        .take_matching(&message.address, &message.nonce)
+        .map_err(store_unavailable)?
+    {
         return Err(SiweError::NonceMismatch);
     }
     Ok(recovered)
@@ -634,9 +619,32 @@ mod tests {
     fn nonce_round_trip() {
         let store = NonceStore::new();
         let n = store.issue("0xABC").unwrap();
-        assert_eq!(store.take("0xabc").as_deref(), Some(n.as_str()));
+        assert!(!store.take_matching("0xdef", &n).unwrap());
+        assert!(store.take_matching("0xabc", &n).unwrap());
         // Single-use.
-        assert!(store.take("0xabc").is_none());
+        assert!(!store.take_matching("0xabc", &n).unwrap());
+    }
+
+    /// Anyone can ask for a nonce for any address. That must not end a
+    /// sign-in the owner of the address already started.
+    #[test]
+    fn a_new_nonce_leaves_the_earlier_ones_valid() {
+        let store = NonceStore::new();
+        let owner = store.issue("0xabc").unwrap();
+        for _ in 0..50 {
+            store.issue("0xABC").unwrap();
+        }
+        assert!(store.is_pending("0xabc", &owner).unwrap());
+        assert!(store.take_matching("0xabc", &owner).unwrap());
+    }
+
+    #[test]
+    fn an_address_is_0x_and_40_hex_digits() {
+        assert!(is_address("0x2c7536E3605D9C16a7a3D7b1898e529396a65c23"));
+        assert!(!is_address("0x2c7536E3605D9C16a7a3D7b1898e529396a65c2"));
+        assert!(!is_address("2c7536E3605D9C16a7a3D7b1898e529396a65c2300"));
+        assert!(!is_address("0x2c7536E3605D9C16a7a3D7b1898e529396a65cZZ"));
+        assert!(!is_address("0xéééééééééééééééééééé"));
     }
 
     #[test]
@@ -767,10 +775,7 @@ mod tests {
         assert_eq!(err, SiweError::NonceMismatch);
     }
 
-    /// Wave-5 codex P1 regression: a wrong-nonce or bad-signature
-    /// attempt must NOT burn the legit pending nonce. Otherwise
-    /// any attacker who knows the victim's address can DoS the
-    /// victim's sign-in by submitting bogus payloads.
+    /// A refused message must leave the nonces of its address in place.
     #[test]
     fn validate_message_does_not_consume_on_failure() {
         let store = NonceStore::new();
@@ -795,95 +800,21 @@ mod tests {
         assert_eq!(err, SiweError::NonceMismatch);
         // The legit nonce MUST still be retrievable for the real
         // user's subsequent successful verify.
-        let still_there = store.peek("0x1111222233334444555566667777888899990000");
-        assert_eq!(still_there.as_deref(), Some(real_nonce.as_str()));
+        assert!(store
+            .is_pending("0x1111222233334444555566667777888899990000", &real_nonce)
+            .unwrap());
     }
 
-    struct SharedBackend(Arc<InMemorySiweNonceBackend>);
-
-    impl SiweNonceBackend for SharedBackend {
-        fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String> {
-            self.0.put(address_lower, nonce, expires_at)
-        }
-        fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
-            self.0.peek(address_lower, now_unix_secs)
-        }
-        fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
-            self.0.take(address_lower, now_unix_secs)
-        }
-        fn take_matching(
-            &self,
-            address_lower: &str,
-            expected_nonce: &str,
-            now_unix_secs: u64,
-        ) -> bool {
-            self.0
-                .take_matching(address_lower, expected_nonce, now_unix_secs)
-        }
-        fn prune_expired(&self, cutoff_unix_secs: u64) {
-            self.0.prune_expired(cutoff_unix_secs);
-        }
-    }
-
-    /// Background sweeper regression: 10k stale entries (expiry +
-    /// grace already in the past) must all evict in a single
-    /// `cleanup_expired` call. Without the sweeper the map would
-    /// grow unbounded under a /siwe/nonce DoS — each call was
-    /// ~64 bytes that never shrank, because `take`/`peek` deliberately
-    /// preserve expired slots for nonce-bombing protection.
     #[test]
-    fn cleanup_expired_drops_stale_entries() {
-        let backend = Arc::new(InMemorySiweNonceBackend::default());
-        let store = NonceStore::with_backend(Box::new(SharedBackend(backend.clone())));
-        {
-            let mut map = backend.nonces.lock().unwrap();
-            for i in 0..10_000u32 {
-                // exp + grace is already in the past → safe to evict.
-                map.insert(format!("0x{i:040x}"), (format!("n{i}"), 1));
-            }
-            assert_eq!(map.len(), 10_000);
-        }
-        store.cleanup_expired();
-        assert_eq!(backend.nonces.lock().unwrap().len(), 0);
-    }
-
-    /// The sweep must NOT evict entries inside the grace window —
-    /// otherwise the nonce-bombing protection breaks. A nonce that
-    /// just expired (within `CLEANUP_GRACE_SECS`) must still occupy
-    /// its slot so an attacker can't free it by re-posting it.
-    #[test]
-    fn cleanup_expired_keeps_recently_expired_entries() {
-        let backend = Arc::new(InMemorySiweNonceBackend::default());
-        let store = NonceStore::with_backend(Box::new(SharedBackend(backend.clone())));
-        let now = now_secs();
-        {
-            let mut map = backend.nonces.lock().unwrap();
-            // Expired 60s ago — well inside the 10-min grace.
-            map.insert("0xfresh".into(), ("nonce-x".into(), now - 60));
-        }
-        store.cleanup_expired();
-        assert!(backend.nonces.lock().unwrap().contains_key("0xfresh"));
-    }
-
-    /// Codex-flagged P0-7: nonce-bombing. Posting an EXPIRED nonce
-    /// must NOT consume the slot. Otherwise an attacker who can
-    /// observe the (address, nonce) handshake could repeatedly
-    /// invalidate a target's pending nonce by posting any expired
-    /// version of it.
-    #[test]
-    fn expired_take_does_not_remove_slot() {
-        let backend = Arc::new(InMemorySiweNonceBackend::default());
-        let store = NonceStore::with_backend(Box::new(SharedBackend(backend.clone())));
-        // Inject an expired entry directly.
-        backend
-            .nonces
-            .lock()
-            .unwrap()
-            .insert("0xabc".into(), ("nonce-x".into(), 1));
-        // First take — sees expired, returns None, MUST keep the slot.
-        assert!(store.take("0xabc").is_none());
-        // Slot still present (the test would also trip if we did remove it).
-        assert!(backend.nonces.lock().unwrap().contains_key("0xabc"));
+    fn expired_nonces_do_not_work_and_are_removed() {
+        let backend = InMemorySiweNonceBackend::default();
+        backend.put("0xabc", "old", 1_000).unwrap();
+        backend.put("0xabc", "live", 2_000).unwrap();
+        assert!(!backend.is_pending("0xabc", "old", 1_000).unwrap());
+        assert!(!backend.take_matching("0xabc", "old", 1_000).unwrap());
+        backend.prune_expired(1_000).unwrap();
+        assert_eq!(backend.nonces().len(), 1);
+        assert!(backend.take_matching("0xabc", "live", 1_000).unwrap());
     }
 
     /// End-to-end with REAL crypto: mint a key, sign a SIWE
@@ -973,45 +904,20 @@ mod tests {
             fn put(&self, _addr: &str, _nonce: &str, _exp: u64) -> Result<(), String> {
                 Err("db down".into())
             }
-            fn peek(&self, _addr: &str, _now: u64) -> Option<String> {
-                None
+            fn is_pending(&self, _: &str, _: &str, _: u64) -> Result<bool, String> {
+                Err("db down".into())
             }
-            fn take(&self, _addr: &str, _now: u64) -> Option<String> {
-                None
+            fn take_matching(&self, _: &str, _: &str, _: u64) -> Result<bool, String> {
+                Err("db down".into())
             }
-            fn take_matching(&self, _addr: &str, _nonce: &str, _now: u64) -> bool {
-                false
+            fn prune_expired(&self, _: u64) -> Result<(), String> {
+                Err("db down".into())
             }
-            fn prune_expired(&self, _cutoff: u64) {}
         }
         let store = NonceStore::with_backend(Box::new(FailingSiweBackend));
         let err = store
             .issue("0x1111222233334444555566667777888899990000")
             .unwrap_err();
         assert!(err.contains("db down"));
-    }
-
-    #[test]
-    fn take_matching_preserves_newer_replacement_nonce() {
-        let store = NonceStore::new();
-        let first = store
-            .issue("0x1111222233334444555566667777888899990000")
-            .unwrap();
-        let second = store
-            .issue("0x1111222233334444555566667777888899990000")
-            .unwrap();
-        assert_ne!(first, second);
-        // Trying to consume the older nonce fails and leaves `second` intact.
-        assert!(!store.take_matching("0x1111222233334444555566667777888899990000", &first));
-        assert_eq!(
-            store
-                .peek("0x1111222233334444555566667777888899990000")
-                .as_deref(),
-            Some(second.as_str())
-        );
-        assert!(store.take_matching("0x1111222233334444555566667777888899990000", &second));
-        assert!(store
-            .peek("0x1111222233334444555566667777888899990000")
-            .is_none());
     }
 }

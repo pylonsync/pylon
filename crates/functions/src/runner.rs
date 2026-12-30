@@ -68,11 +68,12 @@ pub const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_MUTATION_LIFETIME_MULTIPLIER: u32 = 3;
 
 /// Clone the call's auth context while applying its current mutable admin
-/// state. In-call elevation changes only `is_admin`; identity, tenancy, and
-/// roles remain anchored to the entry auth snapshot.
+/// state. In-call elevation changes only `is_admin` and `elevated`; identity,
+/// tenancy, and roles remain anchored to the entry auth snapshot.
 fn current_auth_snapshot(auth: &AuthInfo, is_admin: bool) -> AuthInfo {
     AuthInfo {
         is_admin,
+        elevated: auth.elevated || (is_admin && !auth.is_admin),
         ..auth.clone()
     }
 }
@@ -125,6 +126,8 @@ pub struct ScheduleCallerInfo {
     /// Whether the calling function ran with an admin AuthContext.
     /// Admins skip the gate entirely.
     pub caller_is_admin: bool,
+    /// Whether server code gave the admin right ([`AuthInfo::elevated`]).
+    pub caller_elevated: bool,
     /// User id of the scheduling caller, if any. Propagated to the
     /// job so the scheduled callback runs with the caller's identity
     /// (matches the semantics of a direct call).
@@ -353,14 +356,10 @@ pub type ApiKeyOpHook = Box<
 /// The runner has already applied [`auth_op_gate`]; the second argument is
 /// the user whose linked account `provider_token` reads (`None` for
 /// `verify_oidc_token`). Returns the op's JSON result.
-pub type AuthOpHook = Box<
-    dyn Fn(
-            &crate::protocol::AuthOpMessage,
-            Option<&str>,
-        ) -> Result<serde_json::Value, (String, String)>
-        + Send
-        + Sync,
->;
+pub type AuthOpHook = Box<AuthOpHookFn>;
+type AuthOpHookFn = dyn Fn(&crate::protocol::AuthOpMessage, Option<&str>) -> Result<serde_json::Value, (String, String)>
+    + Send
+    + Sync;
 
 /// Callback for `ctx.workflows.*` (start / send_event). Wired to the
 /// runtime's WorkflowEngine; returns the op's JSON result.
@@ -433,6 +432,23 @@ pub trait PolicyGate: Send + Sync {
         self.check_op(PolicyOp::Read, entity, auth, None, None)
     }
 
+    /// Refuse a client-visible read that filters, sorts or looks up by a
+    /// field the client cannot read: the rows that match would tell the
+    /// field's value. The default accepts every read.
+    fn check_client_query(&self, _query: ClientQuery<'_>) -> Result<(), (String, String)> {
+        Ok(())
+    }
+
+    /// The storage filter that keeps every row `auth` can read, when the
+    /// read policy can run in the query. Each row is still checked.
+    fn read_filter(
+        &self,
+        _entity: &str,
+        _auth: &AuthInfo,
+    ) -> Option<pylon_kernel::row_filter::RowFilter> {
+        None
+    }
+
     /// Reject searches whose aggregates can include forbidden rows.
     fn check_read_aggregate(&self, entity: &str, auth: &AuthInfo) -> Result<(), (String, String)> {
         self.check_op(PolicyOp::Read, entity, auth, None, None)
@@ -447,6 +463,9 @@ pub trait PolicyGate: Send + Sync {
     /// client. Server-function `ctx.db.*` reads never call this (server-trust);
     /// neither does `serverData.unsafe.*`.
     ///
+    /// `Err` when the read policy of a row could not be checked. The read then
+    /// fails: a shorter list would look like the whole answer.
+    ///
     /// Default impl returns rows unchanged — stub gates and non-runtime
     /// backends don't filter. The runtime adapter implements the real fence.
     fn filter_client_read(
@@ -454,8 +473,8 @@ pub trait PolicyGate: Send + Sync {
         _entity: &str,
         _auth: &crate::protocol::AuthInfo,
         rows: Vec<serde_json::Value>,
-    ) -> Vec<serde_json::Value> {
-        rows
+    ) -> Result<Vec<serde_json::Value>, (String, String)> {
+        Ok(rows)
     }
 
     /// Fence a CLIENT-VISIBLE faceted-search result (SSR `serverData.search`),
@@ -491,6 +510,21 @@ pub trait PolicyGate: Send + Sync {
     }
 }
 
+/// The part of a client-visible read that names fields.
+#[derive(Debug, Clone, Copy)]
+pub enum ClientQuery<'a> {
+    Lookup {
+        entity: &'a str,
+        field: &'a str,
+    },
+    Filter {
+        entity: &'a str,
+        filter: &'a serde_json::Value,
+    },
+    /// `{ Entity: { where, include } }`.
+    Graph(&'a serde_json::Value),
+}
+
 /// Coarse action classification for the policy gate. Mirrors
 /// `pylon_policy::EntityAction` but lives here so this crate
 /// stays free of that dep — see [`PolicyGate`] rationale.
@@ -523,6 +557,9 @@ pub struct FnRunner {
     in_flight: Arc<AtomicUsize>,
     /// When the child was last heard from. Shared with the reader thread.
     heard: Arc<Heard>,
+    /// Set by the current child's reader when it stopped on a frame that names
+    /// no call. [`Self::is_alive`] then stops the child.
+    desynced: Mutex<Arc<AtomicBool>>,
     call_counter: AtomicU64,
     pub trace_log: TraceLog,
     schedule_hook: Mutex<Option<ScheduleHook>>,
@@ -567,7 +604,9 @@ pub struct FnRunner {
     workflow_op_hook: Mutex<Option<WorkflowOpHook>>,
     audit_op_hook: Mutex<Option<AuditOpHook>>,
     api_key_op_hook: Mutex<Option<ApiKeyOpHook>>,
-    auth_op_hook: Mutex<Option<AuthOpHook>>,
+    /// An `Arc` so a call runs after the lock is released: the hook can wait
+    /// for a sign-in provider.
+    auth_op_hook: Mutex<Option<Arc<AuthOpHookFn>>>,
     /// Hook for `ctx.connections.*`. Wires authorize-url / get /
     /// list / disconnect calls to the runtime's ConnectionManager.
     connection_hook: Mutex<Option<Arc<ConnectionHookFn>>>,
@@ -617,6 +656,7 @@ impl FnRunner {
             routes: Mutex::new(None),
             in_flight: Arc::new(AtomicUsize::new(0)),
             heard: Arc::new(Heard::default()),
+            desynced: Mutex::default(),
             call_counter: AtomicU64::new(0),
             trace_log: TraceLog::new(trace_capacity),
             schedule_hook: Mutex::new(None),
@@ -870,7 +910,7 @@ impl FnRunner {
     /// Install the `ctx.auth.providerToken` / `ctx.auth.verifyOidcToken`
     /// handler.
     pub fn set_auth_op_hook(&self, hook: AuthOpHook) {
-        *self.auth_op_hook.lock().unwrap() = Some(hook);
+        *self.auth_op_hook.lock().unwrap() = Some(Arc::from(hook));
     }
 
     /// Install the `ctx.connections.*` hook. Without it, calls
@@ -906,6 +946,8 @@ impl FnRunner {
             .env_remove("PYLON_STUDIO_TOKEN")
             // Tells the runtime that its first line of stdin is the token.
             .env("PYLON_FRAME_TOKEN", "stdin")
+            // Tells the runtime that every reply carries its request's op_id.
+            .env("PYLON_RPC_OP_IDS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -937,6 +979,8 @@ impl FnRunner {
         // this one.
         self.heard.ping_unanswered.store(false, Ordering::Relaxed);
         let heard_for_reader = Arc::clone(&self.heard);
+        let desynced = Arc::new(AtomicBool::new(false));
+        let desynced_for_reader = Arc::clone(&desynced);
         std::thread::Builder::new()
             .name("pylon-fn-reader".into())
             .spawn(move || {
@@ -946,6 +990,7 @@ impl FnRunner {
                     routes_for_reader,
                     ready_tx,
                     heard_for_reader,
+                    desynced_for_reader,
                 )
             })
             .map_err(|e| kill_and_msg(&mut child, format!("Failed to spawn reader thread: {e}")))?;
@@ -991,6 +1036,7 @@ impl FnRunner {
         // Handshake succeeded — publish.
         *self.stdin.lock().unwrap() = Some(stdin);
         *self.routes.lock().unwrap() = Some(routes);
+        *self.desynced.lock().unwrap() = desynced;
         *self.process.lock().unwrap() = Some(child);
         *self.started_with.lock().unwrap() = Some((
             command.to_string(),
@@ -1012,6 +1058,13 @@ impl FnRunner {
     /// Returns true if the child process is alive. Distinct from `is_running`
     /// which only checks that we ever started one — supervisor uses this.
     pub fn is_alive(&self) -> bool {
+        if self.desynced.lock().unwrap().swap(false, Ordering::SeqCst) {
+            tracing::warn!(
+                "[functions] Stopping the TS runtime: it sent a message the server cannot read"
+            );
+            self.kill();
+            return false;
+        }
         let mut guard = self.process.lock().unwrap();
         match guard.as_mut() {
             None => false,
@@ -1298,6 +1351,7 @@ impl FnRunner {
                 "SSR render",
             )?;
             deadline = Instant::now() + timeout;
+            let op_id = m.op_id().map(str::to_string);
             match m {
                 TsMessage::ResponseStart(rs) if rs.call_id == call_id => {
                     if let Some(ref mut cb) = on_response_start {
@@ -1366,8 +1420,9 @@ impl FnRunner {
                     // same nested-call hook `ctx.runQuery` uses, so tracing
                     // and store wiring match a function-initiated call.
                     let reply = if run.fn_type != crate::protocol::FnType::Query {
-                        DbResultMessage::err(
+                        DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "SSR_FN_NOT_QUERY",
                             "only query functions can be called during server-side render",
                         )
@@ -1385,10 +1440,15 @@ impl FnRunner {
                             })
                         };
                         match hook_result {
-                            Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
-                            Some(Err((code, msg))) => {
-                                DbResultMessage::err(call_id.clone(), &code, &msg)
+                            Some(Ok(value)) => {
+                                DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value)
                             }
+                            Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                                call_id.clone(),
+                                op_id.clone(),
+                                &code,
+                                &msg,
+                            ),
                             None => {
                                 // No hook installed — direct recursion, same as
                                 // the nested-call fallback in the call loop.
@@ -1401,11 +1461,14 @@ impl FnRunner {
                                     None,
                                     None,
                                 ) {
-                                    Ok((value, _nested_trace)) => {
-                                        DbResultMessage::ok(call_id.clone(), value)
-                                    }
-                                    Err(e) => DbResultMessage::err(
+                                    Ok((value, _nested_trace)) => DbResultMessage::ok_with_op(
                                         call_id.clone(),
+                                        op_id.clone(),
+                                        value,
+                                    ),
+                                    Err(e) => DbResultMessage::err_with_op(
+                                        call_id.clone(),
+                                        op_id.clone(),
                                         "FN_CALL_FAILED",
                                         &e.message,
                                     ),
@@ -1923,7 +1986,23 @@ impl FnRunner {
                 }
                 Err(e) => return Err(e),
             };
+            let op_id = msg.op_id().map(str::to_string);
             match msg {
+                TsMessage::Unreadable(frame) => {
+                    if op_id.is_some() {
+                        self.send(&unreadable_reply(frame))?;
+                        continue;
+                    }
+                    let _ = self.send(&crate::protocol::CancelCallMessage::new(
+                        call_id.clone(),
+                        "the server could not read a message of this call",
+                    ));
+                    self.trace_log.push(
+                        trace.finish_error(UnreadableFrame::CODE.into(), frame.message.clone()),
+                    );
+                    return Err(unreadable_error(frame));
+                }
+
                 TsMessage::Db(db_msg) if db_msg.call_id == call_id => {
                     let op_start = Instant::now();
                     // Per-op auth = the call's auth context, mutated
@@ -1991,6 +2070,8 @@ impl FnRunner {
                     let caller = ScheduleCallerInfo {
                         caller_internal,
                         caller_is_admin,
+                        caller_elevated: current_auth_snapshot(&auth_for_hooks, caller_is_admin)
+                            .elevated,
                         caller_user_id: caller_user_id.clone(),
                         caller_tenant_id: caller_tenant_id.clone(),
                         caller_is_guest,
@@ -2009,11 +2090,17 @@ impl FnRunner {
                         }
                     };
                     let reply = match hook_result {
-                        Ok(id) => DbResultMessage::ok(
+                        Ok(id) => DbResultMessage::ok_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             serde_json::json!({"scheduled": true, "id": id}),
                         ),
-                        Err(e) => DbResultMessage::err(call_id.clone(), "SCHEDULE_FAILED", &e),
+                        Err(e) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            "SCHEDULE_FAILED",
+                            &e,
+                        ),
                     };
                     self.send(&reply)?;
                 }
@@ -2024,17 +2111,22 @@ impl FnRunner {
                         hook.as_ref().map(|cb| cb(&cancel.schedule_id, store))
                     };
                     let reply = match result {
-                        Some(Ok(cancelled)) => DbResultMessage::ok(
+                        Some(Ok(cancelled)) => DbResultMessage::ok_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             serde_json::json!({ "cancelled": cancelled }),
                         ),
-                        Some(Err(e)) => {
-                            DbResultMessage::err(call_id.clone(), "SCHEDULE_CANCEL_FAILED", &e)
-                        }
+                        Some(Err(e)) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            "SCHEDULE_CANCEL_FAILED",
+                            &e,
+                        ),
                         // No hook means no job queue: nothing was cancelled,
                         // and saying otherwise would hide a job that runs.
-                        None => DbResultMessage::err(
+                        None => DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "SCHEDULE_CANCEL_FAILED",
                             "this host has no job queue wired, so the schedule cannot be cancelled",
                         ),
@@ -2058,8 +2150,9 @@ impl FnRunner {
                     // id, etc. — keep this single-field for now so the
                     // semantics are easy to reason about.
                     let reply = if req.reason.trim().is_empty() {
-                        DbResultMessage::err(
+                        DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "ELEVATE_NO_REASON",
                             "elevate({ reason }) requires a non-empty reason — every privilege escalation must be auditable",
                         )
@@ -2068,7 +2161,11 @@ impl FnRunner {
                         // future-compatible callers don't error when
                         // they pass `admin: false` to revert (not yet
                         // supported, but reserve the shape).
-                        DbResultMessage::ok(call_id.clone(), serde_json::json!({"elevated": false}))
+                        DbResultMessage::ok_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            serde_json::json!({"elevated": false}),
+                        )
                     } else {
                         // Promote. Log at INFO with fn name + reason
                         // so operators have an audit trail without
@@ -2079,7 +2176,11 @@ impl FnRunner {
                             req.reason
                         );
                         caller_is_admin = true;
-                        DbResultMessage::ok(call_id.clone(), serde_json::json!({"elevated": true}))
+                        DbResultMessage::ok_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            serde_json::json!({"elevated": true}),
+                        )
                     };
                     self.send(&reply)?;
                 }
@@ -2094,14 +2195,20 @@ impl FnRunner {
                         signer.as_ref().map(|cb| cb(&req.file_id, req.ttl_secs))
                     };
                     let reply = match result {
-                        Some(Ok(url)) => {
-                            DbResultMessage::ok(call_id.clone(), serde_json::json!(url))
-                        }
-                        Some(Err((code, msg))) => {
-                            DbResultMessage::err(call_id.clone(), &code, &msg)
-                        }
-                        None => DbResultMessage::err(
+                        Some(Ok(url)) => DbResultMessage::ok_with_op(
                             call_id.clone(),
+                            op_id.clone(),
+                            serde_json::json!(url),
+                        ),
+                        Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
+                        None => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
                             "FILES_SIGNING_NOT_CONFIGURED",
                             "this host does not support signed file URLs",
                         ),
@@ -2113,7 +2220,6 @@ impl FnRunner {
                     // The reply echoes the op's id, so a reply that arrives
                     // after the handler gave up on the op cannot settle a
                     // later op of the same call.
-                    let op_id = req.op_id.clone();
                     let reply = if fn_type != FnType::Action && req.op.action_only() {
                         DbResultMessage::err_with_op(
                             call_id.clone(),
@@ -2163,14 +2269,20 @@ impl FnRunner {
                             .map(|cb| cb(&req, caller_user_id.as_deref()))
                     };
                     let reply = match result {
-                        Some(Ok(ticket)) => {
-                            DbResultMessage::ok(call_id.clone(), serde_json::json!(ticket))
-                        }
-                        Some(Err((code, msg))) => {
-                            DbResultMessage::err(call_id.clone(), &code, &msg)
-                        }
-                        None => DbResultMessage::err(
+                        Some(Ok(ticket)) => DbResultMessage::ok_with_op(
                             call_id.clone(),
+                            op_id.clone(),
+                            serde_json::json!(ticket),
+                        ),
+                        Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
+                        None => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
                             "SHARD_TICKETS_NOT_CONFIGURED",
                             "this host does not sign shard tickets",
                         ),
@@ -2179,7 +2291,6 @@ impl FnRunner {
                 }
 
                 TsMessage::CrdtOp(req) if req.call_id == call_id => {
-                    let op_id = req.op_id.clone();
                     let reply = if fn_type != FnType::Action {
                         DbResultMessage::err_with_op(
                             call_id.clone(),
@@ -2226,15 +2337,17 @@ impl FnRunner {
                     let reply = if !matches!(fn_type, crate::protocol::FnType::Action)
                         && matches!(req.op.as_str(), "create" | "stop" | "transfer" | "publish")
                     {
-                        DbResultMessage::err(
+                        DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "SHARD_OP_ACTIONS_ONLY",
                             "ctx.shards.create, stop, transfer, and publish are available in actions only (a mutation's rollback cannot undo them)",
                         )
                     } else if matches!(fn_type, crate::protocol::FnType::Query) && req.op == "send"
                     {
-                        DbResultMessage::err(
+                        DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "SHARD_OP_NOT_IN_QUERY",
                             "ctx.shards.send is available in mutations and actions (a query re-runs whenever its reads change)",
                         )
@@ -2246,12 +2359,13 @@ impl FnRunner {
                             .clone();
                         let result = hook.map(|cb| cb(&req));
                         match result {
-                            Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
+                            Some(Ok(value)) => DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value),
                             Some(Err((code, msg))) => {
-                                DbResultMessage::err(call_id.clone(), &code, &msg)
+                                DbResultMessage::err_with_op(call_id.clone(), op_id.clone(), &code, &msg)
                             }
-                            None => DbResultMessage::err(
+                            None => DbResultMessage::err_with_op(
                                 call_id.clone(),
+                                op_id.clone(),
                                 "SHARDS_NOT_CONFIGURED",
                                 "this app declares no shards; add `shards: [shard({ name, wasm })]` to buildManifest in app.ts",
                             ),
@@ -2267,12 +2381,18 @@ impl FnRunner {
                         hook.as_ref().map(|cb| cb(&req, &auth_now))
                     };
                     let reply = match result {
-                        Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
-                        Some(Err((code, msg))) => {
-                            DbResultMessage::err(call_id.clone(), &code, &msg)
+                        Some(Ok(value)) => {
+                            DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value)
                         }
-                        None => DbResultMessage::err(
+                        Some(Err((code, msg))) => DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
+                        None => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
                             "AUDIT_NOT_CONFIGURED",
                             "this host has no audit log wired",
                         ),
@@ -2283,7 +2403,12 @@ impl FnRunner {
                 TsMessage::ApiKeyOp(req) if req.call_id == call_id => {
                     let reply =
                         match api_key_op_gate(&req, fn_type, caller_internal, caller_is_admin) {
-                            Err((code, msg)) => DbResultMessage::err(call_id.clone(), code, &msg),
+                            Err((code, msg)) => DbResultMessage::err_with_op(
+                                call_id.clone(),
+                                op_id.clone(),
+                                code,
+                                &msg,
+                            ),
                             Ok(()) => {
                                 // Every mint and revoke is in the server log with the
                                 // function that asked, so a misuse can be traced.
@@ -2298,12 +2423,20 @@ impl FnRunner {
                                     hook.as_ref().map(|cb| cb(&req))
                                 };
                                 match result {
-                                    Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
-                                    Some(Err((code, msg))) => {
-                                        DbResultMessage::err(call_id.clone(), &code, &msg)
-                                    }
-                                    None => DbResultMessage::err(
+                                    Some(Ok(value)) => DbResultMessage::ok_with_op(
                                         call_id.clone(),
+                                        op_id.clone(),
+                                        value,
+                                    ),
+                                    Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                                        call_id.clone(),
+                                        op_id.clone(),
+                                        &code,
+                                        &msg,
+                                    ),
+                                    None => DbResultMessage::err_with_op(
+                                        call_id.clone(),
+                                        op_id.clone(),
                                         "API_KEYS_NOT_CONFIGURED",
                                         "this host has no API key store wired",
                                     ),
@@ -2316,7 +2449,9 @@ impl FnRunner {
                 TsMessage::AuthOp(req) if req.call_id == call_id => {
                     let auth_now = current_auth_snapshot(&gate_auth, caller_is_admin);
                     let reply = match auth_op_gate(&req, fn_type, &auth_now, caller_internal) {
-                        Err((code, msg)) => DbResultMessage::err(call_id.clone(), code, &msg),
+                        Err((code, msg)) => {
+                            DbResultMessage::err_with_op(call_id.clone(), op_id.clone(), code, &msg)
+                        }
                         Ok(target_user) => {
                             // A token for someone other than the caller is a
                             // server-side power; log who asked for whose.
@@ -2331,17 +2466,23 @@ impl FnRunner {
                                     );
                                 }
                             }
-                            let result: Option<Result<serde_json::Value, (String, String)>> = {
-                                let hook = self.auth_op_hook.lock().unwrap();
-                                hook.as_ref().map(|cb| cb(&req, target_user.as_deref()))
-                            };
+                            let hook = self.auth_op_hook.lock().unwrap().clone();
+                            let result = hook.map(|cb| cb(&req, target_user.as_deref()));
                             match result {
-                                Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
-                                Some(Err((code, msg))) => {
-                                    DbResultMessage::err(call_id.clone(), &code, &msg)
-                                }
-                                None => DbResultMessage::err(
+                                Some(Ok(value)) => DbResultMessage::ok_with_op(
                                     call_id.clone(),
+                                    op_id.clone(),
+                                    value,
+                                ),
+                                Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                                    call_id.clone(),
+                                    op_id.clone(),
+                                    &code,
+                                    &msg,
+                                ),
+                                None => DbResultMessage::err_with_op(
+                                    call_id.clone(),
+                                    op_id.clone(),
                                     "AUTH_OPS_NOT_CONFIGURED",
                                     "this host has no account or OIDC token store wired",
                                 ),
@@ -2361,12 +2502,13 @@ impl FnRunner {
                         hook.as_ref().map(|cb| cb(&req))
                     };
                     let reply = match result {
-                        Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
+                        Some(Ok(value)) => DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value),
                         Some(Err((code, msg))) => {
-                            DbResultMessage::err(call_id.clone(), &code, &msg)
+                            DbResultMessage::err_with_op(call_id.clone(), op_id.clone(), &code, &msg)
                         }
-                        None => DbResultMessage::err(
+                        None => DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "WORKFLOWS_NOT_CONFIGURED",
                             "this host has no workflow engine wired (no workflows/ dir was declared)",
                         ),
@@ -2399,10 +2541,15 @@ impl FnRunner {
                         })
                     };
                     let reply = match hook_result {
-                        Some(Ok(value)) => DbResultMessage::ok(call_id.clone(), value),
-                        Some(Err((code, msg))) => {
-                            DbResultMessage::err(call_id.clone(), &code, &msg)
+                        Some(Ok(value)) => {
+                            DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value)
                         }
+                        Some(Err((code, msg))) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
                         None => {
                             // No hook installed — fall back to direct recursion.
                             // The nested call_inner registers its OWN demux route
@@ -2420,11 +2567,14 @@ impl FnRunner {
                                 None,
                                 None,
                             ) {
-                                Ok((value, _nested_trace)) => {
-                                    DbResultMessage::ok(call_id.clone(), value)
-                                }
-                                Err(e) => DbResultMessage::err(
+                                Ok((value, _nested_trace)) => DbResultMessage::ok_with_op(
                                     call_id.clone(),
+                                    op_id.clone(),
+                                    value,
+                                ),
+                                Err(e) => DbResultMessage::err_with_op(
+                                    call_id.clone(),
+                                    op_id.clone(),
                                     "FN_CALL_FAILED",
                                     &e.message,
                                 ),
@@ -2446,7 +2596,9 @@ impl FnRunner {
                         caller_internal,
                         caller_is_admin,
                     ) {
-                        Err((code, msg)) => DbResultMessage::err(call_id.clone(), code, &msg),
+                        Err((code, msg)) => {
+                            DbResultMessage::err_with_op(call_id.clone(), op_id.clone(), code, &msg)
+                        }
                         Ok(agent_auth) => {
                             tracing::info!(
                                 "[functions] run_agent: fn=\"{}\" agent=\"{}\" as_user=\"{}\" admin={}",
@@ -2480,10 +2632,17 @@ impl FnRunner {
                                     .map_err(|e| (e.code, e.message)),
                             };
                             match result {
-                                Ok(value) => DbResultMessage::ok(call_id.clone(), value),
-                                Err((code, msg)) => {
-                                    DbResultMessage::err(call_id.clone(), &code, &msg)
-                                }
+                                Ok(value) => DbResultMessage::ok_with_op(
+                                    call_id.clone(),
+                                    op_id.clone(),
+                                    value,
+                                ),
+                                Err((code, msg)) => DbResultMessage::err_with_op(
+                                    call_id.clone(),
+                                    op_id.clone(),
+                                    &code,
+                                    &msg,
+                                ),
                             }
                         }
                     };
@@ -2499,8 +2658,9 @@ impl FnRunner {
                     // contract. Refuse here even if a buggy TS handler
                     // tries to send the message from a query ctx.
                     if matches!(fn_type, crate::protocol::FnType::Query) {
-                        let reply = DbResultMessage::err(
+                        let reply = DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "LLM_NOT_AVAILABLE_IN_QUERY",
                             "ctx.llm.complete is not available in query handlers (queries are reactive — LLM calls belong in mutations or actions).",
                         );
@@ -2521,8 +2681,15 @@ impl FnRunner {
                         }
                     };
                     let reply = match result {
-                        Ok(value) => DbResultMessage::ok(call_id.clone(), value),
-                        Err((code, msg)) => DbResultMessage::err(call_id.clone(), &code, &msg),
+                        Ok(value) => {
+                            DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value)
+                        }
+                        Err((code, msg)) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
                     };
                     self.send(&reply)?;
                 }
@@ -2801,8 +2968,15 @@ impl FnRunner {
                         }
                     };
                     let reply = match result {
-                        Ok(value) => DbResultMessage::ok(call_id.clone(), value),
-                        Err((code, msg)) => DbResultMessage::err(call_id.clone(), &code, &msg),
+                        Ok(value) => {
+                            DbResultMessage::ok_with_op(call_id.clone(), op_id.clone(), value)
+                        }
+                        Err((code, msg)) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            &code,
+                            &msg,
+                        ),
                     };
                     self.send(&reply)?;
                 }
@@ -2815,8 +2989,9 @@ impl FnRunner {
                     if req.attachments.len() > EMAIL_MAX_ATTACHMENTS
                         || b64_total > EMAIL_MAX_ATTACHMENT_B64_BYTES
                     {
-                        let reply = DbResultMessage::err(
+                        let reply = DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id.clone(),
                             "EMAIL_TOO_LARGE",
                             &format!(
                                 "email exceeds limits: {} attachments ({} base64 bytes); max {} attachments, {} bytes total",
@@ -2851,10 +3026,17 @@ impl FnRunner {
                         }
                     };
                     let reply = match result {
-                        Ok(()) => {
-                            DbResultMessage::ok(call_id.clone(), serde_json::json!({"sent": true}))
-                        }
-                        Err(e) => DbResultMessage::err(call_id.clone(), "EMAIL_SEND_FAILED", &e),
+                        Ok(()) => DbResultMessage::ok_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            serde_json::json!({"sent": true}),
+                        ),
+                        Err(e) => DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            op_id.clone(),
+                            "EMAIL_SEND_FAILED",
+                            &e,
+                        ),
                     };
                     self.send(&reply)?;
                 }
@@ -2951,7 +3133,16 @@ impl FnRunner {
         started_ms: u64,
         label: &str,
     ) -> Result<TsMessage, FnCallError> {
-        match recv_on(rx, deadline) {
+        let received = loop {
+            match recv_on(rx, deadline) {
+                Ok(TsMessage::Unreadable(frame)) if frame.op_id.is_some() => {
+                    self.send(&unreadable_reply(frame))?;
+                }
+                Ok(TsMessage::Unreadable(frame)) => return Err(unreadable_error(frame)),
+                other => break other,
+            }
+        };
+        match received {
             Ok(m) => Ok(m),
             Err(e) if e.code == "FN_TIMEOUT" => {
                 if self.event_loop_blocked_since(started_ms) {
@@ -2972,6 +3163,24 @@ impl FnRunner {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+/// The reply to a request the host could not read.
+fn unreadable_reply(frame: UnreadableFrame) -> DbResultMessage {
+    DbResultMessage::err_with_op(
+        frame.call_id,
+        frame.op_id,
+        UnreadableFrame::CODE,
+        &frame.message,
+    )
+}
+
+/// The failure of a call whose result the host could not read.
+fn unreadable_error(frame: UnreadableFrame) -> FnCallError {
+    FnCallError {
+        code: UnreadableFrame::CODE.into(),
+        message: frame.message,
     }
 }
 
@@ -3139,6 +3348,7 @@ fn run_agent_auth(
         tenant_id: None,
         roles: vec![],
         is_guest: false,
+        elevated: req.admin,
     })
 }
 
@@ -3309,17 +3519,20 @@ fn kill_and_msg(child: &mut Child, msg: String) -> String {
 /// newline (a malformed / hostile / pathologically-large return value) would
 /// otherwise grow the read buffer without bound and OOM the host — which kills
 /// EVERY runner, not just the offending call. Beyond this the frame is dropped
-/// and the reader re-syncs on the next newline; the waiting call then times out
-/// gracefully instead. 64 MiB is far above any legitimate single frame (render
+/// and the reader re-syncs on the next newline; the waiting call fails. 64 MiB is far above any legitimate single frame (render
 /// chunks stream in small pieces; the largest normal frame is an action's JSON
 /// return).
 const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How much of an oversized frame is kept to find the call it belongs to.
+const OVERSIZED_HEAD_BYTES: usize = 4096;
 
 enum Frame {
     /// A complete NDJSON line (bytes include the trailing '\n' except at EOF).
     Data(Vec<u8>),
     /// A frame exceeding `MAX_FRAME_BYTES` with no newline — dropped + drained.
-    Oversized,
+    /// Holds its first bytes, which name its call.
+    Oversized(Vec<u8>),
     /// Child stdout reached EOF.
     Eof,
 }
@@ -3341,7 +3554,9 @@ fn read_frame<R: BufRead>(r: &mut R, max: u64) -> std::io::Result<Frame> {
         // Cap hit → oversized/hostile frame. Discard its remaining bytes
         // (without buffering them) so the reader picks up the next frame.
         drain_to_newline(r)?;
-        return Ok(Frame::Oversized);
+        buf.truncate(OVERSIZED_HEAD_BYTES);
+        buf.shrink_to_fit();
+        return Ok(Frame::Oversized(buf));
     }
     // A partial final line the child wrote before exiting — hand it up as-is.
     Ok(Frame::Data(buf))
@@ -3407,16 +3622,26 @@ fn reader_loop(
     routes: Arc<RouteTable>,
     ready_tx: Sender<TsMessage>,
     heard: Arc<Heard>,
+    desynced: Arc<AtomicBool>,
 ) {
     loop {
         let buf = match read_frame(&mut stdout, MAX_FRAME_BYTES) {
             Ok(Frame::Eof) => break, // EOF — child exited
             Err(_) => break,         // pipe error — child gone
             Ok(Frame::Data(buf)) => buf,
-            Ok(Frame::Oversized) => {
+            Ok(Frame::Oversized(head)) => {
                 tracing::warn!(
-                    "[functions] dropping oversized NDJSON frame (>= {MAX_FRAME_BYTES} bytes, no newline) — the waiting call will time out"
+                    "[functions] A message from the runtime is larger than {MAX_FRAME_BYTES} bytes. It is ignored and its call fails."
                 );
+                if let Some(ids) = marks.frame(&head).and_then(FrameIds::read) {
+                    ids.fail(
+                        &routes,
+                        format!(
+                            "The value is too large. The most is {} MB.",
+                            MAX_FRAME_BYTES / (1024 * 1024)
+                        ),
+                    );
+                }
                 continue;
             }
         };
@@ -3441,10 +3666,31 @@ fn reader_loop(
                 }
             }
             Err(e) => {
+                // The position and the kind only: the line can hold app data.
                 tracing::warn!(
-                    "[functions] Skipping unparseable line from Bun runtime: {e} (line={:?})",
-                    String::from_utf8_lossy(frame).trim()
+                    "[functions] The server cannot read a message from the runtime: {:?} error at column {} of {} bytes",
+                    e.classify(),
+                    e.column(),
+                    frame.len()
                 );
+                let not_json = e.classify() != serde_json::error::Category::Data;
+                match FrameIds::read(frame) {
+                    // A request always gets an answer. A frame that is not a
+                    // request and is valid JSON can be a kind that a newer
+                    // runtime sends; its call goes on.
+                    Some(ids) if ids.op_id.is_some() || not_json => {
+                        ids.fail(&routes, unreadable_message(&e));
+                    }
+                    Some(_) => {}
+                    // No call to tell. Every call that waits for this frame
+                    // would hang, so the runtime is stopped and its calls
+                    // fail now.
+                    None if not_json && marks.seen && buf.ends_with(b"\n") => {
+                        desynced.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -3453,6 +3699,71 @@ fn reader_loop(
     // call timeout.
     if let Ok(mut g) = routes.lock() {
         g.clear();
+    }
+}
+
+/// Tells the developer why the host cannot read a value.
+fn unreadable_message(e: &serde_json::Error) -> String {
+    if e.to_string().starts_with("recursion limit exceeded") {
+        "The value has too many nested levels. The most is about 120.".into()
+    } else {
+        format!("The server cannot read this value: {e}")
+    }
+}
+
+/// The ids at the start of a frame, read without the rest of it. Values of
+/// other keys are skipped at any depth.
+#[derive(Default)]
+struct FrameIds {
+    call_id: Option<String>,
+    op_id: Option<String>,
+}
+
+impl FrameIds {
+    /// The ids in `frame`, which can end early or hold a value the full
+    /// parser refuses. `None` without a call id.
+    fn read(frame: &[u8]) -> Option<Self> {
+        struct IdVisitor<'a>(&'a mut FrameIds);
+        impl<'de> serde::de::Visitor<'de> for IdVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a frame")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "call_id" => self.0.call_id = Some(map.next_value()?),
+                        "op_id" => self.0.op_id = map.next_value()?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut ids = Self::default();
+        // An error only means that the frame stops here. The ids come first.
+        let _ = serde::Deserializer::deserialize_map(
+            &mut serde_json::Deserializer::from_slice(frame),
+            IdVisitor(&mut ids),
+        );
+        ids.call_id.is_some().then_some(ids)
+    }
+
+    /// Tell the call that waits for this frame.
+    fn fail(self, routes: &RouteTable, message: String) {
+        let Some(call_id) = self.call_id else { return };
+        let route = routes.lock().unwrap().get(&call_id).cloned();
+        if let Some(tx) = route {
+            let _ = tx.send(TsMessage::Unreadable(UnreadableFrame {
+                call_id,
+                op_id: self.op_id,
+                message,
+            }));
+        }
     }
 }
 
@@ -3640,8 +3951,212 @@ fn parse_update_many(
         .collect()
 }
 
+/// Whether `op` changes rows that are already stored.
+fn changes_stored_rows(op: DbOp) -> bool {
+    matches!(
+        op,
+        DbOp::Update | DbOp::UpdateMany | DbOp::Delete | DbOp::Link | DbOp::Unlink
+    )
+}
+
+/// The strict policy check and the write of an op on stored rows. The
+/// rows stay locked from the check to the end of the transaction, so the
+/// write lands on the version that was checked. A store with no open
+/// transaction (an action) runs both in a transaction of their own.
+fn write_checked_rows(
+    store: &dyn DataStore,
+    msg: &DbOpMessage,
+    gate: &dyn PolicyGate,
+    auth: &AuthInfo,
+    many: Option<&ManyRows>,
+) -> DbOpOutcome {
+    let mut outcome = None;
+    let mut run = |store: &dyn DataStore| -> Result<(), pylon_http::DataError> {
+        match many {
+            Some(many) => check_many(gate, store, &msg.entity, auth, many)?,
+            None => check_stored_row(gate, store, msg, auth)?,
+        }
+        let (value, count) = write_rows(store, msg, many);
+        outcome = Some((value?, count));
+        Ok(())
+    };
+    let written = match run(store) {
+        Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => store.write_atomically(&mut run),
+        written => written,
+    };
+    match (written, outcome) {
+        (Ok(()), Some((value, count))) => (Ok(value), count),
+        (Ok(()), None) => (
+            Err(pylon_http::DataError {
+                code: "TRANSACTION_DID_NOT_RUN".into(),
+                message: "the store committed without running the write".into(),
+            }),
+            None,
+        ),
+        (Err(e), _) => (Err(e), None),
+    }
+}
+
+/// The strict policy check of a one-row update, delete, link or unlink,
+/// against the stored row, which it locks.
+fn check_stored_row(
+    gate: &dyn PolicyGate,
+    store: &dyn DataStore,
+    msg: &DbOpMessage,
+    auth: &AuthInfo,
+) -> Result<(), pylon_http::DataError> {
+    let Some(op) = policy_op_for(msg.op) else {
+        return Ok(());
+    };
+    // Link/Unlink write the relation's FK column: `{fk: target}` or
+    // `{fk: null}`. An unknown relation yields no patch; the store call
+    // then fails with RELATION_NOT_FOUND.
+    let link_patch = match msg.op {
+        DbOp::Link | DbOp::Unlink => {
+            relation_fk(store, &msg.entity, msg.relation.as_deref()).map(|fk| {
+                let target = match msg.op {
+                    DbOp::Link => {
+                        serde_json::Value::String(msg.target_id.clone().unwrap_or_default())
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                serde_json::json!({ fk: target })
+            })
+        }
+        _ => None,
+    };
+    let patch = match msg.op {
+        DbOp::Update => msg.data.as_ref(),
+        _ => link_patch.as_ref(),
+    };
+    // Update and Delete rules are row rules: they need the stored row, and
+    // Update also checks the row after the patch (see
+    // `PolicyEngine::check_entity_update`).
+    let existing = match msg.id.as_deref() {
+        Some(id) => store.lock_row(&msg.entity, id)?,
+        None => None,
+    };
+    gate.check_op(op, &msg.entity, auth, existing.as_ref(), patch)
+        .map_err(policy_data_error)
+}
+
+/// One page of the rows `auth` can read, for a client-visible or strict
+/// read. Hidden rows are skipped, so the page is full while visible rows
+/// remain, and the cursor is always the id of a row in the page.
+fn paginate_visible(
+    store: &dyn DataStore,
+    msg: &DbOpMessage,
+    gate: &dyn PolicyGate,
+    auth: &AuthInfo,
+) -> DbOpOutcome {
+    use pylon_kernel::row_filter::RowFilter;
+    const RAW_BATCH: usize = 200;
+    let limit = msg.limit.unwrap_or(20).clamp(1, 1000) as usize;
+    let filter = gate.read_filter(&msg.entity, auth);
+    let mut after = msg.after.clone();
+    let mut page: Vec<serde_json::Value> = Vec::new();
+    let mut exhausted = matches!(filter, Some(RowFilter::Nothing));
+    while page.len() <= limit && !exhausted {
+        let read = match &filter {
+            Some(filter) => {
+                let batch = (limit + 1).clamp(RAW_BATCH, 1000);
+                store
+                    .list_after_filtered(&msg.entity, after.as_deref(), batch, filter)
+                    .map(|rows| (rows.len() < batch, rows))
+            }
+            None => store
+                .list_after(&msg.entity, after.as_deref(), RAW_BATCH)
+                .map(|rows| (rows.len() < RAW_BATCH, rows)),
+        };
+        let rows = match read {
+            Ok((last, rows)) => {
+                exhausted = last;
+                rows
+            }
+            Err(e) => return (Err(e), None),
+        };
+        for row in rows {
+            if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                after = Some(id.to_string());
+            }
+            if msg.ssr_read {
+                match gate.filter_client_read(&msg.entity, auth, vec![row]) {
+                    Ok(rows) => page.extend(rows),
+                    Err(e) => return (Err(policy_data_error(e)), None),
+                }
+            } else {
+                match row_allowed(gate.check_op(
+                    PolicyOp::Read,
+                    &msg.entity,
+                    auth,
+                    None,
+                    Some(&row),
+                )) {
+                    Ok(true) => page.push(row),
+                    Ok(false) => {}
+                    Err(e) => return (Err(e), None),
+                }
+            }
+            if page.len() > limit {
+                break;
+            }
+        }
+    }
+    let is_done = page.len() <= limit;
+    page.truncate(limit);
+    let next_cursor = if is_done {
+        None
+    } else {
+        page.last().and_then(|row| row.get("id")).cloned()
+    };
+    let count = page.len();
+    (
+        Ok(serde_json::json!({
+            "page": page,
+            "nextCursor": next_cursor,
+            "isDone": is_done,
+        })),
+        Some(count),
+    )
+}
+
+/// Refuse a page's `serverData` read that names a field the browser
+/// cannot read (see [`PolicyGate::check_client_query`]).
+fn check_client_read(
+    msg: &DbOpMessage,
+    gate: &dyn PolicyGate,
+) -> Result<(), pylon_http::DataError> {
+    let query = match (msg.op, &msg.data) {
+        (DbOp::Lookup, _) => ClientQuery::Lookup {
+            entity: &msg.entity,
+            field: msg.field.as_deref().unwrap_or(""),
+        },
+        (DbOp::Query, Some(filter)) => ClientQuery::Filter {
+            entity: &msg.entity,
+            filter,
+        },
+        (DbOp::VectorSearch, Some(query)) => match query.get("filter") {
+            Some(filter) => ClientQuery::Filter {
+                entity: &msg.entity,
+                filter,
+            },
+            None => return Ok(()),
+        },
+        (DbOp::QueryGraph, Some(query)) => ClientQuery::Graph(query),
+        _ => return Ok(()),
+    };
+    gate.check_client_query(query).map_err(policy_data_error)
+}
+
+/// The result of a database op, and the row count for its trace.
+type DbOpOutcome = (
+    Result<serde_json::Value, pylon_http::DataError>,
+    Option<usize>,
+);
+
 /// The strict policy gate for a many-row write: each row as the one-row
-/// write checks it, the stored rows read in one query.
+/// write checks it. The stored rows are locked, in id order so that two
+/// writes over the same rows cannot wait for each other.
 fn check_many(
     gate: &dyn PolicyGate,
     store: &dyn DataStore,
@@ -3656,23 +4171,83 @@ fn check_many(
                 .map_err(denied)
         }),
         ManyRows::Update(rows) => {
-            let mut stored = Vec::with_capacity(rows.len());
-            for chunk in rows.chunks(500) {
-                let ids: Vec<&str> = chunk.iter().map(|row| row.id.as_str()).collect();
-                stored.extend(
-                    store.query_filtered(entity, &serde_json::json!({ "id": { "$in": ids } }))?,
-                );
+            let ids: std::collections::BTreeSet<&str> =
+                rows.iter().map(|row| row.id.as_str()).collect();
+            let mut stored = std::collections::HashMap::with_capacity(ids.len());
+            for id in ids {
+                if let Some(row) = store.lock_row(entity, id)? {
+                    stored.insert(id, row);
+                }
             }
-            let by_id: std::collections::HashMap<&str, &serde_json::Value> = stored
-                .iter()
-                .filter_map(|row| Some((row.get("id")?.as_str()?, row)))
-                .collect();
             rows.iter().try_for_each(|row| {
-                let existing = by_id.get(row.id.as_str()).copied();
+                let existing = stored.get(row.id.as_str());
                 gate.check_op(PolicyOp::Update, entity, auth, existing, Some(&row.data))
                     .map_err(denied)
             })
         }
+    }
+}
+
+/// Run a write op against the store.
+fn write_rows(store: &dyn DataStore, msg: &DbOpMessage, many: Option<&ManyRows>) -> DbOpOutcome {
+    match msg.op {
+        DbOp::Insert => {
+            let data = msg.data.as_ref().cloned().unwrap_or(serde_json::json!({}));
+            match store.insert(&msg.entity, &data) {
+                Ok(id) => (Ok(serde_json::json!({"id": id})), None),
+                Err(e) => (Err(e), None),
+            }
+        }
+        DbOp::Update => {
+            let id = msg.id.as_deref().unwrap_or("");
+            let data = msg.data.as_ref().cloned().unwrap_or(serde_json::json!({}));
+            match store.update(&msg.entity, id, &data) {
+                Ok(updated) => (Ok(serde_json::json!({"updated": updated})), None),
+                Err(e) => (Err(e), None),
+            }
+        }
+        DbOp::InsertMany | DbOp::UpdateMany => match many {
+            Some(ManyRows::Insert(rows)) => match store.insert_many(&msg.entity, rows) {
+                Ok(ids) => {
+                    let count = ids.len();
+                    (Ok(serde_json::json!({ "ids": ids })), Some(count))
+                }
+                Err(e) => (Err(e), None),
+            },
+            Some(ManyRows::Update(rows)) => match store.update_many(&msg.entity, rows) {
+                Ok(updated) => {
+                    let count = updated.iter().filter(|u| **u).count();
+                    (Ok(serde_json::json!({ "updated": updated })), Some(count))
+                }
+                Err(e) => (Err(e), None),
+            },
+            None => unreachable!("many-row ops are parsed above"),
+        },
+        DbOp::Delete => {
+            let id = msg.id.as_deref().unwrap_or("");
+            match store.delete(&msg.entity, id) {
+                Ok(deleted) => (Ok(serde_json::json!({"deleted": deleted})), None),
+                Err(e) => (Err(e), None),
+            }
+        }
+        DbOp::Link => {
+            let id = msg.id.as_deref().unwrap_or("");
+            let relation = msg.relation.as_deref().unwrap_or("");
+            let target_id = msg.target_id.as_deref().unwrap_or("");
+            match store.link(&msg.entity, id, relation, target_id) {
+                Ok(linked) => (Ok(serde_json::json!({"linked": linked})), None),
+                Err(e) => (Err(e), None),
+            }
+        }
+        DbOp::Unlink => {
+            let id = msg.id.as_deref().unwrap_or("");
+            let relation = msg.relation.as_deref().unwrap_or("");
+            match store.unlink(&msg.entity, id, relation) {
+                Ok(unlinked) => (Ok(serde_json::json!({"unlinked": unlinked})), None),
+                Err(e) => (Err(e), None),
+            }
+        }
+        _ => unreachable!("only write ops are passed here"),
     }
 }
 
@@ -3721,8 +4296,16 @@ fn execute_db_op(
         Ok(many) => many,
         Err(e) => return (Err(e), None),
     };
+    if let Some(gate) = strict_gate.filter(|_| changes_stored_rows(msg.op)) {
+        return write_checked_rows(store, msg, gate, auth, many.as_ref());
+    }
     if let (Some(gate), Some(many)) = (strict_gate, &many) {
         if let Err(e) = check_many(gate, store, &msg.entity, auth, many) {
+            return (Err(e), None);
+        }
+    }
+    if let Some(gate) = policy_gate.filter(|_| msg.ssr_read && !msg.unsafe_op) {
+        if let Err(e) = check_client_read(msg, gate) {
             return (Err(e), None);
         }
     }
@@ -3740,45 +4323,8 @@ fn execute_db_op(
                     return (Err(pylon_http::DataError { code, message }), None);
                 }
             } else {
-                // Link/Unlink write the relation's FK column: `{fk: target}`
-                // or `{fk: null}`. An unknown relation yields no patch; the
-                // store call then fails with RELATION_NOT_FOUND.
-                let link_patch = match msg.op {
-                    DbOp::Link | DbOp::Unlink => {
-                        relation_fk(store, &msg.entity, msg.relation.as_deref()).map(|fk| {
-                            let target = match msg.op {
-                                DbOp::Link => serde_json::Value::String(
-                                    msg.target_id.clone().unwrap_or_default(),
-                                ),
-                                _ => serde_json::Value::Null,
-                            };
-                            serde_json::json!({ fk: target })
-                        })
-                    }
-                    _ => None,
-                };
-                let data_for_check = match msg.op {
-                    DbOp::Insert | DbOp::Update => msg.data.as_ref(),
-                    DbOp::Link | DbOp::Unlink => link_patch.as_ref(),
-                    _ => None,
-                };
-                // Update and Delete rules are row rules: they need the
-                // stored row, and Update also checks the row after the
-                // patch (see `PolicyEngine::check_entity_update`).
-                let existing = match msg.op {
-                    DbOp::Update | DbOp::Delete | DbOp::Link | DbOp::Unlink => {
-                        match msg.id.as_deref() {
-                            Some(id) => match store.get_by_id(&msg.entity, id) {
-                                Ok(row) => row,
-                                Err(e) => return (Err(e), None),
-                            },
-                            None => None,
-                        }
-                    }
-                    _ => None,
-                };
                 if let Err((code, reason)) =
-                    gate.check_op(op, &msg.entity, auth, existing.as_ref(), data_for_check)
+                    gate.check_op(op, &msg.entity, auth, None, msg.data.as_ref())
                 {
                     return (
                         Err(pylon_http::DataError {
@@ -3790,6 +4336,10 @@ fn execute_db_op(
                 }
             }
         }
+    }
+    if let (DbOp::Paginate, Some(gate)) = (msg.op, read_gate) {
+        crate::deps::record_read(&msg.entity, None);
+        return paginate_visible(store, msg, gate, auth);
     }
     let outcome = match msg.op {
         DbOp::Get => {
@@ -3844,45 +4394,13 @@ fn execute_db_op(
                 Err(e) => (Err(e), None),
             }
         }
-        DbOp::Insert => {
-            let data = msg.data.as_ref().cloned().unwrap_or(serde_json::json!({}));
-            match store.insert(&msg.entity, &data) {
-                Ok(id) => (Ok(serde_json::json!({"id": id})), None),
-                Err(e) => (Err(e), None),
-            }
-        }
-        DbOp::Update => {
-            let id = msg.id.as_deref().unwrap_or("");
-            let data = msg.data.as_ref().cloned().unwrap_or(serde_json::json!({}));
-            match store.update(&msg.entity, id, &data) {
-                Ok(updated) => (Ok(serde_json::json!({"updated": updated})), None),
-                Err(e) => (Err(e), None),
-            }
-        }
-        DbOp::InsertMany | DbOp::UpdateMany => match many {
-            Some(ManyRows::Insert(rows)) => match store.insert_many(&msg.entity, &rows) {
-                Ok(ids) => {
-                    let count = ids.len();
-                    (Ok(serde_json::json!({ "ids": ids })), Some(count))
-                }
-                Err(e) => (Err(e), None),
-            },
-            Some(ManyRows::Update(rows)) => match store.update_many(&msg.entity, &rows) {
-                Ok(updated) => {
-                    let count = updated.iter().filter(|u| **u).count();
-                    (Ok(serde_json::json!({ "updated": updated })), Some(count))
-                }
-                Err(e) => (Err(e), None),
-            },
-            None => unreachable!("many-row ops are parsed above"),
-        },
-        DbOp::Delete => {
-            let id = msg.id.as_deref().unwrap_or("");
-            match store.delete(&msg.entity, id) {
-                Ok(deleted) => (Ok(serde_json::json!({"deleted": deleted})), None),
-                Err(e) => (Err(e), None),
-            }
-        }
+        DbOp::Insert
+        | DbOp::InsertMany
+        | DbOp::Update
+        | DbOp::UpdateMany
+        | DbOp::Delete
+        | DbOp::Link
+        | DbOp::Unlink => write_rows(store, msg, many.as_ref()),
         DbOp::Lookup => {
             let field = msg.field.as_deref().unwrap_or("");
             let value = msg.value.as_deref().unwrap_or("");
@@ -3937,23 +4455,6 @@ fn execute_db_op(
                 Ok(result)
             })();
             (result, None)
-        }
-        DbOp::Link => {
-            let id = msg.id.as_deref().unwrap_or("");
-            let relation = msg.relation.as_deref().unwrap_or("");
-            let target_id = msg.target_id.as_deref().unwrap_or("");
-            match store.link(&msg.entity, id, relation, target_id) {
-                Ok(linked) => (Ok(serde_json::json!({"linked": linked})), None),
-                Err(e) => (Err(e), None),
-            }
-        }
-        DbOp::Unlink => {
-            let id = msg.id.as_deref().unwrap_or("");
-            let relation = msg.relation.as_deref().unwrap_or("");
-            match store.unlink(&msg.entity, id, relation) {
-                Ok(unlinked) => (Ok(serde_json::json!({"unlinked": unlinked})), None),
-                Err(e) => (Err(e), None),
-            }
         }
         DbOp::Search => {
             let query = msg.data.as_ref().cloned().unwrap_or(serde_json::json!({}));
@@ -4011,6 +4512,30 @@ fn execute_db_op(
     // policy filtering + `server_only`/`passwordHash` projection. `ctx.db.*`
     // (server-trust) and `serverData.unsafe.*` skip this.
     project_ssr_read(msg, policy_gate, auth, outcome)
+}
+
+/// The rows that `check` lets through (see [`row_allowed`]).
+fn keep_allowed(
+    rows: Vec<serde_json::Value>,
+    check: impl Fn(&serde_json::Value) -> Result<(), (String, String)>,
+) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row_allowed(check(&row))? {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether a read check lets the row through. A check that could not be made
+/// fails the read: to leave the row out would look like it does not exist.
+fn row_allowed(check: Result<(), (String, String)>) -> Result<bool, pylon_http::DataError> {
+    match check {
+        Ok(()) => Ok(true),
+        Err(e) if e.0 == pylon_kernel::errors::POLICY_CHECK_FAILED => Err(policy_data_error(e)),
+        Err(_) => Ok(false),
+    }
 }
 
 fn policy_data_error((code, message): (String, String)) -> pylon_http::DataError {
@@ -4109,13 +4634,9 @@ fn filter_graph_rows(
         serde_json::Value::Null => return Ok(()),
         _ => return Err(invalid_graph("Expected graph rows")),
     };
-    let mut rows: Vec<_> = rows
-        .into_iter()
-        .filter(|row| {
-            gate.check_op(PolicyOp::Read, entity, auth, None, Some(row))
-                .is_ok()
-        })
-        .collect();
+    let mut rows = keep_allowed(rows, |row| {
+        gate.check_op(PolicyOp::Read, entity, auth, None, Some(row))
+    })?;
     for row in &mut rows {
         if let Some(includes) = options.get("include").and_then(|v| v.as_object()) {
             for (name, options) in includes {
@@ -4152,16 +4673,16 @@ fn filter_graph_rows(
                         }
                     }
                 }
-                let mut projected = gate
-                    .filter_client_read(entity, auth, vec![row])
-                    .into_iter()
-                    .next()?;
+                let mut projected = match gate.filter_client_read(entity, auth, vec![row]) {
+                    Ok(rows) => rows.into_iter().next()?,
+                    Err(e) => return Some(Err(policy_data_error(e))),
+                };
                 if let Some(object) = projected.as_object_mut() {
                     object.extend(related);
                 }
-                Some(projected)
+                Some(Ok(projected))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
     }
     *value = if is_many {
         serde_json::Value::Array(rows)
@@ -4195,21 +4716,23 @@ fn filter_strict_read(
                 return (Err(policy_data_error(error)), None);
             }
         }
-        DbOp::List | DbOp::Query | DbOp::Paginate | DbOp::Search | DbOp::VectorSearch => {
+        DbOp::List | DbOp::Query | DbOp::Search | DbOp::VectorSearch => {
             let rows = match msg.op {
-                DbOp::Paginate => value.get_mut("page"),
                 DbOp::Search | DbOp::VectorSearch => value.get_mut("hits"),
                 _ => Some(&mut value),
             };
             if let Some(rows) = rows.and_then(|v| v.as_array_mut()) {
-                rows.retain(|row| {
-                    let row = if msg.op == DbOp::VectorSearch {
+                let kept = keep_allowed(std::mem::take(rows), |row| {
+                    check(if msg.op == DbOp::VectorSearch {
                         &row["doc"]
                     } else {
                         row
-                    };
-                    check(row).is_ok()
+                    })
                 });
+                match kept {
+                    Ok(kept) => *rows = kept,
+                    Err(e) => return (Err(e), None),
+                }
                 let count = rows.len();
                 return (Ok(value), Some(count));
             }
@@ -4254,7 +4777,10 @@ fn project_ssr_read(
                 serde_json::Value::Array(rows) => rows,
                 other => return (Ok(other), None),
             };
-            let filtered = gate.filter_client_read(entity, auth, rows);
+            let filtered = match gate.filter_client_read(entity, auth, rows) {
+                Ok(rows) => rows,
+                Err(e) => return (Err(policy_data_error(e)), None),
+            };
             let count = filtered.len();
             (Ok(serde_json::Value::Array(filtered)), Some(count))
         }
@@ -4263,26 +4789,13 @@ fn project_ssr_read(
             if value.is_null() {
                 return (Ok(value), Some(0));
             }
-            let filtered = gate.filter_client_read(entity, auth, vec![value]);
+            let filtered = match gate.filter_client_read(entity, auth, vec![value]) {
+                Ok(rows) => rows,
+                Err(e) => return (Err(policy_data_error(e)), None),
+            };
             match filtered.into_iter().next() {
                 Some(row) => (Ok(row), Some(1)),
                 None => (Ok(serde_json::Value::Null), Some(0)),
-            }
-        }
-        // Paginate envelope: `{ page: [...], nextCursor, isDone }` — fence the
-        // page array, leave the cursor/isDone as-is.
-        DbOp::Paginate => {
-            let mut obj = match value {
-                serde_json::Value::Object(obj) => obj,
-                other => return (Ok(other), None),
-            };
-            if let Some(serde_json::Value::Array(rows)) = obj.remove("page") {
-                let filtered = gate.filter_client_read(entity, auth, rows);
-                let count = filtered.len();
-                obj.insert("page".to_string(), serde_json::Value::Array(filtered));
-                (Ok(serde_json::Value::Object(obj)), Some(count))
-            } else {
-                (Ok(serde_json::Value::Object(obj)), None)
             }
         }
         // Faceted search envelope: `{ hits, facetCounts, total }` — fence via
@@ -4298,7 +4811,8 @@ fn project_ssr_read(
             Ok(filtered) => (Ok(filtered), None),
             Err((code, message)) => (Err(pylon_http::DataError { code, message }), None),
         },
-        // Graph results were checked in execute_db_op. Writes pass through.
+        // Graph results were checked in execute_db_op, and pages in
+        // paginate_visible. Writes pass through.
         _ => (Ok(value), None),
     }
 }
@@ -4535,6 +5049,7 @@ mod tests {
 
     fn run_agent_req(user_id: &str, admin: bool) -> crate::protocol::RunAgentMessage {
         crate::protocol::RunAgentMessage {
+            op_id: None,
             call_id: "c_1".into(),
             agent: "helper".into(),
             args: serde_json::json!({ "input": "hi" }),
@@ -4587,6 +5102,7 @@ mod tests {
         token: Option<&str>,
     ) -> crate::protocol::AuthOpMessage {
         crate::protocol::AuthOpMessage {
+            op_id: None,
             call_id: "c_1".into(),
             op: op.into(),
             provider: provider.map(String::from),
@@ -4684,6 +5200,7 @@ mod tests {
         key_id: Option<&str>,
     ) -> crate::protocol::ApiKeyOpMessage {
         crate::protocol::ApiKeyOpMessage {
+            op_id: None,
             call_id: "c_1".into(),
             op: op.into(),
             user_id: user_id.into(),
@@ -4802,6 +5319,9 @@ mod tests {
         fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
             Ok("stub-id".into())
         }
+        fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+            self.get_by_id(entity, id)
+        }
         fn get_by_id(&self, _: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
             // One stored row so write-gate tests can see what the gate got.
             if id == "stored-1" {
@@ -4914,6 +5434,7 @@ mod tests {
             tenant_id: None,
             roles: vec![],
             is_guest: false,
+            elevated: false,
         }
     }
 
@@ -4924,6 +5445,7 @@ mod tests {
             tenant_id: None,
             roles: vec![],
             is_guest: false,
+            elevated: false,
         }
     }
 
@@ -4935,6 +5457,7 @@ mod tests {
             tenant_id: Some("tenant-7".into()),
             roles: vec!["editor".into(), "reviewer".into()],
             is_guest: false,
+            elevated: false,
         };
 
         let snapshot = current_auth_snapshot(&auth, false);
@@ -5061,6 +5584,140 @@ mod tests {
         assert_eq!(seen[1], (PolicyOp::Delete, Some(stored), None));
     }
 
+    /// A store outside a transaction: it cannot lock a row, and its plain
+    /// read shows the version before another request moved the row to
+    /// `org-b`. Inside `write_atomically` the row is locked and current.
+    #[derive(Default)]
+    struct MovedRowStore {
+        in_transaction: bool,
+        writes: std::sync::Arc<StdMutex<Vec<String>>>,
+    }
+    impl pylon_http::DataStore for MovedRowStore {
+        fn manifest(&self) -> &pylon_kernel::AppManifest {
+            AlwaysOkStore.manifest()
+        }
+        fn write_atomically(
+            &self,
+            f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+        ) -> Result<(), DataError> {
+            f(&MovedRowStore {
+                in_transaction: true,
+                writes: std::sync::Arc::clone(&self.writes),
+            })
+        }
+        fn lock_row(&self, _: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+            if !self.in_transaction {
+                return Err(DataError {
+                    code: "ROW_LOCK_UNSUPPORTED".into(),
+                    message: "no transaction".into(),
+                });
+            }
+            Ok(Some(serde_json::json!({"id": id, "orgId": "org-b"})))
+        }
+        fn get_by_id(&self, _: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+            Ok(Some(serde_json::json!({"id": id, "orgId": "org-a"})))
+        }
+        fn query_filtered(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            Ok(vec![serde_json::json!({"id": "x", "orgId": "org-a"})])
+        }
+        fn update(&self, _: &str, id: &str, _: &serde_json::Value) -> Result<bool, DataError> {
+            assert!(self.in_transaction);
+            self.writes.lock().unwrap().push(id.into());
+            Ok(true)
+        }
+        fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
+            self.update(entity, id, &serde_json::Value::Null)
+        }
+        fn link(&self, entity: &str, id: &str, _: &str, _: &str) -> Result<bool, DataError> {
+            self.update(entity, id, &serde_json::Value::Null)
+        }
+        fn unlink(&self, entity: &str, id: &str, _: &str) -> Result<bool, DataError> {
+            self.update(entity, id, &serde_json::Value::Null)
+        }
+        fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
+            unreachable!()
+        }
+        fn list(&self, _: &str) -> Result<Vec<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn list_after(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn lookup(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn query_graph(&self, _: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+            unreachable!()
+        }
+        fn transact(
+            &self,
+            _: &[serde_json::Value],
+        ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+            unreachable!()
+        }
+    }
+
+    /// Allows writes to rows of one organization.
+    struct OrgGate(&'static str);
+    impl PolicyGate for OrgGate {
+        fn check_op(
+            &self,
+            _: PolicyOp,
+            _: &str,
+            _: &AuthInfo,
+            existing: Option<&serde_json::Value>,
+            _: Option<&serde_json::Value>,
+        ) -> Result<(), (String, String)> {
+            if existing.is_some_and(|row| row["orgId"] == self.0) {
+                Ok(())
+            } else {
+                Err(("POLICY_DENIED".into(), "another organization".into()))
+            }
+        }
+    }
+
+    #[test]
+    fn a_strict_write_is_checked_against_the_locked_row() {
+        for op in [
+            DbOp::Update,
+            DbOp::UpdateMany,
+            DbOp::Delete,
+            DbOp::Link,
+            DbOp::Unlink,
+        ] {
+            let mut msg = db_msg(op, "Project", false);
+            msg.relation = Some("org".into());
+            msg.data = Some(match op {
+                DbOp::UpdateMany => serde_json::json!([{"id": "x", "data": {}}]),
+                _ => serde_json::json!({}),
+            });
+            let store = MovedRowStore::default();
+            let (result, _) =
+                execute_db_op(&store, &msg, Some(&OrgGate("org-a")), &user_auth(), true);
+            assert_eq!(result.unwrap_err().code, "POLICY_DENIED", "{op:?}");
+            assert!(store.writes.lock().unwrap().is_empty(), "{op:?}");
+
+            let (result, _) =
+                execute_db_op(&store, &msg, Some(&OrgGate("org-b")), &user_auth(), true);
+            result.unwrap();
+            assert_eq!(*store.writes.lock().unwrap(), ["x"], "{op:?}");
+        }
+    }
+
     #[test]
     fn many_row_writes_check_each_row_as_one_row_writes_do() {
         let store = AlwaysOkStore;
@@ -5162,24 +5819,15 @@ mod tests {
             entity: &str,
             auth: &AuthInfo,
             rows: Vec<serde_json::Value>,
-        ) -> Vec<serde_json::Value> {
+        ) -> Result<Vec<serde_json::Value>, (String, String)> {
             FilterGate.filter_client_read(entity, auth, rows)
         }
     }
 
     #[test]
     fn strict_reads_filter_rows_without_removing_server_fields() {
-        for op in [
-            DbOp::List,
-            DbOp::Query,
-            DbOp::Paginate,
-            DbOp::Search,
-            DbOp::VectorSearch,
-        ] {
+        for op in [DbOp::List, DbOp::Query, DbOp::Search, DbOp::VectorSearch] {
             let value = match op {
-                DbOp::Paginate => {
-                    serde_json::json!({"page": two_rows(), "nextCursor": "2", "isDone": false})
-                }
                 DbOp::Search => serde_json::json!({"hits": two_rows()}),
                 DbOp::VectorSearch => serde_json::json!({"hits": [
                     {"doc": two_rows()[0], "score": 0.9},
@@ -5195,7 +5843,6 @@ mod tests {
             );
             let result = result.unwrap();
             let rows = match op {
-                DbOp::Paginate => &result["page"],
                 DbOp::Search | DbOp::VectorSearch => &result["hits"],
                 _ => &result,
             };
@@ -5227,6 +5874,62 @@ mod tests {
         }
     }
 
+    /// A row whose policy could not be checked is not left out of the
+    /// answer: the read fails.
+    #[test]
+    fn a_read_fails_when_a_row_cannot_be_checked() {
+        struct Unchecked;
+        impl PolicyGate for Unchecked {
+            fn check_op(
+                &self,
+                _: PolicyOp,
+                _: &str,
+                _: &AuthInfo,
+                _: Option<&serde_json::Value>,
+                _: Option<&serde_json::Value>,
+            ) -> Result<(), (String, String)> {
+                Err(("POLICY_CHECK_FAILED".into(), "no answer".into()))
+            }
+            fn filter_client_read(
+                &self,
+                entity: &str,
+                auth: &AuthInfo,
+                rows: Vec<serde_json::Value>,
+            ) -> Result<Vec<serde_json::Value>, (String, String)> {
+                self.check_op(PolicyOp::Read, entity, auth, None, None)?;
+                Ok(rows)
+            }
+        }
+        for op in [DbOp::List, DbOp::Query] {
+            let mut msg = db_msg(op, "Doc", false);
+            msg.ssr_read = true;
+            let rows = || (Ok(two_rows()), Some(2));
+            let (strict, _) = filter_strict_read(&msg, &Unchecked, &user_auth(), rows());
+            let (client, _) = project_ssr_read(&msg, Some(&Unchecked), &user_auth(), rows());
+            for read in [strict, client] {
+                assert_eq!(read.unwrap_err().code, "POLICY_CHECK_FAILED", "{op:?}");
+            }
+        }
+        let manifest = pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let query = serde_json::json!({ "Doc": {} });
+        let mut result = serde_json::json!({ "Doc": two_rows() });
+        let graph = filter_graph_result(
+            &manifest,
+            &query,
+            &mut result,
+            &Unchecked,
+            &user_auth(),
+            false,
+        );
+        assert_eq!(graph.unwrap_err().code, "POLICY_CHECK_FAILED");
+    }
+
     #[test]
     fn graph_reads_filter_nested_relations_and_project_client_fields() {
         use pylon_kernel::{AppManifest, ManifestEntity, ManifestRelation};
@@ -5247,9 +5950,9 @@ mod tests {
                 entity: &str,
                 auth: &AuthInfo,
                 rows: Vec<serde_json::Value>,
-            ) -> Vec<serde_json::Value> {
-                RowGate
-                    .filter_client_read(entity, auth, rows)
+            ) -> Result<Vec<serde_json::Value>, (String, String)> {
+                Ok(RowGate
+                    .filter_client_read(entity, auth, rows)?
                     .into_iter()
                     .map(|mut row| {
                         row.as_object_mut()
@@ -5257,7 +5960,7 @@ mod tests {
                             .retain(|key, _| key == "id" || key == "owner");
                         row
                     })
-                    .collect()
+                    .collect())
             }
         }
         let manifest = AppManifest {
@@ -5383,9 +6086,9 @@ mod tests {
             _: &str,
             _: &AuthInfo,
             rows: Vec<serde_json::Value>,
-        ) -> Vec<serde_json::Value> {
+        ) -> Result<Vec<serde_json::Value>, (String, String)> {
             assert_eq!(self.active.load(Ordering::SeqCst), 1);
-            rows
+            Ok(rows)
         }
     }
 
@@ -5585,8 +6288,9 @@ mod tests {
             _entity: &str,
             auth: &AuthInfo,
             rows: Vec<serde_json::Value>,
-        ) -> Vec<serde_json::Value> {
-            rows.into_iter()
+        ) -> Result<Vec<serde_json::Value>, (String, String)> {
+            Ok(rows
+                .into_iter()
                 .filter(|r| r.get("owner").and_then(|v| v.as_str()) == auth.user_id.as_deref())
                 .map(|mut r| {
                     if let Some(o) = r.as_object_mut() {
@@ -5594,7 +6298,7 @@ mod tests {
                     }
                     r
                 })
-                .collect()
+                .collect())
         }
         fn filter_client_search(
             &self,
@@ -5603,7 +6307,7 @@ mod tests {
             mut result: serde_json::Value,
         ) -> Result<serde_json::Value, (String, String)> {
             if let Some(hits) = result.get_mut("hits").and_then(|v| v.as_array_mut()) {
-                *hits = self.filter_client_read(entity, auth, std::mem::take(hits));
+                *hits = self.filter_client_read(entity, auth, std::mem::take(hits))?;
             }
             Ok(result)
         }
@@ -5620,6 +6324,106 @@ mod tests {
             {"id": "1", "owner": "u1", "secret": "s1"},
             {"id": "2", "owner": "u2", "secret": "s2"},
         ])
+    }
+
+    /// 450 rows; the caller owns every third.
+    struct ManyRowsStore;
+    impl pylon_http::DataStore for ManyRowsStore {
+        fn manifest(&self) -> &pylon_kernel::AppManifest {
+            AlwaysOkStore.manifest()
+        }
+        fn list_after(
+            &self,
+            _: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            Ok((0..450)
+                .map(|n| (n, format!("{n:03}")))
+                .filter(|(_, id)| after.is_none_or(|after| id.as_str() > after))
+                .take(limit)
+                .map(|(n, id)| {
+                    let owner = if n % 3 == 0 { "u1" } else { "u2" };
+                    serde_json::json!({"id": id, "owner": owner, "secret": "s"})
+                })
+                .collect())
+        }
+        fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
+            unreachable!()
+        }
+        fn get_by_id(&self, _: &str, _: &str) -> Result<Option<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn list(&self, _: &str) -> Result<Vec<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn update(&self, _: &str, _: &str, _: &serde_json::Value) -> Result<bool, DataError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<bool, DataError> {
+            unreachable!()
+        }
+        fn lookup(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+            unreachable!()
+        }
+        fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+            unreachable!()
+        }
+        fn query_filtered(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            unreachable!()
+        }
+        fn query_graph(&self, _: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+            unreachable!()
+        }
+        fn transact(
+            &self,
+            _: &[serde_json::Value],
+        ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_page_cursor_is_always_the_id_of_a_visible_row() {
+        for strict in [false, true] {
+            let mut msg = ssr_msg(DbOp::Paginate, false, !strict);
+            msg.id = None;
+            msg.limit = Some(40);
+            let gate: &dyn PolicyGate = if strict { &RowGate } else { &FilterGate };
+            let mut seen = Vec::new();
+            loop {
+                let (result, count) =
+                    execute_db_op(&ManyRowsStore, &msg, Some(gate), &user_auth(), strict);
+                let result = result.unwrap();
+                let page = result["page"].as_array().unwrap();
+                assert_eq!(count, Some(page.len()));
+                assert_eq!(page[0].get("secret").is_some(), strict);
+                seen.extend(page.iter().map(|row| row["id"].clone()));
+                if result["isDone"] == true {
+                    assert!(result["nextCursor"].is_null());
+                    break;
+                }
+                assert_eq!(page.len(), 40);
+                assert_eq!(result["nextCursor"], page[39]["id"]);
+                msg.after = result["nextCursor"].as_str().map(String::from);
+            }
+            let owned: Vec<_> = (0..150)
+                .map(|n| serde_json::json!(format!("{:03}", n * 3)))
+                .collect();
+            assert_eq!(seen, owned);
+        }
     }
 
     #[test]
@@ -5734,7 +6538,10 @@ mod tests {
         input.extend_from_slice(b"{\"a\":1}\n");
         let mut r = Cursor::new(input);
 
-        assert!(matches!(read_frame(&mut r, 10).unwrap(), Frame::Oversized));
+        assert!(matches!(
+            read_frame(&mut r, 10).unwrap(),
+            Frame::Oversized(_)
+        ));
         match read_frame(&mut r, 10).unwrap() {
             Frame::Data(buf) => assert_eq!(buf, b"{\"a\":1}\n"),
             _ => panic!("expected the next frame to parse cleanly after a drop"),

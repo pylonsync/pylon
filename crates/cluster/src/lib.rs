@@ -83,6 +83,10 @@ pub struct RelayFrame {
     pub envelope: Envelope,
 }
 
+const CHANGE_NOTICE: &str = "change-notice";
+const CRDT_NOTICE: &str = "crdt-notice";
+const LOG_REDACTED: &str = "log-redacted";
+
 impl Envelope {
     pub fn change(instance_id: &str, event: &pylon_sync::ChangeEvent) -> Self {
         Self {
@@ -160,6 +164,63 @@ impl Envelope {
             return None;
         }
         serde_json::from_value(self.payload.get("user_ids")?.clone()).ok()
+    }
+
+    /// The sending machine redacted the change log. The others drop the
+    /// copies they hold in memory.
+    pub fn log_redacted(instance_id: &str) -> Self {
+        Self {
+            instance_id: instance_id.to_string(),
+            kind: LOG_REDACTED.to_string(),
+            payload: serde_json::Value::Null,
+        }
+    }
+
+    pub fn is_log_redacted(&self) -> bool {
+        self.kind == LOG_REDACTED
+    }
+
+    /// The envelope to send in place of a change or CRDT envelope that is too
+    /// large for the transport. It names the row, and the receiver reads the
+    /// rest from the shared database. A server that does not know the kind
+    /// ignores it, and reads the change when the next one arrives.
+    pub fn notice(&self) -> Option<Self> {
+        let is_change = ["seq", "entity", "row_id"]
+            .iter()
+            .all(|field| self.payload.get(field).is_some());
+        let kind = match self.kind.as_str() {
+            "crdt" => CRDT_NOTICE,
+            _ if is_change => CHANGE_NOTICE,
+            _ => return None,
+        };
+        let mut payload = serde_json::Map::new();
+        for field in ["seq", "entity", "row_id", "kind", "timestamp"] {
+            if let Some(value) = self.payload.get(field) {
+                payload.insert(field.to_string(), value.clone());
+            }
+        }
+        Some(Self {
+            instance_id: self.instance_id.clone(),
+            kind: kind.to_string(),
+            payload: serde_json::Value::Object(payload),
+        })
+    }
+
+    /// The change that a [`notice`](Self::notice) names, without row data.
+    pub fn as_change_notice(&self) -> Option<pylon_sync::ChangeEvent> {
+        if self.kind != CHANGE_NOTICE {
+            return None;
+        }
+        serde_json::from_value(self.payload.clone()).ok()
+    }
+
+    /// The entity and row whose CRDT document changed.
+    pub fn as_crdt_notice(&self) -> Option<(String, String)> {
+        if self.kind != CRDT_NOTICE {
+            return None;
+        }
+        let text = |field: &str| Some(self.payload.get(field)?.as_str()?.to_string());
+        Some((text("entity")?, text("row_id")?))
     }
 
     /// Decode the change-event payload. Returns None if `kind` isn't
@@ -332,6 +393,23 @@ mod tests {
         let back = env.as_change().expect("change decodes");
         assert_eq!(back.seq, 42);
         assert_eq!(back.entity, "Recording");
+    }
+
+    #[test]
+    fn a_notice_names_the_row_without_its_data() {
+        let notice = Envelope::change("a", &sample_change()).notice().unwrap();
+        assert!(notice.as_change().is_none());
+        let change = notice.as_change_notice().unwrap();
+        assert_eq!((change.seq, change.row_id.as_str()), (42, "r_1"));
+        assert!(change.data.is_none());
+
+        let notice = Envelope::crdt("a", "Doc", "d1", b"bytes").notice().unwrap();
+        assert!(notice.payload.get("snapshot_b64").is_none());
+        assert_eq!(notice.as_crdt_notice(), Some(("Doc".into(), "d1".into())));
+
+        assert!(Envelope::sessions_ended("a", &["u".into()])
+            .notice()
+            .is_none());
     }
 
     #[test]

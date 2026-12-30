@@ -319,6 +319,79 @@ fn update_re_encrypts_field() {
     });
 }
 
+#[test]
+fn a_value_copied_to_another_row_does_not_open_after_an_update() {
+    with_encryption_key(|| {
+        let rt = Runtime::in_memory(manifest_with_encrypted_ssn()).unwrap();
+        let insert = |ssn: &str| {
+            rt.insert("Customer", &json!({"name": "n", "ssn": ssn}))
+                .unwrap()
+        };
+        let (a, b, c) = (insert("a-1"), insert("b-1"), insert("c-1"));
+        rt.update("Customer", &a, &json!({"ssn": "a-2"})).unwrap();
+        // One value written by an update, one by an insert without an id.
+        for (from, plain) in [(&a, "a-2"), (&c, "c-1")] {
+            let sealed = raw_ssn(&rt, from);
+            rt.lock_conn_pub()
+                .unwrap()
+                .execute("UPDATE Customer SET ssn = ?1 WHERE id = ?2", [&sealed, &b])
+                .unwrap();
+            assert_ne!(rt.get_by_id("Customer", &b).unwrap().unwrap()["ssn"], plain);
+            assert_eq!(
+                rt.get_by_id("Customer", from).unwrap().unwrap()["ssn"],
+                plain
+            );
+        }
+    });
+}
+
+#[test]
+fn rotation_binds_a_value_that_has_no_row_binding() {
+    with_encryption_key(|| {
+        let rt = Runtime::in_memory(manifest_with_encrypted_ssn()).unwrap();
+        let id = rt
+            .insert("Customer", &json!({"name": "n", "ssn": "x"}))
+            .unwrap();
+        // As a release without the row binding stored it.
+        let key = pylon_runtime::encryption::EncryptionKey::from_env()
+            .unwrap()
+            .unwrap();
+        let unbound = key.encrypt("old", "Customer", "ssn", None).unwrap();
+        rt.lock_conn_pub()
+            .unwrap()
+            .execute("UPDATE Customer SET ssn = ?1", [&unbound])
+            .unwrap();
+        assert_eq!(
+            rt.get_by_id("Customer", &id).unwrap().unwrap()["ssn"],
+            "old"
+        );
+        assert_eq!(rt.rotate_encrypted_fields(10).unwrap().rotated, 1);
+        let bound = raw_ssn(&rt, &id);
+        assert!(key
+            .decrypt(&bound, "Customer", "ssn", Some("other"))
+            .is_err());
+        assert_eq!(rt.rotate_encrypted_fields(10).unwrap().rotated, 0);
+    });
+}
+
+#[test]
+fn a_nul_character_is_refused_in_text_and_json() {
+    with_encryption_key(|| {
+        let rt = Runtime::in_memory(manifest_with_encrypted_ssn()).unwrap();
+        let err = rt
+            .insert("Customer", &json!({"name": "a\u{0}b", "ssn": "1"}))
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_TEXT");
+        let id = rt
+            .insert("Customer", &json!({"name": "ab", "ssn": "1"}))
+            .unwrap();
+        let err = rt
+            .update("Customer", &id, &json!({"name": "a\u{0}b"}))
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_TEXT");
+    });
+}
+
 const OLD_KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const NEW_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 

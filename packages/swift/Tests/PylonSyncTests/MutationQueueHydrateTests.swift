@@ -123,6 +123,76 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(saves, [])
     }
 
+    private func owned(_ id: String) -> PendingMutation {
+        var m = stored(id)
+        m.owner = "u1"
+        m.ownerKnown = true
+        return m
+    }
+
+    /// A store whose reads fail until `recover()`.
+    actor FailingReads: MutationQueuePersistence {
+        private(set) var stored: [PendingMutation]
+        private(set) var saves = 0
+        private var failing = true
+        init(_ stored: [PendingMutation]) { self.stored = stored }
+        func recover() { failing = false }
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            stored = mutations
+            saves += 1
+        }
+        func loadAll() async throws -> [PendingMutation] {
+            if failing { throw URLError(.cannotOpenFile) }
+            return stored
+        }
+    }
+
+    func testAReadThatStartsDuringAWipeKeepsTheStoredWritesOfAnUnknownUser() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue(persistence: store)
+        let failed = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.failure(URLError(.cannotOpenFile)))
+        await failed.value
+        var unknown = stored("b")
+        unknown.ownerPending = true
+        let wipe = Task { await queue.wipeAll() }
+        try await waitForLoad(store)
+        let again = Task { await queue.hydrate() }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await store.finishLoad(.success([owned("a"), unknown]))
+        try await waitForLoad(store)
+        await store.finishLoad(.success([unknown]))
+        await again.value
+        await wipe.value
+        let saves = await store.saves
+        XCTAssertFalse(saves.isEmpty)
+        XCTAssertTrue(saves.allSatisfy { $0 == ["b"] }, "\(saves)")
+    }
+
+    func testAWipeAfterAFailedReadKeepsTheStoredWritesOfAnUnknownUser() async throws {
+        var unknown = stored("b")
+        unknown.ownerPending = true
+        let store = FailingReads([owned("a"), unknown])
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        // The storage still fails: nothing is replaced.
+        await queue.wipeAll()
+        let saves = await store.saves
+        XCTAssertEqual(saves, 0)
+        await store.recover()
+        await queue.wipeAll()
+        var ids = await store.stored.map(\.id)
+        XCTAssertEqual(ids, ["b"])
+        let added = await queue.add(change("c"), owner: "u2", ownerKnown: true)
+        ids = await store.stored.map(\.id)
+        XCTAssertEqual(ids, ["b", added])
+        await queue.stampPendingOwner("u2", token: "", first: true)
+        let kept = await queue.all().first
+        XCTAssertNil(kept?.owner)
+        XCTAssertEqual(kept?.ownerPending, true)
+    }
+
     func testAWipeAfterAFailedReadClearsTheStoredQueue() async throws {
         let store = SlowStore()
         let queue = MutationQueue(persistence: store)
@@ -130,8 +200,11 @@ final class MutationQueueHydrateTests: XCTestCase {
         try await waitForLoad(store)
         await store.finishLoad(.failure(URLError(.cannotOpenFile)))
         await hydration.value
-        _ = await queue.add(change("old identity"))
-        await queue.wipeAll()
+        _ = await queue.add(change("old identity"), owner: "u1", ownerKnown: true)
+        let wipe = Task { await queue.wipeAll() }
+        try await waitForLoad(store)
+        await store.finishLoad(.success([owned("stored")]))
+        await wipe.value
         let afterWipe = await store.saves.last
         XCTAssertEqual(afterWipe, [])
         // Saves work again: the store now matches the queue.
@@ -1110,7 +1183,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let queue = MutationQueue()
         await queue.attachPersistence(store)
         await queue.hydrate()
-        _ = await queue.add(change("old"))
+        _ = await queue.add(change("old"), owner: "u1", ownerKnown: true)
         await store.fail(2)
         await queue.wipeAll()
         await queue.wipeAll()

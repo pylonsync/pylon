@@ -157,6 +157,7 @@ mod tests {
     fn ticket(user: Option<&str>) -> ShardAuth {
         ShardAuth {
             ticket: Some(crate::ShardTicket {
+                origin: Default::default(),
                 shard: "west".into(),
                 sid: "p1".into(),
                 user_id: user.map(str::to_string),

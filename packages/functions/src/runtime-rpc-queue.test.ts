@@ -1,5 +1,5 @@
 /**
- * Legacy (call_id-keyed) RPCs QUEUE instead of rejecting.
+ * `rpc()` requests of one call QUEUE, and a reply settles only its request.
  *
  * The contract under test:
  *
@@ -33,12 +33,18 @@ function parseFrames(text: string): Record<string, unknown>[] {
 }
 
 /** Spawn the runtime against a temp functions dir holding `probe.ts`. */
-function spawnRuntime(probeSource: string) {
+function spawnRuntime(
+  probeSource: string,
+  opts: { env?: Record<string, string>; preload?: string } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "pylon-fn-rpcq-"));
   mkdirSync(join(dir, "functions"));
   writeFileSync(join(dir, "functions", "probe.ts"), probeSource);
-  const proc = Bun.spawn([process.execPath, RUNTIME, "./functions"], {
+  const preload = join(dir, "preload.ts");
+  writeFileSync(preload, opts.preload ?? "");
+  const proc = Bun.spawn([process.execPath, "--preload", preload, RUNTIME, "./functions"], {
     cwd: dir,
+    env: { ...process.env, ...opts.env },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -163,6 +169,67 @@ export default {
     b: "s2",
   });
 
+  proc.kill();
+  await proc.exited;
+});
+
+/** Two requests in a row; reports the error of the first. */
+const TWO_IN_A_ROW = `
+export default {
+  type: "action",
+  handler: async (ctx) => {
+    let first;
+    try { first = await ctx.scheduler.runAfter(1000, "first", {}); }
+    catch (e) { first = "failed"; }
+    return { first, second: await ctx.scheduler.runAfter(2000, "second", {}) };
+  },
+};
+`;
+/** Makes the 60 s limit of a request 50 ms. */
+const SHORT_LIMIT = `
+const real = globalThis.setTimeout;
+globalThis.setTimeout = ((fn, ms, ...rest) => real(fn, ms === 60000 ? 50 : ms, ...rest)) as typeof setTimeout;
+`;
+const CALL = {
+  type: "call",
+  call_id: "c_11",
+  fn_name: "probe",
+  fn_type: "action",
+  args: {},
+  auth: { user_id: null, is_admin: true, tenant_id: null },
+};
+
+test("the late reply of a request that timed out does not settle the next one", async () => {
+  const proc = spawnRuntime(TWO_IN_A_ROW, { env: { PYLON_RPC_OP_IDS: "1" }, preload: SHORT_LIMIT });
+  const readUntil = frameReader(proc);
+  const send = (msg: Record<string, unknown>) =>
+    (proc.stdin as import("bun").FileSink).write(JSON.stringify(msg) + "\n");
+  await readUntil((fs) => fs.some((f) => f.type === "ready"));
+  send(CALL);
+
+  const frames = await readUntil((fs) => fs.filter((f) => f.type === "schedule").length >= 2);
+  const [first, second] = frames.filter((f) => f.type === "schedule");
+  expect(first.op_id).not.toBe(second.op_id);
+  send({ type: "result", call_id: "c_11", op_id: first.op_id, data: { id: "late" } });
+  send({ type: "result", call_id: "c_11", op_id: second.op_id, data: { id: "s2" } });
+
+  const done = await readUntil((fs) => fs.some((f) => f.type === "return"));
+  expect(done.find((f) => f.type === "return")!.value).toEqual({ first: "failed", second: "s2" });
+  proc.kill();
+  await proc.exited;
+});
+
+test("with a host that sends no op ids, a call stops after a request timed out", async () => {
+  const proc = spawnRuntime(TWO_IN_A_ROW, { env: { PYLON_RPC_OP_IDS: "" }, preload: SHORT_LIMIT });
+  const readUntil = frameReader(proc);
+  const send = (msg: Record<string, unknown>) =>
+    (proc.stdin as import("bun").FileSink).write(JSON.stringify(msg) + "\n");
+  await readUntil((fs) => fs.some((f) => f.type === "ready"));
+  send(CALL);
+
+  const frames = await readUntil((fs) => fs.some((f) => f.type === "error"));
+  expect(frames.filter((f) => f.type === "schedule")).toHaveLength(1);
+  expect(frames.find((f) => f.type === "error")!.code).toBe("RPC_OUT_OF_SYNC");
   proc.kill();
   await proc.exited;
 });

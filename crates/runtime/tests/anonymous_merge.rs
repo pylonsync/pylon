@@ -14,7 +14,31 @@
 use pylon_http::DataStore;
 use pylon_kernel::*;
 use pylon_router::merge::{find_user_referencing_fields, transfer_user_ownership};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How many rows one query returns in this test binary.
+const QUERY_LIMIT: usize = 10;
+
+fn set_env() {
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        // SAFETY: once per binary, before the first runtime exists.
+        unsafe {
+            std::env::set_var("PYLON_QUERY_MAX_LIMIT", QUERY_LIMIT.to_string());
+            std::env::set_var("PYLON_DEV_MODE", "1");
+            std::env::set_var("PYLON_AUTH_SEND_IP_PER_MIN", "1000");
+        }
+    });
+}
+
+fn in_memory(manifest: AppManifest) -> pylon_runtime::Runtime {
+    set_env();
+    pylon_runtime::Runtime::in_memory(manifest).unwrap()
+}
 
 /// Records the events a merge broadcasts.
 #[derive(Default)]
@@ -38,7 +62,7 @@ fn merge(
 ) {
     let change_log = pylon_sync::ChangeLog::new();
     let events = Events::default();
-    let result = transfer_user_ownership(store, &change_log, &events, from, to, "User");
+    let result = transfer_user_ownership(store, &change_log, &events, from, to, "User").unwrap();
     (result, events.0.into_inner().unwrap())
 }
 
@@ -114,7 +138,7 @@ fn merge_manifest() -> AppManifest {
 
 #[test]
 fn transfer_moves_rows_across_entities_and_skips_decoys() {
-    let runtime = pylon_runtime::Runtime::in_memory(merge_manifest()).unwrap();
+    let runtime = in_memory(merge_manifest());
     let store: &dyn DataStore = &runtime;
 
     let guest_id = store
@@ -197,7 +221,7 @@ fn transfer_moves_rows_across_entities_and_skips_decoys() {
 
 #[test]
 fn self_merge_is_a_noop() {
-    let runtime = pylon_runtime::Runtime::in_memory(merge_manifest()).unwrap();
+    let runtime = in_memory(merge_manifest());
     let store: &dyn DataStore = &runtime;
     let id = store
         .insert("User", &json!({ "email": "a@x", "displayName": "A" }))
@@ -212,7 +236,7 @@ fn self_merge_is_a_noop() {
 
 #[test]
 fn empty_merge_returns_no_touched_entries() {
-    let runtime = pylon_runtime::Runtime::in_memory(merge_manifest()).unwrap();
+    let runtime = in_memory(merge_manifest());
     let store: &dyn DataStore = &runtime;
     // Guest has no rows anywhere.
     let (result, _) = merge(store, "ghost-guest", "real-id");
@@ -223,7 +247,7 @@ fn empty_merge_returns_no_touched_entries() {
 
 #[test]
 fn entities_csv_format() {
-    let runtime = pylon_runtime::Runtime::in_memory(merge_manifest()).unwrap();
+    let runtime = in_memory(merge_manifest());
     let store: &dyn DataStore = &runtime;
     let guest = store
         .insert("User", &json!({ "email": "g@x", "displayName": "G" }))
@@ -258,4 +282,182 @@ fn find_user_referencing_fields_matches_runtime_manifest() {
             ("Order".to_string(), "buyerId".to_string()),
         ]
     );
+}
+
+/// The new owner already has the one row that a unique constraint allows.
+/// The guest's stays, and every other row moves.
+#[test]
+fn a_row_the_new_owner_already_has_does_not_stop_the_others() {
+    let mut manifest = merge_manifest();
+    let mut owner = field("userId", "id(User)");
+    owner.unique = true;
+    let settings = entity("Settings", vec![owner, field("theme", "string")]);
+    manifest.entities.insert(1, settings);
+    let run = |store: &dyn DataStore| {
+        for (user, theme) in [("guest", "dark"), ("real", "light")] {
+            store
+                .insert("Settings", &json!({ "userId": user, "theme": theme }))
+                .unwrap();
+        }
+        for n in 0..2 * QUERY_LIMIT + 5 {
+            store
+                .insert("Cart", &json!({ "userId": "guest", "note": n.to_string() }))
+                .unwrap();
+        }
+        let (result, _) = merge(store, "guest", "real");
+        assert_eq!(result.rows_updated, 2 * QUERY_LIMIT + 5);
+        assert_eq!(result.rows_kept, 1);
+        let kept = store.lookup("Settings", "userId", "real").unwrap().unwrap();
+        assert_eq!(kept["theme"], "light");
+    };
+    run(&in_memory(manifest.clone()));
+    if let Some((runtime, _)) = postgres(manifest) {
+        run(&runtime);
+    }
+}
+
+/// A runtime on an empty Postgres database, when `PYLON_TEST_PG_URL` is set.
+fn postgres(manifest: AppManifest) -> Option<(pylon_runtime::Runtime, String)> {
+    set_env();
+    let url = std::env::var("PYLON_TEST_PG_URL").ok()?;
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for table in ["User", "Cart", "Order", "Order_off", "Doc", "Settings"] {
+        let _ = adapter.exec_raw(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"));
+    }
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let runtime = pylon_runtime::Runtime::open_postgres(&url, manifest).unwrap();
+    Some((runtime, url))
+}
+
+struct Server {
+    port: u16,
+    runtime: Arc<pylon_runtime::Runtime>,
+}
+
+impl Server {
+    fn start(runtime: pylon_runtime::Runtime) -> Self {
+        let port = loop {
+            let base = 20_000 + rand::random::<u16>() % 8_000;
+            if (0..4).all(|o| pylon_runtime::listen::port_is_free(base + o)) {
+                break base;
+            }
+        };
+        let runtime = Arc::new(runtime);
+        let served = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let _ = pylon_runtime::server::start(served, port);
+        });
+        for _ in 0..200 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Self { port, runtime };
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the server did not start");
+    }
+
+    fn call(&self, method: &str, path: &str, body: Value, token: Option<&str>) -> Value {
+        let body = body.to_string();
+        let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost:{}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
+            self.port,
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 2"), "{method} {path}: {raw}");
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn me(&self, token: &str) -> Value {
+        self.call("GET", "/api/auth/me", Value::Null, Some(token))
+    }
+
+    /// Sign the guest in to the account with `email`; returns the token.
+    fn sign_in(&self, email: &str, guest: &str) -> String {
+        let sent = self.call(
+            "POST",
+            "/api/auth/magic/send",
+            json!({ "email": email }),
+            None,
+        );
+        let body = json!({ "email": email, "code": sent["dev_code"] });
+        let session = self.call("POST", "/api/auth/magic/verify", body, Some(guest));
+        session["token"].as_str().unwrap().to_string()
+    }
+}
+
+/// A merge that fails part way is not reported as done and does not end the
+/// guest's session. The account's next `/api/auth/me`, or the guest's next
+/// sign-in, moves the rest.
+fn a_failed_merge_is_finished_later(server: &Server, sql: &dyn Fn(&str)) {
+    let count = |entity: &str, field: &str, user: &str| {
+        let filter = json!({ field: user });
+        server.runtime.count_matching(entity, &filter).unwrap() as usize
+    };
+    for by_sign_in in [false, true] {
+        let guest = server.call("POST", "/api/auth/guest", json!({}), None);
+        let guest_token = guest["token"].as_str().unwrap();
+        let guest_id = guest["user_id"].as_str().unwrap();
+        let carts = 2 * QUERY_LIMIT + 5;
+        for n in 0..carts {
+            let cart = json!({ "userId": guest_id, "note": n.to_string() });
+            server.runtime.insert("Cart", &cart).unwrap();
+        }
+        let order = json!({ "buyerId": guest_id, "amount": 5 });
+        server.runtime.insert("Order", &order).unwrap();
+
+        sql("ALTER TABLE \"Order\" RENAME TO \"Order_off\"");
+        let email = format!("merge-{by_sign_in}@example.com");
+        let first = server.sign_in(&email, guest_token);
+        let me = server.me(&first);
+        let account = me["user_id"].as_str().unwrap();
+        assert_eq!(me["merged_guest_id"], Value::Null);
+        assert_eq!(server.me(guest_token)["user_id"], guest_id);
+        assert_eq!(count("Cart", "userId", account), carts);
+
+        sql("ALTER TABLE \"Order_off\" RENAME TO \"Order\"");
+        let token = match by_sign_in {
+            true => server.sign_in(&email, guest_token),
+            false => first,
+        };
+        assert_eq!(server.me(&token)["merged_guest_id"], guest_id);
+        assert_eq!(count("Order", "buyerId", account), 1);
+        assert_eq!(count("Order", "buyerId", guest_id), 0);
+        assert_eq!(server.me(guest_token)["user_id"], Value::Null);
+    }
+}
+
+#[test]
+fn a_failed_merge_is_finished_later_on_sqlite() {
+    let server = Server::start(in_memory(merge_manifest()));
+    a_failed_merge_is_finished_later(&server, &|sql| {
+        let conn = server.runtime.lock_conn_pub().unwrap();
+        conn.execute_batch(sql).unwrap();
+    });
+}
+
+#[test]
+fn a_failed_merge_is_finished_later_on_postgres() {
+    let Some((runtime, url)) = postgres(merge_manifest()) else {
+        eprintln!("PYLON_TEST_PG_URL is not set; skipped");
+        return;
+    };
+    let server = Server::start(runtime);
+    a_failed_merge_is_finished_later(&server, &|sql| {
+        pylon_storage::postgres::live::LivePostgresAdapter::connect(&url)
+            .unwrap()
+            .exec_raw(sql)
+            .unwrap();
+    });
 }

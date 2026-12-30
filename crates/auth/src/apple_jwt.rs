@@ -64,6 +64,11 @@ pub fn mint_client_secret(cfg: &AppleConfig, client_id: &str) -> Result<String, 
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
+/// Whether the private key of `cfg` can sign. The error does not contain it.
+pub fn check_key(cfg: &AppleConfig) -> Result<(), String> {
+    es256_sign(&cfg.private_key_pem, b"").map(|_| ())
+}
+
 /// ES256 (ECDSA P-256 + SHA-256) signature using the `ring` crate
 /// as the crypto backbone. `ring` is already a transitive dep via
 /// `rustls`, so this adds zero new deps.
@@ -74,8 +79,14 @@ fn es256_sign(key_pem_or_path: &str, msg: &[u8]) -> Result<Vec<u8>, String> {
     let pem = if key_pem_or_path.contains("BEGIN") {
         key_pem_or_path.to_string()
     } else {
-        std::fs::read_to_string(key_pem_or_path)
-            .map_err(|e| format!("apple key read {key_pem_or_path}: {e}"))?
+        // The value can be the key itself, pasted without its BEGIN line, so
+        // it is left out of the error.
+        std::fs::read_to_string(key_pem_or_path).map_err(|e| {
+            format!(
+                "the Apple private key is not a PEM key, and no file could be read under that name ({})",
+                e.kind()
+            )
+        })?
     };
 
     // Strip PEM armor + decode the base64 to PKCS8 DER bytes.
@@ -104,7 +115,7 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
         .filter(|l| !l.starts_with("-----"))
         .collect::<Vec<_>>()
         .join("");
-    base64_decode(body.trim()).map_err(|e| format!("apple key base64 decode: {e}"))
+    base64_decode(body.trim()).map_err(|_| "the Apple private key is not valid base64".to_string())
 }
 
 /// URL-safe base64 (RFC 4648 §5) WITHOUT padding — what JWS uses.
@@ -146,6 +157,22 @@ mod tests {
         };
         let r = mint_client_secret(&cfg, "com.example.app");
         assert!(r.is_err(), "garbage PEM should error, got: {r:?}");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_used_is_not_in_the_error() {
+        for key in [
+            "MIGTAgEAMBMGByqGSM49",
+            "-----BEGIN PRIVATE KEY-----\nMIGT*gEAMBMGByqGSM49\n-----END PRIVATE KEY-----",
+        ] {
+            let cfg = AppleConfig {
+                team_id: "TEAMID12".into(),
+                key_id: "KEYID0001".into(),
+                private_key_pem: key.into(),
+            };
+            let error = check_key(&cfg).unwrap_err();
+            assert!(!error.contains("AMBMGByqGSM49"), "{error}");
+        }
     }
 
     #[test]

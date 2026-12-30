@@ -27,6 +27,40 @@ public struct MutationRejectedError: Error, Sendable, Equatable {
     }
 }
 
+/// What push does with a queued write.
+enum OwnerVerdict { case send, hold, discard }
+
+/// The owner rule for queued writes: send when the owner is signed in, hold
+/// while nobody is, discard when another user is signed in. A guest's
+/// writes are held while an account is signed in: they become the account's
+/// when the sign-in merged that guest (`MutationQueue.settleOwners`).
+/// Mirrors the TS `ownerVerdict`.
+func ownerVerdict(_ owner: String?, current: String?) -> OwnerVerdict {
+    if owner == current { return .send }
+    guard current != nil else { return .hold }
+    if isGuestUser(owner), !isGuestUser(current) { return .hold }
+    return .discard
+}
+
+/// Whether a user id names a guest session's user.
+func isGuestUser(_ userId: String?) -> Bool {
+    userId?.hasPrefix("guest_") ?? false
+}
+
+/// The owner of work made before its session was known, when the server names
+/// `user` for the token marked `answered`; `known == false` = still not
+/// known. `made` marks the token in use when the work was made. Marks are
+/// `TokenIdentity.fingerprint`s, empty for no token and `nil` when not
+/// recorded. Work made without a token belongs to the first user this run
+/// learns of, and to nobody signed in when a session was known before.
+/// Mirrors the TS `pendingOwner`.
+func pendingOwner(
+    made: String?, user: String?, answered: String?, first: Bool
+) -> (known: Bool, user: String?) {
+    if made == nil || answered == nil || made == answered { return (true, user) }
+    return made == "" ? (true, first ? user : nil) : (false, nil)
+}
+
 public struct PendingMutation: Sendable, Codable, Hashable {
     public var id: String
     public var change: ClientChange
@@ -43,6 +77,10 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
+    /// With `ownerPending`: a one-way mark of the token in use when the write
+    /// was made, empty for none. The session answer for that token names the
+    /// owner. Parity with TS `ownerToken`.
+    public var ownerToken: String?
     /// When the entry entered the queue (ms since the epoch; distinct, and
     /// later than every time the queue gave out or read). The stored queue
     /// reads back in this order. Missing on entries queued by an older client; reading
@@ -236,7 +274,14 @@ public actor MutationQueue {
     /// Stored entries go ahead of writes added while the read was out
     /// (they are older, and the queue sends in order); an entry in both
     /// keeps its live value.
-    public func hydrate() async {
+    ///
+    /// `replicaOwner` is the user the stored replica is tagged with: a
+    /// stored write without an owner (from an older client) is that user's.
+    /// One whose session never answered waits for an answer for the token it
+    /// was made with. When that token is not recorded, the write stays
+    /// stored, hidden and not sent. Without `replicaOwner`, stored writes
+    /// stay as they are.
+    public func hydrate(replicaOwner: (known: Bool, userId: String?)? = nil) async {
         guard let persistence else { return }
         holdSavesForStorage()
         storage = .reading
@@ -248,12 +293,14 @@ public actor MutationQueue {
             loaded = try await persistence.loadAll()
         } catch {
             storage = .unread
-            // A wipe's save replaces the table without a read.
+            // A wipe's save reads the table itself.
             scheduleSave()
             return
         }
         if wipeRequest != wipeSaved {
-            // Wiped before or during the read: nothing stored is kept.
+            // Wiped before or during the read: of what is stored, only
+            // writes whose owner is not known are kept.
+            keepUnresolved(loaded)
             storage = .read
             scheduleSave()
             finishHydration()
@@ -272,7 +319,9 @@ public actor MutationQueue {
             let current = live[m.id]
             // Removed here while saves were held: the next save deletes it.
             if current == nil, dirty[m.id] != nil { continue }
-            older.append(current ?? m)
+            var entry = current ?? m
+            if current == nil, let replicaOwner, Self.resolveOwner(&entry, replicaOwner) { mark(entry.id, entry) }
+            older.append(entry)
         }
         // One writer stores this queue. An entry stored without a valid time
         // (by an older client, or out of range) takes the latest time before
@@ -349,6 +398,34 @@ public actor MutationQueue {
         await saving?.value
     }
 
+    /// A wipe keeps the stored writes whose owner is not known: queue those
+    /// that are not queued yet, first.
+    private func keepUnresolved(_ stored: [PendingMutation]) {
+        let held = Set(queue.map(\.id))
+        var kept = stored.filter { $0.ownerPending == true && !held.contains($0.id) && dirty[$0.id] == nil }
+        for i in kept.indices { _ = Self.resolveOwner(&kept[i], (false, nil)) }
+        queue.insert(contentsOf: kept, at: 0)
+    }
+
+    /// `ownerToken` of a stored write that no session answer can settle:
+    /// nobody recorded the token it was made with.
+    private static let noTokenRecorded = "?"
+
+    /// Find out whose a stored write is. Returns whether the entry changed.
+    /// Mirrors the TS `resolveOwner`.
+    private static func resolveOwner(_ m: inout PendingMutation, _ replica: (known: Bool, userId: String?)) -> Bool {
+        if m.ownerKnown == true || m.status == .applied { return false }
+        if m.ownerPending != true, replica.known {
+            m.owner = replica.userId
+            m.ownerKnown = true
+            return true
+        }
+        if let made = m.ownerToken, !made.isEmpty { return false }
+        m.ownerPending = true
+        m.ownerToken = noTokenRecorded
+        return true
+    }
+
     private func finishHydration() {
         guard hydrationPending else { return }
         hydrationPending = false
@@ -374,6 +451,7 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
+        ownerToken: String? = nil,
         onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
@@ -384,8 +462,10 @@ public actor MutationQueue {
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
-        } else if ownerPending {
+        } else {
+            // Also a write queued without a word about its owner.
             entry.ownerPending = true
+            entry.ownerToken = ownerToken
         }
         queue.append(entry)
         local.insert(id)
@@ -478,13 +558,16 @@ public actor MutationQueue {
         await flush(upserts: [], removedIds: applied)
     }
 
-    /// Drop EVERY queued mutation (pending + failed) and clear the persisted
+    /// Drop every queued mutation (pending + failed) except those whose owner
+    /// is not known yet, which can be another user's, and clear the persisted
     /// copy. Used on an identity flip: the outgoing identity's un-pushed
     /// writes must NOT be replayed under the incoming identity's token — the
     /// "cross-identity write leak" the TS client's `wipeMutations` prevents.
     public func wipeAll() async {
-        let dropped = queue
-        queue.removeAll()
+        // The callers of kept writes are released: those stay queued.
+        for m in queue where m.ownerPending == true { settleQueued(m.id) }
+        let dropped = queue.filter { $0.ownerPending != true }
+        queue.removeAll { $0.ownerPending != true }
         for m in dropped { mark(m.id, nil) }
         wipeRequest += 1
         changeCount += 1
@@ -504,17 +587,46 @@ public actor MutationQueue {
         }
     }
 
-    /// Stamp every write whose owner was pending with the user the first
-    /// resolved session names.
-    public func stampPendingOwner(_ owner: String?) async {
+    /// The server named `owner` for the token marked `token`: settle the
+    /// writes whose owner was pending (`pendingOwner`). `first`: no session
+    /// was known before this answer.
+    public func stampPendingOwner(_ owner: String?, token: String? = nil, first: Bool = true) async {
         var changed: [PendingMutation] = []
         for i in queue.indices where queue[i].ownerPending == true {
-            queue[i].owner = owner
+            let settled = pendingOwner(made: queue[i].ownerToken, user: owner, answered: token, first: first)
+            guard settled.known else { continue }
+            queue[i].owner = settled.user
             queue[i].ownerKnown = true
             queue[i].ownerPending = nil
+            queue[i].ownerToken = nil
             changed.append(queue[i])
         }
         if !changed.isEmpty { await flush(upserts: changed) }
+    }
+
+    /// Apply the owner rule to the queue once it is known who is signed in.
+    /// The writes of `merged`, a guest that the sign-in merged into `user`,
+    /// become `user`'s. Another user's failed writes go. The writes that
+    /// stay for another user lose the row value kept for a rollback.
+    /// Mirrors the TS `settleOwners`.
+    func settleOwners(_ user: String?, merged: String?) async {
+        var changed: [PendingMutation] = []
+        var removed: [String] = []
+        for i in queue.indices where queue[i].ownerKnown == true && queue[i].owner != user {
+            if let merged, queue[i].owner == merged {
+                queue[i].owner = user
+                changed.append(queue[i])
+            } else if queue[i].status == .failed, ownerVerdict(queue[i].owner, current: user) == .discard {
+                removed.append(queue[i].id)
+            } else if queue[i].prevRow != nil {
+                queue[i].prevRow = nil
+                changed.append(queue[i])
+            }
+        }
+        if changed.isEmpty, removed.isEmpty { return }
+        let gone = Set(removed)
+        queue.removeAll { gone.contains($0.id) }
+        await flush(upserts: changed, removedIds: removed)
     }
 
     /// Drop one mutation that must never be pushed (it belongs to another
@@ -645,6 +757,11 @@ public actor MutationQueue {
                 for m in upserts { local.remove(m.id) }
                 try await incremental.saveChanges(upserts: upserts, removedIds: removed)
             } else {
+                if wiping, storage == .unread {
+                    let stored = try await persistence.loadAll()
+                    guard attachment == started else { return true }
+                    keepUnresolved(stored)
+                }
                 let snapshot = queue
                 for m in snapshot { local.remove(m.id) }
                 try await persistence.saveAll(snapshot)

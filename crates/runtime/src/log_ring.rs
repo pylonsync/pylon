@@ -68,6 +68,25 @@ const RING_CAPACITY: usize = 1000;
 const MIN_CAPACITY: usize = 100;
 const MAX_CAPACITY: usize = 50_000;
 
+/// The most bytes kept of a path or an error, and of a method. The client
+/// chooses both, and the ring holds many entries.
+const MAX_TEXT_BYTES: usize = 1024;
+const MAX_METHOD_BYTES: usize = 16;
+
+/// Cut `text` to `max` bytes between characters, with "..." at the end.
+fn cut(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max - 3;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+    text.shrink_to_fit();
+}
+
 /// `PYLON_REQUEST_LOG_SIZE`, clamped to 100..=50,000; 1,000 when unset or
 /// not a number.
 pub fn capacity_from_env() -> usize {
@@ -119,7 +138,12 @@ impl RequestLogRing {
     /// the lock) silently drops the entry rather than propagating —
     /// the ring is observability infrastructure and must never take
     /// down the request hot path.
-    pub fn push(&self, entry: RingEntry) {
+    pub fn push(&self, mut entry: RingEntry) {
+        cut(&mut entry.method, MAX_METHOD_BYTES);
+        cut(&mut entry.path, MAX_TEXT_BYTES);
+        if let Some(error) = &mut entry.error {
+            cut(error, MAX_TEXT_BYTES);
+        }
         if let Ok(mut q) = self.inner.lock() {
             if q.len() >= self.capacity {
                 q.pop_front();
@@ -345,6 +369,20 @@ mod tests {
             studio: false,
             error: None,
         }
+    }
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        let ring = RequestLogRing::new();
+        let mut long = entry("2026-05-16T10:00:00.000Z", 200);
+        long.path = format!("/{}", "é".repeat(5000));
+        long.method = "M".repeat(100);
+        long.error = Some("x".repeat(5000));
+        ring.push(long);
+        let kept = &ring.tail_since(None)[0];
+        assert!(kept.path.len() <= 1024 && kept.path.ends_with("é..."));
+        assert_eq!(kept.method, format!("{}...", "M".repeat(13)));
+        assert_eq!(kept.error.as_ref().unwrap().len(), 1024);
     }
 
     #[test]

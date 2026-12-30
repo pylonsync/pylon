@@ -29,6 +29,7 @@
 use std::io::Read;
 use std::sync::Arc;
 
+use crate::auth_failures::{check_secret_length, AuthFailures};
 use crate::http_transport::{Header, Method, Request, Response, Server};
 use crate::listen::ListenScope;
 use pylon_plugin::builtin::cache::CachePlugin;
@@ -110,6 +111,9 @@ impl CacheServerOptions {
                 scope.display_host()
             ));
         }
+        if let Some(token) = self.token().filter(|_| !scope.is_loopback_only()) {
+            check_secret_length("PYLON_CACHE_REQUIRE_TOKEN", token)?;
+        }
         Ok(scope)
     }
 
@@ -120,17 +124,19 @@ impl CacheServerOptions {
             .resp_bind
             .clone()
             .unwrap_or_else(|| crate::resp_server::DEFAULT_RESP_BIND.to_string());
-        let has_password = self
-            .resp_requirepass
-            .as_deref()
-            .is_some_and(|p| !p.is_empty());
-        if !has_password && !crate::resp_server::is_loopback_addr(&bind) {
-            return Err(format!(
+        if crate::resp_server::is_loopback_addr(&bind) {
+            return Ok(bind);
+        }
+        match self.resp_requirepass.as_deref().filter(|p| !p.is_empty()) {
+            None => Err(format!(
                 "The RESP server needs a password to listen on {bind}. Set \
                  PYLON_RESP_REQUIREPASS, or listen on 127.0.0.1."
-            ));
+            )),
+            Some(password) => {
+                check_secret_length("PYLON_RESP_REQUIREPASS", password)?;
+                Ok(bind)
+            }
         }
-        Ok(bind)
     }
 }
 
@@ -203,11 +209,12 @@ fn serve_http(
     pubsub: Arc<PubSubBroker>,
     token: Option<String>,
 ) {
+    let failures = AuthFailures::new();
     std::thread::scope(|threads| {
         for _ in 0..HTTP_WORKERS {
             threads.spawn(|| {
                 for request in server.incoming_requests() {
-                    serve_request(request, &cache, &pubsub, token.as_deref());
+                    serve_request(request, &cache, &pubsub, token.as_deref(), &failures);
                 }
             });
         }
@@ -221,10 +228,11 @@ fn serve_request(
     cache: &CachePlugin,
     pubsub: &PubSubBroker,
     token: Option<&str>,
+    failures: &AuthFailures,
 ) {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let (status, body) = match check_access(&request, &method, &url, token) {
+    let (status, body) = match check_access(&request, &method, &url, token, failures) {
         Err(refused) => refused,
         // The only routes with a body are POST routes.
         Ok(()) if method == Method::Post => match read_body(&mut request) {
@@ -257,7 +265,9 @@ fn check_access(
     method: &Method,
     url: &str,
     token: Option<&str>,
+    failures: &AuthFailures,
 ) -> Result<(), (u16, String)> {
+    let peer = request.remote_addr().map(|a| a.ip());
     if request.header("Origin").is_some() {
         return Err(error_body(
             403,
@@ -281,12 +291,20 @@ fn check_access(
         }
         // Load balancer probes carry no token.
         Some(_) if *method == Method::Get && url == "/health" => Ok(()),
-        Some(expected) if check_bearer(request, expected) => Ok(()),
-        Some(_) => Err(error_body(
-            401,
-            "UNAUTHORIZED",
-            "Missing or invalid bearer token",
+        Some(_) if failures.blocked(peer) => Err(error_body(
+            429,
+            "TOO_MANY_FAILURES",
+            "This address sent too many wrong tokens. Try again in one minute.",
         )),
+        Some(expected) if check_bearer(request, expected) => Ok(()),
+        Some(_) => {
+            failures.record(peer);
+            Err(error_body(
+                401,
+                "UNAUTHORIZED",
+                "Missing or invalid bearer token",
+            ))
+        }
     }
 }
 
@@ -513,9 +531,13 @@ mod tests {
             assert!(start_cache_server(options(None, Some(bind))).is_err());
         }
         assert_eq!(
-            options(Some("t"), None).http_scope().unwrap(),
+            options(Some("a-token-of-20-chars!"), None)
+                .http_scope()
+                .unwrap(),
             ListenScope::All
         );
+        // A short token is enough on this machine only.
+        assert!(options(Some("t"), None).http_scope().is_err());
         assert_eq!(
             options(Some("t"), Some("localhost")).http_scope().unwrap(),
             ListenScope::Loopback
@@ -532,6 +554,8 @@ mod tests {
         let err = start_cache_server(opts.clone()).unwrap_err();
         assert!(err.contains("PYLON_RESP_REQUIREPASS"), "{err}");
         opts.resp_requirepass = Some("pw".into());
+        assert!(opts.resp_address().is_err());
+        opts.resp_requirepass = Some("a-long-resp-password".into());
         assert_eq!(opts.resp_address().unwrap(), "0.0.0.0");
         opts.resp_requirepass = None;
         opts.resp_bind = None;
@@ -588,10 +612,11 @@ mod tests {
     #[test]
     fn the_token_is_checked_before_the_body_is_read() {
         let addr = serve(Some("secret"));
-        // The body never arrives. The answer does.
+        // The body never arrives. The answer does. The worker reads a body of
+        // this size from the connection.
         let refused = send(
             addr,
-            "POST /cache HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n",
+            "POST /cache HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
         );
         assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
         let ok = send(

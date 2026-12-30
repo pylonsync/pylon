@@ -256,7 +256,7 @@ export default action({
 
 **Action authentication.** Policies gate `ctx.db.*` reads and writes, but they do not gate `action` handlers. An action that charges Stripe, sends email, or calls a private API relies on its `auth` setting, so Pylon requires authentication by default.
 
-`internal: true` functions ignore `auth`. They're unreachable over HTTP and inherit the wrapping handler's context.
+`internal: true` functions ignore `auth`. They're unreachable over HTTP, except for an admin with no active organization, and inherit the wrapping handler's context.
 
 ## `ctx.db` honors policies (strict mode)
 
@@ -329,7 +329,10 @@ v.optional(v.string())  v.array(v.string())    v.literal("open" | "closed")
 v.object({ k: v.string() })
 ```
 
-The same validators work in query, mutation, and action arguments.
+The same validators work in query, mutation, and action arguments. A value that does not match fails the call with `INVALID_ARGS`:
+
+- `v.int()` accepts whole numbers only. Use `v.float()` for a number with a fraction.
+- `v.datetime()` accepts an ISO 8601 date or datetime that exists, with or without a time zone: `2026-05-01`, `2026-05-01T09:30`, `2026-05-01T09:30:00.000Z`. Use `v.string()` for other text, and `v.optional(v.datetime())` with the field left out for no date.
 
 ## Queries
 
@@ -484,13 +487,16 @@ export default action({
 
 `ctx.request.url` is the URL the provider called. Behind a proxy, Pylon
 takes the host from `X-Forwarded-Host`, then `Host`, but only when that
-host is trusted: loopback, the `PYLON_PUBLIC_URL` host,
-`PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` entry, or one of the
-app's domains. The scheme comes from `X-Forwarded-Proto` (`http` or
+host is trusted: the `PYLON_PUBLIC_URL` host, `PYLON_CANONICAL_HOST`, a
+`PYLON_TRUSTED_HOSTS` entry, one of the app's domains, or a loopback host
+in dev mode. The scheme comes from `X-Forwarded-Proto` (`http` or
 `https`), else `https` (`http` for loopback). When the host is not
 trusted, the `PYLON_PUBLIC_URL` origin is used instead. Set
 `PYLON_PUBLIC_URL` in production so the URL matches what the provider
-signed.
+signed. Without `PYLON_PUBLIC_URL` and the other two settings, a production
+server logs a warning when it starts, and `ctx.request.url` is only the path
+and query (`/api/webhooks/sms?x=1`). `new URL(ctx.request.url)` throws then.
+In dev mode the host of the request is used.
 
 `ctx.request.clientIp` is the same client IP Pylon uses for its own rate
 limits and audit entries, so an action can rate-limit by IP without
@@ -500,7 +506,8 @@ reading headers. Pylon takes it from the first header in
 the socket address. `CF-Connecting-IP` counts only when the address that
 connected to the app is a Cloudflare edge address (on Fly, the
 `Fly-Client-IP` address), so a request sent straight to the origin cannot
-choose its IP. Stack0 Cloud sets
+choose its IP. `CF-Connecting-IPv6` counts only when `CF-Connecting-IP` holds
+a Pseudo IPv4 address (`240.0.0.0` or higher). Stack0 Cloud sets
 `PYLON_CLIENT_IP_HEADER=CF-Connecting-IP,Fly-Client-IP`.
 
 A self-hosted app behind Cloudflare with another hop in front of Pylon
@@ -735,7 +742,15 @@ if (msg.length > 2000) {
 }
 ```
 
-The client receives `{ code, message }` and can render different UI for each code.
+The client receives `{ code, message }` and can render different UI for each code. An error that your code gives a `code` of its own reaches the client in the same way.
+
+In production, the client does not get the text of these errors:
+
+- An error without a code. The code is `HANDLER_ERROR`.
+- A failed database operation, for example `INSERT_FAILED`. The code stays. For a value that must be unique, the message says that a row with this value already exists.
+- An error of the operating system or of Bun, for example `ENOENT`. The code stays.
+
+The message has a reference, and the server log has the full error under that reference. Inside the handler, `error.message` is the full text, so you can catch the error and throw `ctx.error` with your own message.
 
 ## Function traces
 

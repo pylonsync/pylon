@@ -143,6 +143,20 @@ export class SubscriptionCoordinator {
     }
   }
 
+  /** Ask the server for the row's full document again, when this tab
+   *  subscribes to it. */
+  refreshCrdt(entity: string, rowId: string): void {
+    const key = crdtKey(entity, rowId);
+    if (!this.crdtSubscribers.has(key)) return;
+    if (this.ctx.isLeader()) {
+      this.serverSubs.refresh(key);
+      return;
+    }
+    const forward = { kind: "crdt", key, entity, rowId };
+    this.ctx.broadcastToTabs({ type: "sub-unregister", ...forward });
+    this.ctx.broadcastToTabs({ type: "sub-register", ...forward });
+  }
+
   /** Refcount-aware CRDT row unsubscribe. Last unsubscribe ships the
    *  WS frame; intermediate calls just decrement. Calling more times
    *  than `subscribeCrdt` is a no-op (StrictMode-safe). */

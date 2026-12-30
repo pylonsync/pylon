@@ -74,6 +74,30 @@ fn free_port() -> u16 {
 }
 
 /// One server for the whole file: `PYLON_FILES_DIR` is process-wide.
+fn entity(name: &str, fields: &[&str]) -> ManifestEntity {
+    let field = |name: &&str| ManifestField {
+        name: name.to_string(),
+        field_type: "string".into(),
+        optional: false,
+        unique: false,
+        crdt: None,
+        server_only: false,
+        readonly: false,
+        default: None,
+        enum_values: None,
+        encrypted: false,
+        sync_omit: false,
+        max_length: None,
+        unsearchable: false,
+    };
+    ManifestEntity {
+        name: name.into(),
+        fields: fields.iter().map(field).collect(),
+        crdt: false,
+        ..Default::default()
+    }
+}
+
 fn server() -> (u16, String) {
     static SERVER: std::sync::OnceLock<(u16, String)> = std::sync::OnceLock::new();
     SERVER
@@ -90,6 +114,10 @@ fn server() -> (u16, String) {
                 manifest_version: MANIFEST_VERSION,
                 name: "file-serving".into(),
                 version: "0.1.0".into(),
+                entities: vec![
+                    entity("Org", &["name", "createdBy", "createdAt"]),
+                    entity("OrgMember", &["orgId", "userId", "role", "joinedAt"]),
+                ],
                 ..Default::default()
             };
             let port = free_port();
@@ -207,6 +235,164 @@ fn upload_and_fetch(mime: &str, bytes: &[u8]) -> Reply {
         None,
         "text/plain",
     )
+}
+
+/// An upload stored for one user is not started or finished for another.
+#[test]
+fn an_upload_for_another_user_is_refused() {
+    let (port, token) = server();
+    let send = |path: &str, body: Value| {
+        let r = request(
+            port,
+            "POST",
+            path,
+            body.to_string().as_bytes(),
+            Some(&token),
+            "application/json",
+        );
+        (r.status, r.body)
+    };
+    let file = |user: Value| json!({"filename": "f", "mimeType": "text/plain", "size": 1, "expected_user": user});
+    for user in [json!("someone_else"), Value::Null] {
+        let (status, body) = send("/api/files/init", file(user.clone()));
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("SESSION_CHANGED"), "{body}");
+        let confirm = json!({"assetId": "none", "expected_user": user});
+        let (status, body) = send("/api/files/confirm", confirm);
+        assert_eq!(status, 409, "{body}");
+    }
+    let me = request(port, "GET", "/api/auth/me", b"", Some(&token), "text/plain");
+    let me: Value = serde_json::from_str(&me.body).unwrap();
+    let (status, body) = send("/api/files/init", file(me["user_id"].clone()));
+    assert_eq!(status, 200, "{body}");
+
+    // The PUT carries the user in its URL.
+    let init: Value = serde_json::from_str(&body).unwrap();
+    let url = init["uploadUrl"].as_str().unwrap();
+    let path = &url[url.find("/api/files/").unwrap()..];
+    let me = me["user_id"].as_str().unwrap();
+    assert!(path.ends_with(&format!("?expected_user={me}")), "{path}");
+    let put = |path: &str, token: Option<&str>| {
+        let r = request(port, "PUT", path, b"x", token, "text/plain");
+        (r.status, r.body)
+    };
+    for (path, token) in [
+        (path.replace(me, "someone_else"), Some(token.as_str())),
+        // The signed-in user does not own the file.
+        (
+            "/api/files/local-put/none?expected_user=a%26b".into(),
+            Some(&token),
+        ),
+        // The user signed out.
+        (path.to_string(), None),
+    ] {
+        let (status, body) = put(&path, token);
+        assert_eq!(status, 409, "{path}: {body}");
+        assert!(body.contains("SESSION_CHANGED"), "{body}");
+    }
+    assert_eq!(put(path, Some(&token)).0, 204);
+}
+
+/// The user can select another organization between init, PUT and confirm.
+#[test]
+fn an_upload_for_another_organization_is_refused() {
+    let (port, _) = server();
+    let send = |path: &str, token: Option<&str>, body: Value| {
+        let body = body.to_string();
+        let r = request(
+            port,
+            "POST",
+            path,
+            body.as_bytes(),
+            token,
+            "application/json",
+        );
+        let json: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        (r.status, json)
+    };
+    let sign_in = |user: &str| {
+        let (_, session) = send("/api/auth/session", None, json!({ "user_id": user }));
+        session["token"].as_str().unwrap().to_string()
+    };
+    let token = sign_in("two_orgs");
+    let token = Some(token.as_str());
+    let put = |path: &str, token: Option<&str>| {
+        let r = request(port, "PUT", path, b"x", token, "text/plain");
+        let json: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        (r.status, json)
+    };
+    let refused = |(status, body): (u16, Value)| {
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "SESSION_CHANGED", "{body}");
+    };
+    let init = |expected: Option<Value>| {
+        let mut body = json!({"filename": "f", "mimeType": "text/plain", "size": 1});
+        if let Some(tenant) = expected {
+            body["expected_tenant"] = tenant;
+        }
+        send("/api/files/init", token, body)
+    };
+    let started = |(status, body): (u16, Value)| {
+        assert_eq!(status, 200, "{body}");
+        let url = body["uploadUrl"].as_str().unwrap();
+        let path = url[url.find("/api/files/").unwrap()..].to_string();
+        (path, body["assetId"].as_str().unwrap().to_string())
+    };
+    let select = |org: &str| {
+        let (status, body) = send("/api/auth/select-org", token, json!({ "orgId": org }));
+        assert_eq!(status, 200, "{body}");
+    };
+
+    // No organization is active.
+    refused(init(Some(json!("org_x"))));
+    let (path, _) = started(init(Some(Value::Null)));
+    assert!(path.ends_with("?expected_tenant="), "{path}");
+    assert_eq!(put(&path, token).0, 204);
+
+    let orgs: Vec<String> = ["A", "B"]
+        .iter()
+        .map(|name| {
+            let (status, org) = send("/api/auth/orgs", token, json!({ "name": name }));
+            assert!(status == 200 || status == 201, "{org}");
+            org["id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let (a, b) = (orgs[0].as_str(), orgs[1].as_str());
+
+    select(a);
+    refused(init(Some(json!(b))));
+    refused(init(Some(Value::Null)));
+    let (path, asset) = started(init(Some(json!(a))));
+    assert!(path.ends_with(&format!("?expected_tenant={a}")), "{path}");
+    let (old_path, old_asset) = started(init(None));
+    assert!(!old_path.contains('?'), "{old_path}");
+    let confirm = |asset: &str, expected: Option<Value>| {
+        let mut body = json!({ "assetId": asset });
+        if let Some(tenant) = expected {
+            body["expected_tenant"] = tenant;
+        }
+        send("/api/files/confirm", token, body)
+    };
+
+    select(b);
+    refused(put(&path, token));
+    refused(put(&old_path, token));
+    refused(confirm(&asset, Some(json!(a))));
+    refused(confirm(&old_asset, None));
+    // Another user learns nothing about the file.
+    let other = sign_in("not_the_owner");
+    assert_eq!(put(&old_path, Some(&other)).0, 404);
+
+    // Back in the first organization, both uploads finish.
+    select(a);
+    for (path, asset, expected) in [
+        (&path, &asset, Some(json!(a))),
+        (&old_path, &old_asset, None),
+    ] {
+        assert_eq!(put(path, token).0, 204);
+        let (status, body) = confirm(asset, expected);
+        assert_eq!(status, 200, "{body}");
+    }
 }
 
 fn assert_contained(r: &Reply) {
@@ -442,4 +628,43 @@ fn a_range_in_the_middle_of_a_large_file_returns_those_bytes() {
     let tail = get_with(&path, None, &["Range: bytes=-5"]);
     assert_eq!(tail.status, 206);
     assert_eq!(tail.body.as_bytes(), &bytes[999_995..]);
+}
+
+#[test]
+fn a_confirmed_file_cannot_be_replaced() {
+    let (port, token) = server();
+    let r = init("text/plain", 3);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let init: Value = serde_json::from_str(&r.body).unwrap();
+    let asset = init["assetId"].as_str().unwrap();
+    let put = |bytes: &[u8]| {
+        request(
+            port,
+            "PUT",
+            &format!("/api/files/local-put/{asset}"),
+            bytes,
+            Some(&token),
+            "text/plain",
+        )
+    };
+    assert_eq!(put(b"one").status, 204);
+    assert_eq!(put(b"two").status, 204);
+    let confirm = || {
+        request(
+            port,
+            "POST",
+            "/api/files/confirm",
+            json!({"assetId": asset}).to_string().as_bytes(),
+            Some(&token),
+            "application/json",
+        )
+        .status
+    };
+    assert_eq!(confirm(), 200);
+    assert_eq!(confirm(), 200);
+    let r = put(b"bad");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("ALREADY_STORED"));
+    let r = get_with(&format!("/api/files/{asset}"), Some(&token), &[]);
+    assert_eq!(r.body, "two");
 }

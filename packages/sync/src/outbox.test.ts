@@ -244,7 +244,8 @@ describe("SyncEngine outbox", () => {
     env.signIn({ userId: "u2" });
     await env.engine.refreshResolvedSession();
     await env.flush(10);
-    await expect(env.engine.retryWrite(id)).rejects.toMatchObject({ code: "OWNER_MISMATCH" });
+    await expect(env.engine.retryWrite(id)).rejects.toThrow("no failed write");
+    expect(env.engine.outbox().failed).toEqual([]);
     expect(env.server.receivedPushKeys.filter((k) => k.startsWith("Knock/"))).toHaveLength(1);
   });
 

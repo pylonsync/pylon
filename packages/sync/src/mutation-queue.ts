@@ -12,6 +12,7 @@
 
 import { advance, HIGHEST_TIME, LOWEST_TIME, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
 import type { ClientChange, Row } from "./types";
+import { ownerVerdict, pendingOwner } from "./upload-queue";
 
 /**
  * Thrown by `SyncEngine.insert` / `update` / `delete` when the server
@@ -92,8 +93,13 @@ export interface PendingMutation {
   owner?: string | null;
   /** The write was made before this run knew who is signed in (no
    *  resolved session and no saved identity). It is held until the first
-   *  session resolves, which stamps `owner`. */
+   *  session resolves, which stamps `owner`. Also a write made after a
+   *  token replaced another, before the session of the new one is known. */
   ownerPending?: boolean;
+  /** With `ownerPending`: the `fingerprint` of the token in use when the
+   *  write was made (`null` = none). Only the answer for that token names
+   *  the owner. */
+  ownerToken?: string | null;
   /** The row as this tab showed it before the write, for `update`/
    *  `delete`. Passed to `onConflict`. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
@@ -281,6 +287,8 @@ export class MutationQueue {
   /** A read of the stored queue failed this run. Later reads are skipped
    *  until a wipe saves (see `hydrate`). */
   private readFailed = false;
+  /** With `readFailed`: `StoredOwner.earlierRun` of that read. */
+  private storedEarlier = true;
   /** Bumped when the engine starts again: a read from an earlier run
    *  does not count. Saves are not affected. */
   private readGeneration = 0;
@@ -458,8 +466,11 @@ export class MutationQueue {
    * pending here that the stored queue records as applied or failed (the
    * tab that wrote it got the server's answer first). The entries here
    * stay pending; the caller settles them.
+   *
+   * With `stored`, the writes no user is recorded for are settled too (see
+   * `resolveOwner`).
    */
-  async hydrate(): Promise<PendingMutation[]> {
+  async hydrate(stored?: StoredOwner): Promise<PendingMutation[]> {
     const settled: PendingMutation[] = [];
     const persistence = this.persistence;
     if (!persistence) return settled;
@@ -485,6 +496,7 @@ export class MutationQueue {
         }
         if (current()) {
           this.readFailed = true;
+          this.storedEarlier = stored?.earlierRun ?? true;
           this.storage = "unread";
           // Unread, the stored queue takes only a wipe.
           if (!this.wipePending) this.resolveStored(false);
@@ -514,12 +526,19 @@ export class MutationQueue {
         const current = live.get(m.id);
         // Removed here while saves were held, or dropped by a wipe: the
         // next save deletes it.
-        if (!current && (this.dirty.has(m.id) || this.wipePending)) continue;
+        if (!current && (this.dirty.has(m.id) || (this.wipePending && !m.ownerPending))) continue;
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") {
           settled.push(m);
           this.storedOutcomes.set(current, m);
         }
+        // The tab that stored it learned who made it; this one had not.
+        if (current?.ownerPending && m.owner !== undefined && !m.ownerPending) {
+          current.owner = m.owner;
+          delete current.ownerPending;
+          delete current.ownerToken;
+        }
+        if (!current && stored && resolveOwner(m, stored)) this.dirty.set(m.id, ++this.changeCount);
         const entry = current ?? m;
         // A stored copy with no live entry is the one kept, so its
         // creation time is checked; a live entry's was checked when added.
@@ -578,13 +597,16 @@ export class MutationQueue {
     createdAt?: number,
     autoBaseSeq?: boolean,
     queuedAt?: number,
+    ownerToken?: string | null,
   ): string {
     const id =
       typeof change.op_id === "string" && change.op_id.length > 0
         ? change.op_id
         : newOpId();
     if (this.queue.has(id)) return id;
-    const changeWithOp: ClientChange = { ...change, op_id: id };
+    const { mark, change: own } = takeForwardedMark(change);
+    const changeWithOp: ClientChange = { ...own, op_id: id };
+    ownerToken ??= mark;
     const entry: PendingMutation = {
       id,
       change: changeWithOp,
@@ -594,7 +616,10 @@ export class MutationQueue {
       queuedAt: validTime(queuedAt) ?? this.nextQueuedAt(),
     };
     if (owner !== undefined) entry.owner = owner;
-    if (ownerPending) entry.ownerPending = true;
+    if (ownerPending) {
+      entry.ownerPending = true;
+      if (ownerToken !== undefined) entry.ownerToken = ownerToken;
+    }
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.enqueue(entry);
     if (this.persistence && id !== change.op_id) this.local.add(id);
@@ -612,7 +637,7 @@ export class MutationQueue {
    * reads the stored queue once at start to show its writes. Entries this
    * queue holds keep their state.
    */
-  mirror(entries: PendingMutation[]): void {
+  mirror(entries: PendingMutation[], stored?: StoredOwner): void {
     this.lastRead = new Set(entries.map((m) => m.id));
     let added = false;
     let moved = false;
@@ -627,6 +652,11 @@ export class MutationQueue {
         continue;
       }
       const copy = { ...entry, queuedAt: at };
+      // The tab that writes the stored queue settles these.
+      if (stored) {
+        resolveOwner(copy, stored);
+        if (copy.owner === undefined || copy.ownerPending) continue;
+      }
       dropInvalidCreatedAt(copy);
       // Sorted once below, as a read does.
       this.queue.set(copy.id, copy);
@@ -679,9 +709,16 @@ export class MutationQueue {
 
   /** Pending entries a follower forwards to the leader: those it made,
    *  not the ones it copied from the stored queue, which the leader reads
-   *  itself (or, when it cannot read them, leaves for the next run). */
+   *  itself (or, when it cannot read them, leaves for the next run). Each
+   *  carries its token mark in the change too (see `takeForwardedMark`). */
   forwardable(entries: PendingMutation[] = this.pending()): PendingMutation[] {
-    return entries.filter((m) => !this.mirrored.has(m.id));
+    return entries
+      .filter((m) => !this.mirrored.has(m.id))
+      .map((m) =>
+        m.ownerPending && m.ownerToken
+          ? { ...m, change: { ...m.change, [FORWARDED_MARK]: m.ownerToken } }
+          : m,
+      );
   }
 
   /** The copies the last read dropped because another tab had sent or
@@ -816,6 +853,25 @@ export class MutationQueue {
       this.flush(updated);
       this.changed();
     }
+  }
+
+  /**
+   * The server found no conflict up to `baseSeq` for writes that it did not
+   * apply yet (`PushOpResult.base_seq`, by write id). They are sent again
+   * from there, also when the app chose their `baseSeq` itself.
+   */
+  raiseBaseSeq(checked: ReadonlyMap<string, number>): void {
+    const updated: PendingMutation[] = [];
+    for (const [id, baseSeq] of checked) {
+      const m = this.queue.get(id);
+      if (!m || m.status !== "pending") continue;
+      if (m.change.base_seq === undefined || baseSeq <= m.change.base_seq) continue;
+      m.change = { ...m.change, base_seq: baseSeq };
+      updated.push(m);
+    }
+    if (updated.length === 0) return;
+    this.flush(updated);
+    this.changed();
   }
 
   /** Drop a failed write after the user has seen it. Returns false when
@@ -969,18 +1025,69 @@ export class MutationQueue {
     }
   }
 
-  /** Stamp every write whose owner was pending with the user the first
-   *  resolved session names. */
-  stampPendingOwner(owner: string | null): void {
+  /**
+   * `user` is signed in. The queued writes of guest `merged`, which that
+   * sign-in merged into the account, become the user's. Rejected writes of
+   * another user leave the queue, and a write that waits for its owner
+   * keeps only what is needed to send it: no copy of the row as its owner
+   * saw it, or as the server sent it.
+   */
+  settleOwners(user: string | null, merged?: string): void {
     const changed: PendingMutation[] = [];
-    for (const m of this.queue.values()) {
-      if (m.ownerPending) {
-        m.owner = owner;
-        delete m.ownerPending;
+    const removed: string[] = [];
+    for (const m of [...this.queue.values()]) {
+      if (m.owner === undefined || m.owner === user) continue;
+      if (merged !== undefined && m.owner === merged) {
+        m.owner = user;
+        changed.push(m);
+      } else if (m.status === "failed" && ownerVerdict(m.owner, user) === "discard") {
+        this.queue.delete(m.id);
+        removed.push(m.id);
+      } else if (m.prevRow != null || m.serverRow != null) {
+        delete m.prevRow;
+        delete m.serverRow;
         changed.push(m);
       }
     }
+    if (changed.length === 0 && removed.length === 0) return;
+    this.flush(changed, removed);
+    this.changed();
+  }
+
+  /** The server named `owner` for the token with fingerprint `token`:
+   *  settle the writes whose owner was pending (`pendingOwner`). `first`:
+   *  no session was known before this answer. `readSince`: whether the
+   *  session was read after a write came here from another tab. Returns the
+   *  settled writes. */
+  stampPendingOwner(
+    owner: string | null,
+    token?: string | null,
+    first = false,
+    readSince: (id: string) => boolean = () => true,
+  ): PendingMutation[] {
+    const changed: PendingMutation[] = [];
+    for (const m of this.queue.values()) {
+      if (!m.ownerPending || !readSince(m.id)) continue;
+      const settled = pendingOwner(m.ownerToken, owner, token, first);
+      if (settled === undefined) continue;
+      m.owner = settled;
+      delete m.ownerPending;
+      delete m.ownerToken;
+      changed.push(m);
+    }
     if (changed.length > 0) this.flush(changed);
+    return changed;
+  }
+
+  /** The tab that made a write learned its owner. */
+  nameOwner(id: string, owner: string | null): void {
+    const m = this.queue.get(id);
+    if (!m?.ownerPending) return;
+    m.owner = owner;
+    delete m.ownerPending;
+    delete m.ownerToken;
+    this.flush([m]);
+    this.changed();
   }
 
   /** Drop one mutation that must never be pushed (it belongs to another
@@ -1018,8 +1125,8 @@ export class MutationQueue {
   }
 
   /**
-   * Drop EVERY mutation — pending, failed, and applied — then flush the
-   * empty queue to disk. Used by the engine's identity-flip reset
+   * Drop every mutation — pending, failed, and applied — except those whose
+   * owner is not known yet, then flush the queue to disk. Used by the engine's identity-flip reset
    * (`resetReplica({ wipeMutations: true })`): the queued offline writes
    * belong to the OUTGOING identity, and replaying them under the new
    * session would attribute one user's writes to another (or get
@@ -1029,9 +1136,15 @@ export class MutationQueue {
    * offline writes survive a snapshot refresh.
    */
   clearAll(): void {
-    const dropped = this.queue;
-    this.queue = new Map();
-    this.tail = null;
+    const dropped = new Map(this.queue);
+    // Whose these are is not known: they can be another user's.
+    for (const m of this.queue.values()) {
+      if (!m.ownerPending) continue;
+      dropped.delete(m.id);
+      this.settleQueued(m.id);
+    }
+    for (const id of dropped.keys()) this.queue.delete(id);
+    this.reorder();
     this.mirrored.clear();
     // Stored entries go too, including ones this queue never read. A
     // write made after the wipe is queued, and a wipe keeps queued
@@ -1159,11 +1272,17 @@ export class MutationQueue {
       // Unread, the read that claims the queue failed: this save claims it.
       const claimed =
         wipe && this.storage === "unread" && persistence.claim ? await persistence.claim() : null;
+      let stored: PendingMutation[] = [];
+      if (wipe) {
+        stored = claimed ?? (await persistence.loadAll());
+        if (this.attachment !== attachment) return true;
+        this.keepUnresolved(stored);
+      }
       if (persistence.saveChanges) {
         const removed = new Set<string>();
         if (wipe) {
-          for (const m of claimed ?? (await persistence.loadAll())) {
-            if (!this.queue.has(m.id)) removed.add(m.id);
+          for (const m of stored) {
+            if (!this.queue.has(m.id) && !m.ownerPending) removed.add(m.id);
           }
         }
         // Copy mutable status/owner fields before handing data to an async backend.
@@ -1219,6 +1338,22 @@ export class MutationQueue {
     return true;
   }
 
+  /** A wipe read the stored queue: queue its writes whose owner is not known
+   *  that no read has queued. A wipe keeps them. */
+  private keepUnresolved(stored: PendingMutation[]): void {
+    const kept = storedOrder(stored).filter(
+      ({ entry: m }) => m.ownerPending && !this.queue.has(m.id) && !this.dirty.has(m.id),
+    );
+    if (kept.length === 0) return;
+    for (const { entry, at } of kept) {
+      resolveOwner(entry, { replicaOwner: undefined, earlierRun: this.storedEarlier });
+      dropInvalidCreatedAt(entry);
+      entry.queuedAt = at;
+      this.enqueue(entry);
+    }
+    this.changed();
+  }
+
   /**
    * The copy of `m` to save: the stored outcome while another writer's
    * outcome for it waits for the engine (see `storedOutcomes`), else `m`.
@@ -1242,6 +1377,65 @@ export class MutationQueue {
       this.scheduleSave();
     }, delay);
   }
+}
+
+/** Whose the stored queue is. */
+export interface StoredOwner {
+  /** The user the stored replica belongs to; `undefined` = not known. */
+  replicaOwner: string | null | undefined;
+  /** No other tab of this app was open when the queue was read, so the run
+   *  that stored a write is over. */
+  earlierRun: boolean;
+}
+
+/** `ownerToken` of a stored write that no session answer can settle: nobody
+ *  recorded the token it was made with. No fingerprint has this form. */
+const NO_TOKEN_RECORDED = "?";
+
+/** The field of a forwarded change that holds the write's `ownerToken`. A
+ *  leader of version 0.22.110 stores a forwarded change as it is, and drops
+ *  the write's other new fields. The server ignores the field. */
+const FORWARDED_MARK = "owner_token";
+
+/** The token mark in a forwarded change. */
+export function forwardedMark(change: ClientChange): string | undefined {
+  return takeForwardedMark(change).mark;
+}
+
+/** Split a change from the token mark that came with it. */
+function takeForwardedMark(change: ClientChange): { mark?: string; change: ClientChange } {
+  if (!(FORWARDED_MARK in change)) return { change };
+  const { [FORWARDED_MARK]: mark, ...rest } = change as ClientChange & { [FORWARDED_MARK]?: unknown };
+  return { mark: typeof mark === "string" ? mark : undefined, change: rest };
+}
+
+/**
+ * Settle who made a stored write that no user is recorded for. One stored
+ * without an owner by an older client belongs to the user the stored
+ * replica belongs to. One made before its session was known waits for an
+ * answer for the token it was made with. When that token is not recorded, it
+ * can be anyone's: it stays stored, hidden and not sent. Returns whether it
+ * changed `m`.
+ */
+function resolveOwner(m: PendingMutation, { replicaOwner, earlierRun }: StoredOwner): boolean {
+  const { mark, change } = takeForwardedMark(m.change);
+  const carried = change !== m.change;
+  m.change = change;
+  if (m.owner !== undefined && !m.ownerPending) return carried;
+  if (!m.ownerPending && replicaOwner !== undefined) {
+    m.owner = replicaOwner;
+    return true;
+  }
+  if (m.ownerPending && m.ownerToken === undefined && mark !== undefined) {
+    m.ownerToken = mark;
+    return true;
+  }
+  if (typeof m.ownerToken === "string") return carried;
+  // Made without a token, in a run of this app that has not ended.
+  if (m.ownerToken === null && !earlierRun) return carried;
+  m.ownerPending = true;
+  m.ownerToken = NO_TOKEN_RECORDED;
+  return true;
 }
 
 let opCounter = 0;

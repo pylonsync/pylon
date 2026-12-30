@@ -30,6 +30,7 @@ function makeRig(opts: { isLeader?: boolean } = {}) {
       onDemote: record("demote"),
       onAppliedReceived: record("applied"),
       onReconciledReceived: record("reconciled"),
+      onRowRevokedReceived: record("row-revoked"),
       onResetReceived: record("reset"),
       onSessionReceived: record("session"),
       onMutationsForwarded: record("mutationsForwarded"),

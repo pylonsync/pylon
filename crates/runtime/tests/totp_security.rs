@@ -1,4 +1,7 @@
 //! Backup-code rotation requires the existing second factor.
+#[path = "support/totp_codes.rs"]
+mod totp_codes;
+
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
 use pylon_runtime::Runtime;
 use serde_json::json;
@@ -125,7 +128,7 @@ fn backup_code_rotation_requires_current_totp() {
             json!(["old-hash"])
         );
     }
-    let current = pylon_auth::totp::compute_now(&secret);
+    let current = totp_codes::next_code(&secret);
     let (status, rotated) = call(
         port,
         "POST",
@@ -158,7 +161,7 @@ fn backup_code_rotation_requires_current_totp() {
             "POST",
             route,
             Some(token),
-            &json!({"code":pylon_auth::totp::compute_now(&secret)}).to_string()
+            &json!({"code":totp_codes::next_code(&secret)}).to_string()
         )
         .0,
         429
@@ -248,7 +251,7 @@ fn backup_code_rotation_requires_current_totp() {
                 "POST",
                 route,
                 session["token"].as_str(),
-                &json!({"code":pylon_auth::totp::compute_now(&secret)}).to_string()
+                &json!({"code":totp_codes::next_code(&secret)}).to_string()
             )
             .0,
             expected

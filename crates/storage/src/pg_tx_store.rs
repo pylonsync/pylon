@@ -1049,19 +1049,15 @@ impl<'a> DataStore for PgTxStore<'a> {
         self.manifest
     }
 
-    fn has_private_crdt_history(&self, entity: &str) -> bool {
+    fn has_private_crdt_history(&self, entity: &str) -> Result<bool, DataError> {
         self.with_tx(|tx| {
             tx.query_one(
                 "SELECT EXISTS(SELECT 1 FROM _pylon_crdt_private_entities WHERE entity = $1)",
                 &[&entity],
             )
             .map(|row| row.get::<_, bool>(0))
-            .map_err(|error| DataError {
-                code: "CRDT_PRIVACY_READ_FAILED".into(),
-                message: error.to_string(),
-            })
+            .map_err(pg_err_to_data)
         })
-        .unwrap_or(true)
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
@@ -1609,6 +1605,7 @@ impl<'a> DataStore for PgTxStore<'a> {
             message: "Graph query must be a JSON object".into(),
         })?;
         let mut results = serde_json::Map::new();
+        let mut budget = crate::graph::GraphBudget::from_env();
         for (entity_name, opts) in obj {
             let ent = self
                 .manifest
@@ -1622,11 +1619,23 @@ impl<'a> DataStore for PgTxStore<'a> {
             let filter = crate::graph::parent_filter(opts);
             let rows = self.query_filtered(entity_name, &filter)?;
             let rows = if let Some(include) = opts.get("include").and_then(|v| v.as_object()) {
-                crate::pg_graph::expand_includes(rows, ent, include, |relation, keys| {
-                    self.with_tx(|tx| {
-                        crate::pg_graph::fetch_relation(tx, self.manifest, relation, keys)
-                    })
-                })
+                crate::pg_graph::expand_includes(
+                    rows,
+                    ent,
+                    include,
+                    &mut budget,
+                    |relation, keys, limit| {
+                        self.with_tx(|tx| {
+                            crate::pg_graph::fetch_relation(
+                                tx,
+                                self.manifest,
+                                relation,
+                                keys,
+                                limit,
+                            )
+                        })
+                    },
+                )?
             } else {
                 rows
             };
@@ -1663,7 +1672,10 @@ impl<'a> DataStore for PgTxStore<'a> {
         self.with_tx(|tx| {
             let params = as_pg_params(&values);
             let rows = tx.query(sql.as_str(), &params).map_err(pg_err_to_data)?;
-            Ok(aggregate_rows_to_json_pub(&rows, &column_names))
+            aggregate_rows_to_json_pub(&rows, &column_names).map_err(|e| DataError {
+                code: e.code,
+                message: e.message,
+            })
         })
     }
 

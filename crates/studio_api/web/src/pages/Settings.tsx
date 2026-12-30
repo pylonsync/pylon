@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { usePreference } from "@ui-sdk/react/preferences";
 import { API_BASE, MANIFEST } from "@/lib/pylon";
+import { signOut } from "@/lib/sign-out";
 import { colorScheme, type ColorSchemeChoice } from "@/lib/theme";
 
 export function SettingsPage() {
@@ -35,7 +36,7 @@ export function SettingsPage() {
 							</Fact>
 						)}
 						<Fact label="">
-							<Button variant="outline" render={<a href="/studio/logout" />}>
+							<Button variant="outline" onClick={signOut}>
 								Sign out
 							</Button>
 						</Fact>

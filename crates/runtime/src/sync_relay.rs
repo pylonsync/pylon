@@ -38,19 +38,28 @@
 //!   {"app":..., "reasons":[...]}
 //! ```
 //!
+//! POST {url}/sync/redact?app={app}       (after a user is purged)
+//!   {"app":...}
+//!
 //! A server whose read rules the relay cannot run sends `disable`
 //! instead of a manifest and ships no events ([`disable_relay`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pylon_sync::{ChangeEvent, ChangeLogSink};
+use pylon_sync::{ChangeEvent, ChangeLogSink, LogRedaction};
 
-const CHANNEL_CAPACITY: usize = 4096;
+/// Events that may wait for the relay. Events over it are dropped.
+const QUEUE_MAX_EVENTS: u64 = 4096;
 const BATCH_MAX: usize = 200;
+/// Memory that events waiting for the relay may take. Events over it are
+/// dropped.
+const QUEUE_MAX_BYTES: u64 = 64 << 20;
+/// Size at which a batch takes no more events. One event over it goes alone.
+const BATCH_MAX_BYTES: u64 = 1 << 20;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The result of sending the manifest to the relay.
@@ -84,6 +93,14 @@ const REASSERT_INTERVAL: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
+/// How long a redaction waits for the relay to take the next batch of the
+/// events queued before it.
+const REDACT_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(15)
+};
+
 /// How often the shipper sends a `head` the relay has not accepted when no
 /// batch carries it.
 const HEAD_RETRY: Duration = if cfg!(test) {
@@ -102,6 +119,7 @@ const HEAD_RETRY: Duration = if cfg!(test) {
 /// it; it ships no events.
 #[derive(Debug)]
 pub struct RelayDisabler {
+    cfg: RelayConfig,
     stop: std::sync::Mutex<Option<SyncSender<()>>>,
 }
 
@@ -109,6 +127,7 @@ impl RelayDisabler {
     pub fn start(cfg: RelayConfig, reasons: Vec<String>) -> Self {
         let (stop, stopped) = sync_channel::<()>(0);
         let body = serde_json::json!({ "app": &cfg.app, "reasons": reasons }).to_string();
+        let own_cfg = cfg.clone();
         thread::Builder::new()
             .name("pylon-sync-relay-disable".into())
             .spawn(move || {
@@ -127,6 +146,7 @@ impl RelayDisabler {
             })
             .expect("spawn pylon-sync-relay-disable thread");
         Self {
+            cfg: own_cfg,
             stop: std::sync::Mutex::new(Some(stop)),
         }
     }
@@ -134,6 +154,11 @@ impl RelayDisabler {
 
 impl ChangeLogSink for RelayDisabler {
     fn push(&self, _event: &ChangeEvent) {}
+
+    /// The relay can hold events from before it was disabled.
+    fn redact(&self, _redaction: &LogRedaction<'_>) -> Result<(), String> {
+        redact_relay(&self.cfg)
+    }
 
     fn close(&self) {
         // Dropping the sender ends the thread's wait.
@@ -199,14 +224,95 @@ impl RelayConfig {
     }
 }
 
-/// The sink handed to `ChangeLog::with_sink`. `push` is try_send +
-/// return — full channel drops the event and bumps the counter.
+/// An event waiting for the relay. It counts toward [`QUEUE_MAX_EVENTS`]
+/// and [`QUEUE_MAX_BYTES`] until it is dropped.
+struct QueuedEvent {
+    event: ChangeEvent,
+    held: Held,
+}
+
+/// What the shipper takes from its queue, in order.
+enum Queued {
+    Event(QueuedEvent),
+    /// Make the relay drop the row data it stores, after the events queued
+    /// before this. It takes no room in the queue's limits, so new events
+    /// cannot hold it back.
+    Redact(Sender<RedactStep>),
+}
+
+/// How far the shipper is with a [`Queued::Redact`].
+enum RedactStep {
+    /// The events before it are sent or dropped.
+    Started,
+    Done(Result<(), String>),
+}
+
+/// The events that wait for the relay, and the bytes they take.
+#[derive(Default)]
+struct QueueSize {
+    events: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// One event's room in the queue, given back on drop.
+struct Held {
+    bytes: u64,
+    queued: Arc<QueueSize>,
+}
+
+impl Held {
+    /// Room for one event of `bytes`, or `None` when the queue has none.
+    fn take(queued: &Arc<QueueSize>, bytes: u64) -> Option<Self> {
+        let add = |count: &AtomicU64, n: u64, max: u64| {
+            count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                    held.checked_add(n).filter(|sum| *sum <= max)
+                })
+                .is_ok()
+        };
+        if !add(&queued.events, 1, QUEUE_MAX_EVENTS) {
+            return None;
+        }
+        if !add(&queued.bytes, bytes, QUEUE_MAX_BYTES) {
+            queued.events.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            bytes,
+            queued: Arc::clone(queued),
+        })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.queued.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.queued.events.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// About how many bytes `event` takes, in memory and as JSON.
+fn event_size(event: &ChangeEvent) -> u64 {
+    let json = |v: &Option<serde_json::Value>| {
+        v.as_ref()
+            .map(pylon_storage::graph::json_size)
+            .unwrap_or_default()
+    };
+    (std::mem::size_of::<ChangeEvent>() + event.entity.len() + event.row_id.len()) as u64
+        + json(&event.data)
+        + json(&event.prev_data)
+}
+
+/// The sink handed to `ChangeLog::with_sink`. `push` queues the event and
+/// returns; when the queue is full it drops the event and counts it.
 type Seal = dyn Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send + Sync;
 
 pub struct SyncRelaySink {
+    cfg: RelayConfig,
     /// `None` after [`ChangeLogSink::close`]: later events are not taken,
     /// and the shipper sends the events already queued, then stops.
-    sender: std::sync::RwLock<Option<SyncSender<ChangeEvent>>>,
+    sender: std::sync::RwLock<Option<Sender<Queued>>>,
+    queued: Arc<QueueSize>,
     /// Set by [`ChangeLogSink::close`]: the shipper sends no more
     /// manifests.
     closed: Arc<AtomicBool>,
@@ -237,6 +343,11 @@ impl std::fmt::Debug for SyncRelaySink {
 
 impl ChangeLogSink for SyncRelaySink {
     fn push(&self, event: &ChangeEvent) {
+        let Some(held) = Held::take(&self.queued, event_size(event)) else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.lost_head.fetch_max(event.seq, Ordering::SeqCst);
+            return;
+        };
         let mut event = event.clone();
         if let Err(e) = (self.seal)(&mut event) {
             // The relay's catch-up read covers a dropped push.
@@ -257,12 +368,54 @@ impl ChangeLogSink for SyncRelaySink {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = event.seq;
         let sent = match sender.as_ref() {
-            Some(sender) => sender.try_send(event).is_ok(),
+            Some(sender) => sender
+                .send(Queued::Event(QueuedEvent { event, held }))
+                .is_ok(),
             None => false,
         };
         if !sent {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             self.lost_head.fetch_max(seq, Ordering::SeqCst);
+        }
+    }
+
+    fn redact(&self, _redaction: &LogRedaction<'_>) -> Result<(), String> {
+        let stopping = || {
+            String::from(
+                "this server stopped before the sync relay dropped recent changes. Run the purge again",
+            )
+        };
+        let (steps, progress) = channel();
+        self.sender
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|sender| sender.send(Queued::Redact(steps)).ok())
+            .ok_or_else(stopping)?;
+        // The queue has a limit, so the wait ends while the relay takes
+        // batches. The shipper handles the request also after this returns.
+        let mut sent = self.pushed.load(Ordering::Relaxed);
+        loop {
+            match progress.recv_timeout(REDACT_WAIT) {
+                Ok(RedactStep::Started) => break,
+                Ok(RedactStep::Done(result)) => return result,
+                Err(RecvTimeoutError::Disconnected) => return Err(stopping()),
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = self.pushed.load(Ordering::Relaxed);
+                    if now == sent {
+                        return Err(
+                            "the sync relay does not take changes. Run the purge again when it does"
+                                .into(),
+                        );
+                    }
+                    sent = now;
+                }
+            }
+        }
+        // `redact_relay` has its own time limit.
+        match progress.recv() {
+            Ok(RedactStep::Done(result)) => result,
+            _ => Err(stopping()),
         }
     }
 
@@ -297,7 +450,7 @@ impl SyncRelaySink {
         manifest_json: String,
         seal: impl Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let (tx, rx) = sync_channel::<ChangeEvent>(CHANNEL_CAPACITY);
+        let (tx, rx) = channel::<Queued>();
         let dropped = Arc::new(AtomicU64::new(0));
         let pushed = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicU64::new(0));
@@ -322,7 +475,9 @@ impl SyncRelaySink {
             cfg_for_log.app
         );
         Arc::new(Self {
+            cfg: cfg_for_log,
             sender: std::sync::RwLock::new(Some(tx)),
+            queued: Arc::new(QueueSize::default()),
             closed,
             seal: Box::new(seal),
             lost_head,
@@ -343,7 +498,7 @@ fn now_secs() -> u64 {
 
 /// Why a signed request to the relay failed.
 #[derive(Debug)]
-enum PostError {
+pub(crate) enum PostError {
     /// The relay answered with this HTTP status.
     Status(u16),
     /// The request did not complete.
@@ -360,7 +515,7 @@ impl std::fmt::Display for PostError {
 }
 
 /// POST a signed body; returns the response body.
-fn signed_post(
+pub(crate) fn signed_post(
     agent: &ureq::Agent,
     cfg: &RelayConfig,
     path: &str,
@@ -384,6 +539,31 @@ fn signed_post(
             ureq::Error::Status(code, _) => PostError::Status(code),
             other => PostError::Transport(other.to_string()),
         })
+}
+
+/// Make the relay drop the row data it stores.
+fn redact_relay(cfg: &RelayConfig) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build();
+    let body = serde_json::json!({ "app": cfg.app }).to_string();
+    let mut result = signed_post(&agent, cfg, "redact", &body);
+    if matches!(
+        result,
+        Err(PostError::Transport(_) | PostError::Status(500..))
+    ) {
+        thread::sleep(RETRY_PAUSE);
+        result = signed_post(&agent, cfg, "redact", &body);
+    }
+    match result {
+        Ok(_) => Ok(()),
+        Err(PostError::Status(404)) => Err(
+            "the sync relay is an older version and still holds recent changes. Update its worker, then run the purge again".into(),
+        ),
+        Err(e) => Err(format!(
+            "the sync relay still holds recent changes ({e}). Run the purge again"
+        )),
+    }
 }
 
 /// Percent-encode the app id for the query string. App ids are project
@@ -410,12 +590,7 @@ struct ShipperState {
     log_epoch: Arc<std::sync::OnceLock<Option<String>>>,
 }
 
-fn run_shipper(
-    rx: Receiver<ChangeEvent>,
-    cfg: RelayConfig,
-    manifest_json: String,
-    state: ShipperState,
-) {
+fn run_shipper(rx: Receiver<Queued>, cfg: RelayConfig, manifest_json: String, state: ShipperState) {
     let ShipperState {
         pushed,
         failed,
@@ -478,7 +653,7 @@ fn run_shipper(
     let mut run = RunNumber::Unclaimed;
     // When a run request last failed: the next waits HEAD_RETRY.
     let mut run_failed_at: Option<Instant> = None;
-    let push_body = |events: &[ChangeEvent], head: u64, run: RunNumber| {
+    let push_body = |events: &[QueuedEvent], head: u64, run: RunNumber| {
         serde_json::json!({
             "app": cfg.app,
             "manifest_digest": manifest_digest,
@@ -488,23 +663,45 @@ fn run_shipper(
                 RunNumber::Unclaimed | RunNumber::Unsupported => None,
             },
             "head": head,
-            "events": events,
+            "events": events.iter().map(|queued| &queued.event).collect::<Vec<_>>(),
         })
         .to_string()
     };
 
-    let mut batch: Vec<ChangeEvent> = Vec::with_capacity(BATCH_MAX);
+    let mut batch: Vec<QueuedEvent> = Vec::with_capacity(BATCH_MAX);
+    // An event that did not fit in the last batch, or a redaction behind it.
+    let mut next: Option<Queued> = None;
     loop {
         // Block for the first event, then drain up to BATCH_MAX or
         // until the flush interval elapses.
-        match rx.recv_timeout(FLUSH_INTERVAL) {
-            Ok(ev) => batch.push(ev),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        let first = match next.take() {
+            Some(queued) => Some(queued),
+            None => match rx.recv_timeout(FLUSH_INTERVAL) {
+                Ok(queued) => Some(queued),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+        };
+        match first {
+            Some(Queued::Event(ev)) => batch.push(ev),
+            // The purge that waits for an answer can be gone.
+            Some(Queued::Redact(steps)) => {
+                let _ = steps.send(RedactStep::Started);
+                let _ = steps.send(RedactStep::Done(redact_relay(&cfg)));
+                continue;
+            }
+            None => {}
         }
-        while batch.len() < BATCH_MAX {
+        let mut batch_bytes: u64 = batch.iter().map(|queued| queued.held.bytes).sum();
+        while batch.len() < BATCH_MAX && next.is_none() {
             match rx.try_recv() {
-                Ok(ev) => batch.push(ev),
+                Ok(Queued::Event(ev))
+                    if batch.is_empty() || batch_bytes + ev.held.bytes <= BATCH_MAX_BYTES =>
+                {
+                    batch_bytes += ev.held.bytes;
+                    batch.push(ev);
+                }
+                Ok(queued) => next = Some(queued),
                 Err(_) => break,
             }
         }
@@ -682,8 +879,12 @@ fn claim_run(agent: &ureq::Agent, cfg: &RelayConfig, log_epoch: Option<String>) 
     }
 }
 
-fn max_seq(events: &[ChangeEvent]) -> u64 {
-    events.iter().map(|e| e.seq).max().unwrap_or(0)
+fn max_seq(events: &[QueuedEvent]) -> u64 {
+    events
+        .iter()
+        .map(|queued| queued.event.seq)
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -823,6 +1024,77 @@ mod tests {
         }
     }
 
+    /// Large events go in batches of about 1 MB, and events over the queue's
+    /// size are dropped and reported as lost.
+    #[test]
+    fn large_events_are_split_and_the_queue_has_a_size_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The manifest is refused until the test allows it, so the events
+        // stay in the queue.
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/manifest") {
+                while !OPEN.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            200
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "large".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        let large = "x".repeat(700_000);
+        let mut event = customer_event(&large);
+        for seq in 1..=200 {
+            event.seq = seq;
+            sink.push(&event);
+        }
+        let queued = sink.queued.bytes.load(Ordering::SeqCst);
+        assert!(queued <= QUEUE_MAX_BYTES, "{queued}");
+        let kept = 200 - sink.dropped.load(Ordering::SeqCst);
+        assert!((80..100).contains(&kept), "{kept} events kept");
+        assert_eq!(sink.lost_head.load(Ordering::SeqCst), 200);
+
+        OPEN.store(true, Ordering::SeqCst);
+        let mut pushes = 0;
+        while pushes < kept {
+            // The manifest goes out again on its schedule between batches.
+            let (line, body) = expect_requests(&captured, 1).remove(0);
+            if !line.contains("/sync/push") {
+                continue;
+            }
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["events"].as_array().unwrap().len(), 1);
+            assert_eq!(body["head"], 200);
+            pushes += 1;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.queued.bytes.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < deadline, "the bytes were not freed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sink.queued.events.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_queue_holds_a_limited_number_of_events() {
+        let queued = Arc::new(QueueSize::default());
+        let mut held: Vec<Held> = (0..QUEUE_MAX_EVENTS)
+            .map(|_| Held::take(&queued, 1).unwrap())
+            .collect();
+        assert!(Held::take(&queued, 1).is_none());
+        held.pop();
+        assert!(Held::take(&queued, QUEUE_MAX_BYTES).is_none());
+        held.push(Held::take(&queued, 1).unwrap());
+        drop(held);
+        assert_eq!(queued.events.load(Ordering::SeqCst), 0);
+        assert_eq!(queued.bytes.load(Ordering::SeqCst), 0);
+    }
+
     /// The relay stores what it receives, so an encrypted field goes
     /// sealed with the runtime's key.
     #[test]
@@ -882,6 +1154,110 @@ mod tests {
         assert!(!bodies[1].contains("123-45-6789"), "{}", bodies[1]);
         assert!(bodies[1].contains("enc:v2:"), "{}", bodies[1]);
         assert!(bodies[1].contains("Ann"), "{}", bodies[1]);
+    }
+
+    /// A purge reaches the relay after the changes that are on their way to
+    /// it, and names no user.
+    #[test]
+    fn a_redaction_follows_the_queued_events_and_reports_an_old_relay() {
+        let redaction = LogRedaction {
+            user_entity: "User",
+            user_id: "ann-id",
+            fields: &["userId"],
+        };
+        let start = |status| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = RelayConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                secret: "relay-secret".into(),
+                app: "redact".into(),
+            };
+            let captured = capture_requests(listener, status);
+            (SyncRelaySink::start(cfg, "{}".into(), |_| Ok(())), captured)
+        };
+        let (sink, captured) = start(|_| 200);
+        sink.push(&customer_event("1"));
+        sink.redact(&redaction).unwrap();
+        let requests = expect_requests(&captured, 3);
+        assert!(requests[1].0.contains("/sync/push"), "{requests:?}");
+        assert!(requests[2].0.contains("/sync/redact"), "{requests:?}");
+        assert_eq!(requests[2].1, r#"{"app":"redact"}"#);
+
+        let (sink, _captured) = start(|line| {
+            if line.contains("/sync/redact") {
+                404
+            } else {
+                200
+            }
+        });
+        let error = sink.redact(&redaction).unwrap_err();
+        assert!(error.contains("older version"), "{error}");
+    }
+
+    /// New changes do not hold back a purge: the relay gets the changes
+    /// from before it, then the redaction, then the later changes.
+    #[test]
+    fn a_redaction_does_not_wait_for_later_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = RelayConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            secret: "relay-secret".into(),
+            app: "busy".into(),
+        };
+        let captured = capture_requests(listener, |_| {
+            thread::sleep(Duration::from_millis(20));
+            200
+        });
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (sink, next_seq, stop) = (sink.clone(), next_seq.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut event = customer_event("1");
+                while !stop.load(Ordering::SeqCst) {
+                    event.seq = next_seq.load(Ordering::SeqCst);
+                    sink.push(&event);
+                    next_seq.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+        while next_seq.load(Ordering::SeqCst) < 300 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let before = next_seq.load(Ordering::SeqCst) - 1;
+        let result = sink.redact(&LogRedaction {
+            user_entity: "User",
+            user_id: "ann-id",
+            fields: &["userId"],
+        });
+        let after = next_seq.load(Ordering::SeqCst);
+        while next_seq.load(Ordering::SeqCst) < after + 100 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        result.unwrap();
+
+        let last = next_seq.load(Ordering::SeqCst) - 1;
+        let (mut seen, mut at_redaction) = (0, None);
+        while seen < last {
+            let (line, body) = expect_requests(&captured, 1).remove(0);
+            if line.contains("/sync/redact") {
+                at_redaction = Some(seen);
+            } else if line.contains("/sync/push") {
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                for event in body["events"].as_array().unwrap() {
+                    seen += 1;
+                    assert_eq!(event["seq"], seen);
+                }
+            }
+        }
+        let at_redaction = at_redaction.expect("the relay got no redaction");
+        assert!(at_redaction >= before, "{at_redaction} of {before} events");
+        assert!(at_redaction < last, "every event came before the redaction");
+        assert_eq!(sink.dropped.load(Ordering::SeqCst), 0);
     }
 
     /// A relay that refuses the manifest gets no events: it may hold an

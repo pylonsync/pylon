@@ -70,14 +70,17 @@ export interface MultiTabOrchestratorHooks {
     removalIds: string[],
     tombstoneSeq: number,
   ): void;
+  /** The leader dropped one row because this user may no longer read it. */
+  onRowRevokedReceived(entity: string, rowId: string, seq: number): void;
   /** Replica reset broadcast from the leader. `wipeMutations` is true
    *  when the reset was an identity flip (drop the outgoing identity's
    *  pending offline writes), false for a same-user 410 RESYNC (keep
    *  them — they survive the snapshot refresh). */
   onResetReceived(wipeMutations: boolean): void;
   /** Resolved session update from the leader. Engine funnels through
-   *  its session chain so concurrent triggers commit in order. */
-  onSessionReceived(resolved: ResolvedSession): void;
+   *  its session chain so concurrent triggers commit in order. `token` is
+   *  the fingerprint of the token it was read with (`null` = none). */
+  onSessionReceived(resolved: ResolvedSession, token?: string | null): void;
   /** Follower → leader: ops the follower wants pushed. Only fires
    *  when this tab is leader. */
   onMutationsForwarded(ops: PendingMutation[]): void;
@@ -312,8 +315,8 @@ export class MultiTabOrchestrator {
     this.broadcastRaw({ type: "reset", wipeMutations });
   }
 
-  broadcastSession(resolved: ResolvedSession): void {
-    this.broadcastRaw({ type: "session", resolved });
+  broadcastSession(resolved: ResolvedSession, token?: string | null): void {
+    this.broadcastRaw({ type: "session", resolved, token });
   }
 
   /** Follower → leader: forward our pending batch. The leader's
@@ -401,13 +404,26 @@ export class MultiTabOrchestrator {
         }
         break;
       }
+      case "row-revoked": {
+        const { entity, rowId, seq } = msg;
+        if (
+          !this._isLeader &&
+          typeof entity === "string" &&
+          typeof rowId === "string" &&
+          typeof seq === "number"
+        ) {
+          this.hooks.onRowRevokedReceived(entity, rowId, seq);
+        }
+        break;
+      }
       case "reset": {
         this.hooks.onResetReceived(msg.wipeMutations === true);
         break;
       }
       case "session": {
         const resolved = msg.resolved as ResolvedSession | undefined;
-        if (resolved) this.hooks.onSessionReceived(resolved);
+        const token = msg.token as string | null | undefined;
+        if (resolved) this.hooks.onSessionReceived(resolved, token);
         break;
       }
       case "mutations": {

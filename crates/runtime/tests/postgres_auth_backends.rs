@@ -42,6 +42,7 @@ fn session_backend_roundtrip() {
     let b = PostgresSessionBackend::with_pool(pool(&url)).expect("with_pool");
     let mut s = Session::new("user_pg_session".into());
     s.second_factor_at = Some(1_700_000_000);
+    s.merged_guest_id = Some("guest_1".into());
     b.insert(&s).unwrap();
     let all = b.load_all().unwrap();
     assert!(all.iter().any(|x| x.token == s.token));
@@ -76,7 +77,21 @@ fn oauth_state_backend_take_is_atomic_single_use() {
         guest_binding: Some("guest_pg".into()),
         expires_at: 9_999_999_999,
     };
-    b.put("tok_pg_oauth", &s);
+    // The first write of a process also removes expired rows.
+    let mut expired = s.clone();
+    expired.expires_at = 100;
+    b.put("tok_pg_oauth_expired", &expired).unwrap();
+    let b = PostgresOAuthBackend::with_pool(pool(&url)).expect("with_pool");
+    b.put("tok_pg_oauth", &s).unwrap();
+    let left = pool(&url)
+        .with_client(|c| {
+            c.query(
+                "SELECT 1 FROM _pylon_oauth_state WHERE token = 'tok_pg_oauth_expired'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert!(left.is_empty());
     let got = b.take("tok_pg_oauth", 0).expect("first take wins");
     assert_eq!(got.provider, "google");
     assert_eq!(got.callback_url, "https://app/dash");
@@ -104,7 +119,8 @@ fn magic_code_backend_replace_get_bump_remove() {
     assert_eq!(b.replace(&mc.email, None, &mc), Ok(true));
     let got = b.get(&mc.email).expect("present");
     assert_eq!(got.code, "654321");
-    b.bump_attempts(&mc.email);
+    assert_eq!(b.take_attempt(&mc.email, "654321", 1, 100), Ok(true));
+    assert_eq!(b.take_attempt(&mc.email, "654321", 1, 100), Ok(false));
     assert_eq!(b.get(&mc.email).unwrap().attempts, 1);
     // One of two servers with the right code uses it, and an older code that
     // was replaced removes nothing.
@@ -421,6 +437,16 @@ fn session_handoff_backend_is_single_use_and_keeps_the_binding() {
     assert_eq!(b.take("hash_pg_handoff", 0), Some(h.clone()));
     // DELETE … RETURNING: the second take finds nothing.
     assert_eq!(b.take("hash_pg_handoff", 0), None);
+    // The codes of one user are removed, and no others.
+    let other = SessionHandoff {
+        user_id: "user_pg_handoff_other".into(),
+        ..h.clone()
+    };
+    b.put("hash_pg_handoff_mine", &h);
+    b.put("hash_pg_handoff_other", &other);
+    assert_eq!(b.revoke_for_user("user_pg_handoff"), Ok(1));
+    assert_eq!(b.take("hash_pg_handoff_mine", 0), None);
+    assert_eq!(b.take("hash_pg_handoff_other", 0), Some(other));
     // Expired rows are refused.
     b.put(
         "hash_pg_handoff_old",
@@ -499,11 +525,10 @@ fn oidc_token_backend_passes_conformance() {
     pylon_auth::oidc_tokens::conformance::codes(&b, &other, &format!("{tag}-two"));
 }
 
-/// Two concurrent rotations of one refresh token agree on one time: the
-/// UPDATE ... COALESCE ... RETURNING is atomic under the row lock.
+/// Concurrent refreshes with one refresh token rotate it once.
 #[test]
 fn oidc_token_backend_rotation_is_set_once_under_concurrency() {
-    use pylon_auth::oidc_tokens::{OidcTokenKind, OidcTokenRecord, OidcTokenStore};
+    use pylon_auth::oidc_tokens::{IssueRequires, OidcTokenKind, OidcTokenRecord, OidcTokenStore};
     let Some(url) = pg_url() else {
         return;
     };
@@ -515,7 +540,7 @@ fn oidc_token_backend_rotation_is_set_once_under_concurrency() {
             .unwrap()
             .as_nanos()
     );
-    b.insert(&OidcTokenRecord {
+    let token = OidcTokenRecord {
         token_hash: hash.clone(),
         kind: OidcTokenKind::Refresh,
         grant_id: format!("{hash}-grant"),
@@ -525,16 +550,31 @@ fn oidc_token_backend_rotation_is_set_once_under_concurrency() {
         expires_at: 9_999_999_999,
         created_at: 1,
         rotated_at: None,
-    })
-    .unwrap();
-    let handles: Vec<_> = (0..8u64)
-        .map(|i| {
-            let b = Arc::clone(&b);
-            let hash = hash.clone();
-            std::thread::spawn(move || b.mark_rotated(&hash, 1_000 + i).unwrap().unwrap())
-        })
-        .collect();
-    let times: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    };
+    b.insert(&token).unwrap();
+    let rotated_at = || b.find(&hash, 1_000).unwrap().unwrap().rotated_at;
+    let times: Vec<Option<u64>> = std::thread::scope(|scope| {
+        let refreshes: Vec<_> = (0..8u64)
+            .map(|i| {
+                let next = OidcTokenRecord {
+                    token_hash: format!("{hash}-{i}"),
+                    created_at: 1_000 + i,
+                    ..token.clone()
+                };
+                let (b, hash, rotated_at) = (&b, &hash, &rotated_at);
+                scope.spawn(move || {
+                    let requires = IssueRequires::RefreshToken {
+                        hash,
+                        rotated_since: 900,
+                    };
+                    assert_eq!(b.insert_tokens(&[next], requires), Ok(true));
+                    rotated_at()
+                })
+            })
+            .collect();
+        refreshes.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert!(times[0].is_some());
     assert!(times.iter().all(|t| *t == times[0]), "{times:?}");
     b.revoke_grant(&format!("{hash}-grant")).unwrap();
 }
@@ -569,7 +609,18 @@ fn keeps_the_key_limit(api_keys: &dyn pylon_auth::api_key::ApiKeyBackend) {
             .count()
     });
     assert_eq!(stored, 3);
-    assert_eq!(api_keys.list_for_user(&format!("limited-{run}")).len(), 3);
+    assert_eq!(
+        api_keys
+            .list_for_user(&format!("limited-{run}"))
+            .unwrap()
+            .len(),
+        3
+    );
+    // Only the owner deletes a key, and only once.
+    let (other, owner) = (key("other", 0), format!("limited-{run}"));
+    assert_eq!(api_keys.delete_owned(&other.id, &owner), Ok(false));
+    assert_eq!(api_keys.delete_owned(&other.id, &other.user_id), Ok(true));
+    assert_eq!(api_keys.delete_owned(&other.id, &other.user_id), Ok(false));
 }
 
 #[test]
@@ -635,7 +686,7 @@ fn clears_one_user(
     assert_eq!(devices.revoke_all_for_user(&user), Ok(2));
     for (owner, left) in [(&user, 0), (&other, 1)] {
         assert_eq!(stored_sessions(owner), left);
-        assert_eq!(api_keys.list_for_user(owner).len(), left);
+        assert_eq!(api_keys.list_for_user(owner).unwrap().len(), left);
         assert_eq!(accounts.find_for_user(owner).len(), left);
         assert_eq!(devices.list_for_user(owner).len(), left);
     }
@@ -776,6 +827,7 @@ fn session_changes_add_up(
             || {
                 assert_eq!(one.mark_second_factor(token), Ok(true));
                 assert!(one.set_device(token, "phone".into()));
+                assert_eq!(one.mark_merged_guest(token, "guest_1"), Ok(true));
             },
             || assert_eq!(two.try_set_tenant(token, org()), Ok(true)),
         );
@@ -794,6 +846,7 @@ fn session_changes_add_up(
         );
         let stored = one.get(&refreshed.token).unwrap();
         assert!(stored.second_factor_at.is_some());
+        assert_eq!(stored.merged_guest_id.as_deref(), Some("guest_1"));
         if changed {
             assert_eq!(stored.tenant_id, None);
         }
@@ -951,6 +1004,101 @@ fn one_code_is_sent(server: impl Fn() -> CodeServer, rounds: usize) {
     }
 }
 
+/// Guesses that arrive at several servers together get five tries at one code,
+/// and all codes of one address together get the daily limit.
+fn parallel_guesses_stay_inside_the_limits(server: impl Fn() -> CodeServer) {
+    use pylon_auth::code_policy::{CodeGuard, CodePolicy, FAILURE_WINDOW_SECS, MAX_ATTEMPTS};
+    use pylon_auth::phone::{PhoneCodeError, PhoneCodeStore};
+    use pylon_auth::{MagicCodeError, MagicCodeStore};
+
+    fn compared<S: Sync>(servers: &[S], guess: impl Fn(&S) -> bool + Sync) -> usize {
+        let start = std::sync::Barrier::new(servers.len() * 4);
+        std::thread::scope(|scope| {
+            let guesses: Vec<_> = (0..servers.len() * 4)
+                .map(|i| {
+                    let (start, guess, server) = (&start, &guess, &servers[i % servers.len()]);
+                    scope.spawn(move || {
+                        start.wait();
+                        (0..3).filter(|_| guess(server)).count()
+                    })
+                })
+                .collect();
+            guesses.into_iter().map(|g| g.join().unwrap()).sum()
+        })
+    }
+    let guard = |ledger| CodeGuard::new(CodePolicy::default(), ledger);
+    let phones: Vec<_> = (0..4)
+        .map(|_| {
+            let s = server();
+            PhoneCodeStore::with_backend(s.phone).with_guard(guard(s.ledger))
+        })
+        .collect();
+    let magic: Vec<_> = (0..4)
+        .map(|_| {
+            let s = server();
+            MagicCodeStore::with_backend(s.magic).with_guard(guard(s.ledger))
+        })
+        .collect();
+    let phone = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+    let code = phones[0].try_create(&phone).unwrap();
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    // The guess that uses up the last attempt also answers TooManyAttempts, so
+    // the ledger tells how many were compared.
+    compared(&phones, |store| {
+        let answer = store.try_verify(&phone, wrong);
+        assert!(
+            matches!(
+                answer,
+                Err(PhoneCodeError::BadCode | PhoneCodeError::TooManyAttempts)
+            ),
+            "{answer:?}"
+        );
+        tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    });
+    assert_eq!(tries.into_inner(), 48);
+    let ledger = server().ledger;
+    let key = pylon_auth::code_policy::phone_key(&phone);
+    assert_eq!(ledger.count_since(&key, 0), MAX_ATTEMPTS);
+    assert_eq!(
+        phones[1].try_verify(&phone, &code),
+        Err(PhoneCodeError::TooManyAttempts)
+    );
+
+    let email = format!("{:x}@corp.test", rand::random::<u64>());
+    let code = magic[0].try_create(&email).unwrap();
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    compared(&magic, |store| {
+        let answer = store.try_verify(&email, wrong);
+        assert!(
+            matches!(
+                answer,
+                Err(MagicCodeError::BadCode | MagicCodeError::TooManyAttempts)
+            ),
+            "{answer:?}"
+        );
+        false
+    });
+    let key = pylon_auth::code_policy::email_key(&email);
+    assert_eq!(ledger.count_since(&key, 0), MAX_ATTEMPTS);
+
+    let limit = CodePolicy::default().daily_guess_limit();
+    let key = format!("email:{:x}", rand::random::<u64>());
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for _ in 0..limit - 3 {
+        ledger.record(&key, now);
+    }
+    let ledgers: Vec<_> = (0..4).map(|_| server().ledger).collect();
+    let recorded = compared(&ledgers, |ledger| {
+        ledger
+            .record_within(now, now - FAILURE_WINDOW_SECS, &[(&key, limit)])
+            .unwrap()
+    });
+    assert_eq!(recorded, 3);
+    assert_eq!(ledger.count_since(&key, 0), limit);
+}
+
 /// A code that could not be stored was not sent, so the next request does not
 /// wait. The sends before it still count.
 fn a_code_that_is_not_stored_is_not_a_send(
@@ -997,8 +1145,17 @@ fn a_code_that_is_not_stored_is_not_a_send(
         fn consume(&self, email: &str, code: &str) -> Result<bool, String> {
             self.0.consume(email, code)
         }
-        fn bump_attempts(&self, email: &str) {
-            self.0.bump_attempts(email)
+        fn take_attempt(
+            &self,
+            email: &str,
+            code: &str,
+            max: u32,
+            now: u64,
+        ) -> Result<bool, String> {
+            self.0.take_attempt(email, code, max, now)
+        }
+        fn purge_expired(&self, now: u64) -> Result<u64, String> {
+            self.0.purge_expired(now)
         }
         fn load_all(&self) -> Vec<MagicCode> {
             self.0.load_all()
@@ -1026,8 +1183,14 @@ fn a_code_that_is_not_stored_is_not_a_send(
         fn consume(&self, phone: &str, code: &str, now: u64) -> Result<bool, String> {
             self.0.consume(phone, code, now)
         }
-        fn put_attempts(&self, phone: &str, attempts: u32) {
-            self.0.put_attempts(phone, attempts)
+        fn take_attempt(
+            &self,
+            phone: &str,
+            code: &str,
+            max: u32,
+            now: u64,
+        ) -> Result<bool, String> {
+            self.0.take_attempt(phone, code, max, now)
         }
         fn prune_expired(&self, now: u64) {
             self.0.prune_expired(now)
@@ -1097,7 +1260,7 @@ fn a_code_replaces_what_was_read(codes: &dyn MagicCodeBackend) {
     assert_eq!(codes.replace(&email, Some(&first), &second), Ok(false));
     assert_eq!(codes.replace(&email, None, &first), Ok(true));
     assert_eq!(codes.replace(&email, None, &second), Ok(false));
-    codes.bump_attempts(&email);
+    assert_eq!(codes.take_attempt(&email, "111111", 5, 50), Ok(true));
     assert_eq!(codes.replace(&email, Some(&first), &second), Ok(true));
     assert_eq!(codes.replace(&email, Some(&first), &first), Ok(false));
     let stored = codes.get(&email).unwrap();
@@ -1121,6 +1284,11 @@ fn two_servers_on_one_sqlite_file_send_one_code() {
         },
         100,
     );
+    parallel_guesses_stay_inside_the_limits(|| CodeServer {
+        magic: Box::new(SqliteMagicCodeBackend::open(path).unwrap()),
+        phone: Box::new(SqlitePhoneCodeBackend::open(path).unwrap()),
+        ledger: std::sync::Arc::new(SqliteCodeFailureLedger::open(path).unwrap()),
+    });
     a_code_replaces_what_was_read(&SqliteMagicCodeBackend::open(path).unwrap());
     a_code_replaces_what_was_read(&pylon_auth::InMemoryMagicCodeBackend::new());
     a_code_that_is_not_stored_is_not_a_send(std::sync::Arc::new(
@@ -1151,6 +1319,11 @@ fn two_servers_on_one_postgres_database_send_one_code() {
         },
         60,
     );
+    parallel_guesses_stay_inside_the_limits(|| CodeServer {
+        magic: Box::new(PostgresMagicCodeBackend::with_pool(pool.clone()).unwrap()),
+        phone: Box::new(PostgresPhoneCodeBackend::with_pool(pool.clone()).unwrap()),
+        ledger: std::sync::Arc::new(PostgresCodeFailureLedger::with_pool(pool.clone()).unwrap()),
+    });
     a_code_replaces_what_was_read(&PostgresMagicCodeBackend::with_pool(pool.clone()).unwrap());
     a_code_that_is_not_stored_is_not_a_send(std::sync::Arc::new(
         PostgresCodeFailureLedger::with_pool(pool).unwrap(),

@@ -100,11 +100,41 @@ pub enum ChallengeKind {
 /// registered.
 pub const CREDENTIAL_TAKEN: &str = "another account has a passkey with this credential id";
 
+/// How many passkeys one user can have.
+pub const MAX_PASSKEYS_PER_USER: usize = 100;
+
+/// The error of [`PasskeyBackend::put`] for a user with
+/// [`MAX_PASSKEYS_PER_USER`] other passkeys.
+pub const TOO_MANY_PASSKEYS: &str = "the user has the most passkeys a user can have";
+
+/// The longest name of a passkey, in bytes.
+pub const MAX_PASSKEY_NAME_BYTES: usize = 200;
+
+/// How many registrations of one user can be open at once. A new one ends the
+/// oldest.
+pub const MAX_PENDING_REGISTRATIONS_PER_USER: usize = 5;
+
+/// `PYLON_PASSKEY_REQUIRE_USER_VERIFICATION`: whether a passkey counts only
+/// after the device checked the person with a PIN, a fingerprint or a face.
+pub fn requires_user_verification() -> Result<bool, String> {
+    const NAME: &str = "PYLON_PASSKEY_REQUIRE_USER_VERIFICATION";
+    match std::env::var(NAME) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) => match value.trim() {
+            "1" | "true" => Ok(true),
+            "" | "0" | "false" => Ok(false),
+            other => Err(format!("{NAME} must be true or false, not {other:?}")),
+        },
+        Err(e) => Err(format!("{NAME}: {e}")),
+    }
+}
+
 /// Pluggable storage. Same in-memory default + runtime SQLite/PG
 /// pattern as ApiKeyBackend.
 pub trait PasskeyBackend: Send + Sync {
-    /// Store a passkey. Fails when another user has one with this credential
-    /// id.
+    /// Store a passkey. Fails with [`CREDENTIAL_TAKEN`] when another user has
+    /// one with this credential id, and with [`TOO_MANY_PASSKEYS`] at the
+    /// limit. The count and the insert are one step, also between servers.
     fn put(&self, passkey: &Passkey) -> Result<(), String>;
     fn get(&self, id: &str) -> Result<Option<Passkey>, String>;
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey>;
@@ -116,8 +146,10 @@ pub trait PasskeyBackend: Send + Sync {
     /// when a concurrent higher-counter assertion already won or the row is
     /// gone, and `Err(...)` on storage failure.
     fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String>;
-    /// Persist a pending challenge, pruning expired entries and bounding
-    /// live pending challenges to [`MAX_PENDING_CHALLENGES`].
+    /// Store a pending challenge and drop expired ones. There are at most
+    /// [`MAX_PENDING_CHALLENGES`] of each kind, so registrations cannot push
+    /// out sign-ins, and [`MAX_PENDING_REGISTRATIONS_PER_USER`] for one user.
+    /// The challenges that expire first make room.
     fn put_challenge(&self, challenge: &PasskeyChallenge, now_unix_secs: u64)
         -> Result<(), String>;
     fn take_challenge(
@@ -150,6 +182,10 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
             .map_err(|e| format!("mutex poisoned: {e}"))?;
         if keys.get(&p.id).is_some_and(|k| k.user_id != p.user_id) {
             return Err(CREDENTIAL_TAKEN.into());
+        }
+        let others = |k: &&Passkey| k.user_id == p.user_id && k.id != p.id;
+        if keys.values().filter(others).count() >= MAX_PASSKEYS_PER_USER {
+            return Err(TOO_MANY_PASSKEYS.into());
         }
         keys.insert(p.id.clone(), p.clone());
         Ok(())
@@ -206,22 +242,30 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
             .challenges
             .lock()
             .map_err(|e| format!("mutex poisoned: {e}"))?;
-        // Login begin is public, and an unused challenge used to stay until
-        // the process restarted. Keep the map bounded: drop expired entries
-        // when it is full, then the ones closest to expiring.
-        if map.len() >= MAX_PENDING_CHALLENGES {
-            map.retain(|_, c| c.expires_at > now_unix_secs);
-            while map.len() >= MAX_PENDING_CHALLENGES {
-                let Some(oldest) = map
+        map.retain(|_, c| c.expires_at > now_unix_secs);
+        let make_room = |map: &mut HashMap<String, PasskeyChallenge>,
+                         cap: usize,
+                         counts: &dyn Fn(&PasskeyChallenge) -> bool| {
+            while map.values().filter(|c| counts(c)).count() >= cap {
+                let oldest = map
                     .iter()
+                    .filter(|(_, c)| counts(c))
                     .min_by_key(|(_, c)| c.expires_at)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(oldest) => map.remove(&oldest),
+                    None => break,
                 };
-                map.remove(&oldest);
             }
+        };
+        if challenge.kind == ChallengeKind::Registration {
+            make_room(&mut map, MAX_PENDING_REGISTRATIONS_PER_USER, &|c| {
+                c.kind == challenge.kind && c.user_id == challenge.user_id
+            });
         }
+        make_room(&mut map, MAX_PENDING_CHALLENGES, &|c| {
+            c.kind == challenge.kind
+        });
         map.insert(challenge.challenge.clone(), challenge.clone());
         Ok(())
     }
@@ -547,6 +591,8 @@ pub struct RegistrationOutcome {
     /// Initial sign counter — almost always 0 for passkeys (Touch ID
     /// / Face ID don't implement counters; FIDO2 hardware keys do).
     pub sign_count: u32,
+    /// Whether the authenticator checked the person, see [`user_verified`].
+    pub user_verified: bool,
 }
 
 /// Verify a `navigator.credentials.create()` response and extract
@@ -697,6 +743,7 @@ pub fn verify_registration(
         credential_id: base64_url(credential_id_bytes),
         public_key_cose: cose_pubkey.to_vec(),
         sign_count,
+        user_verified: user_verified(auth_data),
     })
 }
 
@@ -1280,6 +1327,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, WebauthnError::AttestationFormatUnsupported);
+    }
+
+    #[test]
+    fn a_registration_challenge_pushes_out_only_older_ones_of_its_user() {
+        let store = PasskeyStore::new();
+        let mint = |user: &str, kind| store.mint_challenge(user.into(), kind).unwrap();
+        let sign_in = mint("", ChallengeKind::Assertion);
+        let bob = mint("bob", ChallengeKind::Registration);
+        let alice: Vec<_> = (0..MAX_PENDING_REGISTRATIONS_PER_USER + 3)
+            .map(|_| mint("alice", ChallengeKind::Registration))
+            .collect();
+        let live = |challenge: &str, kind| store.take_challenge(challenge, kind).unwrap().is_some();
+        assert!(live(&sign_in, ChallengeKind::Assertion));
+        assert!(live(&bob, ChallengeKind::Registration));
+        let open = alice
+            .iter()
+            .filter(|c| live(c, ChallengeKind::Registration))
+            .count();
+        assert_eq!(open, MAX_PENDING_REGISTRATIONS_PER_USER);
     }
 
     #[test]

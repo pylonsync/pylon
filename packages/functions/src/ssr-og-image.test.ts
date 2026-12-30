@@ -6,7 +6,7 @@
 // `import React from "react"` / `@pylonsync/react` resolve via workspace
 // walk-up (an os.tmpdir() fixture has no node_modules to reach).
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as React from "react";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -46,6 +46,31 @@ describe("renderOgImage (Satori → resvg pipeline)", () => {
     expect(isPng(png)).toBe(true);
     expect(png.byteLength).toBeGreaterThan(1000);
     expect(pngSize(png)).toEqual({ w: 600, h: 400 });
+  });
+
+  test("releases the image memory after each render", async () => {
+    const { Resvg } = await import("@resvg/resvg-wasm");
+    await renderOgImage(React.createElement("div", { style: { display: "flex" } }));
+    const freed = spyOn(Resvg.prototype, "free");
+    const rendered: { free: () => void }[] = [];
+    const realRender = Resvg.prototype.render;
+    const render = spyOn(Resvg.prototype, "render").mockImplementation(function (this: any) {
+      const image = realRender.call(this);
+      rendered.push(spyOn(image, "free") as never);
+      return image;
+    });
+    try {
+      const png = await renderOgImage(
+        React.createElement("div", { style: { display: "flex" } }),
+      );
+      expect(png.length).toBeGreaterThan(100);
+      expect(freed).toHaveBeenCalledTimes(1);
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0]).toHaveBeenCalledTimes(1);
+    } finally {
+      render.mockRestore();
+      freed.mockRestore();
+    }
   });
 
   test("defaults to 1200×630 when no size is given", async () => {
@@ -158,7 +183,8 @@ describe("handleOgImageRoute (end-to-end import + render)", () => {
     ).toString("utf8");
     expect(start.status).toBe(500);
     expect(start.headers["content-type"]).toContain("text/plain");
-    expect(body).toContain("boom");
+    expect(body).toMatch(/Reference: [0-9a-f]{8}/);
+    expect(body).not.toContain("boom");
     expect(sent.some((m) => m.type === "render_done")).toBe(true);
   });
 });

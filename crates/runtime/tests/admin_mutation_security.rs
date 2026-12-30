@@ -46,6 +46,7 @@ fn set_env() {
         std::env::set_var("PYLON_FUNCTIONS_DIR", functions);
         std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN_TOKEN);
         std::env::set_var("PYLON_METRICS_TOKEN", "review-metrics-token");
+        std::env::set_var("PYLON_CANONICAL_HOST", "www.canonical.example.test");
         std::env::set_var("PYLON_STUDIO_TOKEN", STUDIO_TOKEN);
         std::env::set_var("PYLON_CORS_ORIGIN", "https://app.example.test");
         std::env::remove_var("PYLON_ADMIN_EMAILS");
@@ -307,6 +308,71 @@ fn admin_mutations_enforce_credentials_origin_and_body_limits() {
         201
     );
     let session = cookie.split_once('=').unwrap().1;
+    // What this operator signs users in with ends when they are removed.
+    let sign_in = |token: &str, user: &str| {
+        let body = json!({ "user_id": user }).to_string();
+        let (status, reply) = http_with(
+            port,
+            "POST",
+            "/api/auth/session",
+            Some(token),
+            Some(&body),
+            "X-Pylon-Studio: 1\r\nContent-Type: application/json\r\n",
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        (
+            status,
+            reply["token"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let signed_in = |token: &str| {
+        let (_, me) = http(port, "GET", "/api/auth/me", Some(token), None);
+        serde_json::from_str::<Value>(&me).unwrap()["user_id"] == "ada"
+    };
+    let (status, second_operator) = {
+        let body = json!({"username":"leaver", "password":"review-password-12345"}).to_string();
+        http(
+            port,
+            "POST",
+            "/admin/operators",
+            Some(ADMIN_TOKEN),
+            Some(&body),
+        )
+    };
+    assert_eq!(status, 201);
+    let second_operator: Value = serde_json::from_str(&second_operator).unwrap();
+    let operator_id = second_operator["userId"].as_str().unwrap();
+    assert_eq!(sign_in(ADMIN_TOKEN, operator_id).0, 403);
+    let login = "username=leaver&password=review-password-12345";
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST /studio/login HTTP/1.1\r\nHost: www.canonical.example.test\r\nOrigin: https://app.example.test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login}",
+        login.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let leaver = answer
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .and_then(|c| c.split(';').next()?.split_once('='))
+        .unwrap_or_else(|| panic!("{answer}"))
+        .1;
+    let (status, by_leaver) = sign_in(leaver, "ada");
+    assert_eq!(status, 201);
+    let (_, by_token) = sign_in(ADMIN_TOKEN, "ada");
+    assert!(signed_in(&by_leaver) && signed_in(&by_token));
+    let removed = http(
+        port,
+        "DELETE",
+        "/admin/operators/leaver",
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(removed.0, 200, "{}", removed.1);
+    assert!(!signed_in(&by_leaver));
+    assert!(signed_in(&by_token));
     assert_eq!(
         http_with(
             port,
@@ -423,4 +489,65 @@ fn the_studio_token_issues_a_ticket_and_opens_no_other_route() {
             "{method} {path}: {status} {body}"
         );
     }
+}
+
+/// The whole response to a GET, with its head.
+fn get_raw(port: u16, path: &str, host: &str, token: Option<&str>) -> String {
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{auth}\r\n"
+    )
+    .unwrap();
+    let mut reply = Vec::new();
+    let _ = socket.read_to_end(&mut reply);
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+#[test]
+fn the_metrics_token_reads_jobs_without_their_data() {
+    let port = start_server(test_runtime());
+    let job = json!({"name": "send-report", "payload": {"email": "person@example.test"}});
+    let (status, body) = http(
+        port,
+        "POST",
+        "/api/jobs",
+        Some(ADMIN_TOKEN),
+        Some(&job.to_string()),
+    );
+    assert!((200..300).contains(&status), "{status} {body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for path in ["/admin/jobs".to_string(), format!("/admin/jobs/{id}")] {
+        let host = format!("127.0.0.1:{port}");
+        let metrics = get_raw(port, &path, &host, Some("review-metrics-token"));
+        assert!(metrics.contains("send-report"), "{metrics}");
+        assert!(!metrics.contains("person@example.test"), "{metrics}");
+        assert!(!metrics.contains("payload"), "{metrics}");
+        let admin = get_raw(port, &path, &host, Some(ADMIN_TOKEN));
+        assert!(admin.contains("person@example.test"), "{admin}");
+        for reply in [metrics, admin] {
+            assert!(
+                reply.to_lowercase().contains("cache-control: no-store"),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_cache_stores_the_canonical_host_redirect() {
+    let port = start_server(test_runtime());
+    let reply = get_raw(port, "/a?b=1", "canonical.example.test", None).to_lowercase();
+    assert!(reply.starts_with("http/1.1 308"), "{reply}");
+    assert!(reply.contains("cache-control: no-store"), "{reply}");
+    assert!(reply.contains("vary: host, x-forwarded-host"), "{reply}");
 }

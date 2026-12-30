@@ -95,6 +95,7 @@ fn auth() -> AuthInfo {
         tenant_id: None,
         roles: vec![],
         is_guest: false,
+        elevated: false,
     }
 }
 

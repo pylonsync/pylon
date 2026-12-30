@@ -25,12 +25,15 @@ function reconcileEngine(persistence: ReplicaPersistence) {
     persistence: ReplicaPersistence;
     replicaEpoch: number;
     persistDegraded: boolean;
+    storageTagged: boolean;
     applyQueue: Promise<void>;
     dropEntity(entity: string, seq: number): Promise<void>;
     enqueueReconcile(entity: string, rows: Row[], removed: string[], seq: number): Promise<void>;
     enqueueApply(changes: ChangeEvent[], cursor: { last_seq: number }): Promise<void>;
   };
   internals.persistence = persistence;
+  // The stored replica belongs to the signed-in user.
+  internals.storageTagged = true;
   engine.store._persistFn = (ev) => persistChange(persistence, ev);
   return { engine, internals };
 }
@@ -179,14 +182,14 @@ test("reconcile failure freezes later cursor writes and reset fences queued work
 test("a late reconcile failure cannot change persistence state after reset", async () => {
   const persistence = await disk();
   const { engine, internals } = reconcileEngine(persistence);
-  let release!: (durable: boolean) => void;
+  let release: ((durable: boolean) => void) | undefined;
   persistence.saveBatch = () => new Promise<boolean>((resolve) => { release = resolve; });
   const pending = internals.enqueueReconcile("A", [{ id: "old" }], [], 1);
-  await Promise.resolve();
+  while (!release) await Promise.resolve();
   internals.replicaEpoch++;
   engine.store.clearAll();
   await persistence.clear();
-  release(false);
+  release!(false);
   await pending;
   expect(internals.persistDegraded).toBe(false);
   expect(engine.store.list("A")).toEqual([]);

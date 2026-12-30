@@ -9,7 +9,7 @@
 //! everything but actions, and callers that are neither internal nor elevated
 //! (`api_key_op_gate` in pylon-functions); this module does the store work.
 
-use pylon_auth::api_key::ApiKeyStore;
+use pylon_auth::api_key::{check_expiry, ApiKeyStore};
 use pylon_functions::protocol::ApiKeyOpMessage;
 
 const MAX_NAME_LEN: usize = 100;
@@ -34,6 +34,14 @@ pub fn handle_op(
                     format!("ctx.apiKeys.create name is longer than {MAX_NAME_LEN} characters"),
                 ));
             }
+            if let Some(at) = req.expires_at {
+                check_expiry(at).map_err(|why| {
+                    (
+                        "INVALID_EXPIRES_AT".to_string(),
+                        format!("ctx.apiKeys.create: {why}"),
+                    )
+                })?;
+            }
             // A key that failed to persist is never returned: it would look
             // live and verify against nothing (same rule as the HTTP route).
             let (plaintext, key) = store
@@ -54,23 +62,16 @@ pub fn handle_op(
         "revoke" => {
             let key_id = req.key_id.as_deref().unwrap_or("").trim();
             // Only a key of the named user: a wrong pairing revokes nothing.
-            match store.get(key_id) {
-                Some(key) if key.user_id == user_id => {}
-                _ => return Ok(serde_json::json!({ "revoked": false })),
+            match store.revoke(key_id, user_id) {
+                Ok(revoked) => Ok(serde_json::json!({ "revoked": revoked })),
+                Err(e) => {
+                    tracing::error!("[auth] ctx.apiKeys.revoke failed: {e}");
+                    Err((
+                        "API_KEY_REVOKE_FAILED".into(),
+                        "Could not revoke the API key; it is still active. Try again.".into(),
+                    ))
+                }
             }
-            if store.revoke(key_id) {
-                return Ok(serde_json::json!({ "revoked": true }));
-            }
-            // The key exists and the delete reported nothing removed: a
-            // storage failure, not "no such key". Say so, so the caller
-            // does not treat a key that still works as gone.
-            if store.get(key_id).is_some() {
-                return Err((
-                    "API_KEY_REVOKE_FAILED".into(),
-                    "Could not revoke the API key; it is still active. Try again.".into(),
-                ));
-            }
-            Ok(serde_json::json!({ "revoked": true }))
         }
         other => Err((
             "INVALID_ARGS".into(),
@@ -85,6 +86,7 @@ mod tests {
 
     fn req(op: &str, user_id: &str, key_id: Option<&str>) -> ApiKeyOpMessage {
         ApiKeyOpMessage {
+            op_id: None,
             call_id: "c_1".into(),
             op: op.into(),
             user_id: user_id.into(),
@@ -121,6 +123,17 @@ mod tests {
         let own = handle_op(&store, &req("revoke", "svc_1", Some(&id))).unwrap();
         assert_eq!(own["revoked"], true);
         assert!(store.verify(&key).is_err());
+    }
+
+    #[test]
+    fn create_refuses_an_expiry_that_cannot_be_meant() {
+        let store = ApiKeyStore::new();
+        // In the past, and in milliseconds.
+        for at in [1, 1_900_000_000_000] {
+            let mut r = req("create", "svc_1", None);
+            r.expires_at = Some(at);
+            assert_eq!(handle_op(&store, &r).unwrap_err().0, "INVALID_EXPIRES_AT");
+        }
     }
 
     #[test]

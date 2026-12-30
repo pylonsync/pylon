@@ -369,10 +369,11 @@ public actor ShardClient<State: Decodable & Sendable, Input: Encodable & Sendabl
     func nextTicket() async -> String? {
         // A transfer's ticket that expired before the client got through: a
         // provider gives a new one; a fixed ticket still works for the shard
-        // it names.
+        // it names; with neither, the client connects with its session.
         if let ticket = transferTicket, Self.ticketExpired(ticket) {
             transferTicket = nil
-            if config.ticketProvider == nil, shardId != initialShardId {
+            let hasFixedTicket = config.ticketProvider == nil && config.ticket?.isEmpty == false
+            if hasFixedTicket, shardId != initialShardId {
                 stateContinuation?.yield(
                     .failed(
                         "the ticket for shard \(shardId) expired before the client reconnected; set ticketProvider to get new ones"
@@ -503,7 +504,11 @@ public actor ShardClient<State: Decodable & Sendable, Input: Encodable & Sendabl
                 // deploy): its ticks, acks, entities, and codec start over.
                 let from = shardId
                 shardId = notice.shard
-                transferTicket = notice.ticket
+                // An empty ticket means the server cannot issue one: the
+                // provider gives it, else the client connects without a
+                // ticket (a fixed one names the old shard).
+                transferTicket =
+                    notice.ticket.isEmpty && config.ticketProvider != nil ? nil : notice.ticket
                 entities.clear()
                 codec = nil
                 reconnectAttempts = 0

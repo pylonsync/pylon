@@ -6,7 +6,7 @@
 //! point they move to the dead-letter queue for manual inspection.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -111,6 +111,11 @@ pub struct JobAuth {
     /// with the behaviour it was enqueued under.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_guest: bool,
+    /// The admin right came from the user's own account, so the job checks
+    /// it again when it runs. False when server code gave the right, and on
+    /// a job stored by a release without this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_admin: bool,
 }
 
 /// A job in the queue.
@@ -136,6 +141,10 @@ pub struct Job {
     /// `#[serde(default)]` keeps older persisted jobs deserializable.
     #[serde(default)]
     pub ready_at: u64,
+    /// How many times the server stopped while this job ran. A stop that
+    /// was announced ([`JobQueue::leave_running`]) does not count.
+    #[serde(default)]
+    pub interruptions: u32,
     /// Queue name (for routing to specific workers).
     pub queue: String,
     /// Auth identity to dispatch the handler with. `None` falls back
@@ -143,6 +152,76 @@ pub struct Job {
     /// older persisted jobs deserializable after this field landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<JobAuth>,
+}
+
+/// A job that the server did not survive this many times is dead.
+pub(crate) const MAX_INTERRUPTIONS: u32 = 5;
+
+pub(crate) fn interrupted_error() -> String {
+    format!("The server stopped {MAX_INTERRUPTIONS} times while this job ran.")
+}
+
+/// Dead jobs kept: the newest ones, in memory and in the store.
+pub(crate) const MAX_DEAD_JOBS: usize = 1000;
+/// Total size of the dead jobs kept in memory.
+pub(crate) const MAX_DEAD_BYTES: usize = 16 * 1024 * 1024;
+/// How long a dead job is kept.
+pub(crate) const DEAD_JOB_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The size that a dead job counts for in [`MAX_DEAD_BYTES`].
+pub(crate) fn dead_job_bytes(job: &Job) -> usize {
+    job.payload.to_string().len() + job.error.as_deref().map_or(0, str::len) + job.name.len() + 256
+}
+
+/// The dead jobs in memory, oldest first, with the size of each.
+#[derive(Default)]
+struct DeadLetters {
+    jobs: VecDeque<(Job, usize)>,
+    bytes: usize,
+}
+
+impl DeadLetters {
+    /// Add a job and remove the oldest ones beyond the limits. The newest
+    /// job stays whatever its size.
+    fn push(&mut self, job: Job) {
+        let bytes = dead_job_bytes(&job);
+        self.bytes += bytes;
+        self.jobs.push_back((job, bytes));
+        while self.jobs.len() > MAX_DEAD_JOBS
+            || (self.bytes > MAX_DEAD_BYTES && self.jobs.len() > 1)
+        {
+            self.remove_at(0);
+        }
+    }
+
+    fn remove_at(&mut self, index: usize) -> Option<Job> {
+        let (job, bytes) = self.jobs.remove(index)?;
+        self.bytes -= bytes;
+        Some(job)
+    }
+
+    fn take(&mut self, id: &str) -> Option<Job> {
+        let index = self.jobs.iter().position(|(j, _)| j.id == id)?;
+        self.remove_at(index)
+    }
+
+    fn remove_older_than(&mut self, cutoff: u64) {
+        while self
+            .jobs
+            .front()
+            .is_some_and(|(j, _)| finished_at(j).is_some_and(|at| at < cutoff))
+        {
+            self.remove_at(0);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().map(|(job, _)| job)
+    }
+
+    fn len(&self) -> usize {
+        self.jobs.len()
+    }
 }
 
 /// Result of processing a job.
@@ -191,8 +270,8 @@ pub struct JobQueue {
     notify: Condvar,
     /// Maximum history entries to retain.
     max_history: usize,
-    /// Dead letter queue.
-    dead_letters: Mutex<VecDeque<Job>>,
+    /// Dead letter queue. Empty when Postgres is the queue.
+    dead_letters: Mutex<DeadLetters>,
     /// Monotonic counters for stats.
     completed_count: AtomicU64,
     failed_count: AtomicU64,
@@ -211,6 +290,26 @@ pub struct JobQueue {
     retry_backoff_base_secs: AtomicU64,
     /// Held across [`JobQueue::try_enqueue_once`]'s check and insert.
     enqueue_once: Mutex<()>,
+    /// Set by [`JobQueue::stop_starting`]: no job starts after it.
+    stopping: AtomicBool,
+    /// Jobs that ended and whose result is being stored.
+    settling: AtomicUsize,
+}
+
+/// Counts one job in [`JobQueue::settling`] until it is dropped.
+struct Settling<'a>(&'a AtomicUsize);
+
+impl<'a> Settling<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What the id of every job made by [`JobQueue::new_job`] starts with.
@@ -237,7 +336,7 @@ impl JobQueue {
             handlers: Mutex::new(HashMap::new()),
             notify: Condvar::new(),
             max_history,
-            dead_letters: Mutex::new(VecDeque::new()),
+            dead_letters: Mutex::new(DeadLetters::default()),
             completed_count: AtomicU64::new(0),
             failed_count: AtomicU64::new(0),
             store: Mutex::new(None),
@@ -245,6 +344,8 @@ impl JobQueue {
             lease_tokens: Mutex::new(HashMap::new()),
             retry_backoff_base_secs: AtomicU64::new(1),
             enqueue_once: Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            settling: AtomicUsize::new(0),
         }
     }
 
@@ -291,8 +392,10 @@ impl JobQueue {
         }
     }
 
-    /// Prune completed/dead job rows older than `max_age_secs` from the backing
-    /// store; returns the number deleted (0 if no store is attached).
+    /// Prune completed and cancelled job rows older than `max_age_secs` from
+    /// the backing store, and dead jobs older than [`DEAD_JOB_KEEP_SECS`] from
+    /// the store and from memory; returns the number of rows deleted (0 if no
+    /// store is attached).
     ///
     /// Without this the jobs table grows unbounded: every run of the built-in
     /// recurring jobs (`pylon.cache.cleanup`, `pylon.streams.cleanup`,
@@ -307,6 +410,10 @@ impl JobQueue {
                 0
             });
         }
+        self.dead_letters
+            .lock()
+            .unwrap()
+            .remove_older_than(now_secs().saturating_sub(DEAD_JOB_KEEP_SECS));
         if let Some(store) = self.store.lock().unwrap().as_ref() {
             store.cleanup_completed(max_age_secs)
         } else {
@@ -448,6 +555,7 @@ impl JobQueue {
             error: None,
             delay_secs,
             ready_at: 0,
+            interruptions: 0,
             queue: queue.to_string(),
             auth,
         }
@@ -487,6 +595,35 @@ impl JobQueue {
         self.try_enqueue_job(job).map(|_| true)
     }
 
+    /// Enqueue `job` unless a job with its name, queue and payload waits for
+    /// the same time, or is due now as this one is. A waiting job that is due
+    /// earlier than a delayed one does not count: it can run too early for
+    /// what this one is for. A job that runs does not count either: it can
+    /// have read its state before this request. Returns whether it was
+    /// enqueued.
+    pub(crate) fn enqueue_unless_waiting(&self, job: Job) -> Result<bool, String> {
+        if let Some(store) = self.pg_store() {
+            let added = store.enqueue_unless_waiting(&job)?;
+            if added {
+                self.notify.notify_one();
+            }
+            return Ok(added);
+        }
+        let _once = self.enqueue_once.lock().unwrap();
+        let due = due_at(&job);
+        let earliest = if job.delay_secs == 0 { 0 } else { due };
+        let waits = self.pending.lock().unwrap().iter().any(|j| {
+            j.name == job.name
+                && j.queue == job.queue
+                && j.payload == job.payload
+                && (earliest..=due).contains(&due_at(j))
+        });
+        if waits {
+            return Ok(false);
+        }
+        self.try_enqueue_job(job).map(|_| true)
+    }
+
     pub(crate) fn try_enqueue_job(&self, job: Job) -> Result<String, String> {
         if let Some(store) = self.pg_store() {
             store.enqueue(&job)?;
@@ -516,20 +653,14 @@ impl JobQueue {
     /// Dequeue the highest-priority pending job whose `delay_secs` has
     /// elapsed. Blocks up to `timeout` if nothing is ready.
     pub fn dequeue(&self, timeout: Duration) -> Option<Job> {
+        if self.stopping.load(Ordering::SeqCst) {
+            std::thread::sleep(timeout);
+            return None;
+        }
         if let Some(store) = self.pg_store() {
             let handlers: Vec<String> = self.handlers.lock().unwrap().keys().cloned().collect();
             match store.claim(None, &handlers, DISTRIBUTED_LEASE_SECS) {
-                Ok(Some((job, token))) => {
-                    self.lease_tokens
-                        .lock()
-                        .unwrap()
-                        .insert(job.id.clone(), token);
-                    self.running
-                        .lock()
-                        .unwrap()
-                        .insert(job.id.clone(), job.clone());
-                    return Some(job);
-                }
+                Ok(Some((job, token))) => return self.accept_claimed(job, token),
                 Ok(None) => self.wait_for_work(timeout),
                 Err(e) => {
                     tracing::warn!("[jobs] Postgres claim failed: {e}");
@@ -545,6 +676,9 @@ impl JobQueue {
             pending = guard;
         }
 
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
         let now = now_secs();
         let pos = pending.iter().position(|j| is_ready(j, now));
         if let Some(idx) = pos {
@@ -565,20 +699,14 @@ impl JobQueue {
     /// Dequeue from a specific queue. Blocks up to `timeout` if nothing
     /// in the queue is ready (delay-respecting).
     pub fn dequeue_from(&self, queue: &str, timeout: Duration) -> Option<Job> {
+        if self.stopping.load(Ordering::SeqCst) {
+            std::thread::sleep(timeout);
+            return None;
+        }
         if let Some(store) = self.pg_store() {
             let handlers: Vec<String> = self.handlers.lock().unwrap().keys().cloned().collect();
             match store.claim(Some(queue), &handlers, DISTRIBUTED_LEASE_SECS) {
-                Ok(Some((job, token))) => {
-                    self.lease_tokens
-                        .lock()
-                        .unwrap()
-                        .insert(job.id.clone(), token);
-                    self.running
-                        .lock()
-                        .unwrap()
-                        .insert(job.id.clone(), job.clone());
-                    return Some(job);
-                }
+                Ok(Some((job, token))) => return self.accept_claimed(job, token),
                 Ok(None) => self.wait_for_work(timeout),
                 Err(e) => {
                     tracing::warn!("[jobs] Postgres queue claim failed: {e}");
@@ -594,6 +722,9 @@ impl JobQueue {
             pending = guard;
         }
 
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
         let now = now_secs();
         let pos = pending
             .iter()
@@ -615,6 +746,7 @@ impl JobQueue {
 
     /// Mark a job as completed.
     pub fn complete(&self, job_id: &str) {
+        let _settling = Settling::begin(&self.settling);
         let job = self.running.lock().unwrap().remove(job_id);
         if let Some(mut job) = job {
             if let Some(store) = self.pg_store() {
@@ -647,6 +779,7 @@ impl JobQueue {
     /// retry in milliseconds and dead-lettered before the operator could
     /// blink — the exact opposite of what retries are for.
     pub fn fail(&self, job_id: &str, error: &str) {
+        let _settling = Settling::begin(&self.settling);
         let job = self.running.lock().unwrap().remove(job_id);
         if let Some(mut job) = job {
             if let Some(store) = self.pg_store() {
@@ -696,8 +829,10 @@ impl JobQueue {
                 job.status = JobStatus::Dead;
                 job.completed_at = Some(now_iso());
                 self.failed_count.fetch_add(1, Ordering::Relaxed);
+                // Dead in the store and here at once for `retry_dead`.
+                let mut dead_letters = self.dead_letters.lock().unwrap();
                 self.persist(&job);
-                self.dead_letters.lock().unwrap().push_back(job);
+                dead_letters.push(job);
             }
         }
     }
@@ -790,11 +925,12 @@ impl JobQueue {
         };
 
         let result = match handler {
-            Some(h) => match h(&job) {
-                JobResult::Success => JobResult::Success,
-                JobResult::Failure(e) => JobResult::Failure(e),
-                JobResult::Retry(reason) => JobResult::Retry(reason),
-            },
+            // A panic counts as a failed attempt, and the worker continues.
+            // The panic hook logs its message.
+            Some(h) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&job)))
+                .unwrap_or_else(|_| {
+                    JobResult::Failure("The job handler stopped with an internal error.".into())
+                }),
             None => JobResult::Failure(format!("No handler registered for '{}'", job.name)),
         };
         if let Some((stop, handle)) = heartbeat {
@@ -928,10 +1064,20 @@ impl JobQueue {
                 false
             });
         }
-        let mut dead = self.dead_letters.lock().unwrap();
-        let pos = dead.iter().position(|j| j.id == job_id);
-        if let Some(idx) = pos {
-            let mut job = dead.remove(idx).unwrap();
+        // Held until the store has the new status, so of two calls for one
+        // job only the first finds it dead.
+        let mut dead_letters = self.dead_letters.lock().unwrap();
+        let store = self.store.lock().unwrap().clone();
+        let in_memory = dead_letters.take(job_id);
+        // The store can hold dead jobs that memory no longer does.
+        let job = in_memory.clone().or_else(|| {
+            let job = store.as_ref()?.load(job_id).unwrap_or_else(|e| {
+                tracing::warn!("[jobs] dead-letter read failed for {job_id}: {e}");
+                None
+            })?;
+            (job.status == JobStatus::Dead).then_some(job)
+        });
+        if let Some(mut job) = job {
             job.status = JobStatus::Pending;
             job.retry_count = 0;
             job.error = None;
@@ -940,13 +1086,21 @@ impl JobQueue {
             // Clear the back-off stamp: a manual revive means "run it now",
             // not "wait out the schedule the dead job earned".
             job.ready_at = 0;
+            job.interruptions = 0;
+            if let Some(Err(e)) = store.map(|store| store.save(&job)) {
+                tracing::warn!("[jobs] dead-letter retry failed for {job_id}: {e}");
+                if let Some(job) = in_memory {
+                    dead_letters.push(job);
+                }
+                return false;
+            }
+            drop(dead_letters);
 
             let priority = job.priority as u8;
             let mut pending = self.pending.lock().unwrap();
             let insert_pos = pending.partition_point(|j| (j.priority as u8) >= priority);
             pending.insert(insert_pos, job);
             drop(pending);
-            drop(dead);
             self.notify.notify_one();
             true
         } else {
@@ -1050,8 +1204,10 @@ impl JobQueue {
     /// Restore pending/running/retrying jobs AND dead-letter jobs from a
     /// persistent store.
     ///
-    /// Jobs that were `Running` at the time of the crash are reset to
-    /// `Pending` so they will be re-processed. Dead-letter rows are
+    /// Jobs that were `Running` when the process ended are reset to
+    /// `Pending` so they will be re-processed, and each one counts as an
+    /// interruption. A job with [`MAX_INTERRUPTIONS`] of them is dead: it
+    /// would end the server again on every start. Dead-letter rows are
     /// re-populated into the in-memory `dead_letters` queue so
     /// `/api/jobs/dead` keeps surfacing them after a restart — without
     /// this the rows persisted on disk but the API returned `[]` until
@@ -1070,16 +1226,38 @@ impl JobQueue {
             Ok(j) => j,
             Err(_) => Vec::new(),
         };
+        let mut interrupted = Vec::new();
 
         let mut pending = self.pending.lock().unwrap();
-        let pending_count = jobs.len();
+        let restored = jobs.len() + dead.len();
 
         for mut job in jobs {
             // Jobs that were mid-flight when the server died should be
             // treated as pending so they get picked up again.
             if job.status == JobStatus::Running {
-                job.status = JobStatus::Pending;
-                job.started_at = None;
+                job.interruptions = job.interruptions.saturating_add(1);
+                let stopped = job.interruptions >= MAX_INTERRUPTIONS;
+                if stopped {
+                    job.status = JobStatus::Dead;
+                    job.completed_at = Some(now_iso());
+                    job.error = Some(interrupted_error());
+                    tracing::warn!(
+                        "[jobs] job {} ({}) is dead: {}",
+                        job.id,
+                        job.name,
+                        interrupted_error()
+                    );
+                } else {
+                    job.status = JobStatus::Pending;
+                    job.started_at = None;
+                }
+                if let Err(e) = store.save(&job) {
+                    tracing::warn!("[jobs] failed to persist job {}: {e}", job.id);
+                }
+                if stopped {
+                    interrupted.push(job);
+                    continue;
+                }
             }
             if job.status == JobStatus::Retrying {
                 job.status = JobStatus::Pending;
@@ -1095,15 +1273,103 @@ impl JobQueue {
         // completed_at DESC; reverse so push_back preserves insertion
         // order semantics (oldest first, newest at the back — matches
         // the live `fail()` path).
-        let dead_count = dead.len();
-        {
-            let mut dead_letters = self.dead_letters.lock().unwrap();
-            for job in dead.into_iter().rev() {
-                dead_letters.push_back(job);
-            }
+        drop(pending);
+        let mut dead_letters = self.dead_letters.lock().unwrap();
+        for job in dead.into_iter().rev().chain(interrupted) {
+            dead_letters.push(job);
         }
 
-        pending_count + dead_count
+        restored
+    }
+
+    /// Stop starting jobs. The ones that run go on.
+    pub fn stop_starting(&self) {
+        // Workers take a job under this lock.
+        let _pending = self.pending.lock().unwrap();
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// The jobs that this process runs now, until their results are stored.
+    pub fn running_here(&self) -> usize {
+        let running = self.running.lock().unwrap().len();
+        running + self.settling.load(Ordering::SeqCst)
+    }
+
+    /// The server is about to stop. Waiting jobs in a database outlive this
+    /// process, so no job starts from now on. A queue that exists only in
+    /// memory goes on with what it holds.
+    pub fn drain(&self) {
+        if self.is_distributed() || self.is_persistent() {
+            self.stop_starting();
+        }
+    }
+
+    /// The jobs to wait for after [`Self::drain`].
+    pub fn left_to_drain(&self) -> usize {
+        let waiting = if self.stopping.load(Ordering::SeqCst) {
+            0
+        } else {
+            self.stats().pending
+        };
+        waiting + self.running_here()
+    }
+
+    /// The process ends while jobs still run: the next process, or another
+    /// machine, runs them again, and the stop does not count as an
+    /// interruption. A job that ends before the process does is still
+    /// recorded. On Postgres this process keeps the lease of each job, so no
+    /// other machine starts it while it runs here. Call after
+    /// [`Self::stop_starting`]. Returns the number of jobs.
+    pub fn leave_running(&self) -> usize {
+        // Held while the rows are written, so a job that ends in between
+        // writes its result after this.
+        let running = self.running.lock().unwrap();
+        if let Some(store) = self.pg_store() {
+            let tokens = self.lease_tokens.lock().unwrap();
+            for id in running.keys() {
+                if let Some(Err(e)) = tokens.get(id).map(|token| store.expect_stop(id, token)) {
+                    tracing::warn!("[jobs] could not mark job {id} for the next start: {e}");
+                }
+            }
+        } else {
+            for job in running.values() {
+                let mut job = job.clone();
+                job.status = JobStatus::Pending;
+                job.started_at = None;
+                self.persist(&job);
+            }
+        }
+        running.len()
+    }
+
+    /// Give back a job that was claimed from Postgres and did not start.
+    fn release(&self, job_id: &str) {
+        self.running.lock().unwrap().remove(job_id);
+        let token = self.lease_tokens.lock().unwrap().remove(job_id);
+        let Some((store, token)) = self.pg_store().zip(token) else {
+            return;
+        };
+        if let Err(e) = store.release(job_id, &token) {
+            tracing::warn!("[jobs] could not give job {job_id} back: {e}");
+        }
+    }
+
+    /// Record a job claimed from Postgres. Returns `None`, and gives the job
+    /// back, when the server is stopping.
+    fn accept_claimed(&self, job: Job, token: String) -> Option<Job> {
+        self.lease_tokens
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), token);
+        self.running
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), job.clone());
+        if self.stopping.load(Ordering::SeqCst) {
+            self.release(&job.id);
+            return None;
+        }
+        Some(job)
     }
 }
 
@@ -1208,18 +1474,28 @@ fn now_secs() -> u64 {
 /// absolute epoch seconds — takes precedence when set), else past
 /// `created_at + delay_secs`. Jobs with neither are always ready.
 fn is_ready(job: &Job, now: u64) -> bool {
+    (job.ready_at == 0 && job.delay_secs == 0) || now >= due_at(job)
+}
+
+/// When a finished job ended, in epoch seconds.
+fn finished_at(job: &Job) -> Option<u64> {
+    job.completed_at
+        .as_deref()?
+        .trim_end_matches('Z')
+        .parse()
+        .ok()
+}
+
+fn due_at(job: &Job) -> u64 {
     if job.ready_at > 0 {
-        return now >= job.ready_at;
-    }
-    if job.delay_secs == 0 {
-        return true;
+        return job.ready_at;
     }
     let created = job
         .created_at
         .trim_end_matches('Z')
         .parse::<u64>()
         .unwrap_or(0);
-    now >= created.saturating_add(job.delay_secs)
+    created.saturating_add(job.delay_secs)
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,6 +1524,7 @@ mod tests {
             queue: "default".to_string(),
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             error: None,
             created_at: "1000Z".to_string(),
             started_at: None,
@@ -1307,6 +1584,7 @@ mod tests {
             is_admin: true,
             tenant_id: Some("org_acme".into()),
             is_guest: false,
+            account_admin: false,
         };
         let id = q
             .try_enqueue_with_auth(
@@ -1345,6 +1623,37 @@ mod tests {
         .unwrap();
         let job = q.dequeue(Duration::from_millis(10)).unwrap();
         assert!(job.auth.is_none(), "auth should default to None");
+    }
+
+    #[test]
+    fn a_job_that_already_waits_is_not_added_again() {
+        let q = JobQueue::new(10);
+        let kick = |workflow: &str, delay_secs: u64| {
+            let job = q.new_job(
+                "advance",
+                serde_json::json!({ "workflow_id": workflow }),
+                Priority::Normal,
+                delay_secs,
+                2,
+                "default",
+                None,
+            );
+            q.enqueue_unless_waiting(job).unwrap()
+        };
+        assert!(kick("w1", 60));
+        // The clock can move a second between the two.
+        while kick("w1", 60) {}
+        // Later than the one that waits, which can find nothing to do yet.
+        let waiting = q.pending_count();
+        assert!(kick("w1", 90));
+        assert_eq!(q.pending_count(), waiting + 1);
+        assert!(kick("w1", 0));
+        assert!(!kick("w1", 0));
+        assert!(kick("w2", 0));
+        // A run that has started does not hold back the next one.
+        q.dequeue(Duration::from_millis(10)).expect("a job is due");
+        assert!(kick("w1", 0));
+        assert_eq!(q.pending_count(), waiting + 3);
     }
 
     #[test]
@@ -1623,6 +1932,7 @@ mod tests {
             error: None,
             delay_secs: 0,
             ready_at: now + 30,
+            interruptions: 0,
             queue: "default".into(),
             auth: None,
         };
@@ -1631,6 +1941,236 @@ mod tests {
         // ready_at = 0 → legacy created_at + delay_secs readiness.
         job.ready_at = 0;
         assert!(is_ready(&job, now));
+    }
+
+    #[test]
+    fn a_handler_that_panics_counts_as_a_failed_attempt() {
+        let q = Arc::new(JobQueue::new(10));
+        q.set_retry_backoff_base_secs(0);
+        q.register("bad", Arc::new(|_| panic!("a test panic")));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let done_tx = Mutex::new(done_tx);
+        q.register(
+            "good",
+            Arc::new(move |_| {
+                done_tx.lock().unwrap().send(()).unwrap();
+                JobResult::Success
+            }),
+        );
+        let bad = q.enqueue_with_options(
+            "bad",
+            serde_json::json!({}),
+            Priority::High,
+            0,
+            1,
+            "default",
+        );
+        q.enqueue("good", serde_json::json!({}));
+        let worker = Worker::new(Arc::clone(&q), "one").start();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker runs the next job");
+        worker.stop();
+        let job = q.get_job(&bad).unwrap();
+        assert_eq!(job.status, JobStatus::Dead);
+        assert_eq!(job.retry_count, 1);
+        assert!(!job.error.unwrap().contains("a test panic"));
+    }
+
+    /// One server process on a job database: restore, then start the job.
+    fn start_job(store: &Arc<crate::job_store::JobStore>) -> (JobQueue, Option<Job>) {
+        let q = JobQueue::new(10);
+        q.restore_from(store);
+        q.attach_store(Arc::clone(store));
+        let job = q.dequeue(Duration::from_millis(1));
+        (q, job)
+    }
+
+    #[test]
+    fn a_job_that_ends_the_server_each_time_is_dead_after_the_limit() {
+        let store = Arc::new(crate::job_store::JobStore::in_memory().unwrap());
+        let first = JobQueue::new(10);
+        first.attach_store(Arc::clone(&store));
+        let id = first.enqueue("t", serde_json::json!({}));
+        drop(first);
+
+        for run in 0..MAX_INTERRUPTIONS {
+            let (_, job) = start_job(&store);
+            assert_eq!(job.expect("the job runs again").interruptions, run);
+        }
+        let (q, job) = start_job(&store);
+        assert!(job.is_none());
+        assert_eq!(q.dead_letters().len(), 1);
+        let dead = store.load(&id).unwrap().unwrap();
+        assert_eq!(dead.status, JobStatus::Dead);
+        assert_eq!(dead.error, Some(interrupted_error()));
+
+        assert!(q.retry_dead(&id));
+        assert_eq!(store.load(&id).unwrap().unwrap().interruptions, 0);
+    }
+
+    #[test]
+    fn an_announced_stop_does_not_count_and_the_running_job_is_recorded() {
+        let store = Arc::new(crate::job_store::JobStore::in_memory().unwrap());
+        let first = JobQueue::new(10);
+        first.attach_store(Arc::clone(&store));
+        let id = first.enqueue("t", serde_json::json!({}));
+        drop(first);
+
+        for _ in 0..MAX_INTERRUPTIONS + 2 {
+            let (q, job) = start_job(&store);
+            assert_eq!(job.expect("the job runs").interruptions, 0);
+            q.stop_starting();
+            assert_eq!(q.leave_running(), 1);
+            assert!(q.dequeue(Duration::from_millis(1)).is_none());
+            assert_eq!(store.load(&id).unwrap().unwrap().status, JobStatus::Pending);
+        }
+
+        // The handler ends before the process does.
+        let (q, _) = start_job(&store);
+        q.stop_starting();
+        q.leave_running();
+        q.complete(&id);
+        assert_eq!(q.running_here(), 0);
+        assert_eq!(
+            store.load(&id).unwrap().unwrap().status,
+            JobStatus::Completed
+        );
+        assert!(start_job(&store).1.is_none());
+    }
+
+    #[test]
+    fn a_drain_waits_for_the_running_job_and_starts_no_other() {
+        let stored = JobQueue::new(10);
+        stored.attach_store(Arc::new(crate::job_store::JobStore::in_memory().unwrap()));
+        let in_memory = JobQueue::new(10);
+        for (q, waits_for) in [(&stored, 1), (&in_memory, 2)] {
+            for _ in 0..2 {
+                q.enqueue("t", serde_json::json!({}));
+            }
+            let running = q.dequeue(Duration::from_millis(1)).unwrap();
+            q.drain();
+            assert_eq!(q.left_to_drain(), waits_for);
+            let next = q.dequeue(Duration::from_millis(1));
+            assert_eq!(next.is_some(), waits_for == 2);
+            assert_eq!(q.left_to_drain(), waits_for);
+            for job in [Some(running), next].into_iter().flatten() {
+                q.complete(&job.id);
+            }
+            assert_eq!(q.left_to_drain(), 0);
+        }
+    }
+
+    #[test]
+    fn retries_of_one_dead_job_at_the_same_time_queue_it_once() {
+        for _ in 0..50 {
+            let store = Arc::new(crate::job_store::JobStore::in_memory().unwrap());
+            store
+                .save(&dead_job("j".into(), now_secs(), serde_json::json!({})))
+                .unwrap();
+            let q = JobQueue::new(10);
+            q.restore_from(&store);
+            q.attach_store(store);
+            let start = std::sync::Barrier::new(4);
+            let retried = std::thread::scope(|s| {
+                let calls: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            q.retry_dead("j")
+                        })
+                    })
+                    .collect();
+                calls
+                    .into_iter()
+                    .map(|c| c.join().unwrap())
+                    .filter(|retried| *retried)
+                    .count()
+            });
+            assert_eq!((retried, q.pending_count()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_retry_while_the_job_dies_does_not_leave_a_second_one() {
+        for _ in 0..300 {
+            let q = JobQueue::new(10);
+            q.attach_store(Arc::new(crate::job_store::JobStore::in_memory().unwrap()));
+            let id =
+                q.enqueue_with_options("t", serde_json::json!({}), Priority::Normal, 0, 0, "q");
+            q.dequeue(Duration::from_millis(1)).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| q.fail(&id, "no"));
+                while !q.retry_dead(&id) {}
+            });
+            assert!(!q.retry_dead(&id));
+            assert_eq!(q.pending_count(), 1);
+        }
+    }
+
+    fn dead_job(id: String, completed_at: u64, payload: serde_json::Value) -> Job {
+        let mut job = JobQueue::new(1).new_job("t", payload, Priority::Normal, 0, 0, "q", None);
+        job.id = id;
+        job.status = JobStatus::Dead;
+        job.completed_at = Some(format!("{completed_at}Z"));
+        job
+    }
+
+    #[test]
+    fn dead_jobs_in_memory_have_a_limit_and_the_newest_stay() {
+        let mut dead = DeadLetters::default();
+        for i in 0..MAX_DEAD_JOBS + 5 {
+            dead.push(dead_job(format!("j{i}"), 1, serde_json::json!({})));
+        }
+        assert_eq!(dead.len(), MAX_DEAD_JOBS);
+        assert_eq!(dead.iter().next().unwrap().id, "j5");
+
+        let mut dead = DeadLetters::default();
+        let large = serde_json::json!("x".repeat(MAX_DEAD_BYTES / 4));
+        for i in 0..6 {
+            dead.push(dead_job(format!("j{i}"), 1, large.clone()));
+        }
+        assert_eq!(dead.len(), 3);
+        assert!(dead.bytes <= MAX_DEAD_BYTES);
+        while dead.remove_at(0).is_some() {}
+        assert_eq!(dead.bytes, 0);
+    }
+
+    #[test]
+    fn dead_jobs_are_loaded_and_kept_within_the_limits() {
+        let store = Arc::new(crate::job_store::JobStore::in_memory().unwrap());
+        let now = now_secs();
+        for i in 0..MAX_DEAD_JOBS as u64 + 5 {
+            store
+                .save(&dead_job(
+                    format!("j{i}"),
+                    now - 2000 + i,
+                    serde_json::json!({}),
+                ))
+                .unwrap();
+        }
+        store
+            .save(&dead_job(
+                "old".into(),
+                now - DEAD_JOB_KEEP_SECS - 10,
+                serde_json::json!({}),
+            ))
+            .unwrap();
+        let q = JobQueue::new(10);
+        q.restore_from(&store);
+        q.attach_store(Arc::clone(&store));
+        assert_eq!(q.dead_letters().len(), MAX_DEAD_JOBS);
+        // A dead job that only the store holds can run again.
+        assert!(q.retry_dead("j0"));
+        assert_eq!(
+            store.load("j0").unwrap().unwrap().status,
+            JobStatus::Pending
+        );
+        // An hour-old dead job stays; the oldest beyond the limit go.
+        assert_eq!(q.cleanup_completed_jobs(3600), 5);
+        assert!(store.load("old").unwrap().is_none());
+        assert!(store.load("j4").unwrap().is_none());
+        assert!(store.load("j5").unwrap().is_some());
     }
 
     #[test]
@@ -1860,6 +2400,7 @@ mod tests {
             queue: "default".into(),
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             error: None,
             created_at: "1000Z".into(),
             started_at: None,
@@ -1877,6 +2418,7 @@ mod tests {
             queue: "default".into(),
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             error: None,
             created_at: "2000Z".into(),
             started_at: Some("2001Z".into()),
@@ -1924,6 +2466,7 @@ mod tests {
             queue: "functions".into(),
             delay_secs: 0,
             ready_at: 0,
+            interruptions: 0,
             error: Some("UNAUTHENTICATED: log in first".into()),
             created_at: "5000Z".into(),
             started_at: Some("5001Z".into()),

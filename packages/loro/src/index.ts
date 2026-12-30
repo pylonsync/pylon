@@ -19,13 +19,13 @@
 
 import { useSyncExternalStore, useEffect, useRef } from "react";
 import type { FormEvent, RefObject } from "react";
-import type { LoroDoc, LoroText, LoroMap } from "loro-crdt";
+import type { LoroDoc, LoroText, LoroMap, PeerID } from "loro-crdt";
 import {
   LoroText as LoroTextCtor,
   LoroMap as LoroMapCtor,
 } from "loro-crdt";
 import { db, getBaseUrl, getReactStorage, storageKey } from "@pylonsync/react";
-import { pylonFetch, type SyncEngine } from "@pylonsync/sync";
+import { isSessionChangedError, ownerVerdict, pylonFetch, type SyncEngine } from "@pylonsync/sync";
 import { globalRegistry, LoroRegistry } from "./registry";
 import { CrdtOutbox, type OutboxState } from "./outbox";
 
@@ -52,6 +52,7 @@ export type { OutboxSend, OutboxState, OutboxOptions } from "./outbox";
 let attachedSync: SyncEngine | null = null;
 let unsubscribeBinaryHandler: (() => void) | null = null;
 let unsubscribeRowEviction: (() => void) | null = null;
+let unsubscribeUser: (() => void) | null = null;
 
 function ensureAttached(): void {
   const sync = db.sync;
@@ -80,6 +81,8 @@ function ensureAttached(): void {
       globalRegistry.evict(entity, rowId);
     },
   );
+  unsubscribeUser?.();
+  unsubscribeUser = sync.addUserListener(settleDocs);
   attachPageListeners();
   attachedSync = sync;
 }
@@ -90,26 +93,99 @@ function ensureAttached(): void {
 // Created the first time a component reads the row's doc and kept as long
 // as the doc: an editor that unmounts must not drop edits still in flight.
 // A row eviction (policy revoked) disposes both.
+//
+// A doc and its edits belong to the user who was signed in when the doc was
+// opened. When another user signs in, the docs are dropped (`settleDocs`), and
+// an edit is only ever sent as the user who made it.
 // ---------------------------------------------------------------------------
 
-const outboxes = new Map<string, { doc: LoroDoc; outbox: CrdtOutbox }>();
+/** `undefined` = nobody was known to be signed in yet. */
+type Owner = string | null | undefined;
+type RowDoc = { entity: string; rowId: string; doc: LoroDoc; outbox: CrdtOutbox; owner: Owner };
+
+const outboxes = new Map<string, RowDoc>();
+
+/** Docs with unsent edits of a user who is signed out now, or of a guest who
+ *  is not part of the account that is signed in. They come back with that
+ *  user. In memory only, like every doc. */
+let parked: { entity: string; rowId: string; doc: LoroDoc; owner: string; peers: PeerID[] }[] = [];
+
+/** Keep the unsent edits of a user who can come back. */
+function park({ entity, rowId, doc, owner, outbox }: RowDoc, user: string | null): void {
+  if (typeof owner !== "string" || !outbox.hasUnsent()) return;
+  if (ownerVerdict(owner, user) === "hold") {
+    parked.push({ entity, rowId, doc, owner, peers: outbox.peers() });
+  }
+}
 
 function outboxKey(entity: string, rowId: string): string {
   return `${entity}:${rowId}`;
 }
 
-function outboxFor(entity: string, rowId: string, doc: LoroDoc): CrdtOutbox {
+/** `carry`: peers whose edits in `doc` are to be sent too. */
+function outboxFor(entity: string, rowId: string, doc: LoroDoc, carry?: PeerID[]): CrdtOutbox {
   const key = outboxKey(entity, rowId);
   const existing = outboxes.get(key);
   if (existing && existing.doc === doc) return existing.outbox;
   existing?.outbox.dispose();
-  const outbox = new CrdtOutbox(doc, (update, { keepalive }) =>
-    pushCrdtUpdate(entity, rowId, update, keepalive),
+  const entry = { entity, rowId, doc, owner: db.sync.owner() } as RowDoc;
+  entry.outbox = new CrdtOutbox(
+    doc,
+    (update, { keepalive }) => pushCrdtUpdate(entry, update, keepalive),
+    { carry },
   );
   // A state change re-renders the row's readers (useLoroSendState).
-  outbox.subscribe(() => globalRegistry.touch(entity, rowId));
-  outboxes.set(key, { doc, outbox });
-  return outbox;
+  entry.outbox.subscribe(() => globalRegistry.touch(entity, rowId));
+  outboxes.set(key, entry);
+  return entry.outbox;
+}
+
+/** The user `settleDocs` ran for last. */
+let docsUser: Owner;
+
+/** The server named the signed-in user: keep that user's docs, drop everyone
+ *  else's, and bring back the unsent edits this user left. `mergedGuest` is a
+ *  guest whose docs are the user's now. */
+function settleDocs(user: string | null, mergedGuest?: string): void {
+  const mine = (owner: string | null) =>
+    owner === user || (mergedGuest !== undefined && owner === mergedGuest);
+  const dropped: [string, string][] = [];
+  for (const { entity, rowId } of globalRegistry.rows()) {
+    const row = outboxes.get(outboxKey(entity, rowId));
+    if (row && (row.owner === undefined || mine(row.owner))) {
+      row.owner = user;
+      row.outbox.retryNow();
+      continue;
+    }
+    // No component opened this doc yet: it is the last user's.
+    if (!row && (docsUser === undefined || mine(docsUser))) continue;
+    if (row) park(row, user);
+    disposeOutbox(entity, rowId);
+    globalRegistry.evict(entity, rowId);
+    dropped.push([entity, rowId]);
+  }
+  docsUser = user;
+  const waiting = parked;
+  parked = [];
+  for (const kept of waiting) {
+    const { entity, rowId, doc, owner, peers } = kept;
+    if (!mine(owner)) {
+      if (ownerVerdict(owner, user) === "hold") parked.push(kept);
+      continue;
+    }
+    const open = outboxes.get(outboxKey(entity, rowId));
+    if (open) {
+      // This user edits the row already.
+      open.doc.import(doc.export({ mode: "snapshot" }));
+      open.outbox.carry(peers);
+      globalRegistry.touch(entity, rowId);
+      continue;
+    }
+    globalRegistry.restore(entity, rowId, doc);
+    outboxFor(entity, rowId, doc, peers);
+    dropped.push([entity, rowId]);
+  }
+  for (const [entity, rowId] of dropped) db.sync.refreshCrdt(entity, rowId);
 }
 
 function disposeOutbox(entity: string, rowId: string): void {
@@ -468,16 +544,21 @@ function remapCaret(prev: string, next: string, caret: number): number {
 // ---------------------------------------------------------------------------
 
 async function pushCrdtUpdate(
-  entity: string,
-  id: string,
+  { entity, rowId: id, owner }: RowDoc,
   update: Uint8Array,
   keepalive: boolean,
 ): Promise<void> {
+  // A failure without a status is tried again later.
+  const sync = db.sync;
+  const sender = sync.sender();
+  if (sender === undefined || owner === undefined || sender !== owner) {
+    throw new Error("It is not known yet that the user who made this edit is signed in.");
+  }
   // Server acknowledges with {ok: true}. The merged-state broadcast
   // arrives over the WS, applied automatically by the registry. A
   // failure throws (PylonHttpError carries the status); the outbox
   // decides whether to retry.
-  await pylonFetch(
+  const sent = pylonFetch(
     {
       baseUrl: getBaseUrl(),
       getToken: () =>
@@ -488,10 +569,16 @@ async function pushCrdtUpdate(
     `/api/crdt/${encodeURIComponent(entity)}/${encodeURIComponent(id)}`,
     {
       method: "POST",
-      json: { update: bytesToHex(update) },
+      // The server applies nothing when the request is another user's.
+      json: { update: bytesToHex(update), expected_user: owner },
       keepalive,
     },
   );
+  await sent.catch((err: unknown) => {
+    if (!isSessionChangedError(err)) throw err;
+    sync.sessionChanged();
+    throw new Error("Another user is signed in now.");
+  });
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -510,6 +597,10 @@ function bytesToHex(bytes: Uint8Array): string {
 export function detachLoro(): void {
   for (const { outbox } of outboxes.values()) outbox.dispose();
   outboxes.clear();
+  parked = [];
+  docsUser = undefined;
+  unsubscribeUser?.();
+  unsubscribeUser = null;
   if (unsubscribeBinaryHandler) {
     unsubscribeBinaryHandler();
     unsubscribeBinaryHandler = null;

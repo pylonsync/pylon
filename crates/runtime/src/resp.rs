@@ -12,7 +12,7 @@
 //! - Arrays:         `*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n`
 //! - Null:           `$-1\r\n`
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 /// A RESP value.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,14 +80,58 @@ impl RespValue {
     }
 }
 
-/// Hard caps on attacker-declared sizes, enforced BEFORE allocation. The
-/// RESP parser runs before the AUTH gate (`resp_server` parses the command
-/// frame, then checks the password), so an unauthenticated client must not
-/// be able to make us allocate — or recurse — without bound from a single
-/// frame. Values mirror Redis defaults where applicable
-/// (`proto-max-bulk-len` = 512 MiB, multi-bulk = 1M elements).
-const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
-const MAX_ARRAY_COUNT: usize = 1024 * 1024;
+/// What one frame may hold in total, nested values included. The parser runs
+/// before the AUTH check, so a client without the password gets
+/// [`FrameLimits::BEFORE_AUTH`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLimits {
+    pub bytes: usize,
+    pub elements: usize,
+}
+
+impl FrameLimits {
+    /// Room for `AUTH <user> <password>`, `HELLO` and `CLIENT SETNAME`.
+    pub const BEFORE_AUTH: Self = Self {
+        bytes: 16 * 1024,
+        elements: 16,
+    };
+    pub const DEFAULT: Self = Self {
+        bytes: 64 * 1024 * 1024,
+        elements: 1024 * 1024,
+    };
+}
+
+/// Start of the error for a frame over its [`FrameLimits`].
+pub(crate) const FRAME_TOO_LARGE: &str = "frame too large";
+
+/// What a frame may still hold.
+struct Budget {
+    left: FrameLimits,
+    limits: FrameLimits,
+}
+
+impl Budget {
+    fn bytes(&mut self, n: usize) -> Result<(), String> {
+        self.left.bytes = self.left.bytes.checked_sub(n).ok_or_else(|| {
+            format!(
+                "{FRAME_TOO_LARGE}: the limit is {} bytes",
+                self.limits.bytes
+            )
+        })?;
+        Ok(())
+    }
+
+    fn elements(&mut self, n: usize) -> Result<(), String> {
+        self.left.elements = self.left.elements.checked_sub(n).ok_or_else(|| {
+            format!(
+                "{FRAME_TOO_LARGE}: the limit is {} elements",
+                self.limits.elements
+            )
+        })?;
+        Ok(())
+    }
+}
+
 /// Cap on a single header/inline line (`$<len>\r\n`, `+<status>\r\n`, …).
 /// Without it, a stream that never sends `\n` grows `line` without bound.
 const MAX_LINE_LEN: u64 = 64 * 1024;
@@ -100,10 +144,26 @@ const MAX_DEPTH: usize = 32;
 ///
 /// Returns `Err` on I/O errors, malformed input, or EOF.
 pub fn parse_resp<R: BufRead>(reader: &mut R) -> Result<RespValue, String> {
-    parse_resp_depth(reader, 0)
+    parse_resp_within(reader, FrameLimits::DEFAULT)
 }
 
-fn parse_resp_depth<R: BufRead>(reader: &mut R, depth: usize) -> Result<RespValue, String> {
+/// [`parse_resp`] for a frame of at most `limits`.
+pub fn parse_resp_within<R: BufRead>(
+    reader: &mut R,
+    limits: FrameLimits,
+) -> Result<RespValue, String> {
+    let mut budget = Budget {
+        left: limits,
+        limits,
+    };
+    parse_resp_depth(reader, 0, &mut budget)
+}
+
+fn parse_resp_depth<R: BufRead>(
+    reader: &mut R,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<RespValue, String> {
     if depth > MAX_DEPTH {
         return Err(format!("RESP nesting too deep (> {MAX_DEPTH})"));
     }
@@ -113,13 +173,15 @@ fn parse_resp_depth<R: BufRead>(reader: &mut R, depth: usize) -> Result<RespValu
     // instead of letting `line` grow to exhaust memory. UFCS + the
     // `&mut *reader` reborrow so `take` (which consumes its receiver)
     // doesn't move `reader`, which we still need for `read_exact`.
-    let bytes_read = std::io::Read::take(&mut *reader, MAX_LINE_LEN)
+    let bytes_read = Read::take(&mut *reader, MAX_LINE_LEN)
         .read_line(&mut line)
         .map_err(|e| format!("Read error: {e}"))?;
 
     if bytes_read == 0 {
         return Err("Connection closed".into());
     }
+
+    budget.bytes(bytes_read)?;
 
     // Must have at least type byte + \r\n.
     if line.len() < 3 || !line.ends_with("\r\n") {
@@ -145,20 +207,20 @@ fn parse_resp_depth<R: BufRead>(reader: &mut R, depth: usize) -> Result<RespValu
                 return Ok(RespValue::BulkString(None));
             }
             let len = len as usize;
-            if len > MAX_BULK_LEN {
-                return Err(format!(
-                    "bulk string too large: {len} bytes (max {MAX_BULK_LEN})"
-                ));
-            }
-            let mut buf = vec![0u8; len + 2]; // data + trailing \r\n
-            reader
-                .read_exact(&mut buf)
+            budget.bytes(len)?;
+            // The buffer grows as the data arrives, not to the declared size.
+            let mut buf = Vec::new();
+            Read::take(&mut *reader, len as u64 + 2) // data + \r\n
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("Read error: {e}"))?;
-            if buf[len] != b'\r' || buf[len + 1] != b'\n' {
+            if buf.len() != len + 2 {
+                return Err("Read error: the connection closed inside a bulk string".into());
+            }
+            if !buf.ends_with(b"\r\n") {
                 return Err("Missing \\r\\n after bulk string data".into());
             }
-            let s = String::from_utf8(buf[..len].to_vec())
-                .map_err(|_| "Invalid UTF-8 in bulk string")?;
+            buf.truncate(len);
+            let s = String::from_utf8(buf).map_err(|_| "Invalid UTF-8 in bulk string")?;
             Ok(RespValue::BulkString(Some(s)))
         }
         b'*' => {
@@ -169,14 +231,10 @@ fn parse_resp_depth<R: BufRead>(reader: &mut R, depth: usize) -> Result<RespValu
                 return Ok(RespValue::Array(None));
             }
             let count = count as usize;
-            if count > MAX_ARRAY_COUNT {
-                return Err(format!(
-                    "array too large: {count} elements (max {MAX_ARRAY_COUNT})"
-                ));
-            }
-            let mut items = Vec::with_capacity(count);
+            budget.elements(count)?;
+            let mut items = Vec::new();
             for _ in 0..count {
-                items.push(parse_resp_depth(reader, depth + 1)?);
+                items.push(parse_resp_depth(reader, depth + 1, budget)?);
             }
             Ok(RespValue::Array(Some(items)))
         }
@@ -456,16 +514,16 @@ mod tests {
     fn rejects_oversized_bulk_length() {
         // `$2000000000\r\n` would have allocated ~2 GB before this cap. The
         // guard fires on the header line, before any data is read/allocated.
-        let frame = format!("${}\r\n", MAX_BULK_LEN + 1);
+        let frame = format!("${}\r\n", FrameLimits::DEFAULT.bytes + 1);
         let err = parse(frame.as_bytes()).unwrap_err();
-        assert!(err.contains("bulk string too large"), "got: {err}");
+        assert!(err.starts_with(FRAME_TOO_LARGE), "got: {err}");
     }
 
     #[test]
     fn rejects_oversized_array_count() {
-        let frame = format!("*{}\r\n", MAX_ARRAY_COUNT + 1);
+        let frame = format!("*{}\r\n", FrameLimits::DEFAULT.elements + 1);
         let err = parse(frame.as_bytes()).unwrap_err();
-        assert!(err.contains("array too large"), "got: {err}");
+        assert!(err.starts_with(FRAME_TOO_LARGE), "got: {err}");
     }
 
     #[test]
@@ -489,5 +547,26 @@ mod tests {
         let mut reader = BufReader::new(std::io::repeat(b'a'));
         let err = parse_resp(&mut reader).unwrap_err();
         assert!(err.contains("Malformed RESP line"), "got: {err}");
+    }
+
+    fn parse_before_auth(input: &[u8]) -> Result<RespValue, String> {
+        parse_resp_within(&mut BufReader::new(input), FrameLimits::BEFORE_AUTH)
+    }
+
+    #[test]
+    fn a_frame_before_auth_is_small() {
+        let auth = RespValue::array(vec![RespValue::bulk("AUTH"), RespValue::bulk("secret")]);
+        assert_eq!(parse_before_auth(&auth.serialize()).unwrap(), auth);
+        for frame in ["$20000\r\n", "*17\r\n"] {
+            let err = parse_before_auth(frame.as_bytes()).unwrap_err();
+            assert!(err.starts_with(FRAME_TOO_LARGE), "{err}");
+        }
+        // Many small values count together.
+        let many = RespValue::array(vec![RespValue::bulk(&"x".repeat(5_000)); 4]);
+        let err = parse_before_auth(&many.serialize()).unwrap_err();
+        assert!(err.starts_with(FRAME_TOO_LARGE), "{err}");
+        // Nested arrays do too.
+        let nested = RespValue::array(vec![RespValue::array(vec![RespValue::int(1); 8]); 3]);
+        assert!(parse_before_auth(&nested.serialize()).is_err());
     }
 }

@@ -49,7 +49,7 @@ PYLON_TOTP_URL=/two-factor
 
 ## Signing key
 
-On first start (with `PYLON_OIDC_ISSUER` set), Pylon generates a 2048-bit RSA key, persists it as PKCS#8 PEM at `PYLON_OIDC_KEY_PATH`, and chmods the file to 0600 so it is not world-readable. Pylon reuses the same key across restarts, so issued id_tokens stay verifiable.
+On first start (with `PYLON_OIDC_ISSUER` set), Pylon generates a 2048-bit RSA key, and stores it as PKCS#8 PEM at `PYLON_OIDC_KEY_PATH`. Only the user that runs the server can read the file (mode 0600). A key file that you supply can be on a read-only mount. Give it mode 0400 or 0600; the server logs a warning when other users can read the file and it cannot change the mode. Pylon reuses the same key across restarts, so issued id_tokens stay verifiable.
 
 The JWKS endpoint publishes the matching public key with:
 - `kid` = first 16 hex chars of SHA-256(modulus) — stable across restarts, changes on rotation
@@ -113,6 +113,8 @@ Authorization: Bearer <access_token>
 }
 ```
 
+`code_challenge` must be 43 base64url characters, the S256 hash of the verifier. `nonce` and `scope` can have 512 bytes each. For other values, the client gets `error=invalid_request`. A user can have 20 unused codes at a time; a new one replaces the oldest.
+
 ## Users with TOTP
 
 A user who enabled [TOTP](/auth/totp) gets a code for a client app only from a session that passed `/api/auth/totp/verify` or signed in with a passkey that verified the user, or from a [trusted device](/auth/trusted-devices). Users without TOTP are not affected.
@@ -156,6 +158,7 @@ grant_type=refresh_token
 - The client authenticates the same way as for the code exchange. The refresh token must belong to that client.
 - `scope` is optional. It can narrow the scopes of the new access token, never widen them. The new refresh token keeps the grant's scopes.
 - Every refresh returns a new refresh token, valid for 30 days. A grant stays alive while the client keeps refreshing.
+- A refresh that fails with a server error does not use up the refresh token. Send it again.
 - The used refresh token still works for 60 seconds, so two requests from one app that refresh at the same moment both succeed.
 - A used refresh token that comes back after those 60 seconds counts as stolen. Pylon revokes the whole grant (every access and refresh token from that sign-in) and answers `invalid_grant`. The user signs in again.
 - A refresh for a user that no longer exists fails with `invalid_grant`.
@@ -206,7 +209,7 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 
 The answer carries `id_token`, `access_token` and `issued_token_type`. `scope` is optional and defaults to `openid email profile orgs`; it must include `openid`. A token exchange never returns a refresh token.
 
-Token exchange is off for every client. Turn it on per client in `PYLON_OIDC_CLIENTS` with `"token_exchange": true`. The request carries no client secret, because the caller is the person's own device, so enable it only for your own apps. Guest sessions and API keys are refused. A session of a user with TOTP that has not passed the second factor gets `400 invalid_grant`: call `/api/auth/totp/verify` with the session first.
+Token exchange is off for every client. Turn it on per client in `PYLON_OIDC_CLIENTS` with `"token_exchange": true`. The request carries no client secret, because the caller is the person's own device, so enable it only for your own apps. Guest sessions and API keys are refused. A session of a user with TOTP that has not passed the second factor gets `400 invalid_grant`: call `/api/auth/totp/verify` with the session first. With `PYLON_REQUIRE_EMAIL_VERIFICATION=1`, a user whose email is not verified gets `400 invalid_grant` too.
 
 The app then posts the id_token to the client's `POST /api/auth/federated/<provider>` ([Native sign-in](/auth/native#federated-apps)).
 

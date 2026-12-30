@@ -31,6 +31,22 @@ cargo bench -p pylon-runtime --bench realtime_bench
 | `list` (1000 rows) | 2,700 | 363µs |
 | `query_graph` (no filter, 1000 rows) | 1,500 | 660µs |
 
+### Query limits
+
+One client query cannot read the whole database into memory or keep a read connection busy. Over a limit, the query fails with an error that names the limit. It never returns a cut result as if it were complete, except that `$limit` is lowered to the row limit.
+
+| Limit | Default | Variable | Over it |
+|---|---|---|---|
+| Rows of one query | 10,000 | `PYLON_QUERY_MAX_LIMIT` | The first 10,000 rows |
+| Groups of one aggregate | 10,000 | `PYLON_QUERY_MAX_LIMIT` | `400 TOO_MANY_GROUPS` |
+| Rows that `include` adds to one graph query | 100,000 (10 times the row limit) | `PYLON_QUERY_MAX_LIMIT` | `413 GRAPH_TOO_LARGE` |
+| Memory that `include` adds to one graph query | 64 MB | `PYLON_GRAPH_MAX_MB` | `413 GRAPH_TOO_LARGE` |
+| Time of one query on SQLite | 60,000 ms | `PYLON_QUERY_TIMEOUT_MS` | `503 QUERY_TIMEOUT` |
+| Time of one statement on Postgres | 60,000 ms | `PYLON_PG_STATEMENT_TIMEOUT_MS` | `503 QUERY_TIMEOUT` for a query |
+| Length of a `$like` value | 1,000 bytes | none | `400 INVALID_FILTER` |
+
+A related row counts once for each parent that includes it. If the read of a relation fails, the query fails. The read ends when it reaches the row or memory limit. The limits apply to `ctx.db` in server functions too. Reads inside a mutation have no time limit on SQLite.
+
 ## Realtime path
 
 | Operation | Ops/sec | Per op |
@@ -66,18 +82,46 @@ After each prune, a SQLite server checks the filesystem that holds the database 
 
 `GET /metrics` reports the same reading in a `disk` object (JSON) or as `pylon_disk_total_bytes`, `pylon_disk_used_bytes`, and `pylon_disk_available_bytes` (Prometheus). Postgres servers do not report it.
 
+### Live connections
+
+An open WebSocket uses about 142 KB of memory while it is idle (measured in a 512 MB Linux container: 141.5 KB each with 2,000 open, 147.8 KB each with 200). The server uses at most half of its memory for them:
+
+| Memory | Default limit |
+| --- | --- |
+| 256 MB | 873 connections |
+| 512 MB | 1,747 connections |
+| 1 GB | 3,495 connections |
+| 4 GB | 13,981 connections |
+
+| Variable | Default | Limit |
+| --- | --- | --- |
+| `PYLON_WS_MAX_CONNECTIONS` | from memory, 256 to 20,000 | Open connections. Over it, a new one gets `503`. |
+| `PYLON_WS_MAX_PER_IP` | 500 | Open connections from one client address. Over it, a new one gets `429`. |
+| `PYLON_WS_MAX_MESSAGE` | 262,144 (256 KB) | Bytes of one message from a client. A larger one closes the connection with code 1009. |
+| `PYLON_HTTP_MAX_CONNECTIONS` | half of the open-file limit, 128 to 10,000 | Open HTTP connections, idle ones included. |
+| `PYLON_HTTP_PER_IP_MAX` | 64 | Requests from one client address that run at the same time. |
+| `PYLON_STREAM_PER_IP_MAX` | 64 | Streamed responses to one client address at the same time, and streaming function calls that one address runs. At the limit, a client that resumes a stream replaces its earlier connection to it. |
+
+The event stream port (SSE) has the same two connection limits, counted apart.
+
+The default limits for one address do not apply to a loopback, private or Cloudflare address, because many clients can share it. When you set one of these variables, the limit applies to every address. Set [`PYLON_CLIENT_IP_HEADER` or `PYLON_TRUST_PROXY_HOPS`](/concepts/functions) behind a proxy, so that the server sees the client address.
+
+A WebSocket client that sends nothing for 45 seconds gets a ping. The server closes the connection when no answer comes in the next 45 seconds. All SDKs and browsers answer pings.
+
+The server does not limit the total time of an upload or a download. It ends an upload that sends nothing for 30 seconds, or that is slower than 1 KB a second on average. It ends a download when the client takes no bytes for 120 seconds.
+
 ## What these numbers mean for deploy sizing
 
 ### Small (1 vCPU, 1 GB RAM, ~$5/mo VPS)
 
 - Up to ~20k writes/minute sustained, or bursts to 30k/minute
-- Up to ~10k concurrent WS connections (64 KB stack per reader thread)
+- Up to about 3,500 open WebSocket connections
 - Good for a few thousand active users at typical web app request rates
 
 ### Medium (2 vCPU, 4 GB RAM, ~$25/mo VPS)
 
 - Up to ~50k writes/minute sustained
-- Up to ~40k concurrent WS connections
+- Up to about 14,000 open WebSocket connections
 - Good for 50k active users, with room for complex queries without cache eviction
 
 ### Large (4+ vCPU, 8+ GB RAM)

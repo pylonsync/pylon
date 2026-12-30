@@ -14,12 +14,17 @@
 //! against the client's IP, not the proxying machine's. The `Host` header is
 //! the client's: a session can work on one host only.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use pylon_realtime::{DynShardRegistry, ShardLocation};
 
 use crate::http_transport::{Header, Request, Response};
 
+use crate::rate_limit::RateLimiter;
 use crate::shard_cluster::{self, FORWARDED_HEADER};
 
 /// Largest input body forwarded.
@@ -30,17 +35,106 @@ const MAX_BODY: u64 = 1 << 20;
 /// (`/api/shards/<id>/connect`), and inputs (`/api/shards/<id>/input`).
 pub fn shard_of(url: &str) -> Option<String> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    if path == "/shard" || path == "/" {
-        return query.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == "shard").then(|| decode(v)).filter(|v| !v.is_empty())
-        });
+    if path == "/shard" {
+        return shard_param(query);
     }
     let rest = path.strip_prefix("/api/shards/")?;
     let id = rest
         .strip_suffix("/connect")
         .or_else(|| rest.strip_suffix("/input"))?;
     (!id.is_empty() && !id.contains('/')).then(|| decode(id))
+}
+
+/// How long a shard that was not found counts as not found.
+const MISS_TTL: Duration = Duration::from_secs(1);
+const MAX_MISSES: usize = 10_000;
+
+/// Lookups of shards that do not exist, for one client address in a minute.
+const MISSES_PER_MINUTE: u32 = 600;
+
+/// Recent lookups that found no shard. Each lookup reads the shard
+/// directory in the database, before the request is authenticated.
+pub(crate) struct Misses {
+    by_id: Mutex<HashMap<String, Instant>>,
+    by_client: RateLimiter,
+}
+
+impl Misses {
+    fn new() -> Self {
+        Self {
+            by_id: Mutex::new(HashMap::new()),
+            by_client: RateLimiter::new(MISSES_PER_MINUTE, 60),
+        }
+    }
+
+    fn shared() -> &'static Self {
+        static MISSES: OnceLock<Misses> = OnceLock::new();
+        MISSES.get_or_init(Self::new)
+    }
+
+    fn locate(
+        &self,
+        id: &str,
+        client: IpAddr,
+        lookup: impl FnOnce(&str) -> ShardLocation,
+    ) -> ShardLocation {
+        if crate::shard_wasm::validate_shard_id(id).is_err() {
+            return ShardLocation::Unknown;
+        }
+        let missed =
+            |ids: &HashMap<String, Instant>| ids.get(id).is_some_and(|at| at.elapsed() < MISS_TTL);
+        if missed(&self.by_id.lock().unwrap_or_else(|p| p.into_inner())) {
+            return ShardLocation::Unknown;
+        }
+        // Many users share a proxy's address: no limit for one client there.
+        let client = (!crate::ip_limit::is_shared_address(client))
+            .then(|| crate::ip_limit::client_key(client).to_string());
+        if client
+            .as_deref()
+            .is_some_and(|c| self.by_client.is_limited(c))
+        {
+            return ShardLocation::Unknown;
+        }
+        let found = lookup(id);
+        if found == ShardLocation::Unknown {
+            if let Some(client) = &client {
+                let _ = self.by_client.check(client);
+            }
+            let mut ids = self.by_id.lock().unwrap_or_else(|p| p.into_inner());
+            if ids.len() >= MAX_MISSES {
+                ids.retain(|_, at| at.elapsed() < MISS_TTL);
+                if ids.len() >= MAX_MISSES {
+                    ids.clear();
+                }
+            }
+            ids.insert(id.to_string(), Instant::now());
+        }
+        found
+    }
+}
+
+/// Where shard `id` runs, for a client at `client` that asks for it.
+pub(crate) fn locate(registry: &dyn DynShardRegistry, id: &str, client: IpAddr) -> ShardLocation {
+    if registry.get(id).is_some_and(|shard| shard.is_running()) {
+        return ShardLocation::Local;
+    }
+    Misses::shared().locate(id, client, |id| registry.locate(id))
+}
+
+/// The shard of a WebSocket on the shard port, which also accepts
+/// `/?shard=<id>`. On the main port `/` is the app's home page.
+pub fn shard_of_shard_port(url: &str) -> Option<String> {
+    match url.split_once('?') {
+        Some(("/", query)) => shard_param(query),
+        _ => shard_of(url),
+    }
+}
+
+fn shard_param(query: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "shard").then(|| decode(v)).filter(|v| !v.is_empty())
+    })
 }
 
 /// True for the SSE stream, which stays open.
@@ -636,6 +730,25 @@ fn forward_agent() -> ureq::Agent {
         .clone()
 }
 
+/// The headers of the machine's response that go to the client, one for each
+/// line (a response can have several `Set-Cookie` lines).
+fn relayed_headers(upstream: &ureq::Response) -> Vec<Header> {
+    let mut seen = std::collections::HashSet::new();
+    upstream
+        .headers_names()
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .filter(|name| is_relayed_header(name) && seen.insert(name.clone()))
+        .flat_map(|name| {
+            upstream
+                .all(&name)
+                .into_iter()
+                .filter_map(|value| Header::from_bytes(name.as_bytes(), value.as_bytes()).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 fn forward_http(mut request: Request, machine_id: &str, address: &str, client_ip: &str) -> u16 {
     let url = request.url().to_string();
     let method = request.method().as_str().to_string();
@@ -682,14 +795,12 @@ fn forward_http(mut request: Request, machine_id: &str, address: &str, client_ip
         Err(e) => return unreachable(request, address, &e.to_string()),
     };
     let status = upstream.status();
-    let content_type = upstream.header("content-type").map(str::to_string);
+    let headers = relayed_headers(&upstream);
     let mut text = Vec::new();
     let _ = upstream.into_reader().take(MAX_BODY).read_to_end(&mut text);
     let mut response = Response::from_data(text).with_status_code(status);
-    if let Some(ct) = content_type {
-        if let Ok(h) = Header::from_bytes("Content-Type", ct.as_bytes()) {
-            response = response.with_header(h);
-        }
+    for header in headers {
+        response = response.with_header(header);
     }
     let _ = request.respond(response);
     status
@@ -698,6 +809,31 @@ fn forward_http(mut request: Request, machine_id: &str, address: &str, client_ip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_cannot_make_the_server_look_up_shards_without_end() {
+        let misses = Misses::new();
+        let lookups = std::cell::Cell::new(0u32);
+        let unknown = |_: &str| {
+            lookups.set(lookups.get() + 1);
+            ShardLocation::Unknown
+        };
+        let client = "203.0.113.5".parse().unwrap();
+        // The same shard again, and an id that no shard can have.
+        for id in ["room", "room", "no/such"] {
+            assert_eq!(misses.locate(id, client, unknown), ShardLocation::Unknown);
+        }
+        assert_eq!(lookups.get(), 1);
+        for i in 0..2 * MISSES_PER_MINUTE {
+            misses.locate(&format!("guess-{i}"), client, unknown);
+        }
+        assert_eq!(lookups.get(), MISSES_PER_MINUTE);
+        // Other clients, and the users behind a proxy, still find shards.
+        for other in ["203.0.113.6", "127.0.0.1"] {
+            let found = misses.locate("arena", other.parse().unwrap(), |_| ShardLocation::Local);
+            assert_eq!(found, ShardLocation::Local);
+        }
+    }
 
     #[test]
     fn forwarding_reuses_connections_and_keeps_signatures_per_request() {
@@ -715,9 +851,17 @@ mod tests {
             Some("match:42")
         );
         assert_eq!(
-            shard_of("/?shard=zone&sid=u").as_deref(),
-            Some("zone"),
-            "the shard port"
+            shard_of_shard_port("/?shard=zone&sid=u").as_deref(),
+            Some("zone")
+        );
+        assert_eq!(
+            shard_of_shard_port("/shard?shard=zone").as_deref(),
+            Some("zone")
+        );
+        assert_eq!(
+            shard_of("/?shard=zone&sid=u"),
+            None,
+            "the home page on the main port"
         );
         assert_eq!(shard_of("/shard?sid=u"), None);
         assert_eq!(shard_of("/shard?shard="), None);
@@ -736,6 +880,29 @@ mod tests {
         assert_eq!(shard_of("/api/other"), None);
         assert!(is_stream("/api/shards/zone/connect?sid=u"));
         assert!(!is_stream("/api/shards/zone/input"));
+    }
+
+    #[test]
+    fn a_forwarded_response_keeps_its_headers() {
+        let upstream: ureq::Response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\
+             X-Frame-Options: DENY\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\
+             Connection: close\r\nContent-Length: 0\r\n\r\n"
+            .parse()
+            .unwrap();
+        let mut lines: Vec<String> = relayed_headers(&upstream)
+            .iter()
+            .map(|h| format!("{}: {}", h.field.as_str(), h.value.as_str()))
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "cache-control: no-store",
+                "set-cookie: a=1",
+                "set-cookie: b=2",
+                "x-frame-options: DENY"
+            ]
+        );
     }
 
     fn relayed(status: u16, headers: &[(&str, &str)], upstream: &[u8], http_1_1: bool) -> String {

@@ -95,11 +95,17 @@ pub const SAML_STATE_TTL_SECS: u64 = 10 * 60;
 
 pub trait SamlStore: Send + Sync {
     fn get(&self, org_id: &str) -> Option<SamlConfig>;
-    /// Same atomic-domain-conflict contract as
-    /// [`crate::org_sso::OrgSsoStore::upsert`] — upsert MUST reject
-    /// when any requested domain is owned by a different org.
-    fn upsert(&self, config: SamlConfig) -> Result<(), crate::org_sso::DomainConflictError>;
-    fn delete(&self, org_id: &str) -> bool;
+    /// See [`crate::org_sso::OrgSsoStore::upsert`].
+    fn upsert(&self, config: SamlConfig) -> Result<(), crate::org_sso::SsoStoreError> {
+        self.upsert_releasing(config, &[])
+    }
+    /// See [`crate::org_sso::OrgSsoStore::upsert_releasing`].
+    fn upsert_releasing(
+        &self,
+        config: SamlConfig,
+        release: &[crate::org_sso::DomainConflictError],
+    ) -> Result<(), crate::org_sso::SsoStoreError>;
+    fn delete(&self, org_id: &str) -> Result<bool, String>;
     fn find_by_email_domain(&self, domain: &str) -> Option<String>;
     fn save_state(&self, record: SamlStateRecord);
     fn take_state(&self, relay_state: &str, expected_org_id: &str) -> Option<SamlStateRecord>;
@@ -107,7 +113,6 @@ pub trait SamlStore: Send + Sync {
 
 pub struct InMemorySamlStore {
     configs: RwLock<HashMap<String, SamlConfig>>,
-    domains: RwLock<HashMap<String, String>>,
     states: RwLock<HashMap<String, SamlStateRecord>>,
 }
 
@@ -121,7 +126,6 @@ impl InMemorySamlStore {
     pub fn new() -> Self {
         Self {
             configs: RwLock::new(HashMap::new()),
-            domains: RwLock::new(HashMap::new()),
             states: RwLock::new(HashMap::new()),
         }
     }
@@ -132,53 +136,46 @@ impl SamlStore for InMemorySamlStore {
         self.configs.read().unwrap().get(org_id).cloned()
     }
 
-    fn upsert(&self, config: SamlConfig) -> Result<(), crate::org_sso::DomainConflictError> {
+    fn upsert_releasing(
+        &self,
+        config: SamlConfig,
+        release: &[crate::org_sso::DomainConflictError],
+    ) -> Result<(), crate::org_sso::SsoStoreError> {
         let mut configs = self.configs.write().unwrap();
-        let mut domains = self.domains.write().unwrap();
-        for d in &config.email_domains {
-            let lower = d.to_ascii_lowercase();
-            if let Some(owner) = domains.get(&lower) {
-                if owner != &config.org_id {
-                    return Err(crate::org_sso::DomainConflictError {
-                        domain: lower,
-                        claimed_by: owner.clone(),
-                    });
-                }
+        let others = configs
+            .values()
+            .map(|c| (c.org_id.clone(), c.email_domains.clone()));
+        let changed = crate::org_sso::settle_domain_claims(
+            &config.org_id,
+            &config.email_domains,
+            others,
+            release,
+        )
+        .map_err(crate::org_sso::SsoStoreError::DomainClaimed)?;
+        for (org_id, kept) in changed {
+            if let Some(other) = configs.get_mut(&org_id) {
+                other.email_domains = kept;
             }
-        }
-        if let Some(prev) = configs.get(&config.org_id) {
-            for d in &prev.email_domains {
-                if domains.get(d).map(|v| v == &config.org_id).unwrap_or(false) {
-                    domains.remove(d);
-                }
-            }
-        }
-        for d in &config.email_domains {
-            domains.insert(d.to_ascii_lowercase(), config.org_id.clone());
         }
         configs.insert(config.org_id.clone(), config);
         Ok(())
     }
 
-    fn delete(&self, org_id: &str) -> bool {
-        let removed = self.configs.write().unwrap().remove(org_id);
-        if let Some(cfg) = &removed {
-            let mut domains = self.domains.write().unwrap();
-            for d in &cfg.email_domains {
-                if domains.get(d).map(|v| v == &cfg.org_id).unwrap_or(false) {
-                    domains.remove(d);
-                }
-            }
-        }
-        removed.is_some()
+    fn delete(&self, org_id: &str) -> Result<bool, String> {
+        Ok(self.configs.write().unwrap().remove(org_id).is_some())
     }
 
     fn find_by_email_domain(&self, domain: &str) -> Option<String> {
-        self.domains
+        self.configs
             .read()
             .unwrap()
-            .get(&domain.to_ascii_lowercase())
-            .cloned()
+            .values()
+            .find(|c| {
+                c.email_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(domain))
+            })
+            .map(|c| c.org_id.clone())
     }
 
     fn save_state(&self, record: SamlStateRecord) {
@@ -570,7 +567,7 @@ mod tests {
     fn delete_clears_domain_index() {
         let s = InMemorySamlStore::new();
         s.upsert(cfg("acme", vec!["acme.com"])).unwrap();
-        assert!(s.delete("acme"));
+        assert_eq!(s.delete("acme"), Ok(true));
         assert_eq!(s.find_by_email_domain("acme.com"), None);
     }
 

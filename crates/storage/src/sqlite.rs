@@ -9,6 +9,19 @@ use crate::{
 };
 use pylon_kernel::AppManifest;
 
+/// The code of a failed SQLite write: `SQLITE_BUSY` when the database was
+/// busy or locked and `SQLITE_IOERR` on an I/O error (both pass if tried
+/// again), else `default`.
+pub fn sqlite_write_code(e: &rusqlite::Error, default: &'static str) -> &'static str {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            "SQLITE_BUSY"
+        }
+        Some(rusqlite::ErrorCode::SystemIoFailure) => "SQLITE_IOERR",
+        _ => default,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Type mapping: manifest field types -> SQLite column types
 //

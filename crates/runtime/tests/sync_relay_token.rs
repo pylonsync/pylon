@@ -126,8 +126,19 @@ fn start_server(manifest: AppManifest) -> u16 {
 }
 
 fn get(port: u16, path: &str) -> (u16, String) {
+    send(port, "GET", path, "", "")
+}
+
+fn send(port: u16, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
     let host_port = format!("127.0.0.1:{port}");
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let auth = match token {
+        "" => String::new(),
+        token => format!("Authorization: Bearer {token}\r\n"),
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     let mut stream = TcpStream::connect(&host_port).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.write_all(request.as_bytes()).expect("write");
@@ -192,6 +203,60 @@ fn anonymous_token_mints_and_verifies_with_the_shared_secret() {
         pylon_auth::relay_blob::verify(SECRET, "other-app", token, now),
         Err(pylon_auth::relay_blob::RelayBlobError::WrongApp)
     );
+}
+
+/// A token ends with the credential it was made for, and an ended credential
+/// gets none.
+#[test]
+fn a_token_does_not_outlive_its_credential() {
+    let port = start_server(manifest());
+    let json = |(status, body): (u16, String)| -> (u16, serde_json::Value) {
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    };
+    let relay_token = |bearer: &str| json(send(port, "GET", "/api/sync/relay-token", bearer, ""));
+    let now = pylon_kernel::util::now_epoch_secs();
+
+    let (status, session) = json(send(
+        port,
+        "POST",
+        "/api/auth/session",
+        "",
+        r#"{"user_id":"ada"}"#,
+    ));
+    assert_eq!(status, 201, "{session}");
+    let session = session["token"].as_str().unwrap();
+    let (status, blob) = relay_token(session);
+    assert_eq!(status, 200, "{blob}");
+    assert!(blob["exp"].as_u64().unwrap() <= now + 900 + 5, "{blob}");
+
+    let (status, key) = json(send(
+        port,
+        "POST",
+        "/api/auth/api-keys",
+        session,
+        &format!(r#"{{"name":"short","expires_at":{}}}"#, now + 120),
+    ));
+    assert!(status == 200 || status == 201, "{key}");
+    // The relay cannot check an API key, so its caller syncs over the
+    // server's own socket.
+    let (status, refused) = relay_token(key["key"].as_str().unwrap());
+    assert_eq!(status, 404, "{refused}");
+    let claims =
+        pylon_auth::relay_blob::verify(SECRET, "relaytoken", blob["token"].as_str().unwrap(), now)
+            .unwrap();
+    assert_eq!(claims.user_id.as_deref(), Some("ada"));
+    assert!(claims.issued_ms() >= now * 1000);
+
+    assert_eq!(
+        send(port, "DELETE", "/api/auth/session", session, "").0,
+        200
+    );
+    let (status, blob) = relay_token(session);
+    if status == 200 {
+        let blob = blob["token"].as_str().unwrap();
+        let claims = pylon_auth::relay_blob::verify(SECRET, "relaytoken", blob, now).unwrap();
+        assert_eq!(claims.user_id, None);
+    }
 }
 
 /// An app whose read rules the relay cannot run gets no relay token, so

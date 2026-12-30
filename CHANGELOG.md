@@ -2,6 +2,270 @@
 
 ## Unreleased
 
+### Security and limits
+
+Before you update:
+
+* If you use the built-in Stripe checkout route, set `PYLON_STRIPE_CHECKOUT_PRICES` to the price ids that it can sell. Without it, checkout answers 503.
+* If you use CAPTCHA, send a token with the password reset request: `requestPasswordReset(email, captchaToken)`. Without it, the request answers 400 `CAPTCHA_FAILED`.
+* A CAPTCHA that is set only in part stops the server at start. Set both `PYLON_CAPTCHA_*` values, or none.
+* If you use SCIM, add a `scimActive` field to the User entity. Pylon stores the deactivation there.
+* Give the cache and the Redis-compatible server a password of 16 or more characters when they listen on a public address.
+* Set `PYLON_PUBLIC_URL`. Without it, `ctx.request.url` in a function is a path without a host.
+* If you use the sync relay, deploy its worker before the servers.
+* When all servers run this release, send `POST /api/admin/encryption/rotate` once if you use encrypted fields. Purge users only after that point.
+* While an old and a new server run together, a first sync or a wallet sign-in can start again.
+
+#### Accounts, organizations and sign-in
+
+* A user deactivated through SCIM is signed out everywhere and cannot sign in, or use API keys, JWTs or OIDC tokens, until they are active again.
+* SCIM: PATCH without a path works, DELETE reports a failure, and GET /Users pages in the database.
+* SCIM: provisioned email addresses are stored in lower case; existing ones are changed at start.
+* An API key or a JWT can no longer end all sessions, or read and accept invites.
+* OIDC: token exchange refuses a user who must still verify their email.
+* An API key expiry that cannot be applied is an error (INVALID_EXPIRES_AT), also in ctx.apiKeys.create.
+* Signing out everywhere, a password change and an email change void sign-in codes on their way to a tenant domain.
+* Orgs: opening an invite link shows a confirmation page; the invite is accepted by its button.
+* A failed API key revoke is reported (503), and a key that could not be checked is 503, not 401.
+* Key files (file URLs, OIDC) are created with their final permissions, and a failure is reported.
+* Outgoing requests to all reserved address ranges are refused.
+* Sync relay: signing out, a password change or a SCIM deactivation closes the relay sockets of the user, and a relay token does not outlive its session.
+* SSO: a config that was not stored is reported, and two orgs cannot claim one domain at the same time.
+* Orgs: deleting an org removes its members, invites and SSO config, and reports a failure.
+* SSO: a config can list 20 domains, and the DNS check ends after 10 seconds.
+* SSO: discovery answers only for domains that are still proven.
+* SSO: an org can claim a domain whose earlier holder is gone or no longer proves it.
+* Orgs: limits on pending invites and on invites to one address; guests cannot create orgs or send invites.
+* Audit: sign-ups, sign-outs, passkeys, backup codes, API keys, linked accounts and org changes are recorded.
+* Audit: a sign-in event no longer carries the org of the session that the browser had before.
+* OIDC: limits on the values stored with an authorization code and on unused codes per user.
+* Wrong passwords from other people no longer block the owner of an account; Studio sign-in has its own counters.
+* OAuth: expired sign-in states are deleted, and a start that was not stored is an error.
+* A guess at a mailed or texted code is counted before the compare, so parallel guesses cannot pass the limit.
+* A TOTP code works once, on every server and after a restart.
+* A password change voids unused reset links, sign-in links and sign-in codes.
+* The OIDC provider gives no token for a deleted user, and keeps the grant when the user cannot be read.
+* A mailed code or link gives no session once the account has another address.
+* Phone and wallet sign-in check the number or address of the account again when they make the session.
+* An email or phone proof verifies only the address or number it was made for.
+* Replacing or disabling TOTP ends the user's trusted devices.
+* Expired sign-in codes are removed from the database.
+* `ctx.db.delete` of a user in an app function ends the user's sessions and credentials.
+* Passkey answers say whether the device checked the user, and PYLON_PASSKEY_REQUIRE_USER_VERIFICATION requires it.
+* Passkey registrations cannot use up the challenges that sign-ins need.
+* A user can have up to 100 passkeys, and a passkey name is up to 200 bytes.
+* A session that an operator made for a user is in the audit log and ends when the operator is removed.
+* Two joins at the same time make one membership, and a failed join is reported.
+* Built-in Stripe checkout sells only the prices in PYLON_STRIPE_CHECKOUT_PRICES. Set it before you update if you use the route.
+* Built-in checkout needs a signed-in user, makes one Stripe customer per user, and has a rate limit.
+* `ctx.request.url` has only a trusted host. With no public URL set, it is a path, and the server warns at start.
+* A password reset request answers in the same way and time with and without an account.
+* A CAPTCHA that is set only in part stops the server at start. Before, it was off without a message.
+* With CAPTCHA on, a password reset request needs a token: requestPasswordReset(email, captchaToken).
+* Other people's requests cannot block reset and sign-in links to an address.
+* A bad Apple key is reported at start, and its value is never in an answer or a log.
+* A new wallet sign-in nonce does not cancel the earlier ones for the same address.
+* Audit values have a size limit, and PYLON_AUDIT_RETENTION_DAYS deletes old events.
+* A signing key on a read-only mount loads again.
+* A database error after a user delete no longer removes the credentials of a user who still exists.
+* A deactivated account keeps its password, API keys and linked accounts when somebody uses a reset link or a sign-in code.
+* Expired invites no longer block new ones.
+* Clients receive the email addresses that the server normalizes at start.
+* A password reset mail that could not be sent no longer blocks the next request for a minute.
+* /api/auth/me always contains merged_guest_id.
+* The OIDC orgs claim is no longer empty when the database fails, so relying apps keep their memberships.
+* A guest with many rows keeps all of them at sign-in, and a merge that fails part way is finished later.
+* An OIDC refresh that fails with a server error does not use up the refresh token.
+* SCIM finds an existing account whose address is stored with capital letters, and its user list leaves out accounts without an email address.
+* Old invites no longer hide pending ones in an org with a long history.
+* No sign-in link is mailed when it could not be stored.
+
+#### Server limits, jobs and shards
+
+* A very large cache TTL no longer stops the cache.
+* The Redis-compatible server answers "invalid expire time" for a TTL that is too large.
+* The cache servers limit wrong passwords and refuse short ones on a public address.
+* The Redis-compatible server limits the size of a command, more so before AUTH.
+* The Redis-compatible server limits its connections and the time to AUTH.
+* Connection limits count an IPv6 network as one client.
+* Only an admin with no active organization can call an internal function.
+* Shard tickets stop renewing after 24 hours or when the user has no session.
+* A session-only shard connection no longer gets a ticket.
+* An anonymous WebSocket can no longer send presence as "admin".
+* Streamed text cannot start its own Server-Sent Event.
+* Caches no longer store the canonical host redirect.
+* /api/ai/stream no longer sends the provider error text to the client.
+* Every /admin response has Cache-Control: no-store.
+* The metrics token no longer reads job payloads, workflow input and output, or function results.
+* /health/deep gives the reason of a fault only to an operator.
+* A forwarded shard request keeps the response headers, and /?shard= on the main port is the home page.
+* A client LLM call is capped at 4,096 output tokens by default.
+* An AI stream stops the provider call when the client leaves.
+* The AI proxy limits what it reads from a provider.
+* A forwarded shard request counts against the client, not the machine that forwarded it.
+* Rate limits count an IPv6 network as one client and hold at most 100,000 keys.
+* Each machine cleans its own rate limiters.
+* The request log cuts a path or an error at 1,024 bytes.
+* CF-Connecting-IPv6 counts only with Pseudo IPv4 on.
+* Slow request bodies no longer hold worker slots, and a slow upload that still moves is not cut after 120 seconds.
+* A client that stops reading a response no longer holds a worker.
+* The server limits open HTTP connections and closes idle ones.
+* Running out of file descriptors for a moment no longer drops open connections.
+* Requests for shards that do not exist no longer read the database each time.
+* The server limits its live WebSockets by its memory and to 500 for each client address (PYLON_WS_MAX_CONNECTIONS, PYLON_WS_MAX_PER_IP), and closes connections whose client is gone.
+* The WebSocket port (HTTP port + 1) counts connections by the client address that a trusted proxy reports.
+* Messages that wait for slow WebSocket clients use at most 1/8 of the memory of the server.
+* A WebSocket message from a client can be at most 256 KB (PYLON_WS_MAX_MESSAGE), and a client that sends too fast is slowed down.
+* The end of a WebSocket connection is no longer announced to every client. Rooms announce who leaves, as before.
+* The event stream port counts streams by the client address that a trusted proxy reports, and answers 429 or 503 over the limit.
+* The shard port closes a connection that does not finish its handshake.
+* WebTransport handshakes have a time limit, and unfinished ones are capped. The default for PYLON_SHARD_WS_MAX_PER_IP is now 500.
+* A WebTransport client that stops reading loses its session.
+* One player can no longer stop a WebAssembly shard with inputs that are slow to apply.
+* Refused shard inputs count against the input rate of the player.
+* Uploads to local storage stream to disk and no longer use memory for the whole file.
+* Uploads keep disk space free for the database, uploads that got no bytes are deleted after 24 hours, and PYLON_FILES_MAX_BYTES_PER_USER limits the files of each user.
+* Limited the streamed function calls that one user can run at the same time.
+* Limited the memory that resumable streams keep for each user and in total.
+* `ctx.services` requests stop when the function is cancelled, and a silent service instance no longer uses up all the request threads.
+* A workflow that is started or signaled many times no longer adds a job for each one.
+* Replicas on Postgres catch up after a large backlog of changes.
+* Presence traffic no longer delays data changes between replicas.
+* Limited the size of a collaborative document (16 MiB, PYLON_CRDT_MAX_DOC_BYTES).
+* Connections on the separate WebSocket, SSE, shard and RESP ports close when the server closes them, also while a child process runs.
+* A stopping server waits for its running jobs, and no other server starts them meanwhile.
+* Retrying a dead job twice at the same time queues it once.
+* `pylon db copy --remove-nul` stops when two JSON keys would become one.
+* `pylon db copy` reads the source without changing it, also from a read-only backup.
+* A client at its stream limit can resume a stream that still runs.
+* Shard clients that use their session reconnect after a move when the transfer ticket has expired.
+* A workflow that sleeps after an event wakes up on time.
+* A slow client no longer misses the result of a live query.
+* A stored file no longer changes: a second PUT to its upload URL gets 409.
+* A retry of a job at the moment it fails for the last time no longer leaves a second copy of it.
+* `pylon db copy` names the column of a queued job that it cannot copy.
+
+#### Pages and functions
+
+* `serverData` reads can no longer filter or sort on private fields.
+* A strict-policy write is checked against the locked row.
+* `pylon dev` refuses its sign-in shortcuts to cross-site requests without an Origin header.
+* HTML pages served from the client build get the same framing headers as SSR pages.
+* The review toolbar asks before a link replaces the running review.
+* Page cursors contain ids of visible rows only.
+* Review notes and screenshots belong to one review and are deleted when it expires.
+* The review toolbar removes private values from element HTML without running it.
+* Function calls no longer wait for seconds after a start while the client bundle is compressed.
+* A late reply can no longer settle the next request of a function call.
+* A function result that the server cannot read fails at once instead of at the timeout.
+* Server functions: `v.int()` accepts whole numbers only and `v.datetime()` accepts ISO 8601 text only.
+* Pages: a URL that starts with several slashes renders with its normalized path.
+* Page cache: a slow render does not replace the result of a render that started later.
+* Traces: credentials in field names are removed.
+* A failed client build is tried again at most every 30 seconds.
+* The build error page shows the build output only in dev mode.
+* Requests for client files count toward the rate limit until a build exists.
+* Images: every source that is not available gives the same 404 answer.
+* Images: remote sources are checked and requested with the same parsed URL.
+* Images: the number of queued background encodes and remembered failures is limited.
+* Images: the disk cache has a size limit.
+* LLM: requests do not follow redirects.
+* LLM: provider replies have size limits.
+* LLM: provider error bodies are read up to 8 KB and redacted in one pass.
+* Not-found pages for signed-in requests are not compressed.
+* OG images: memory is released after each render.
+* Functions: the text of database and system errors stays in the server log. The caller gets the code and a reference.
+* Pages: error.tsx gets the message of errors that have a code. Other errors have a reference to the server log.
+* `ctx.auth.providerToken`: calls no longer wait for each other. Provider requests end after 20 seconds.
+* Reactive queries have size limits per subscription and per user.
+* Reactive queries of one user do not hold back other users.
+* Reactive queries: subscriptions sent again have a rate limit of their own.
+* Workflows: a step result that the database refuses counts as a failed attempt.
+* Workflows on Postgres: values with a NUL character are saved.
+* Workflows on Postgres: finished runs no longer stay in memory.
+* Jobs: a handler that panics counts as a failed attempt, and the worker continues.
+* Jobs: a job that ends the server each time it runs is dead after 5 times.
+* Jobs: dead jobs are kept for 7 days, at most 1000 of them. A retried dead job stays retried after a restart.
+* `agent()`: maxInputChars and maxHistoryChars limit what one conversation costs.
+* User purge: a row that changes owner during the purge is not deleted.
+* A failed policy lookup no longer looks like a deleted or hidden row.
+* User export uses less memory.
+* Graph queries fail instead of leaving out a relation that could not be read.
+* User purge works on a relay with constant traffic.
+* Workers: the page cursor key is read without blocking.
+* SQLite: a failed read by id or by field is an error, not a missing row.
+* Review notes that were not sent before the update stay.
+* A function that returns or saves an object with two keys that differ only in broken characters gets the error `VALUE_NOT_READABLE`.
+
+#### Data and sync
+
+* Policies: a failed lookup in a rule answers 503 and is not treated as a normal result.
+* Policies: update rules read the new total of a counter field.
+* Client writes check the policy on the row that the write changes, also on Postgres, and hidden rows answer like missing rows.
+* Queries: includes and lookups give no information about hidden rows or server-only fields.
+* Sync relay: API keys do not get relay tokens.
+* Sync and uploads: a client can name the user a write belongs to, and the server refuses it for another session.
+* Pushes and uploads name the user they are for; a server that sees another user applies nothing.
+* Page cursors no longer contain ids of rows that the caller cannot read.
+* Sync pull: the memory for one page has a limit.
+* User purge deletes all rows of the user and removes their data from the change log. An organization that has other members, and a row that the user only created for another user, stay and are listed in `rows_kept`. The export has all rows of the user.
+* Clients can no longer write `stripeCustomerId` on the User entity.
+* Scheduled jobs check that the user who scheduled them still exists, is active and is still a member of the organization.
+* `ctx.scheduler` refuses an `auth: "admin"` function when the caller is not an admin.
+* The encryption admin routes refuse an admin session with an active organization.
+* Writes refuse a value that is not text in a text or datetime field.
+* Encrypted field values are bound to their row on every write.
+* Studio sign-out needs a POST request.
+* Writes refuse the NUL character in text and JSON, and `pylon db copy --remove-nul` copies older values without it.
+* Generated ids no longer show how many ids a server made since it started.
+* Row ids made by the clients cannot be predicted from other ids.
+* The vector search route no longer sends scores to clients and refuses the `dot` metric for them. `ctx.db.vectorSearch` is unchanged.
+* `pylon db copy` keeps the CRDT history of older files private.
+* Browsers and proxies no longer store Studio pages.
+* One graph query can add at most 100,000 related rows and 64 MB.
+* Queries on SQLite have a time limit of 60 seconds, and a `$like` value takes at most 1,000 bytes.
+* An aggregate with more groups than `PYLON_QUERY_MAX_LIMIT` fails with an error.
+* The function rate limit counts guests by address.
+* The request limiter frees the memory of old callers and counts IPv6 clients by network.
+* The queue to the sync relay has a memory limit, and large changes go in smaller batches.
+* `GET /api/auth/me` returns `merged_guest_id` after a guest signs in.
+* The TypeScript and Swift sync engines show and store synced rows only for the user they belong to, also after a restart with another user.
+* A queued write or file whose user is not known stays stored on the device, hidden and unsent.
+* A revoked row leaves every open tab.
+* Queued writes are shown only to the user who made them.
+* Failed writes and row copies of an earlier user are deleted from the device when another account signs in.
+* A queued file can be opened only by the user who queued it.
+* A guest's queued files go only to the account that the guest was merged into.
+* A guest's queued writes go only to the account that the guest was merged into.
+* A tab opened during an account change shows only the rows of the signed-in user.
+* SSE uses the scheme of baseUrl, and a new sseUrl option sets another address. Without a port in baseUrl, SSE connects to /events on the same host instead of a separate port.
+* An upload uses the credentials of one user from start to end.
+* Infinite queries do not stop at a short or empty page. `loadPage` accepts `after` and returns `nextCursor`.
+* A guest's queued writes go to an account only when the server says that the sign-in merged that guest.
+* A replica check gets to the end of a large table of which the user may see few rows.
+* An upload that continues in another organization gets 409 `SESSION_CHANGED`.
+* A failed request in `InfiniteQuery.loadMore` no longer loses rows.
+* Every tab drops the rows of an infinite query on an organization switch.
+* A write made right after a cookie sign-in is sent as the new user.
+* Tabs with different sessions of one user send their writes.
+* A storage error at startup no longer lets a change of organization erase offline writes.
+* Stored rows of another user are not shown at startup when the client can tell who is signed in.
+* Swift: rows pulled before the session was known are not saved under the next user.
+* A document edit is never sent as another user.
+* `setSessionToken` no longer deletes writes that were made offline.
+* A cookie change during the first sync no longer stores rows under the earlier user.
+* Swift: rows deleted while a first sync was interrupted no longer stay on the device.
+* Infinite queries show no row twice during a rolling deploy.
+* Infinite queries drop their rows when another user or organization signs in.
+* Unsent writes stay on screen when the server asks for a full resync.
+* Update rules see the right value of a counter in a document edit.
+* A temporary server failure no longer rejects queued writes in the Swift client.
+* A write or a collaborative edit stays queued when the database fails for a moment, and the clients send it again later. Reads that fail for a moment answer 503.
+* Key rotation on Postgres no longer deadlocks with a write of the same collaborative row.
+* A failed request in an infinite query no longer loses rows, and `useInfiniteQuery` with `pageSize` 0 no longer loops.
+* A client whose cursor is refused again after a snapshot recovers.
+* A queued upload is sent only in the organization it was queued in.
+
 ### Features
 
 * **auth:** `POST /api/auth/email/change/request` needs a proof besides the session: a TOTP or backup code in `code` when TOTP is on, else `currentPassword`, else `emailCode` from the new `POST /api/auth/email/change/send-code`, else a sign-in in the last 10 minutes. Without it the answer is 401 `PROOF_REQUIRED`, and `error.method` names the proof. A finished change sends a notice to the old address, and ends the user's trusted devices and other pending changes. Only the link in the last email works. A request that the send limit refuses does not use up the code.

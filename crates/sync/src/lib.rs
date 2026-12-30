@@ -242,6 +242,22 @@ pub struct PushRequest {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// The user the client made these changes for. `Some(None)` (`null` on
+    /// the wire) is an anonymous client; `None` is a client that does not
+    /// say. The server applies nothing when the caller is another user.
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_user: Option<Option<String>>,
+}
+
+/// Keep a `null` apart from a missing field.
+fn present_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +384,85 @@ pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
     fn head(&self) -> StoreHead {
         StoreHead::Unsupported
     }
+
+    /// How many redactions the store held when [`head`](Self::head) was last
+    /// read, for a store that several servers write. A higher number tells a
+    /// server that another one redacted events it may hold in memory.
+    fn redactions(&self) -> u64 {
+        0
+    }
+
+    /// Remove the rows from the logged events that hold a user's data, and
+    /// keep the events. Returns how many it changed.
+    fn redact(&self, _redaction: &LogRedaction<'_>) -> Result<u64, StoreReadError> {
+        Err(StoreReadError::Unavailable)
+    }
+
+    /// The key that seals the page cursors of this app, the same on every
+    /// server. `None` when the store has none.
+    fn cursor_key(&self) -> Result<Option<[u8; 32]>, StoreReadError> {
+        Ok(None)
+    }
+}
+
+/// Which logged events hold the data of a user who is being purged: an event
+/// whose row, before or after the change, names the user in one of `fields`,
+/// every event of the user's own row, and every event of a row that was
+/// deleted while it named the user.
+#[derive(Debug, Clone, Copy)]
+pub struct LogRedaction<'a> {
+    pub user_entity: &'a str,
+    pub user_id: &'a str,
+    /// Top-level row fields, plain identifiers.
+    pub fields: &'a [&'a str],
+}
+
+impl LogRedaction<'_> {
+    fn row_names_user(&self, row: Option<&serde_json::Value>) -> bool {
+        row.is_some_and(|row| {
+            self.fields
+                .iter()
+                .any(|field| row.get(field).and_then(|v| v.as_str()) == Some(self.user_id))
+        })
+    }
+
+    /// Remove the rows from the events of `events` this names. Returns their
+    /// numbers.
+    pub fn apply<'e>(
+        &self,
+        events: impl DoubleEndedIterator<Item = &'e mut ChangeEvent>,
+    ) -> Vec<u64> {
+        let mut deleted = std::collections::HashSet::new();
+        let mut redacted = Vec::new();
+        // Newest first: a row's delete comes after its other events.
+        for event in events.rev() {
+            let named = self.row_names_user(event.data.as_ref());
+            if named && event.kind == ChangeKind::Delete {
+                deleted.insert((event.entity.clone(), event.row_id.clone()));
+            }
+            let own_row = event.entity == self.user_entity && event.row_id == self.user_id;
+            if named
+                || own_row
+                || self.row_names_user(event.prev_data.as_ref())
+                || deleted.contains(&(event.entity.clone(), event.row_id.clone()))
+            {
+                let had_row = event.data.take().is_some() | event.prev_data.take().is_some();
+                if had_row {
+                    redacted.push(event.seq);
+                }
+            }
+        }
+        redacted
+    }
+}
+
+/// The result of [`ChangeLog::redact`].
+#[derive(Debug, Default)]
+pub struct Redacted {
+    /// Logged events that lost their row.
+    pub events: u64,
+    /// What went wrong at a sink.
+    pub errors: Vec<String>,
 }
 
 /// The row a logged event changed.
@@ -641,7 +736,8 @@ fn json_string_bytes(s: &str) -> usize {
     s.len() + 2 + extra
 }
 
-fn json_bytes(v: &serde_json::Value) -> usize {
+/// About how many bytes `v` takes as JSON.
+pub fn json_bytes(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::Null => 4,
         serde_json::Value::Bool(_) => 5,
@@ -681,6 +777,11 @@ pub struct ChangeLog {
     store: Option<std::sync::Arc<dyn ChangeLogStore>>,
     /// The store head reads of [`ChangeLog::pull`].
     head_read: SharedHeadRead,
+    /// The store's redactions the ring reflects (see
+    /// [`ChangeLogStore::redactions`]). Locked while the ring is read again.
+    redactions: Mutex<u64>,
+    /// See [`ChangeLog::cursor_key`].
+    cursor_key: std::sync::OnceLock<[u8; 32]>,
     /// Highest number assigned before numbering moved into the write
     /// transaction. Holes at or below it are allowed in a delta. See
     /// [`ChangeLog::with_gap_floor`].
@@ -764,10 +865,26 @@ pub enum Fill {
 pub trait ChangeLogSink: Send + Sync + std::fmt::Debug {
     fn push(&self, event: &ChangeEvent);
 
+    /// Remove a purged user's data from the copies the sink keeps, and wait
+    /// for the result. Called after the log itself is redacted.
+    fn redact(&self, _redaction: &LogRedaction<'_>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The server is shutting down: stop background work. Events pushed
     /// before this call may still be sent. Called by
     /// [`ChangeLog::close_sinks`].
     fn close(&self) {}
+}
+
+/// Which changes of its row are not a conflict for a put-off op: see
+/// [`ChangeLog::defer_op`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Deferral {
+    /// There is no conflict from the op's `base_seq` up to this number.
+    pub clean_to: u64,
+    /// The numbers above `clean_to` of earlier ops of the same push.
+    pub own_seqs: std::collections::HashSet<u64>,
 }
 
 /// Identity of the original mutation that completed an `op_id`. Used on
@@ -789,6 +906,10 @@ struct OpTracker {
     state: std::collections::HashMap<String, OpEntry>,
     fingerprints: std::collections::HashMap<String, OpFingerprint>,
     order: std::collections::VecDeque<String>,
+    /// Ops that were put off before they ran, with the number up to which
+    /// their row has no conflict, in `deferred_order`. As many as `capacity`.
+    deferred: std::collections::HashMap<String, (OpFingerprint, Deferral)>,
+    deferred_order: std::collections::VecDeque<String>,
     capacity: usize,
 }
 
@@ -798,6 +919,8 @@ impl OpTracker {
             state: std::collections::HashMap::with_capacity(1024),
             fingerprints: std::collections::HashMap::with_capacity(1024),
             order: std::collections::VecDeque::with_capacity(1024),
+            deferred: std::collections::HashMap::new(),
+            deferred_order: std::collections::VecDeque::new(),
             capacity,
         }
     }
@@ -841,6 +964,21 @@ impl OpTracker {
             if let Some(evicted) = self.order.pop_front() {
                 self.state.remove(&evicted);
                 self.fingerprints.remove(&evicted);
+            }
+        }
+    }
+
+    fn defer(&mut self, op_id: &str, op: OpFingerprint, deferral: Deferral) {
+        if self
+            .deferred
+            .insert(op_id.to_string(), (op, deferral))
+            .is_none()
+        {
+            self.deferred_order.push_back(op_id.to_string());
+        }
+        while self.deferred_order.len() > self.capacity {
+            if let Some(evicted) = self.deferred_order.pop_front() {
+                self.deferred.remove(&evicted);
             }
         }
     }
@@ -922,6 +1060,8 @@ impl ChangeLog {
             prev_data_filter: None,
             store: None,
             head_read: SharedHeadRead::default(),
+            redactions: Mutex::new(0),
+            cursor_key: std::sync::OnceLock::new(),
             gap_floor: std::sync::atomic::AtomicU64::new(0),
             resync_below: std::sync::atomic::AtomicU64::new(0),
             op_tracker: Mutex::new(OpTracker::with_capacity(10_000)),
@@ -1011,6 +1151,9 @@ impl ChangeLog {
     /// write transaction (see [`ChangeLog::publish`]). Call it before the
     /// first write.
     pub fn with_store(mut self, store: std::sync::Arc<dyn ChangeLogStore>) -> Self {
+        // Before the load, so a redaction after it is seen.
+        store.head();
+        self.redactions = Mutex::new(store.redactions());
         let loaded = store.load_recent(self.capacity, self.max_bytes);
         if !loaded.is_empty() {
             let max_seq = loaded.iter().map(|e| e.seq).max().unwrap_or(0);
@@ -1039,6 +1182,79 @@ impl ChangeLog {
         self.log_epoch = None;
         self.store = Some(store);
         self
+    }
+
+    /// Set the key [`ChangeLog::cursor_key`] returns, for a log with no
+    /// store on a platform where each request has its own log.
+    pub fn with_cursor_key(self, key: [u8; 32]) -> Self {
+        let _ = self.cursor_key.set(key);
+        self
+    }
+
+    /// The key that seals the page cursors handed to clients. It comes from
+    /// the store, so every server of the app opens the cursors of the others.
+    /// Without a stored key, `make` gives one that lasts as long as this log.
+    pub fn cursor_key(&self, make: impl FnOnce() -> [u8; 32]) -> Result<[u8; 32], StoreReadError> {
+        if let Some(key) = self.cursor_key.get() {
+            return Ok(*key);
+        }
+        let stored = match self.store.as_ref() {
+            Some(store) => store.cursor_key()?,
+            None => None,
+        };
+        Ok(*self.cursor_key.get_or_init(|| stored.unwrap_or_else(make)))
+    }
+
+    /// Remove a purged user's data from the log: from the store, from the
+    /// events in memory, and from the copies of the sinks. The events and
+    /// their numbers stay, so a client that is behind still learns which rows
+    /// were deleted.
+    pub fn redact(&self, redaction: &LogRedaction<'_>) -> Result<Redacted, StoreReadError> {
+        let mut result = Redacted::default();
+        if let Some(store) = self.store.as_ref() {
+            result.events = store.redact(redaction)?;
+            let count = || *self.redactions.lock().unwrap_or_else(|p| p.into_inner());
+            let before = count();
+            // Reloads the ring where the store counts redactions.
+            self.read_head();
+            if count() == before {
+                self.reload_ring(store.as_ref());
+            }
+        } else {
+            let mut events = self.events.lock().unwrap();
+            result.events = redaction.apply(events.iter_mut()).len() as u64;
+            self.held_bytes.store(
+                events.iter().map(event_bytes).sum(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        for sink in &self.sinks {
+            if let Err(e) = sink.redact(redaction) {
+                result.errors.push(e);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Replace the events in memory with the stored ones, and keep only
+    /// those committed after them.
+    fn reload_ring(&self, store: &dyn ChangeLogStore) {
+        let loaded = store.load_recent(self.capacity, self.max_bytes);
+        let newest = loaded.last().map_or(0, |e| e.seq);
+        let mut events = self.events.lock().unwrap();
+        let start = events.partition_point(|e| e.seq <= newest);
+        // With nothing loaded, the ring empties and pulls read the store.
+        let newer = if loaded.is_empty() {
+            Vec::new()
+        } else {
+            events.drain(start..).collect::<Vec<_>>()
+        };
+        *events = loaded.into_iter().chain(newer).collect();
+        self.held_bytes.store(
+            events.iter().map(event_bytes).sum(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.evict(&mut events);
     }
 
     /// Whether a durable store is attached (see [`ChangeLog::with_store`]).
@@ -1152,6 +1368,45 @@ impl ChangeLog {
             .lock()
             .unwrap()
             .matches_fingerprint(op_id, &expected)
+    }
+
+    /// Remember that `op_id` was put off (answered `pending`), and the earlier
+    /// ops of the same push on its row. A client that sends the op again keeps
+    /// the old `base_seq`. Kept in this server's memory only.
+    pub fn defer_op(
+        &self,
+        op_id: &str,
+        entity: &str,
+        row_id: &str,
+        kind: ChangeKind,
+        base_seq: u64,
+        deferral: Deferral,
+    ) {
+        let op = OpFingerprint {
+            entity: entity.to_string(),
+            row_id: row_id.to_string(),
+            kind,
+            base_seq: Some(base_seq),
+        };
+        self.op_tracker.lock().unwrap().defer(op_id, op, deferral);
+    }
+
+    /// The deferral of [`Self::defer_op`] for exactly this op.
+    pub fn deferred_op(
+        &self,
+        op_id: &str,
+        entity: &str,
+        row_id: &str,
+        kind: &ChangeKind,
+        base_seq: u64,
+    ) -> Option<Deferral> {
+        let tracker = self.op_tracker.lock().unwrap();
+        let (op, deferral) = tracker.deferred.get(op_id)?;
+        (op.entity == entity
+            && op.row_id == row_id
+            && op.kind == *kind
+            && op.base_seq == Some(base_seq))
+        .then(|| deferral.clone())
     }
 
     /// Roll back a `claim_op_id`. Called by push handlers when the
@@ -1669,6 +1924,18 @@ impl ChangeLog {
         *self.wake.write().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
+    /// A peer committed change `seq`, and its event is not coming. The live
+    /// dispatcher reads it from the durable log.
+    pub fn note_peer_seq(&self, seq: u64) {
+        {
+            let mut head = self.seq.lock().unwrap();
+            *head = (*head).max(seq);
+        }
+        self.has_peer_events
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.wake();
+    }
+
     fn wake(&self) {
         let hook = self
             .wake
@@ -1924,6 +2191,14 @@ impl ChangeLog {
             return StoreHead::Unsupported;
         };
         let head = self.head_read.read(store.as_ref());
+        // Another server redacted logged events: the ring may hold copies.
+        let stored = store.redactions();
+        let mut applied = self.redactions.lock().unwrap_or_else(|p| p.into_inner());
+        if stored > *applied {
+            self.reload_ring(store.as_ref());
+            *applied = stored;
+        }
+        drop(applied);
         if let StoreHead::At(at) = head {
             let mut seq = self.seq.lock().unwrap();
             if at > *seq {
@@ -2128,6 +2403,37 @@ mod tests {
             prev_data: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn a_put_off_op_is_known_by_all_its_parts_and_the_oldest_are_dropped() {
+        let log = ChangeLog::new();
+        let capacity = log.op_tracker.lock().unwrap().capacity;
+        let put_off = |op: &str, clean_to| {
+            let deferral = Deferral {
+                clean_to,
+                ..Default::default()
+            };
+            log.defer_op(op, "Note", "n1", ChangeKind::Update, 5, deferral);
+        };
+        let known = |op: &str, entity, row, kind: ChangeKind, base| {
+            let deferral = log.deferred_op(op, entity, row, &kind, base);
+            deferral.map(|deferral| deferral.clean_to)
+        };
+        put_off("a", 7);
+        put_off("a", 9);
+        assert_eq!(known("a", "Note", "n1", ChangeKind::Update, 5), Some(9));
+        assert_eq!(known("b", "Note", "n1", ChangeKind::Update, 5), None);
+        assert_eq!(known("a", "Task", "n1", ChangeKind::Update, 5), None);
+        assert_eq!(known("a", "Note", "n2", ChangeKind::Update, 5), None);
+        assert_eq!(known("a", "Note", "n1", ChangeKind::Delete, 5), None);
+        assert_eq!(known("a", "Note", "n1", ChangeKind::Update, 4), None);
+        for n in 0..capacity {
+            put_off(&format!("op{n}"), 8);
+        }
+        assert_eq!(known("a", "Note", "n1", ChangeKind::Update, 5), None);
+        assert_eq!(known("op0", "Note", "n1", ChangeKind::Update, 5), Some(8));
+        assert_eq!(log.op_tracker.lock().unwrap().deferred.len(), capacity);
     }
 
     #[test]
@@ -2554,6 +2860,7 @@ mod tests {
                 base_epoch: None,
             }],
             client_id: Some("cl_123".into()),
+            expected_user: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: PushRequest = serde_json::from_str(&json).unwrap();
@@ -2568,6 +2875,24 @@ mod tests {
         let json = r#"{"changes":[]}"#;
         let parsed: PushRequest = serde_json::from_str(json).unwrap();
         assert!(parsed.client_id.is_none());
+        assert_eq!(parsed.expected_user, None);
+    }
+
+    #[test]
+    fn push_request_keeps_an_anonymous_client_apart_from_one_that_does_not_say() {
+        let expected = |json: &str| {
+            serde_json::from_str::<PushRequest>(json)
+                .unwrap()
+                .expected_user
+        };
+        assert_eq!(
+            expected(r#"{"changes":[],"expected_user":null}"#),
+            Some(None)
+        );
+        assert_eq!(
+            expected(r#"{"changes":[],"expected_user":"ada"}"#),
+            Some(Some("ada".into()))
+        );
     }
 
     // ---- op_id state machine ----

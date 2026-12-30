@@ -10,11 +10,22 @@ use pylon_auth::AuthContext;
 use pylon_policy::{PolicyEngine, PolicyResult};
 use pylon_sync::{ChangeEvent, ChangeKind};
 
-use crate::ip_limit::{IpConnCounter, IpConnGuard};
+use crate::change_audience::{change_frame, reads_any, ChangeFrame};
+use crate::ip_limit::ConnSlot;
 use crate::live_connections::{EndsWith, WatchGuard};
 use crate::request_auth::{AuthResolver, CookieTrust, Credentials, Surface};
+use crate::ws_admission::Admission;
 
 const NUM_SHARDS: usize = 16;
+
+fn warn_unchecked(id: u64, entity: &str, unanswered: &PolicyResult) {
+    tracing::warn!(
+        client_id = id,
+        entity,
+        error = ?unanswered,
+        "[sse] a policy could not be checked; closed the client"
+    );
+}
 
 /// Per-client state in the shard map.
 ///
@@ -132,7 +143,7 @@ impl SseShard {
         id: u64,
         stream: TcpStream,
         auth: AuthContext,
-        guard: Option<IpConnGuard>,
+        guard: Option<ConnSlot>,
         timeout: Option<Duration>,
     ) {
         let Some(runtime) = crate::io_runtime::runtime() else {
@@ -154,7 +165,7 @@ impl SseShard {
         id: u64,
         mut stream: W,
         auth: AuthContext,
-        guard: Option<IpConnGuard>,
+        guard: Option<ConnSlot>,
         timeout: Option<Duration>,
         runtime: &tokio::runtime::Runtime,
     ) {
@@ -220,13 +231,15 @@ impl SseShard {
     /// Full or closed client queues are removed and their IDs returned.
     /// Used for non-tenant-scoped messages (e.g. presence relays).
     /// Send `frame` to this shard's clients signed in as `user_id` whose
-    /// auth passes `allow`. `allow` runs outside the clients lock: a read
-    /// policy can query the store.
+    /// auth passes `allow`, a check on `entity`. `allow` runs outside the
+    /// clients lock: a read policy can query the store. A client whose check
+    /// could not be answered is ended.
     fn send_to_user_if(
         &self,
         user_id: &str,
         frame: &Arc<str>,
-        allow: impl Fn(&AuthContext) -> bool,
+        entity: &str,
+        allow: impl Fn(&AuthContext) -> Result<bool, PolicyResult>,
     ) -> Vec<u64> {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
         let candidates: Vec<(u64, AuthContext)> = {
@@ -237,16 +250,22 @@ impl SseShard {
                 .map(|(id, c)| (*id, c.auth.clone()))
                 .collect()
         };
-        let allowed: Vec<u64> = candidates
-            .into_iter()
-            .filter(|(_, auth)| allow(auth))
-            .map(|(id, _)| id)
-            .collect();
-        if allowed.is_empty() {
+        let mut allowed: Vec<u64> = Vec::new();
+        let mut dead = Vec::new();
+        for (id, auth) in candidates {
+            match allow(&auth) {
+                Ok(true) => allowed.push(id),
+                Ok(false) => {}
+                Err(unanswered) => {
+                    warn_unchecked(id, entity, &unanswered);
+                    dead.push(id);
+                }
+            }
+        }
+        if allowed.is_empty() && dead.is_empty() {
             return Vec::new();
         }
         let mut clients = self.clients.lock().unwrap();
-        let mut dead = Vec::new();
         for id in allowed {
             let Some(client) = clients.get_mut(&id) else {
                 continue;
@@ -298,67 +317,31 @@ impl SseShard {
                 .collect()
         };
         let mut deliveries: Vec<(u64, &Arc<str>)> = Vec::with_capacity(candidates.len());
+        // Clients whose rule could not be answered end too: to skip the
+        // change would leave a wrong row in their replica. They connect
+        // again and pull.
+        let mut dead = Vec::new();
         for (id, auth) in candidates {
-            let read_allowed = |row: Option<&serde_json::Value>| -> bool {
-                auth.is_unscoped_admin()
-                    || matches!(
-                        policy.check_entity_read(&event.entity, &auth, row),
-                        PolicyResult::Allowed
-                    )
-            };
-            let row_visible = |row: Option<&serde_json::Value>| -> bool {
-                read_allowed(row)
-                    && matches!(
-                        policy.check_sync_scope(&event.entity, &auth, row),
-                        PolicyResult::Allowed
-                    )
-            };
-            let payload: &Arc<str> = if matches!(event.kind, ChangeKind::Delete) {
-                if !read_allowed(event.data.as_ref()) {
+            let payload = match change_frame(policy, event, &auth) {
+                Ok(Some(ChangeFrame::Full)) => Some(frame),
+                Ok(Some(delete)) => synth_delete_sse
+                    .filter(|_| delete == ChangeFrame::SynthDelete)
+                    .or(id_only_delete_sse),
+                Ok(None) => None,
+                Err(unanswered) => {
+                    warn_unchecked(id, &event.entity, &unanswered);
+                    dead.push(id);
                     continue;
                 }
-                if matches!(
-                    policy.check_sync_scope(&event.entity, &auth, event.data.as_ref()),
-                    PolicyResult::Allowed
-                ) {
-                    frame
-                } else if policy.sync_scope_is_dynamic(&event.entity) {
-                    if let Some(id_only) = id_only_delete_sse {
-                        id_only
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            } else if row_visible(event.data.as_ref()) {
-                frame
-            } else if matches!(event.kind, ChangeKind::Update) {
-                if let Some(synth) =
-                    synth_delete_sse.filter(|_| row_visible(event.prev_data.as_ref()))
-                {
-                    synth
-                } else if (policy.sync_scope_is_dynamic(&event.entity) || event.prev_data.is_none())
-                    && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
-                {
-                    if let Some(id_only) = id_only_delete_sse {
-                        id_only
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
             };
-            deliveries.push((id, payload));
+            if let Some(payload) = payload {
+                deliveries.push((id, payload));
+            }
         }
-        if deliveries.is_empty() {
+        if deliveries.is_empty() && dead.is_empty() {
             return Vec::new();
         }
         let mut clients = self.clients.lock().unwrap();
-        let mut dead = Vec::new();
         for (id, payload) in deliveries {
             let Some(client) = clients.get_mut(&id) else {
                 continue;
@@ -500,18 +483,8 @@ impl SseHub {
                                 source,
                                 rows,
                             } => {
-                                shard_clone.send_to_user_if(&user_id, &frame, |auth| {
-                                    auth.is_unscoped_admin()
-                                        || rows.iter().any(|row| {
-                                            matches!(
-                                                policy_clone.check_entity_read(
-                                                    &source,
-                                                    auth,
-                                                    Some(row)
-                                                ),
-                                                PolicyResult::Allowed
-                                            )
-                                        })
+                                shard_clone.send_to_user_if(&user_id, &frame, &source, |auth| {
+                                    reads_any(&policy_clone, &source, auth, &rows)
                                 });
                             }
                         }
@@ -708,7 +681,7 @@ impl SseHub {
     /// per-client filter can evaluate against the same identity that
     /// authenticated this connection. The optional `guard` binds the
     /// client's slot in the per-IP connection counter.
-    fn add_client(&self, stream: TcpStream, auth: AuthContext, guard: Option<IpConnGuard>) -> u64 {
+    fn add_client(&self, stream: TcpStream, auth: AuthContext, guard: Option<ConnSlot>) -> u64 {
         let mut next_id = self.next_id.lock().unwrap();
         let id = *next_id;
         *next_id += 1;
@@ -789,10 +762,7 @@ pub fn start_sse_server(
         "[sse] SSE server listening on http://localhost:{port}/events (sharded, {NUM_SHARDS} shards)"
     );
 
-    // Per-IP cap mirrors the one on /ws. Idle SSE streams are cheap, but a
-    // crash-loopy client can still accumulate thousands of them — this
-    // bounds that.
-    let ip_counter = Arc::new(IpConnCounter::default());
+    let admission = Arc::new(Admission::from_env());
 
     loop {
         // Panic-proof accept: libstd's accept/peer_addr assert (panic) on a
@@ -804,13 +774,13 @@ pub fn start_sse_server(
                 continue;
             }
         };
-        // An unparseable peer (the truncation case) buckets under the
-        // unspecified address so the per-IP cap still bounds it.
+        // Bound the requests that are not read yet. The request counts the
+        // client's streams, by the address its headers give.
         let ip = peer_ip.unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
-        let guard = match ip_counter.acquire(ip) {
-            Some(g) => g,
-            None => continue,
+        let Some(pending) = admission.begin(ip) else {
+            continue;
         };
+        let admission = Arc::clone(&admission);
 
         let hub = Arc::clone(&hub);
         let auth = Arc::clone(&auth);
@@ -821,7 +791,16 @@ pub fn start_sse_server(
         thread::Builder::new()
             .name("sse-accept".into())
             .spawn(move || {
-                handle_sse_connection(hub, &auth, &cookie_name, &cookie_trust, stream, guard);
+                let _pending = pending;
+                handle_sse_connection(
+                    hub,
+                    &auth,
+                    &cookie_name,
+                    &cookie_trust,
+                    stream,
+                    peer_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                    &admission,
+                );
             })
             .ok();
     }
@@ -904,7 +883,8 @@ fn handle_sse_connection(
     cookie_name: &str,
     cookie_trust: &CookieTrust,
     mut stream: TcpStream,
-    guard: IpConnGuard,
+    socket_ip: String,
+    admission: &Admission,
 ) {
     let Some(request) = read_request_head(&mut stream).and_then(|head| parse_sse_request(&head))
     else {
@@ -919,6 +899,45 @@ fn handle_sse_connection(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    };
+    let client_ip = crate::server::client_ip_from(
+        socket_ip,
+        |name| {
+            crate::server::join_header_lines(
+                name,
+                request
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str()),
+            )
+        },
+        crate::server::client_ip_headers(),
+        crate::server::trust_proxy_hops_from_env(),
+    );
+    let guard = match admission.admit(&client_ip) {
+        Ok(slot) => slot,
+        Err(refused) => {
+            let reason = if refused.status == 429 {
+                "Too Many Requests"
+            } else {
+                "Service Unavailable"
+            };
+            let body = serde_json::json!({
+                "error": { "code": refused.code, "message": refused.message }
+            })
+            .to_string();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nRetry-After: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    refused.status,
+                    refused.retry_after,
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            return;
+        }
     };
     let creds = Credentials::from_headers(
         request
@@ -944,6 +963,15 @@ fn handle_sse_connection(
         cookie_trust(header("Origin"), header("Host"))
     }) {
         Ok(identity) => identity,
+        Err(code @ pylon_auth::CREDENTIAL_CHECK_FAILED) => {
+            reject(
+                &mut stream,
+                "503 Service Unavailable",
+                code,
+                "the token could not be checked; try again",
+            );
+            return;
+        }
         Err(code) => {
             reject(
                 &mut stream,
@@ -1051,6 +1079,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::ip_limit::{ConnSlots, IpConnCounter};
     use pylon_kernel::AppManifest;
 
     fn empty_policy() -> Arc<PolicyEngine> {
@@ -1217,13 +1246,13 @@ mod tests {
         let shard = Arc::new(SseShard::new());
         let (_slow_reader, slow_writer) = tokio::io::duplex(64);
         let (mut healthy_reader, healthy_writer) = socket_pair();
-        let counter = Arc::new(IpConnCounter::new(1));
+        let slots = ConnSlots::new(1, IpConnCounter::new(1));
         let ip = "192.0.2.1".parse().unwrap();
         shard.add_writer(
             1,
             slow_writer,
             AuthContext::user("slow".into()).with_tenant("a".into()),
-            counter.acquire(ip),
+            slots.acquire(ip).ok(),
             None,
             crate::io_runtime::runtime().unwrap(),
         );
@@ -1292,11 +1321,11 @@ mod tests {
         read_frame(&mut healthy_reader, ": keepalive\n\n");
         assert_eq!(shard.count(), 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while counter.get(ip) != 0 && std::time::Instant::now() < deadline {
+        while slots.open() != 0 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            counter.get(ip),
+            slots.open(),
             0,
             "cancelled writer releases its connection slot"
         );
@@ -1306,13 +1335,13 @@ mod tests {
     fn async_deadline_removes_a_stalled_writer_and_releases_its_slot() {
         let shard = Arc::new(SseShard::new());
         let (_reader, writer) = tokio::io::duplex(64);
-        let counter = Arc::new(IpConnCounter::new(1));
+        let slots = ConnSlots::new(1, IpConnCounter::new(1));
         let ip = "192.0.2.2".parse().unwrap();
         shard.add_writer(
             1,
             writer,
             AuthContext::anonymous(),
-            counter.acquire(ip),
+            slots.acquire(ip).ok(),
             Some(Duration::from_millis(50)),
             crate::io_runtime::runtime().unwrap(),
         );
@@ -1325,11 +1354,11 @@ mod tests {
             .unwrap()
             .enqueue(&huge));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while counter.get(ip) != 0 && std::time::Instant::now() < deadline {
+        while slots.open() != 0 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(shard.count(), 0);
-        assert_eq!(counter.get(ip), 0);
+        assert_eq!(slots.open(), 0);
     }
 
     #[test]
@@ -1482,17 +1511,17 @@ mod tests {
                 &self,
                 entity: &str,
                 conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 assert_eq!(entity, "Subscription");
                 // Acquires `self.clients.lock()`; would deadlock if
                 // `broadcast_change` held the shard lock during policy eval.
                 assert_eq!(self.shard.count(), 5);
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions.iter().any(|(path, op, value)| {
+                Ok(conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
                 }) && conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["status"] && value == "active"
-                })
+                }))
             }
         }
 
@@ -1551,6 +1580,34 @@ mod tests {
             1,
             "identical exists(...) check across 5 SSE clients should resolve once"
         );
+    }
+
+    /// A client whose rule cannot be answered is ended: it connects again
+    /// and pulls.
+    #[test]
+    fn a_failed_policy_lookup_ends_the_stream() {
+        let policy = crate::change_audience::tests::unanswered_policy();
+        let row = serde_json::json!({ "id": "d1" });
+        let frame: Arc<str> = Arc::from("data: change\n\n");
+        for event in crate::change_audience::tests::doc_events(&row) {
+            let shard = Arc::new(SseShard::new());
+            let (_member, member) = socket_pair();
+            let (mut reader, admin) = socket_pair();
+            let timeout = Some(Duration::from_secs(1));
+            shard.add(1, member, AuthContext::user("u-1".into()), None, timeout);
+            shard.add(2, admin, AuthContext::admin(), None, timeout);
+            read_ready(&mut reader);
+            let dead = shard.broadcast_change(&event, &frame, Some(&frame), Some(&frame), &policy);
+            assert_eq!((dead, shard.count()), (vec![1], 1), "{event:?}");
+            read_frame(&mut reader, &frame);
+        }
+        let shard = Arc::new(SseShard::new());
+        let (_reader, writer) = socket_pair();
+        shard.add(1, writer, AuthContext::user("u-1".into()), None, None);
+        let dead = shard.send_to_user_if("u-1", &frame, "Doc", |auth| {
+            reads_any(&policy, "Doc", auth, std::slice::from_ref(&row))
+        });
+        assert_eq!((dead, shard.count()), (vec![1], 0));
     }
 
     /// A shard queue with no room for a change ends every stream in the

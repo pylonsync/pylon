@@ -7,13 +7,14 @@
 //! stores something for a session checks that session again after the write.
 //! So nothing obtained through the old credential survives.
 
+use super::account_status::refuse_sign_in;
 use super::auth::{
-    accept_invites_for_verified_email, audit, auth_link_base, claim_account_by_email_proof,
-    code_refused, code_send_refused, create_session_with_device, lock_email_claim,
-    merge_guest_into, pwned_password_error, rate_limited, refuse_delegated, request_user_agent,
-    require_current_session, reserve_place, revoke_credentials, session_store_failure,
-    stamp_user_fields, store_failure, totp_rate_limited, try_revoke_oidc_grants_for_user,
-    GuestMerge,
+    accept_invites_for_verified_email, audit, audit_sign_in, auth_link_base,
+    claim_account_by_email_proof, code_refused, code_send_refused, create_session_with_device,
+    lock_email_claim, merge_guest_into, pwned_password_error, rate_limited, refuse_delegated,
+    request_user_agent, require_current_session, reserve_place, revoke_credentials,
+    session_store_failure, stamp_user_fields, store_failure, totp_rate_limited,
+    try_revoke_oidc_grants_for_user, GuestMerge,
 };
 use crate::{is_email_unverified, json_error, json_error_safe, redact_email, RouterContext};
 use pylon_auth::audit::AuditAction;
@@ -114,12 +115,13 @@ fn refuse(refused: Option<Response>) -> Result<(), Response> {
 
 /// Store a session for a sign-in that relied on the values in `expected`, and
 /// keep it only if the User row still has them. `None`: it does not, and the
-/// session is gone.
+/// session is gone. A deactivated account gets no session.
 pub(super) fn create_session_if(
     ctx: &RouterContext,
     user_id: &str,
     expected: &[(&str, &Value)],
 ) -> Result<Option<Session>, Response> {
+    refuse(refuse_sign_in(ctx, user_id))?;
     let session = create_session_with_device(ctx, user_id.to_string());
     let row = match ctx.store.get_by_id(user_entity(ctx), user_id) {
         Ok(row) => row,
@@ -142,6 +144,38 @@ pub(super) fn create_session_if(
     Ok(None)
 }
 
+/// [`create_session_if`], with a 409 when the row changed. For a sign-in with
+/// something that names the account: an email address, a phone number or a
+/// wallet.
+pub(super) fn sign_in_if(
+    ctx: &RouterContext,
+    user_id: &str,
+    field: &str,
+    value: &Value,
+) -> Result<Session, Response> {
+    create_session_if(ctx, user_id, &[(field, value)])?.ok_or_else(account_changed)
+}
+
+pub(super) fn account_changed() -> Response {
+    (
+        409,
+        json_error(
+            "ACCOUNT_CHANGED",
+            "The account changed at the same time. Sign in and try again.",
+        ),
+    )
+}
+
+/// Void the reset links, the sign-in links and the live code that were sent to
+/// `email`. Returns how many links it voided.
+fn void_mailed_sign_ins(ctx: &RouterContext, email: &str) -> Result<usize, String> {
+    if email.is_empty() {
+        return Ok(0);
+    }
+    ctx.magic_codes.discard(email);
+    ctx.verification.revoke_for_email(email)
+}
+
 struct EndedSignIns {
     sessions: usize,
     trusted_devices: usize,
@@ -153,8 +187,12 @@ struct EndedSignIns {
 /// passkeys and linked accounts stay. Sessions go first, so no session can add
 /// to a store that is already clear.
 fn end_sign_ins(ctx: &RouterContext, user_id: &str) -> Result<EndedSignIns, String> {
+    // A code issued before the sessions end must not start one after it.
+    ctx.session_handoff.revoke_for_user(user_id)?;
+    let sessions = ctx.session_store.try_revoke_all_for_user(user_id)?;
+    ctx.session_handoff.revoke_for_user(user_id)?;
     Ok(EndedSignIns {
-        sessions: ctx.session_store.try_revoke_all_for_user(user_id)?,
+        sessions,
         trusted_devices: ctx.trusted_devices.revoke_all_for_user(user_id)?,
         oidc_grants: try_revoke_oidc_grants_for_user(user_id)?,
         pending_tokens: ctx.verification.revoke_for_user(user_id)?,
@@ -206,8 +244,9 @@ fn send_mail(
 /// `POST /api/auth/password/change`
 /// `{currentPassword, newPassword, revokeCredentials?}`
 ///
-/// Ends the user's other sessions, trusted devices, OIDC grants and pending
-/// email changes. API keys, passkeys and linked accounts go only with
+/// Ends the user's other sessions, trusted devices, OIDC grants, pending
+/// email changes, and the reset links, sign-in links and code in their mailbox.
+/// API keys, passkeys and linked accounts go only with
 /// `revokeCredentials: true`; the answer says how many remain.
 fn change_password(
     ctx: &RouterContext,
@@ -273,6 +312,8 @@ fn change_password(
         "The password changed, but other sign-ins may still work. Sign in with the new password and change it again.";
     let ended =
         end_sign_ins(ctx, &user_id).map_err(|e| not_finished(&user_id, &e, NOT_FINISHED))?;
+    let voided_links = void_mailed_sign_ins(ctx, text(&row, "email"))
+        .map_err(|e| not_finished(&user_id, &e, NOT_FINISHED))?;
     let mut removed = Default::default();
     if revoke_all {
         removed = revoke_credentials(ctx, &user_id, None)
@@ -294,6 +335,8 @@ fn change_password(
             .meta("unlinked_accounts", removed.accounts.to_string())
             .build(),
     );
+    // `null` when the store does not answer.
+    let remaining_api_keys = ctx.api_keys.list_for_user(&user_id).ok().map(|k| k.len());
     Ok((
         200,
         json!({
@@ -305,8 +348,8 @@ fn change_password(
             "revoked_passkeys": removed.passkeys,
             "unlinked_accounts": removed.accounts,
             "removed_connections": removed.connections,
-            "revoked_pending_tokens": ended.pending_tokens + removed.pending_tokens,
-            "remaining_api_keys": ctx.api_keys.list_for_user(&user_id).len(),
+            "revoked_pending_tokens": ended.pending_tokens + removed.pending_tokens + voided_links,
+            "remaining_api_keys": remaining_api_keys,
             "remaining_passkeys": ctx.passkeys.list_for_user(&user_id).len(),
             "remaining_accounts": linked_accounts(ctx, &user_id).len(),
             "token": session.token,
@@ -335,16 +378,6 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
         return Err((400, json_error("WEAK_PASSWORD", &e.to_string())));
     }
     let invalid = |e: VerificationError| (401, json_error("INVALID_TOKEN", &e.to_string()));
-    // Anyone can send a made-up token. It must not cost a password hash.
-    ctx.verification
-        .check(token, TokenKind::PasswordReset)
-        .map_err(invalid)?;
-    refuse(pwned_password_error(new_password))?;
-    let new_hash = json!(pylon_auth::password::hash_password(new_password));
-    let consumed = ctx
-        .verification
-        .consume(token, TokenKind::PasswordReset)
-        .map_err(invalid)?;
     let gone = || {
         (
             404,
@@ -352,36 +385,62 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
         )
     };
     let entity = user_entity(ctx);
-    let row = ctx
-        .store
-        .lookup(entity, "email", &consumed.email)
-        .map_err(|e| store_failure(&e))?
-        .ok_or_else(gone)?;
+    let account = |email: &str| {
+        ctx.store
+            .lookup(entity, "email", email)
+            .map_err(|e| store_failure(&e))?
+            .ok_or_else(gone)
+    };
+    // Anyone can send a made-up token. It must not cost a password hash.
+    let mailed = ctx
+        .verification
+        .check(token, TokenKind::PasswordReset)
+        .map_err(invalid)?;
+    // A deactivated account keeps the token and everything it signs in with,
+    // for a reactivation.
+    refuse(refuse_sign_in(ctx, text(&account(&mailed.email)?, "id")))?;
+    refuse(pwned_password_error(new_password))?;
+    let new_hash = json!(pylon_auth::password::hash_password(new_password));
+    // Again: a deactivation can come while the password is checked and
+    // hashed. The update below refuses one that comes later.
+    let row = account(&mailed.email)?;
     let user_id = text(&row, "id").to_string();
+    refuse(refuse_sign_in(ctx, &user_id))?;
+    if row["scimActive"] == false {
+        return Err(account_changed());
+    }
+    let consumed = ctx
+        .verification
+        .consume(token, TokenKind::PasswordReset)
+        .map_err(invalid)?;
     let claimed = claim_account_by_email_proof(ctx, &row).map_err(|e| store_failure(&e))?;
 
     let recovery = lock_email_claim(&user_id);
     // The address in the condition: an email change that finished in between
-    // moved the account to another inbox.
+    // moved the account to another inbox. The same for a deactivation.
+    let mut expected = json!({ "email": row["email"] });
+    if let Some(active) = row.get("scimActive") {
+        expected["scimActive"] = active.clone();
+    }
     match ctx.store.update_if_matches(
         entity,
         &user_id,
-        &json!({ "email": row["email"] }),
+        &expected,
         &json!({ "passwordHash": new_hash }),
     ) {
         Ok(true) => {}
-        Ok(false) => return Err(gone()),
+        Ok(false) => {
+            refuse(refuse_sign_in(ctx, &user_id))?;
+            return Err(gone());
+        }
         Err(e) => return Err(store_failure(&e)),
     }
     const NOT_FINISHED: &str =
         "The password changed, but other sign-ins may still work. Request a new reset link and try again.";
     let removed = revoke_credentials(ctx, &user_id, None)
         .map_err(|e| not_finished(&user_id, &e.message, NOT_FINISHED))?;
-    let voided_links = ctx
-        .verification
-        .revoke_for_email(&consumed.email)
+    let voided_links = void_mailed_sign_ins(ctx, &consumed.email)
         .map_err(|e| not_finished(&user_id, &e, NOT_FINISHED))?;
-    ctx.magic_codes.discard(&consumed.email);
     let session = create_session_if(
         ctx,
         &user_id,
@@ -395,7 +454,7 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
     clear_trust_cookie(ctx);
     merge_guest_into(
         ctx,
-        &user_id,
+        &session,
         GuestMerge::StartedBy(consumed.payload.as_deref()),
     );
     let sessions = claimed.sessions + removed.sessions;
@@ -407,7 +466,7 @@ fn complete_reset(ctx: &RouterContext, body: &str) -> Result<Response, Response>
     let connections = claimed.connections + removed.connections;
     let pending = claimed.pending_tokens + removed.pending_tokens + voided_links;
     ctx.audit.log(
-        audit(ctx, AuditAction::PasswordReset)
+        audit_sign_in(ctx, AuditAction::PasswordReset)
             .user(user_id.clone())
             .actor(user_id.clone())
             .meta("revoked_sessions", sessions.to_string())
@@ -563,7 +622,8 @@ fn check_proof(
     .map_err(|refused| method.with_method(refused))?;
     match method {
         FreshProof::Totp => {
-            let accepted = pylon_auth::totp::verify_now(&totp_secret(row)?, given)
+            let accepted = accept_totp_code(ctx, user_id, &totp_secret(row)?, given)
+                .map_err(|refused| method.with_method(refused))?
                 || use_backup_code(ctx, user_id, row, given)?;
             if !accepted {
                 return Err(method.refused(401, "INVALID_TOTP_CODE", "Wrong code"));
@@ -776,15 +836,6 @@ fn confirm_email_change(
         .map_err(|e| store_failure(&e))?
         .ok_or_else(gone)?;
     let old_email = row.get("email").cloned().unwrap_or(Value::Null);
-    let changed_meanwhile = || {
-        (
-            409,
-            json_error(
-                "ACCOUNT_CHANGED",
-                "The account changed at the same time. Sign in and try again.",
-            ),
-        )
-    };
     let updated = ctx
         .store
         .update_if_matches(
@@ -798,7 +849,7 @@ fn confirm_email_change(
         )
         .map_err(|e| (400, json_error(&e.code, &e.message)))?;
     if !updated {
-        return Err(changed_meanwhile());
+        return Err(account_changed());
     }
     // A password reset on another server may have ended this session before
     // the write. The account then goes back to the address that was reset.
@@ -814,10 +865,7 @@ fn confirm_email_change(
     }
     let old_address = old_email.as_str().unwrap_or("");
     end_sign_ins(ctx, user_id)
-        .and_then(|_| match old_address {
-            "" => Ok(0),
-            old => ctx.verification.revoke_for_email(old),
-        })
+        .and_then(|_| void_mailed_sign_ins(ctx, old_address))
         .map_err(|e| {
             not_finished(
                 user_id,
@@ -832,7 +880,7 @@ fn confirm_email_change(
         user_id,
         &[("email", &new_email_value), ("passwordHash", password_hash)],
     )?
-    .ok_or_else(changed_meanwhile)?;
+    .ok_or_else(account_changed)?;
     drop(change);
 
     accept_invites_for_verified_email(ctx, user_id, &new_email);
@@ -892,6 +940,55 @@ fn unsealed_secret(blob: &str) -> Result<Vec<u8>, Response> {
 
 fn totp_secret(row: &Value) -> Result<Vec<u8>, Response> {
     unsealed_secret(text(row, "totpSecret"))
+}
+
+/// Check a TOTP code of `secret` and use it up. `false`: wrong. A code works
+/// once for everything together, so somebody who saw the user type it cannot
+/// send it again.
+pub(super) fn accept_totp_code(
+    ctx: &RouterContext,
+    user_id: &str,
+    secret: &[u8],
+    code: &str,
+) -> Result<bool, Response> {
+    use pylon_auth::totp;
+    let now = crate::org_resync::now_secs();
+    let Some(step) = totp::matched_step(secret, code, now, 1) else {
+        return Ok(false);
+    };
+    let key = totp::used_step_key(user_id, secret, step);
+    match ctx.magic_codes.guard().use_once(&key, now) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err((
+            401,
+            json_error(
+                "INVALID_TOTP_CODE",
+                "This code was used already. Wait for the next code in your authenticator app.",
+            ),
+        )),
+        Err(e) => {
+            tracing::error!("[auth] recording a used TOTP code failed: {e}");
+            Err((
+                503,
+                json_error("TOTP_VERIFY_FAILED", "Could not check the code. Try again."),
+            ))
+        }
+    }
+}
+
+/// End the trust of every browser that passed an authenticator that is gone.
+fn forget_trusted_devices(ctx: &RouterContext, user_id: &str) -> Result<(), Response> {
+    ctx.trusted_devices
+        .revoke_all_for_user(user_id)
+        .map_err(|e| {
+            not_finished(
+                user_id,
+                &e,
+                "The authenticator app changed, but trusted browsers may still skip the code. Remove your trusted devices.",
+            )
+        })?;
+    clear_trust_cookie(ctx);
+    Ok(())
 }
 
 /// The answer when the secret or the backup codes changed between the check
@@ -990,7 +1087,8 @@ fn enroll_totp(
     let data: Value = serde_json::from_str(body).unwrap_or_default();
     if enabled {
         refuse(totp_rate_limited(ctx, &user_id))?;
-        if !pylon_auth::totp::verify_now(&totp_secret(&row)?, text(&data, "code").trim()) {
+        let code = text(&data, "code").trim();
+        if !accept_totp_code(ctx, &user_id, &totp_secret(&row)?, code)? {
             return Err((
                 401,
                 json_error(
@@ -1064,13 +1162,14 @@ fn enroll_totp(
 }
 
 /// If `code` comes from the pending secret of a re-enrollment, make that
-/// secret the user's.
+/// secret the user's and forget the browsers that passed the old one.
+/// Returns the new sealed secret.
 fn finish_re_enrollment(
     ctx: &RouterContext,
     user_id: &str,
     row: &Value,
     code: &str,
-) -> Result<bool, Response> {
+) -> Result<Option<String>, Response> {
     let pending = ctx.verification.pending_totp(user_id).map_err(|e| {
         tracing::error!("[auth] reading a pending TOTP secret failed: {e}");
         (
@@ -1079,11 +1178,11 @@ fn finish_re_enrollment(
         )
     })?;
     let Some(pending) = pending else {
-        return Ok(false);
+        return Ok(None);
     };
     let sealed = pending.sealed_secret();
-    if !pylon_auth::totp::verify_now(&unsealed_secret(sealed)?, code) {
-        return Ok(false);
+    if !accept_totp_code(ctx, user_id, &unsealed_secret(sealed)?, code)? {
+        return Ok(None);
     }
     let race = || totp_race("TOTP changed since this enrollment started. Start it again.");
     // The write below requires the same secret to be still there.
@@ -1099,10 +1198,12 @@ fn finish_re_enrollment(
         &json!({ "totpSecret": row["totpSecret"], "totpVerified": true }),
         &json!({ "totpSecret": sealed }),
     ) {
-        Ok(true) => Ok(true),
-        Ok(false) => Err(race()),
-        Err(e) => Err(store_failure(&e)),
+        Ok(true) => {}
+        Ok(false) => return Err(race()),
+        Err(e) => return Err(store_failure(&e)),
     }
+    forget_trusted_devices(ctx, user_id)?;
+    Ok(Some(sealed.to_string()))
 }
 
 /// `POST /api/auth/totp/verify` `{code, trust_device?}`
@@ -1132,7 +1233,8 @@ fn verify_totp(
 
     let enabled = totp_enabled(&row);
     let mut enrolled = false;
-    if pylon_auth::totp::verify_now(&secret, code) {
+    let mut sealed = row["totpSecret"].clone();
+    if accept_totp_code(ctx, &user_id, &secret, code)? {
         if !enabled {
             let stamped = ctx
                 .store
@@ -1152,10 +1254,17 @@ fn verify_totp(
             }
             enrolled = true;
         }
-    } else if enabled && finish_re_enrollment(ctx, &user_id, &row, code)? {
-        enrolled = true;
-    } else if !enabled || !use_backup_code(ctx, &user_id, &row, code)? {
-        return Err((401, json_error("INVALID_TOTP_CODE", "Wrong code")));
+    } else {
+        let replaced = match enabled {
+            true => finish_re_enrollment(ctx, &user_id, &row, code)?,
+            false => None,
+        };
+        if let Some(new_secret) = replaced {
+            sealed = json!(new_secret);
+            enrolled = true;
+        } else if !enabled || !use_backup_code(ctx, &user_id, &row, code)? {
+            return Err((401, json_error("INVALID_TOTP_CODE", "Wrong code")));
+        }
     }
     if enrolled {
         ctx.audit.log(
@@ -1186,6 +1295,11 @@ fn verify_totp(
             ctx.trusted_devices.revoke_by_id(&id);
             return Err(refused);
         }
+        // The same for whoever turned TOTP off or replaced the secret.
+        if user_row(ctx, &user_id)?.get("totpSecret") != Some(&sealed) {
+            ctx.trusted_devices.revoke_by_id(&id);
+            return Err(totp_race("TOTP changed at the same time. Try again."));
+        }
         ctx.add_response_header(
             "Set-Cookie",
             ctx.response_cookie_config().set_value_for(
@@ -1202,13 +1316,20 @@ fn verify_totp(
 }
 
 /// `POST /api/auth/totp/disable` `{code}`
+///
+/// Also ends the trust of every browser.
 fn disable_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
     let user_id = session_user(ctx, "TOTP disable requires a session")?;
     refuse(totp_rate_limited(ctx, &user_id))?;
     let data: Value = serde_json::from_str(body).unwrap_or_default();
     let row = user_row(ctx, &user_id)?;
     if !text(&row, "totpSecret").is_empty()
-        && !pylon_auth::totp::verify_now(&totp_secret(&row)?, text(&data, "code").trim())
+        && !accept_totp_code(
+            ctx,
+            &user_id,
+            &totp_secret(&row)?,
+            text(&data, "code").trim(),
+        )?
     {
         return Err((
             401,
@@ -1235,6 +1356,7 @@ fn disable_totp(ctx: &RouterContext, body: &str) -> Result<Response, Response> {
     if let Err(e) = ctx.verification.discard_pending_totp(&user_id) {
         tracing::warn!("[auth] voiding a pending TOTP secret failed: {e}");
     }
+    forget_trusted_devices(ctx, &user_id)?;
     ctx.audit.log(
         audit(ctx, AuditAction::TotpDisable)
             .user(user_id.clone())

@@ -41,7 +41,8 @@
 
 use std::sync::Arc;
 
-use pylon_realtime::{Holder, Shard, ShardAuth, SubscriberId};
+use pylon_realtime::wire::TransferNotice;
+use pylon_realtime::{Holder, Shard, ShardAuth, SubscriberId, TicketOrigin};
 
 use super::{validate_shard_id, WasmShardHost, WasmSim};
 use crate::shard_cluster::{self, RemoteOp, RemoteReply, Settle, ShardDirectory, Transfer};
@@ -222,6 +223,10 @@ struct TicketAuth {
     /// known to the shard, and in a row an older server wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holder: Option<Holder>,
+    /// Where the player's tickets began. Unknown in a row an older server
+    /// wrote.
+    #[serde(default)]
+    origin: Option<TicketOrigin>,
 }
 
 /// Whose connections get the ticket for `t`.
@@ -233,6 +238,47 @@ pub(super) fn holder_of(t: &Transfer) -> Option<Holder> {
             ..Default::default()
         })
     })
+}
+
+/// A ticket for the target, for the user the source knew. Empty when the
+/// server cannot renew the player's own (see
+/// [`crate::shard_tickets::renew`]).
+fn ticket_for(t: &Transfer) -> Transferred {
+    let auth: TicketAuth = serde_json::from_value(t.auth.clone()).unwrap_or_default();
+    Transferred {
+        shard: t.to_shard.clone(),
+        ticket: crate::shard_tickets::renew(
+            &t.to_shard,
+            &t.subscriber,
+            auth.user_id,
+            auth.claims,
+            auth.origin.unwrap_or(TicketOrigin {
+                first_iat: crate::shard_tickets::unix_now(),
+                ..Default::default()
+            }),
+            TICKET_TTL_SECS,
+        )
+        .unwrap_or_default(),
+    }
+}
+
+/// The transfer frame that takes the client of `t`'s player to `to`.
+fn notice(t: &Transfer, to: Transferred) -> TransferNotice {
+    let ticket = if to.ticket.is_empty() {
+        let auth: TicketAuth = serde_json::from_value(t.auth.clone()).unwrap_or_default();
+        crate::shard_tickets::stand_in(&t.to_shard, &t.subscriber, auth.origin.unwrap_or_default())
+    } else {
+        to.ticket
+    };
+    TransferNotice {
+        shard: to.shard,
+        ticket,
+    }
+}
+
+/// [`notice`] with a new ticket.
+pub(super) fn notice_for(t: &Transfer) -> TransferNotice {
+    notice(t, ticket_for(t))
 }
 
 fn new_transfer_id() -> String {
@@ -329,6 +375,7 @@ impl WasmShardHost {
                 user_id,
                 claims,
                 holder,
+                origin: auth.as_ref().map(crate::shard_tickets::origin_of),
             })
             .unwrap_or_default(),
             status: "out".into(),
@@ -475,15 +522,12 @@ impl WasmShardHost {
         sid: &SubscriberId,
         t: &Transfer,
     ) -> Transferred {
-        let done = self.ticket_for(t);
+        let done = ticket_for(t);
         if self.is_current(&t.from_shard, at) {
             source.hand_off(
                 sid,
                 holder_of(t).as_ref(),
-                &pylon_realtime::wire::TransferNotice {
-                    shard: done.shard.clone(),
-                    ticket: done.ticket.clone(),
-                },
+                &notice(t, done.clone()),
                 std::time::Duration::from_secs(TICKET_TTL_SECS),
             );
             tracing::info!(
@@ -1075,14 +1119,10 @@ impl WasmShardHost {
             if left == 0 {
                 continue;
             }
-            let done = self.ticket_for(t);
             shard.remember_move(
                 &SubscriberId::new(t.subscriber.as_str()),
                 holder_of(t).as_ref(),
-                &pylon_realtime::wire::TransferNotice {
-                    shard: done.shard,
-                    ticket: done.ticket,
-                },
+                &notice_for(t),
                 std::time::Duration::from_secs(left),
                 crate::shard_tickets::unix_now().saturating_sub(age),
             );
@@ -1298,21 +1338,6 @@ impl WasmShardHost {
         }
     }
 
-    /// A ticket for the target, for the user the source knew.
-    pub(super) fn ticket_for(&self, t: &Transfer) -> Transferred {
-        let auth: TicketAuth = serde_json::from_value(t.auth.clone()).unwrap_or_default();
-        Transferred {
-            shard: t.to_shard.clone(),
-            ticket: crate::shard_tickets::mint(
-                &t.to_shard,
-                &t.subscriber,
-                auth.user_id,
-                auth.claims,
-                Some(TICKET_TTL_SECS),
-            ),
-        }
-    }
-
     /// Keep a player no shard would take back, and no directory row holds,
     /// so the sweep offers it to the source again.
     fn strand(&self, t: &Transfer, at: Instance, why: &str) {
@@ -1443,6 +1468,7 @@ fn arrival_auth(t: &Transfer) -> ShardAuth {
             exp: crate::shard_tickets::unix_now() + TICKET_TTL_SECS,
             iat: crate::shard_tickets::unix_now(),
             claims: auth.claims,
+            origin: auth.origin.unwrap_or_default(),
         }),
         ..Default::default()
     }
@@ -1583,6 +1609,40 @@ mod tests {
             "x": 0, "hp": hp, "buffs": [], "cooldowns": {}
         }))
         .unwrap()
+    }
+
+    /// Clients drop an expired ticket and ask their ticket function; clients
+    /// up to 0.22.110 use any other one, also an empty one, and stop when the
+    /// target refuses it.
+    #[test]
+    fn a_player_whose_ticket_cannot_be_renewed_gets_an_expired_one() {
+        let moved = |origin: serde_json::Value| Transfer {
+            id: "t".into(),
+            subscriber: "p1".into(),
+            from_shard: "west".into(),
+            to_shard: "east".into(),
+            state: vec![],
+            auth: serde_json::json!({ "user_id": "u1", "origin": origin }),
+            status: "out".into(),
+        };
+        let now = crate::shard_tickets::unix_now();
+        let ticket = |t: &Transfer| {
+            let notice = notice_for(t);
+            assert_eq!(notice.shard, "east");
+            notice.ticket
+        };
+        let fresh = ticket(&moved(serde_json::json!({ "first_iat": now })));
+        assert_eq!(crate::shard_tickets::verify(&fresh).unwrap().sid, "p1");
+        let old = moved(serde_json::json!({ "first_iat": 1 }));
+        assert_eq!(
+            crate::shard_tickets::verify(&ticket(&old)).unwrap_err(),
+            pylon_realtime::TicketError::Expired
+        );
+        // The function that asked for the move sees that there is none.
+        assert_eq!(ticket_for(&old).ticket, "");
+        // A player that began with a session connects with it.
+        let by_session = moved(serde_json::json!({ "first_iat": 1, "by_session": true }));
+        assert_eq!(ticket(&by_session), "");
     }
 
     /// Each kind of step whose commit was unknown is settled from its row,

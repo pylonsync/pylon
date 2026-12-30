@@ -8,14 +8,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::org_sso::DomainConflictError;
+use pylon_auth::org_sso::{DomainConflictError, SsoStoreError};
 use pylon_auth::saml::{SamlConfig, SamlStateRecord, SamlStore, SAML_STATE_TTL_SECS};
 use rusqlite::Connection;
+
+use crate::sso_domain_claims;
 
 const SQLITE_CONFIG: &str = "_pylon_org_saml";
 const SQLITE_STATE: &str = "_pylon_org_saml_state";
 const PG_CONFIG: &str = "_pylon_org_saml";
 const PG_STATE: &str = "_pylon_org_saml_state";
+
+fn storage(e: rusqlite::Error) -> SsoStoreError {
+    SsoStoreError::Storage(e.to_string())
+}
 
 // ---------------------------------------------------------------------------
 // SQLite
@@ -93,48 +99,27 @@ impl SamlStore for SqliteSamlBackend {
             .ok()
     }
 
-    fn upsert(&self, config: SamlConfig) -> Result<(), DomainConflictError> {
-        let c = self.conn.lock().map_err(|_| DomainConflictError {
-            domain: String::new(),
-            claimed_by: String::new(),
-        })?;
-        // Conflict check: any other org claiming a requested domain
-        // wins iff it was there first; we reject this upsert.
-        let mut stmt = c
-            .prepare(&format!(
-                "SELECT org_id, email_domains_json FROM {SQLITE_CONFIG} WHERE org_id != ?1"
-            ))
-            .map_err(|_| DomainConflictError {
-                domain: String::new(),
-                claimed_by: String::new(),
-            })?;
-        let rows = stmt
-            .query_map(rusqlite::params![config.org_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|_| DomainConflictError {
-                domain: String::new(),
-                claimed_by: String::new(),
-            })?;
-        let lower_requested: Vec<String> = config
-            .email_domains
-            .iter()
-            .map(|d| d.to_ascii_lowercase())
-            .collect();
-        for row in rows.flatten() {
-            let other: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
-            for od in other.iter().map(|s| s.to_ascii_lowercase()) {
-                if lower_requested.contains(&od) {
-                    return Err(DomainConflictError {
-                        domain: od,
-                        claimed_by: row.0,
-                    });
-                }
-            }
-        }
-        drop(stmt);
+    fn upsert_releasing(
+        &self,
+        config: SamlConfig,
+        release: &[DomainConflictError],
+    ) -> Result<(), SsoStoreError> {
+        let mut c = self
+            .conn
+            .lock()
+            .map_err(|_| SsoStoreError::Storage("the store is unusable".into()))?;
+        let tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        sso_domain_claims::settle_sqlite(
+            &tx,
+            SQLITE_CONFIG,
+            &config.org_id,
+            &config.email_domains,
+            release,
+        )?;
         let domains = serde_json::to_string(&config.email_domains).unwrap_or_else(|_| "[]".into());
-        let _ = c.execute(
+        tx.execute(
             &format!(
                 "INSERT INTO {SQLITE_CONFIG}
                    (org_id, idp_entity_id, idp_sso_url, idp_x509_cert_pem,
@@ -163,40 +148,26 @@ impl SamlStore for SqliteSamlBackend {
                 config.created_at as i64,
                 config.updated_at as i64,
             ],
-        );
-        Ok(())
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
     }
 
-    fn delete(&self, org_id: &str) -> bool {
-        let Ok(c) = self.conn.lock() else {
-            return false;
-        };
+    fn delete(&self, org_id: &str) -> Result<bool, String> {
+        let c = self.conn.lock().map_err(|_| "the store is unusable")?;
         c.execute(
             &format!("DELETE FROM {SQLITE_CONFIG} WHERE org_id = ?1"),
             rusqlite::params![org_id],
         )
         .map(|n| n > 0)
-        .unwrap_or(false)
+        .map_err(|e| e.to_string())
     }
 
     fn find_by_email_domain(&self, domain: &str) -> Option<String> {
         let c = self.conn.lock().ok()?;
-        let lower = domain.to_ascii_lowercase();
-        let mut stmt = c
-            .prepare(&format!(
-                "SELECT org_id, email_domains_json FROM {SQLITE_CONFIG}"
-            ))
-            .ok()?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .ok()?;
-        for row in rows.flatten() {
-            let domains: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
-            if domains.iter().any(|d| d.eq_ignore_ascii_case(&lower)) {
-                return Some(row.0);
-            }
-        }
-        None
+        sso_domain_claims::find_sqlite(&c, SQLITE_CONFIG, domain)
+            .map_err(|e| tracing::warn!("[saml] domain lookup failed: {e}"))
+            .ok()?
     }
 
     fn save_state(&self, record: SamlStateRecord) {
@@ -360,46 +331,28 @@ mod pg {
             }
         }
 
-        fn upsert(&self, config: SamlConfig) -> Result<(), DomainConflictError> {
-            let rows = self
-                .conn
-                .with_client(|c| {
-                    c.query(
-                        &format!(
-                            "SELECT org_id, email_domains_json FROM {PG_CONFIG} WHERE org_id != $1"
-                        ),
-                        &[&config.org_id],
-                    )
-                })
-                .map_err(|e| {
-                    tracing::warn!("[pg] saml upsert conflict-check failed: {e}");
-                    DomainConflictError {
-                        domain: String::new(),
-                        claimed_by: String::new(),
-                    }
-                })?;
-            let lower_requested: Vec<String> = config
-                .email_domains
-                .iter()
-                .map(|d| d.to_ascii_lowercase())
-                .collect();
-            for r in rows {
-                let other_org: String = r.get(0);
-                let other_json: String = r.get(1);
-                let other: Vec<String> = serde_json::from_str(&other_json).unwrap_or_default();
-                for od in other.iter().map(|s| s.to_ascii_lowercase()) {
-                    if lower_requested.contains(&od) {
-                        return Err(DomainConflictError {
-                            domain: od,
-                            claimed_by: other_org,
-                        });
-                    }
-                }
-            }
+        fn upsert_releasing(
+            &self,
+            config: SamlConfig,
+            release: &[DomainConflictError],
+        ) -> Result<(), SsoStoreError> {
             let domains =
                 serde_json::to_string(&config.email_domains).unwrap_or_else(|_| "[]".into());
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
+            let outcome = self.conn.with_client(|c| {
+                let mut tx = c
+                    .build_transaction()
+                    .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                    .start()?;
+                if let Err(conflict) = sso_domain_claims::settle_pg(
+                    &mut tx,
+                    PG_CONFIG,
+                    &config.org_id,
+                    &config.email_domains,
+                    release,
+                )? {
+                    return Ok(Err(conflict));
+                }
+                tx.execute(
                     &format!(
                         "INSERT INTO {PG_CONFIG}
                            (org_id, idp_entity_id, idp_sso_url, idp_x509_cert_pem,
@@ -428,51 +381,33 @@ mod pg {
                         &(config.created_at as i64),
                         &(config.updated_at as i64),
                     ],
-                )
-            }) {
-                tracing::warn!("[pg] saml upsert failed: {e}");
+                )?;
+                tx.commit()?;
+                Ok(Ok(()))
+            });
+            match outcome {
+                Ok(saved) => saved.map_err(SsoStoreError::DomainClaimed),
+                Err(e) => Err(SsoStoreError::Storage(e.to_string())),
             }
-            Ok(())
         }
 
-        fn delete(&self, org_id: &str) -> bool {
-            match self.conn.with_client(|c| {
-                c.execute(
-                    &format!("DELETE FROM {PG_CONFIG} WHERE org_id = $1"),
-                    &[&org_id],
-                )
-            }) {
-                Ok(n) => n > 0,
-                Err(e) => {
-                    tracing::warn!("[pg] saml delete failed: {e}");
-                    false
-                }
-            }
+        fn delete(&self, org_id: &str) -> Result<bool, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        &format!("DELETE FROM {PG_CONFIG} WHERE org_id = $1"),
+                        &[&org_id],
+                    )
+                })
+                .map(|n| n > 0)
+                .map_err(|e| e.to_string())
         }
 
         fn find_by_email_domain(&self, domain: &str) -> Option<String> {
-            let lower = domain.to_ascii_lowercase();
-            let rows = match self.conn.with_client(|c| {
-                c.query(
-                    &format!("SELECT org_id, email_domains_json FROM {PG_CONFIG}"),
-                    &[],
-                )
-            }) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::warn!("[pg] saml domain lookup failed: {e}");
-                    return None;
-                }
-            };
-            for r in rows {
-                let domains_json: String = r.get(1);
-                let domains: Vec<String> = serde_json::from_str(&domains_json).unwrap_or_default();
-                if domains.iter().any(|d| d.eq_ignore_ascii_case(&lower)) {
-                    let oid: String = r.get(0);
-                    return Some(oid);
-                }
-            }
-            None
+            self.conn
+                .with_client(|c| sso_domain_claims::find_pg(c, PG_CONFIG, domain))
+                .map_err(|e| tracing::warn!("[pg] saml domain lookup failed: {e}"))
+                .ok()?
         }
 
         fn save_state(&self, record: SamlStateRecord) {
@@ -623,7 +558,7 @@ mod tests {
         let mut updated = cfg("acme", vec!["new.com"]);
         updated.idp_sso_url = "https://acme.okta.com/sso2".into();
         updated.updated_at = 200;
-        s.upsert(updated);
+        s.upsert(updated).unwrap();
         let got = s.get("acme").unwrap();
         assert_eq!(got.idp_sso_url, "https://acme.okta.com/sso2");
         assert_eq!(got.email_domains, vec!["new.com".to_string()]);
@@ -647,9 +582,9 @@ mod tests {
     fn delete_removes_row() {
         let s = store();
         s.upsert(cfg("acme", vec![])).unwrap();
-        assert!(s.delete("acme"));
+        assert_eq!(s.delete("acme"), Ok(true));
         assert!(s.get("acme").is_none());
-        assert!(!s.delete("acme"));
+        assert_eq!(s.delete("acme"), Ok(false));
     }
 
     #[test]

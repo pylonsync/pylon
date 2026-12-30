@@ -148,7 +148,7 @@ names: then a provider can read only a variable in that list.
 | `ANTHROPIC_API_KEY`          | Used when provider is anthropic.                          |
 | `OPENAI_API_KEY`             | Used when provider is openai.                             |
 | `PYLON_LLM_BASE_URL`         | Host for the env provider (Together, Groq, local proxy). Pylon appends `/v1/messages` or `/v1/chat/completions`. To set the full path, declare the provider in `llm({ providers })`. |
-| `PYLON_LLM_MAX_TOKENS_CAP`   | Cap applied to `max_tokens` on every request.             |
+| `PYLON_LLM_MAX_TOKENS_CAP`   | Cap applied to `max_tokens` on every request. Unset: `/api/llm/complete` calls from clients are capped at 4096, and `ctx.llm` has no cap. |
 | `PYLON_LLM_TIMEOUT_SECS`     | Seconds one model call can take. Default 120, at most 86400. |
 | `PYLON_LLM_KEY_ENVS`         | Comma-separated env var names that `llm({ providers })` may read keys from. Unset: any name not reserved. |
 | `PYLON_AI_MODELS_ALLOWED`    | Comma-separated allowlist for caller-supplied `model`. Merged with manifest `llm({ allowedModels })`. |

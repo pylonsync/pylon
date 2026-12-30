@@ -128,4 +128,10 @@ public enum StorageKeys {
     public static func token(appName: String = "default") -> String {
         appName == "default" ? "pylon_token" : "pylon:\(appName):token"
     }
+
+    /// Who the server last said the stored token belongs to. Matches the
+    /// TS key.
+    public static func identity(appName: String = "default") -> String {
+        appName == "default" ? "pylon_identity" : "pylon:\(appName):identity"
+    }
 }

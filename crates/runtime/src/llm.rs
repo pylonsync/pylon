@@ -18,7 +18,7 @@
 //! all real provider calls; this module fixes that.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -751,6 +751,10 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
+/// The most output tokens of one `/api/llm/complete` call when the app set no
+/// cap. `PYLON_LLM_MAX_TOKENS_CAP` changes it.
+pub const CLIENT_MAX_TOKENS: u32 = 4096;
+
 impl LlmClient {
     /// Build a client from environment + optional manifest defaults.
     /// Returns None when no provider + key is configured. The manifest
@@ -866,6 +870,7 @@ impl LlmClient {
             .map(|m| m.allowed_models.clone())
             .unwrap_or_default();
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             // Separate connect timeout (10s) catches TLS handshake stalls
             // without holding the worker thread for the full read budget.
             // The read timeout caps total round-trip for the
@@ -901,6 +906,16 @@ impl LlmClient {
         &self.inner.manifest_allowed
     }
 
+    /// Lower `max_tokens` of a request that a client sent to
+    /// [`CLIENT_MAX_TOKENS`], unless the app set a cap of its own, which
+    /// applies to every request.
+    pub fn limit_client_request(&self, req: &mut LlmCompleteRequest) {
+        if self.inner.max_tokens_cap.is_none() {
+            let wanted = req.max_tokens.unwrap_or(CLIENT_MAX_TOKENS);
+            req.max_tokens = Some(wanted.min(CLIENT_MAX_TOKENS));
+        }
+    }
+
     /// Returns the configured max_tokens cap. None = no manifest /
     /// env cap (callers can still request any value, subject to the
     /// provider's own limits).
@@ -914,6 +929,7 @@ impl LlmClient {
         default_model: impl Into<String>,
     ) -> Self {
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout(call_timeout())
             .build();
@@ -1063,11 +1079,9 @@ impl LlmClient {
             .set("anthropic-version", "2023-06-01")
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(map_ureq_err)?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| LlmError {
-            code: "INVALID_RESPONSE".into(),
-            message: format!("Failed to parse provider response: {e}"),
-        })?;
+            .map_err(map_ureq_err)
+            .and_then(refuse_redirect)?;
+        let parsed = read_json(resp, MAX_REPLY_BYTES)?;
         parse_anthropic_message(parsed)
     }
 
@@ -1089,7 +1103,8 @@ impl LlmClient {
             .set("content-type", "application/json")
             .set("accept", "text/event-stream")
             .send_json(body)
-            .map_err(map_ureq_err)?;
+            .map_err(map_ureq_err)
+            .and_then(refuse_redirect)?;
 
         let mut model = req.model.clone().unwrap_or_default();
         let mut content: Vec<ContentBlock> = Vec::new();
@@ -1105,20 +1120,11 @@ impl LlmClient {
         }
         let mut open = OpenBlock::None;
 
-        let reader = BufReader::new(resp.into_reader());
-        for line in reader.lines() {
+        for line in reply_lines(resp.into_reader()) {
             if cancel.load(Ordering::SeqCst) {
                 return Err(cancelled_error());
             }
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    return Err(LlmError {
-                        code: "STREAM_READ_FAILED".into(),
-                        message: format!("Read failed mid-stream: {e}"),
-                    });
-                }
-            };
+            let line = line?;
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with("event:") || trimmed.starts_with(':') {
                 continue;
@@ -1135,6 +1141,9 @@ impl LlmClient {
                 Err(_) => continue,
             };
             let event_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if event_type == "content_block_start" && content.len() >= MAX_CONTENT_BLOCKS {
+                return Err(too_many("content blocks", MAX_CONTENT_BLOCKS));
+            }
             match event_type {
                 "message_start" => {
                     if let Some(m) = value
@@ -1280,11 +1289,9 @@ impl LlmClient {
             .set("Authorization", &format!("Bearer {key}"))
             .set("Content-Type", "application/json")
             .send_json(body)
-            .map_err(map_ureq_err)?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| LlmError {
-            code: "INVALID_RESPONSE".into(),
-            message: format!("Failed to parse provider response: {e}"),
-        })?;
+            .map_err(map_ureq_err)
+            .and_then(refuse_redirect)?;
+        let parsed = read_json(resp, MAX_REPLY_BYTES)?;
         parse_openai_completion(parsed, thoughts)
     }
 
@@ -1305,7 +1312,8 @@ impl LlmClient {
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream")
             .send_json(body)
-            .map_err(map_ureq_err)?;
+            .map_err(map_ureq_err)
+            .and_then(refuse_redirect)?;
 
         let mut model = req.model.clone().unwrap_or_default();
         let mut split = ThoughtSplitter::new(req.thoughts == Some(true));
@@ -1318,15 +1326,11 @@ impl LlmClient {
         // last frame.
         let mut usage = LlmUsage::default();
 
-        let reader = BufReader::new(resp.into_reader());
-        for line in reader.lines() {
+        for line in reply_lines(resp.into_reader()) {
             if cancel.load(Ordering::SeqCst) {
                 return Err(cancelled_error());
             }
-            let line = line.map_err(|e| LlmError {
-                code: "STREAM_READ_FAILED".into(),
-                message: format!("Read failed mid-stream: {e}"),
-            })?;
+            let line = line?;
             let trimmed = line.trim();
             let data = match trimmed.strip_prefix("data:") {
                 Some(d) => d.trim(),
@@ -1363,6 +1367,9 @@ impl LlmClient {
                         for tc in tcs {
                             let idx =
                                 tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            if idx >= MAX_TOOL_CALLS {
+                                return Err(too_many("tool calls", MAX_TOOL_CALLS));
+                            }
                             while tool_calls.len() <= idx {
                                 tool_calls.push((
                                     String::new(),
@@ -2041,7 +2048,12 @@ fn cancelled_error() -> LlmError {
 fn map_ureq_err(err: ureq::Error) -> LlmError {
     match err {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
+            let mut bytes = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(MAX_ERROR_BODY_BYTES as u64)
+                .read_to_end(&mut bytes);
+            let body = String::from_utf8_lossy(&bytes);
             LlmError {
                 code: format!("PROVIDER_HTTP_{code}"),
                 // Codex P1-M: callers see the redacted, truncated body
@@ -2064,63 +2076,151 @@ fn map_ureq_err(err: ureq::Error) -> LlmError {
     }
 }
 
-/// Provider error bodies + transport errors sometimes echo back
-/// fragments of headers / request bodies. Strip anything that looks
-/// like an api_key before the error reaches a client.
-///
-/// Covers Anthropic (`sk-ant-`), OpenAI legacy (`sk-`), OpenAI
-/// project keys (`sk-proj-`), Together/Groq/Perplexity (custom
-/// patterns), and Bearer header echoes.
+/// The start of a provider error, without API keys. An error can repeat parts
+/// of the request, so a word that starts like a key and an `Authorization`
+/// value become `<redacted>`.
 fn redact_body(body: &str) -> String {
-    let mut out = body.to_string();
-    // Common API-key prefixes. Order matters: longest first so
-    // `sk-` doesn't eat the prefix of `sk-ant-` before the more
-    // specific match fires.
-    for prefix in [
-        "sk-ant-api03-",
-        "sk-ant-",
-        "sk-proj-",
-        "tgp_v1_", // Together
-        "gsk_",    // Groq
-        "pplx-",   // Perplexity
-        "sk-",
-    ] {
-        while let Some(start) = out.find(prefix) {
-            let after = &out[start..];
-            // End at first whitespace/quote/comma/closing brace.
-            let end_rel = after
-                .find(|c: char| {
-                    c.is_whitespace() || c == '"' || c == ',' || c == '}' || c == ']' || c == '\''
-                })
-                .unwrap_or(after.len());
-            let absolute_end = start + end_rel;
-            out.replace_range(start..absolute_end, "<redacted>");
+    const KEY_PREFIXES: [&str; 5] = ["sk-", "tgp_v1_", "gsk_", "pplx-", "xai-"];
+    const BEARER: &str = "authorization: bearer ";
+    const LIMIT: usize = 1024;
+
+    let ends_key = |c: char| c.is_whitespace() || matches!(c, '"' | ',' | '}' | ']' | '\'');
+    let ends_header = |c: char| c.is_whitespace() || matches!(c, '"' | ',');
+
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        // Longer than the limit is cut below.
+        if out.len() > LIMIT {
+            break;
+        }
+        let is_bearer = rest
+            .get(..BEARER.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(BEARER));
+        if is_bearer {
+            let (head, value) = rest.split_at(BEARER.len());
+            out.push_str(head);
+            out.push_str("<redacted>");
+            rest = &value[value.find(ends_header).unwrap_or(value.len())..];
+        } else if KEY_PREFIXES.iter().any(|p| rest.starts_with(p)) {
+            out.push_str("<redacted>");
+            rest = &rest[rest.find(ends_key).unwrap_or(rest.len())..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
         }
     }
-    // Strip `Authorization: Bearer <anything>` patterns (case-insensitive
-    // best-effort — the redaction above already catches typical key
-    // prefixes; this is a belt-and-suspenders pass).
-    let lower = out.to_lowercase();
-    if let Some(pos) = lower.find("authorization: bearer ") {
-        let value_start = pos + "authorization: bearer ".len();
-        let after = &out[value_start..];
-        let end_rel = after
-            .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
-            .unwrap_or(after.len());
-        out.replace_range(value_start..value_start + end_rel, "<redacted>");
-    }
-    // UTF-8 safe truncation — `String::truncate(n)` panics if n falls
-    // mid-codepoint. Step back to the previous char boundary instead.
-    const LIMIT: usize = 1024;
     if out.len() > LIMIT {
         let mut cut = LIMIT;
-        while cut > 0 && !out.is_char_boundary(cut) {
+        while !out.is_char_boundary(cut) {
             cut -= 1;
         }
         out.truncate(cut);
         out.push_str("...");
     }
     out
+}
+
+/// A redirect is an error. Following it sends the request to a host that the
+/// app did not configure.
+fn refuse_redirect(resp: ureq::Response) -> Result<ureq::Response, LlmError> {
+    if !(300..400).contains(&resp.status()) {
+        return Ok(resp);
+    }
+    Err(LlmError {
+        code: format!("PROVIDER_HTTP_{}", resp.status()),
+        message: "The provider answered with a redirect. Set the base URL to the final address."
+            .into(),
+    })
+}
+
+/// The most bytes of a complete JSON reply.
+const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+/// The most bytes of a streamed reply. Each token arrives in its own event of
+/// a few hundred bytes, so this is larger than the text it carries.
+const MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
+/// The most bytes of one line of a streamed reply.
+const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// The most tool calls in one streamed reply.
+const MAX_TOOL_CALLS: usize = 128;
+/// The most content blocks in one streamed reply.
+const MAX_CONTENT_BLOCKS: usize = 2 * MAX_TOOL_CALLS;
+/// The JSON size of one embedding: 4096 numbers of up to 32 characters.
+const MAX_EMBEDDING_BYTES: usize = 128 * 1024;
+/// How much of an error body is read.
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+fn too_many(what: &str, max: usize) -> LlmError {
+    LlmError {
+        code: "INVALID_RESPONSE".into(),
+        message: format!("The provider sent more than {max} {what} in one reply."),
+    }
+}
+
+fn reply_too_large(what: &str, max: usize) -> LlmError {
+    LlmError {
+        code: "PROVIDER_REPLY_TOO_LARGE".into(),
+        message: format!("The {what} is larger than {} MB.", max / (1024 * 1024)),
+    }
+}
+
+/// Read a JSON reply of at most `max` bytes.
+fn read_json(resp: ureq::Response, max: usize) -> Result<serde_json::Value, LlmError> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| LlmError {
+            code: "INVALID_RESPONSE".into(),
+            message: format!("Failed to read provider response: {e}"),
+        })?;
+    if bytes.len() > max {
+        return Err(reply_too_large("provider reply", max));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| LlmError {
+        code: "INVALID_RESPONSE".into(),
+        message: format!("Failed to parse provider response: {e}"),
+    })
+}
+
+/// The lines of a streamed reply, within [`MAX_STREAM_LINE_BYTES`] and
+/// [`MAX_STREAM_BYTES`]. Ends after the first error.
+fn reply_lines(reader: impl Read) -> impl Iterator<Item = Result<String, LlmError>> {
+    let mut reader = BufReader::new(reader);
+    let mut total = 0usize;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let read_failed = |e: String| LlmError {
+            code: "STREAM_READ_FAILED".into(),
+            message: format!("Read failed mid-stream: {e}"),
+        };
+        let mut line = Vec::new();
+        let result = (&mut reader)
+            .take(MAX_STREAM_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line);
+        let result = match result {
+            Ok(0) => return None,
+            Ok(n) => {
+                total += n;
+                if n > MAX_STREAM_LINE_BYTES {
+                    Err(reply_too_large(
+                        "line of the provider reply",
+                        MAX_STREAM_LINE_BYTES,
+                    ))
+                } else if total > MAX_STREAM_BYTES {
+                    Err(reply_too_large("provider reply", MAX_STREAM_BYTES))
+                } else {
+                    String::from_utf8(line).map_err(|e| read_failed(e.to_string()))
+                }
+            }
+            Err(e) => Err(read_failed(e.to_string())),
+        };
+        done = result.is_err();
+        Some(result)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,6 +2349,7 @@ impl EmbeddingsClient {
             );
         }
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build();
@@ -2309,11 +2410,12 @@ impl EmbeddingsClient {
             .set("authorization", &format!("Bearer {}", self.inner.api_key))
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(map_ureq_err)?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| LlmError {
-            code: "INVALID_RESPONSE".into(),
-            message: format!("Failed to parse embeddings response: {e}"),
-        })?;
+            .map_err(map_ureq_err)
+            .and_then(refuse_redirect)?;
+        let parsed = read_json(
+            resp,
+            MAX_REPLY_BYTES.max(req.input.len() * MAX_EMBEDDING_BYTES),
+        )?;
         parse_embed_response(&parsed, req.input.len(), &model)
     }
 }
@@ -3374,6 +3476,23 @@ mod tests {
             None => requested,
         };
         assert_eq!(capped, 8000);
+        // The app's cap replaces the one for clients.
+        let mut from_client = req.clone();
+        client.limit_client_request(&mut from_client);
+        assert_eq!(from_client.max_tokens, Some(200_000));
+    }
+
+    #[test]
+    fn a_client_request_has_a_cap_when_the_app_sets_none() {
+        let client = LlmClient::new(LlmProvider::Anthropic, "test", "claude-test");
+        for (sent, used) in [(Some(200_000), 4096), (Some(100), 100), (None, 4096)] {
+            let mut req = LlmCompleteRequest {
+                max_tokens: sent,
+                ..Default::default()
+            };
+            client.limit_client_request(&mut req);
+            assert_eq!(req.max_tokens, Some(used));
+        }
     }
 
     #[test]
@@ -3707,6 +3826,14 @@ mod tests {
     /// A provider that answers one request with `sse` and reports the
     /// request body it read.
     fn canned_anthropic_stream(sse: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        canned_reply(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+        ))
+    }
+
+    /// A provider that answers one request with `reply` and reports the
+    /// request body it read.
+    fn canned_reply(reply: String) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3734,12 +3861,100 @@ mod tests {
             }
             let _ =
                 tx.send(String::from_utf8_lossy(&got[head_end..head_end + length]).into_owned());
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
-            );
-            sock.write_all(reply.as_bytes()).unwrap();
+            // The client may stop reading a reply that is too large.
+            let _ = sock.write_all(reply.as_bytes());
         });
         (base, rx)
+    }
+
+    #[test]
+    fn a_redirect_from_the_provider_is_an_error() {
+        let (elsewhere, reached) = canned_reply("HTTP/1.1 200 OK\r\n\r\n{}".into());
+        let redirect = |status: &str| {
+            canned_reply(format!(
+                "HTTP/1.1 {status}\r\nlocation: {elsewhere}/v1/messages\r\ncontent-length: 0\r\n\r\n"
+            ))
+        };
+        for (status, code) in [
+            ("302 Found", "PROVIDER_HTTP_302"),
+            ("307 Temporary Redirect", "PROVIDER_HTTP_307"),
+        ] {
+            let mut client = LlmClient::new(LlmProvider::Anthropic, "secret", "m");
+            let (base, _request) = redirect(status);
+            Arc::get_mut(&mut client.inner).unwrap().default = Some(Endpoint::from_env_parts(
+                LlmProvider::Anthropic,
+                "secret".into(),
+                Some(&base),
+            ));
+            let err = client.complete(hi("m")).unwrap_err();
+            assert_eq!(err.code, code);
+        }
+        assert!(reached.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_streamed_reply_has_a_limit_on_tool_calls() {
+        let (base, _request) = canned_reply(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":4000000000,\"id\":\"a\"}]}}]}\n\n".into(),
+        );
+        let mut client = LlmClient::new(LlmProvider::Openai, "k", "m");
+        Arc::get_mut(&mut client.inner).unwrap().default = Some(Endpoint::from_env_parts(
+            LlmProvider::Openai,
+            "k".into(),
+            Some(&base),
+        ));
+        let err = client.stream(hi("m"), &mut |_| {}).unwrap_err();
+        assert_eq!(err.code, "INVALID_RESPONSE");
+        assert!(err.message.contains("128 tool calls"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_reply_has_a_size_limit() {
+        let mut lines = reply_lines(std::io::repeat(b'a'));
+        assert_eq!(
+            lines.next().unwrap().unwrap_err().code,
+            "PROVIDER_REPLY_TOO_LARGE"
+        );
+        assert!(lines.next().is_none());
+
+        struct Megabytes;
+        impl Read for Megabytes {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // One line break in each read.
+                buf.fill(b'a');
+                buf[0] = b'\n';
+                Ok(buf.len())
+            }
+        }
+        let last = reply_lines(Megabytes).last().unwrap();
+        assert_eq!(last.unwrap_err().code, "PROVIDER_REPLY_TOO_LARGE");
+
+        let (base, _request) = canned_reply(format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[\"{}\"]",
+            "a".repeat(2000)
+        ));
+        let resp = ureq::get(&base).call().unwrap();
+        assert_eq!(
+            read_json(resp, 1000).unwrap_err().code,
+            "PROVIDER_REPLY_TOO_LARGE"
+        );
+    }
+
+    #[test]
+    fn an_error_body_is_read_in_one_pass() {
+        // Lowercasing this letter changes its length.
+        let shifted = format!("{}Authorization: Bearer secret-value, more", "İ".repeat(20));
+        let redacted = redact_body(&shifted);
+        assert!(!redacted.contains("secret-value"));
+        assert!(redacted.ends_with(", more"));
+        assert_eq!(
+            redact_body("a sk-ant-api03-x sk-y"),
+            "a <redacted> <redacted>"
+        );
+
+        let started = std::time::Instant::now();
+        assert!(redact_body(&"sk-a ".repeat(200_000)).ends_with("..."));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

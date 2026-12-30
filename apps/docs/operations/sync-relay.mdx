@@ -40,7 +40,7 @@ PYLON_SYNC_RELAY_SECRET=<same value as PYLON_RELAY_SECRET>
 # optional:
 PYLON_SYNC_RELAY_APP=<app id>            # default: PYLON_PROJECT_ID, then the manifest name
 PYLON_SYNC_RELAY_PUBLIC_WS_URL=<wss url> # default: derived from the relay URL
-PYLON_SYNC_RELAY_TOKEN_TTL_SECS=900      # relay auth blob lifetime
+PYLON_SYNC_RELAY_TOKEN_TTL_SECS=900      # relay auth blob lifetime, 900 at most
 ```
 
 With both set, and when the relay can run the app's read rules (see [Limits](#limits)), the machine does three things:
@@ -57,6 +57,8 @@ init({ baseUrl, relay: true });
 
 That is the whole client change (TS and Swift both take `relay: true`). Before each socket attempt, the engine fetches a fresh token from `/api/sync/relay-token` and dials the relay with that token and its current cursor. The DO replays the ring tail past that cursor before sending live frames. Everything else (pull, push, mutations, auth) still talks to `baseUrl`. When `/api/sync/relay-token` answers 404 (no relay is configured, or the relay cannot run the app's read rules), the engine connects to the server's own socket instead and keeps using it until the page reloads. Other errors are retried against the relay.
 
+A caller that signs in with an API key also gets 404, because the relay cannot check a key's scopes or its revocation. The TypeScript and Swift clients then use the server's own socket. The C# client reports the 404 as an error: do not set `UseRelay` for a client that uses an API key.
+
 ## Security model
 
 - The subscriber's identity travels as a machine-minted, HMAC-signed blob carrying the enriched auth context (user, roles, active org). The DO verifies the signature with the shared secret and never touches a database. Tampering with the blob, or its expiry, fails verification.
@@ -66,7 +68,9 @@ That is the whole client change (TS and Swift both take `relay: true`). Before e
   - visibility flips synthesized as delete tombstones
   - unscoped admin bypass
   - default-deny for entities with no policy
-- Blobs expire (15 minutes by default). The DO closes expired sockets with code `4401`. The client then re-handshakes against the machine, which is how a revoked role takes effect.
+- Blobs expire after 15 minutes at most, and not later than the session they were made for. The DO closes expired sockets with code `4401`. The client then gets a new blob from the machine.
+- When sessions of a user are revoked (sign-out, password change, SCIM deactivation), the machine sends a signed `POST /sync/end` to the DO. The DO closes the sockets of that user with `4401` and refuses every blob made before that moment. A client that still has a session gets a new blob and connects again. The machine repeats the request until the DO accepts it.
+- A changed or removed org role takes effect when the blob expires, 15 minutes later at most.
 - Machine-to-DO pushes are HMAC-signed with a timestamp (±5 min replay window).
 
 ## Limits
@@ -89,7 +93,8 @@ That is the whole client change (TS and Swift both take `relay: true`). Before e
 - **Lost events.** A server that drops events before the relay accepts them (its queue to the relay is full, an event cannot be sealed, or a batch fails twice) sends the highest dropped number as `head`, in its next batch or alone. The DO treats the numbers up to `head` that it has not received like a missing number: if they do not arrive within one second, it closes every client socket with `4410`. Clients also pull every 60 to 90 seconds while connected.
 - **Restarts.** The DO stores its order, the waiting events and the one-second deadline, so a restart keeps the deadline. A server with an in-memory change log numbers changes from 1 again after it restarts. Each batch carries the log's epoch; when it changes, the DO drops its order and ring and closes every client socket with `4410`. Before its first batch, such a server takes a run number from the DO (`POST /sync/run`); numbers increase with each request, and every batch carries it. The DO refuses with 410 a batch from a lower run than the highest one it accepted, or from an epoch it replaced, so a stopped server's last batches do not undo the change, even when one arrives after the new server started. A relay on an older release answers 404, and the server sends its batches without a run number. Two servers with in-memory change logs for one app are not supported: each numbers changes on its own. At start, a server sends its epoch and its log's head before its first change. The DO then drops the previous run's events at once, and treats numbers up to the head that it never received as missing.
 - **When the order starts.** A new DO, or one whose manifest changed, starts the order at the first batch it accepts and closes the client sockets opened before that batch with `4410`. A manifest change also drops the events that wait, because they were sent under the old read rules. Servers number changes in commit order, so every event below the first batch's lowest number is already committed, and a client that connects after it gets those events from its pull.
-- Role changes made mid-connection take effect when the blob expires, not immediately.
+- **User purge.** When an admin purges a user, the server sends a signed `POST /sync/redact` to the DO. The DO drops the row data that it holds for later delivery, and clients read those events from `/api/sync/pull`. The request does not name the user. It goes after the events that waited when the purge ran, and before later events. If the relay accepts no events for 15 seconds, the purge reports this in `errors`.
+- **Deploy the worker first.** A worker from an older release answers `/sync/end` with 404. Sockets of signed-out users then stay open until their blob expires. The server logs a warning once. It also answers `/sync/redact` with 404. The purge then reports this in `errors`.
 
 ## Design
 

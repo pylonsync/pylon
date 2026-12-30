@@ -404,4 +404,6 @@ Cloud bills each instance of a service with `per` the same way: CPU and memory w
 - Each service has its own machine and its own disk. The disk keeps files between deploys and restarts.
 - A rollback builds the earlier commit again, so it also puts the services back on that commit.
 - A preview environment does not get services, and it does not get the URL or the token of the project's services.
+- One server runs 128 `ctx.services` operations at the same time, and 32 for one instance. More operations wait up to 30 seconds for their turn, and then fail with `SERVICE_BUSY`.
+- A `fetch` fails when the instance sends nothing for 15 minutes. It ends when the function that made it ends.
 - `pylon dev` does not start shared services. Start each one yourself and set `urlEnv` and `tokenEnv` in `.env`. It does start the instances of a service with `per`.

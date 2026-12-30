@@ -16,7 +16,7 @@ const TABLE: &str = "_pylon_sessions";
 /// The columns every read selects, in the order the row mappers use.
 const COLUMNS: &str =
     "token, user_id, expires_at, created_at, device, tenant_id, is_guest, session_id, \
-     second_factor_at, bound_host, bound_attachment";
+     second_factor_at, bound_host, bound_attachment, issuer, merged_guest_id";
 
 /// Persistent session backend backed by a SQLite connection.
 ///
@@ -60,7 +60,9 @@ impl SqliteSessionBackend {
                 session_id TEXT,
                 second_factor_at INTEGER,
                 bound_host TEXT,
-                bound_attachment TEXT
+                bound_attachment TEXT,
+                issuer TEXT,
+                merged_guest_id TEXT
             );
             CREATE INDEX IF NOT EXISTS {TABLE}_user_idx ON {TABLE}(user_id);
             CREATE INDEX IF NOT EXISTS {TABLE}_exp_idx ON {TABLE}(expires_at);"
@@ -84,13 +86,20 @@ impl SqliteSessionBackend {
             &format!("ALTER TABLE {TABLE} ADD COLUMN second_factor_at INTEGER"),
             [],
         );
-        for column in ["bound_host", "bound_attachment"] {
+        for column in [
+            "bound_host",
+            "bound_attachment",
+            "issuer",
+            "merged_guest_id",
+        ] {
             let _ = conn.execute(&format!("ALTER TABLE {TABLE} ADD COLUMN {column} TEXT"), []);
         }
         // After the columns: an older table gets them above.
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS {TABLE}_host_idx
-                 ON {TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;"
+                 ON {TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS {TABLE}_issuer_idx
+                 ON {TABLE}(issuer) WHERE issuer IS NOT NULL;"
         ))
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
@@ -173,6 +182,7 @@ fn update_sql(change: &SessionChange) -> String {
         SessionChange::Tenant(_) => "tenant_id = $1",
         SessionChange::SecondFactor(_) => "second_factor_at = $1",
         SessionChange::User(_) => "user_id = $1, second_factor_at = NULL",
+        SessionChange::MergedGuest(_) => "merged_guest_id = $1",
     };
     format!("UPDATE {TABLE} SET {set} WHERE token = $2")
 }
@@ -209,6 +219,8 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         is_guest: row.get::<_, i64>(6)? != 0,
         second_factor_at: row.get::<_, Option<i64>>(8)?.map(|n| n as u64),
         bound_host: host_binding(row.get(9)?, row.get(10)?),
+        issuer: row.get(11)?,
+        merged_guest_id: row.get(12)?,
     })
 }
 
@@ -229,7 +241,7 @@ impl SessionBackend for SqliteSessionBackend {
         self.execute(
             &format!(
                 "INSERT INTO {TABLE} ({COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
             ),
             rusqlite::params![
                 session.token,
@@ -243,6 +255,8 @@ impl SessionBackend for SqliteSessionBackend {
                 session.second_factor_at.map(|n| n as i64),
                 session.bound_host.as_ref().map(|b| &b.host),
                 session.bound_host.as_ref().map(|b| &b.attachment),
+                session.issuer,
+                session.merged_guest_id,
             ],
         )
         .map(|_| ())
@@ -251,7 +265,9 @@ impl SessionBackend for SqliteSessionBackend {
     fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
         let sql = update_sql(change);
         match change {
-            SessionChange::Device(value) | SessionChange::User(value) => {
+            SessionChange::Device(value)
+            | SessionChange::User(value)
+            | SessionChange::MergedGuest(value) => {
                 self.execute(&sql, rusqlite::params![value, token])
             }
             SessionChange::Tenant(value) => self.execute(&sql, rusqlite::params![value, token]),
@@ -352,6 +368,18 @@ impl SessionBackend for SqliteSessionBackend {
         )
     }
 
+    fn remove_issued_by(&self, issuer: &str) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn()?;
+        let remove = || -> rusqlite::Result<Vec<(String, String)>> {
+            conn.prepare_cached(&format!(
+                "DELETE FROM {TABLE} WHERE issuer = ?1 RETURNING token, user_id"
+            ))?
+            .query_map([issuer], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        remove().map_err(|e| format!("sqlite session remove_issued_by failed: {e}"))
+    }
+
     fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
         let mut conn = self.conn()?;
         let mut remove = || -> rusqlite::Result<()> {
@@ -402,13 +430,19 @@ mod pg {
                         session_id TEXT,
                         second_factor_at BIGINT,
                         bound_host TEXT,
-                        bound_attachment TEXT
+                        bound_attachment TEXT,
+                        issuer TEXT,
+                        merged_guest_id TEXT
                     );
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS session_id TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS second_factor_at BIGINT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS bound_host TEXT;
                     ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS bound_attachment TEXT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS issuer TEXT;
+                    ALTER TABLE {PG_TABLE} ADD COLUMN IF NOT EXISTS merged_guest_id TEXT;
+                    CREATE INDEX IF NOT EXISTS {PG_TABLE}_issuer_idx
+                        ON {PG_TABLE}(issuer) WHERE issuer IS NOT NULL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_host_idx
                         ON {PG_TABLE}(bound_host, bound_attachment) WHERE bound_host IS NOT NULL;
                     CREATE INDEX IF NOT EXISTS {PG_TABLE}_user_idx ON {PG_TABLE}(user_id);
@@ -461,6 +495,8 @@ mod pg {
             is_guest: row.get(6),
             second_factor_at: row.get::<_, Option<i64>>(8).map(|n| n as u64),
             bound_host: host_binding(row.get(9), row.get(10)),
+            issuer: row.get(11),
+            merged_guest_id: row.get(12),
         }
     }
 
@@ -483,7 +519,7 @@ mod pg {
                 // lost connection.
                 &format!(
                     "INSERT INTO {PG_TABLE} ({COLUMNS})
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                      ON CONFLICT (token) DO NOTHING"
                 ),
                 &[
@@ -501,6 +537,8 @@ mod pg {
                         .bound_host
                         .as_ref()
                         .and_then(|b| b.attachment.as_ref()),
+                    &session.issuer,
+                    &session.merged_guest_id,
                 ],
             )
             .map(|_| ())
@@ -509,9 +547,9 @@ mod pg {
         fn update(&self, token: &str, change: &SessionChange) -> Result<bool, String> {
             let sql = update_sql(change);
             match change {
-                SessionChange::Device(value) | SessionChange::User(value) => {
-                    self.execute(&sql, &[value, &token])
-                }
+                SessionChange::Device(value)
+                | SessionChange::User(value)
+                | SessionChange::MergedGuest(value) => self.execute(&sql, &[value, &token]),
                 SessionChange::Tenant(value) => self.execute(&sql, &[value, &token]),
                 SessionChange::SecondFactor(at) => self.execute(&sql, &[&(*at as i64), &token]),
             }
@@ -650,6 +688,28 @@ mod pg {
             }
         }
 
+        fn remove_issued_by(&self, issuer: &str) -> Result<Vec<(String, String)>, String> {
+            // Again until none is left, see `remove_for_user`.
+            let mut removed = Vec::new();
+            loop {
+                let rows = self
+                    .conn
+                    .with_client(|c| {
+                        c.query(
+                            &format!(
+                                "DELETE FROM {PG_TABLE} WHERE issuer = $1 RETURNING token, user_id"
+                            ),
+                            &[&issuer],
+                        )
+                    })
+                    .map_err(|e| format!("pg session remove_issued_by failed: {e}"))?;
+                if rows.is_empty() {
+                    return Ok(removed);
+                }
+                removed.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
+            }
+        }
+
         fn remove_many(&self, tokens: &[String]) -> Result<(), String> {
             self.execute(
                 &format!("DELETE FROM {PG_TABLE} WHERE token = ANY($1)"),
@@ -721,6 +781,7 @@ mod tests {
         ));
         assert_eq!(store.get("old").unwrap().second_factor_at, None);
         assert_eq!(store.get("old").unwrap().bound_host, None);
+        assert_eq!(store.get("old").unwrap().issuer, None);
         assert_eq!(store.mark_second_factor("old"), Ok(true));
         let refreshed = store.refresh("old").unwrap().unwrap();
         let stored = store.get_current(&refreshed.token).unwrap();
@@ -781,6 +842,7 @@ mod tests {
             SessionChange::Device("Safari on Mac".into()),
             SessionChange::Tenant(Some("org".into())),
             SessionChange::User("v".into()),
+            SessionChange::MergedGuest("guest_1".into()),
             SessionChange::SecondFactor(7),
             SessionChange::Tenant(None),
         ] {

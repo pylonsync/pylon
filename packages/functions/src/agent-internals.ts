@@ -10,6 +10,7 @@
  * wedge-probe budget.
  */
 
+import { DEFAULT_MAX_HISTORY_CHARS, readRecentTurns } from "./agent-history";
 import type { AuthInfo, FnDefinition, MutationCtx, QueryCtx } from "./types";
 
 interface RunRow {
@@ -24,7 +25,7 @@ interface RunRow {
  *  be able to grow one row without limit, and the drained text is
  *  replayed into model context, so it is billed. */
 const MAX_PENDING_INPUTS = 32;
-const MAX_PENDING_CHARS = 32 * 1024;
+export const MAX_PENDING_CHARS = 32 * 1024;
 
 /** The rights a run's current generation executes with, one row per run.
  *  The runtime adds this entity next to `AgentRun`; no client can read it.
@@ -227,10 +228,16 @@ export function registerAgentInternals(
       const runId = String(args.runId ?? "");
       const run = await ctx.db.get("AgentRun", runId);
       const owned = requireOwnedRun(ctx, run);
-      const messages = await ctx.db.query("AgentMessage", {
-        runId,
-        $order: { seq: "asc" },
-      });
+      const messages = await readRecentTurns(
+        (before, limit) =>
+          ctx.db.query("AgentMessage", {
+            runId,
+            ...(before === null ? {} : { seq: { $lt: before } }),
+            $order: { seq: "desc" },
+            $limit: limit,
+          }) as Promise<Array<Record<string, unknown> & { role: string; content: unknown }>>,
+        Number(args.maxHistoryChars) || DEFAULT_MAX_HISTORY_CHARS,
+      );
       const generation = await readGeneration(ctx, runId);
       return { run: owned, messages, generation: generation?.id ?? null };
     },

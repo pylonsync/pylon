@@ -31,6 +31,45 @@ The export of one user (`/api/admin/users/:id/export`) has no tokens, keys,
 password hashes, or `serverOnly` fields. `omitted_fields` lists, for each
 entity, the fields that were left out.
 
+The export of one user has every row that names the user in one of these
+fields: `userId`, `authorId`, `ownerId`, `createdBy`, or the same names in
+snake case (`user_id`). The purge
+(`POST /api/admin/users/:id/purge`) deletes those rows, the `User` row, and the
+sign-in data of the user. This includes rows that the user only created or
+wrote. Two kinds of rows stay, and `rows_kept` lists them with the reason:
+
+- `ORG_HAS_OTHER_MEMBERS`: the row of an organization that has other members.
+- `BELONGS_TO_ANOTHER_USER`: a row that the user created, but that names only
+  other users in `userId`, `authorId`, and `ownerId`.
+
+Delete these rows, or remove the user from them, if your rules require it.
+
+The purge decides for each row in the transaction that deletes it. A row that
+another request gives to a different user during the purge stays. When other
+requests add rows for the user during the purge, it reads the entity up to 5
+times. Then `errors` names the entity: stop what writes the rows, and send the
+request again.
+
+The purge also removes the data of the deleted rows from the change log.
+Clients that are behind still get the deletes. `log_events_redacted` is the
+number of log events that changed.
+
+Both calls return `errors`. When the list is not empty, the result is not
+complete. Correct the cause and send the request again.
+
+Purge a user only when no server of an older release runs on the database. An
+older server can still send the data of the deleted rows to clients. If you
+purged during a rolling deploy, send the request again after it.
+
+The purge does not remove:
+
+- database backups, and old copies in the database's own files until the
+  database reuses that space
+- the ids of the deleted rows, which stay in the change log until the log
+  drops them
+- events between servers that share a Postgres database, for a maximum of 2
+  minutes
+
 Treat the token like an SSH key:
 
 - minimum 32 bytes of randomness

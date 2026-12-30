@@ -10,7 +10,6 @@ import {
   renderMetadata,
   renderJsonLdHead,
   buildHydrationTail,
-  errorDigest,
   resolveOrigin,
   isSafeRedirect,
   asRouteControl,
@@ -23,6 +22,7 @@ import {
   jsonClone,
   isLoopbackHost,
 } from "./ssr-runtime";
+import { errorDigest } from "./error-text";
 
 describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () => {
   const publicUrl = "https://www.notbehind.com";

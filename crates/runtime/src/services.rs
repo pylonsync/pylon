@@ -45,7 +45,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use pylon_kernel::ManifestService;
 
+mod http;
 pub mod local;
+mod slots;
 
 /// How long an instance's URL and token are used before the backend is
 /// asked again. An idle machine on Cloud sleeps after about this long, so
@@ -58,11 +60,11 @@ pub const ENSURE_WAIT: Duration = Duration::from_secs(120);
 const CLOUD_CALL_TIMEOUT: Duration = Duration::from_secs(130);
 /// The most bytes of a request body. The TypeScript side checks it too.
 pub const BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// How long a request waits for the instance to accept the connection. A
-/// sleeping machine wakes within this.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a response may send nothing before the request is dropped.
-const READ_TIMEOUT: Duration = Duration::from_secs(900);
+/// The most operations at once: on this server, and on one instance.
+const MAX_RUNNING: usize = 128;
+const MAX_RUNNING_PER_INSTANCE: usize = 32;
+/// How long an operation over the limit waits for its turn.
+const SLOT_WAIT: Duration = Duration::from_secs(30);
 /// A heartbeat is sent when a call has produced nothing for this long.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// How often a waiting `handle_op` checks whether its call was cancelled.
@@ -121,7 +123,8 @@ pub struct Services {
     cache: Mutex<HashMap<(String, String), (Instance, Instant)>>,
     /// One lock per key: two calls for the same key ask the backend once.
     making: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
-    http: ureq::Agent,
+    http: http::Client,
+    slots: Arc<slots::Slots>,
     /// Set by the runtime once file storage exists.
     files: std::sync::OnceLock<FileStore>,
     /// Holds the queue of deleted rows. See [`Services::refuse_queued_keys`].
@@ -156,12 +159,8 @@ impl Services {
             making: Mutex::new(HashMap::new()),
             files: std::sync::OnceLock::new(),
             rows: std::sync::OnceLock::new(),
-            http: ureq::AgentBuilder::new()
-                // A redirect would send the instance's token to another host.
-                .redirects(0)
-                .timeout_connect(CONNECT_TIMEOUT)
-                .timeout_read(READ_TIMEOUT)
-                .build(),
+            http: http::Client::new(),
+            slots: slots::Slots::new(MAX_RUNNING, MAX_RUNNING_PER_INSTANCE, SLOT_WAIT),
         }))
     }
 
@@ -336,13 +335,26 @@ impl Services {
         self.service(&name)?;
         Self::check_key(&key)?;
 
+        // A heartbeat goes out once per HEARTBEAT of silence; the cancel
+        // flag is checked every CANCEL_POLL.
+        let mut last_event = Instant::now();
+        let slot = self
+            .slots
+            .acquire((name.clone(), key.clone()), cancel, || {
+                heartbeat(&mut last_event, on_event)
+            })
+            .map_err(|refused| match refused {
+                slots::Refused::Cancelled => cancelled(),
+                slots::Refused::Busy(why) => err("SERVICE_BUSY", why),
+            })?;
+
         let (tx, rx) = mpsc::sync_channel::<Event>(8);
         let (done_tx, done_rx) = mpsc::channel::<Result<serde_json::Value, OpError>>();
-        // True once this call returns for any reason. A `store` worker sends
-        // no events, so a closed channel cannot stop it: it checks this flag
-        // while it downloads and before it stores.
+        // True once this call returns for any reason. The worker's requests
+        // stop then, and a `store` worker stores nothing.
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon_on_return = SetOnDrop(Arc::clone(&abandoned));
+        let stop = Arc::clone(&abandoned);
         let me = Arc::clone(self);
         let work: Box<dyn FnOnce() -> Result<serde_json::Value, OpError> + Send> = match op.as_str()
         {
@@ -409,6 +421,8 @@ impl Services {
         std::thread::Builder::new()
             .name("pylon-services-io".into())
             .spawn(move || {
+                let _slot = slot;
+                http::stop_when(stop);
                 let _ = done_tx.send(work());
             })
             .map_err(|e| {
@@ -419,13 +433,8 @@ impl Services {
             })?;
 
         let engine = base64::engine::general_purpose::STANDARD;
-        // A heartbeat goes out once per HEARTBEAT of silence; the cancel
-        // flag is checked every CANCEL_POLL.
-        let mut last_event = Instant::now();
         loop {
             if cancel.load(Ordering::SeqCst) {
-                // Dropping `rx` makes the worker's next send fail, and it
-                // stops; a `store` worker sees `abandoned` instead.
                 return Err(cancelled());
             }
             match rx.recv_timeout(CANCEL_POLL) {
@@ -499,8 +508,7 @@ impl Services {
         req: &FetchRequest,
         tx: &SyncSender<Event>,
     ) -> Result<(), SendError> {
-        let url = format!("{}{}", instance.url, req.path);
-        let mut call = self.http.request(&req.method, &url);
+        let mut call = self.http.request(&req.method, &instance.url, &req.path);
         for (name, value) in &req.headers {
             call = call.set(name, value);
         }
@@ -631,8 +639,7 @@ impl Services {
                 format!("instance.store accepts at most {max_bytes} bytes"),
             )
         };
-        let url = format!("{}{}", instance.url, req.path);
-        let mut call = self.http.get(&url);
+        let mut call = self.http.request("GET", &instance.url, &req.path);
         for (name, value) in &req.headers {
             call = call.set(name, value);
         }
@@ -1394,6 +1401,63 @@ mod tests {
             &cancel,
         );
         assert_eq!(result.unwrap_err().0, "SERVICE_REQUEST_CANCELLED");
+    }
+
+    #[test]
+    fn a_cancelled_fetch_leaves_a_silent_instance() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (closed_tx, closed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Reads the request, answers nothing, and sees the connection end.
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            let _ = closed_tx.send(());
+        });
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let result = services.handle_op(
+            &serde_json::json!({ "op": "fetch", "name": "editor", "key": "a", "path": "/" }),
+            &pylon_functions::protocol::AuthInfo::default(),
+            &mut |_| {},
+            &cancel,
+        );
+        assert_eq!(result.unwrap_err().0, "SERVICE_REQUEST_CANCELLED");
+        closed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the request goes on after its call ended");
+    }
+
+    #[test]
+    fn operations_over_the_limit_wait_and_then_are_refused() {
+        let slots = slots::Slots::new(3, 2, Duration::from_millis(600));
+        let never = AtomicBool::new(false);
+        let id = |key: &str| ("editor".to_string(), key.to_string());
+        let first = slots.acquire(id("a"), &never, || {}).ok().unwrap();
+        let _second = slots.acquire(id("a"), &never, || {}).ok().unwrap();
+        assert!(matches!(
+            slots.acquire(id("a"), &never, || {}),
+            Err(slots::Refused::Busy(_))
+        ));
+        let _other = slots.acquire(id("b"), &never, || {}).ok().unwrap();
+        assert!(matches!(
+            slots.acquire(id("c"), &never, || {}),
+            Err(slots::Refused::Busy(_))
+        ));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        let _third = slots.acquire(id("a"), &never, || {}).ok().unwrap();
+        assert!(matches!(
+            slots.acquire(id("a"), &AtomicBool::new(true), || {}),
+            Err(slots::Refused::Cancelled)
+        ));
     }
 
     /// What a test file store was given: name, content type, public, owner, bytes.

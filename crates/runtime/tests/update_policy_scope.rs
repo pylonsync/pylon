@@ -101,8 +101,21 @@ fn manifest() -> AppManifest {
                 crdt: true,
                 ..Default::default()
             },
+            ManifestEntity {
+                name: "Stock".into(),
+                fields: vec![
+                    field("orgId", false),
+                    ManifestField {
+                        field_type: "int".into(),
+                        crdt: Some(pylon_kernel::CrdtAnnotation::Counter),
+                        ..field("count", false)
+                    },
+                ],
+                crdt: true,
+                ..Default::default()
+            },
         ],
-        policies: ["Project", "Doc", "Note"]
+        policies: ["Project", "Doc", "Note", "Stock"]
             .iter()
             .map(|e| ManifestPolicy {
                 name: format!("{e}_tenant"),
@@ -271,16 +284,27 @@ impl App {
     }
 
     fn crdt_push(&self, entity: &str, id: &str, set: &[(&str, &str)]) -> (u16, Value) {
-        use pylon_crdt::{encode_snapshot, loro::LoroDoc, root_map};
+        self.crdt_push_with(entity, id, |doc| {
+            for (k, v) in set {
+                pylon_crdt::root_map(doc).insert(k, *v).unwrap();
+            }
+        })
+    }
+
+    fn crdt_push_with(
+        &self,
+        entity: &str,
+        id: &str,
+        edit: impl FnOnce(&pylon_crdt::loro::LoroDoc),
+    ) -> (u16, Value) {
+        use pylon_crdt::{encode_snapshot, loro::LoroDoc};
         use pylon_http::DataStore;
         let snap = DataStore::crdt_snapshot(self.runtime.as_ref(), entity, id)
             .unwrap()
             .unwrap();
         let peer = LoroDoc::new();
         pylon_crdt::apply_update(&peer, &snap).unwrap();
-        for (k, v) in set {
-            root_map(&peer).insert(k, *v).unwrap();
-        }
+        edit(&peer);
         peer.commit();
         let hex: String = encode_snapshot(&peer)
             .iter()
@@ -399,6 +423,37 @@ fn crdt_push_cannot_move_a_row_to_another_tenant() {
     let row = app.stored("Project", &id);
     assert_eq!(row["orgId"], ORG_A);
     assert_eq!(row["name"], "Q3");
+}
+
+/// The rule sees a counter's total after a CRDT push.
+#[test]
+fn a_crdt_push_to_a_counter_is_checked_against_its_total() {
+    let mut schema = manifest();
+    for policy in &mut schema.policies {
+        if policy.name == "Stock_tenant" {
+            policy.allow_update =
+                Some("auth.tenantId == data.orgId && data.count <= 10".to_string());
+        }
+    }
+    let app = start_manifest(schema);
+    let id = app.insert_as_server("Stock", json!({"orgId": ORG_A, "count": 9}));
+    let add = |amount: f64| {
+        app.crdt_push_with("Stock", &id, |doc| {
+            use pylon_crdt::loro::{Container, ValueOrContainer};
+            match pylon_crdt::root_map(doc).get("count") {
+                Some(ValueOrContainer::Container(Container::Counter(count))) => {
+                    count.increment(amount).unwrap()
+                }
+                other => panic!("no counter: {other:?}"),
+            }
+        })
+    };
+    let (s, body) = add(1.0);
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(app.stored("Stock", &id)["count"].as_f64(), Some(10.0));
+    let (s, body) = add(1.0);
+    assert_eq!(s, 403, "{body}");
+    assert_eq!(app.stored("Stock", &id)["count"].as_f64(), Some(10.0));
 }
 
 #[test]
@@ -840,4 +895,134 @@ fn aggregate_rejects_invalid_where_without_losing_tenant_scope() {
             "invalid where must not expose other tenants: {body}"
         );
     }
+}
+
+/// The row the update rule read cannot change before the write commits: a
+/// second connection that wants to change it waits.
+#[test]
+fn postgres_holds_the_row_from_the_policy_check_to_the_commit() {
+    use pylon_router::mutate::{apply_mutation, MutationCtx, MutationOp};
+    use pylon_runtime::Runtime;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    let manifest: pylon_kernel::AppManifest = serde_json::from_value(serde_json::json!({
+        "manifest_version": 1, "name": "lock", "version": "1",
+        "entities": [{ "name": "LockDoc", "indexes": [], "crdt": false, "fields": [
+            { "name": "owner", "type": "string", "optional": false, "unique": false },
+            { "name": "title", "type": "string", "optional": false, "unique": false },
+        ] }],
+        "routes": [], "queries": [], "actions": [],
+        "policies": [{ "name": "own", "entity": "LockDoc", "allow": "auth.userId == data.owner" }],
+    }))
+    .unwrap();
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"LockDoc\" CASCADE")
+        .unwrap();
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = Runtime::open_postgres(&url, manifest.clone()).unwrap();
+    let id = rt
+        .insert(
+            "LockDoc",
+            &serde_json::json!({ "owner": "alice", "title": "a" }),
+        )
+        .unwrap();
+
+    /// Runs after the policy check: another connection takes the row over.
+    struct TakeOver {
+        url: String,
+        done: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    impl pylon_router::PluginHookOps for TakeOver {
+        fn before_insert(
+            &self,
+            _: &str,
+            _: &mut serde_json::Value,
+            _: &pylon_auth::AuthContext,
+        ) -> Result<(), (u16, String, String)> {
+            Ok(())
+        }
+        fn after_insert(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+            _: &pylon_auth::AuthContext,
+        ) {
+        }
+        fn before_update(
+            &self,
+            _: &str,
+            id: &str,
+            _: &mut serde_json::Value,
+            _: &pylon_auth::AuthContext,
+        ) -> Result<(), (u16, String, String)> {
+            let (sent, done) = mpsc::channel();
+            let (url, id) = (self.url.clone(), id.to_string());
+            std::thread::spawn(move || {
+                let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+                other
+                    .execute("UPDATE \"LockDoc\" SET owner = 'bob' WHERE id = $1", &[&id])
+                    .unwrap();
+                let _ = sent.send(());
+            });
+            assert!(
+                done.recv_timeout(Duration::from_millis(700)).is_err(),
+                "the row changed between the policy check and the write"
+            );
+            *self.done.lock().unwrap() = Some(done);
+            Ok(())
+        }
+        fn after_update(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+            _: &pylon_auth::AuthContext,
+        ) {
+        }
+        fn before_delete(
+            &self,
+            _: &str,
+            _: &str,
+            _: &pylon_auth::AuthContext,
+        ) -> Result<(), (u16, String, String)> {
+            Ok(())
+        }
+        fn after_delete(&self, _: &str, _: &str, _: &pylon_auth::AuthContext) {}
+    }
+
+    let hooks = TakeOver {
+        url,
+        done: Default::default(),
+    };
+    let policy = pylon_policy::PolicyEngine::from_manifest(&manifest);
+    let change_log = pylon_sync::ChangeLog::new();
+    let auth = pylon_auth::AuthContext::authenticated("alice".into());
+    let ctx = MutationCtx {
+        store: &rt,
+        change_log: &change_log,
+        notifier: &pylon_router::NoopNotifier,
+        policy: &policy,
+        plugin_hooks: &hooks,
+        auth: &auth,
+        bypass_policy: false,
+        router: None,
+    };
+    apply_mutation(
+        &ctx,
+        MutationOp::Update {
+            entity: "LockDoc",
+            row_id: &id,
+            data: &serde_json::json!({ "title": "b" }),
+        },
+    )
+    .unwrap();
+    let done = hooks.done.lock().unwrap().take().unwrap();
+    done.recv_timeout(Duration::from_secs(10)).unwrap();
 }

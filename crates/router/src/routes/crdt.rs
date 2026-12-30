@@ -49,6 +49,10 @@ pub(crate) fn handle(
             ));
         }
     };
+    let expected = parsed.get("expected_user").map(|user| user.as_str());
+    if let Some(refused) = crate::session_changed(expected, ctx.auth_ctx) {
+        return Some(refused);
+    }
     let hex_str = match parsed.get("update").and_then(|v| v.as_str()) {
         Some(s) => s,
         None => {
@@ -172,19 +176,43 @@ pub fn apply_crdt_update(
             "CRDT update targets a row that doesn't exist",
         ));
     }
-    let existing_row = deps.store.get_by_id(entity, row_id).ok().flatten();
+    let existing_row = match deps.store.get_by_id(entity, row_id) {
+        Ok(row) => row,
+        // Answered below like a row that does not exist.
+        Err(e) if e.code == "ENTITY_NOT_FOUND" => None,
+        // The row can exist: a client drops an edit that gets a 404.
+        Err(e) => {
+            let status = crate::store_failure_status(&e.code);
+            return Err(CrdtApplyError::new(status, &e.code, e.message));
+        }
+    };
     if check_policy {
-        if let pylon_policy::PolicyResult::Denied {
-            policy_name,
-            reason,
-        } = deps
-            .policy_engine
-            .check_entity_update(entity, auth, existing_row.as_ref(), None)
-        {
-            tracing::warn!(
-                "[policy] crdt push {entity}/{row_id} denied by \"{policy_name}\": {reason}"
-            );
-            return Err(CrdtApplyError::new(403, "POLICY_DENIED", reason));
+        let check =
+            deps.policy_engine
+                .check_entity_update(entity, auth, existing_row.as_ref(), None);
+        if let Some(denied) = crate::mutate::row_write_denial(
+            deps.policy_engine,
+            auth,
+            entity,
+            existing_row.as_ref(),
+            false,
+            check,
+        ) {
+            use crate::mutate::MutationError;
+            return Err(match denied {
+                MutationError::PolicyDenied { reason, .. } => {
+                    CrdtApplyError::new(403, "POLICY_DENIED", reason)
+                }
+                MutationError::NotFound => CrdtApplyError::new(
+                    404,
+                    "ROW_NOT_FOUND",
+                    "CRDT update targets a row that doesn't exist",
+                ),
+                other => {
+                    let (status, code, message) = crate::mutate::error_response(&other);
+                    CrdtApplyError::new(status, &code, message)
+                }
+            });
         }
     }
     // Row MUST exist before we merge — otherwise CRDT sidecar state
@@ -199,8 +227,11 @@ pub fn apply_crdt_update(
         ));
     }
     let manifest = deps.store.manifest();
-    if deps.store.has_private_crdt_history(entity)
-        || !crate::supports_crdt_replication(manifest, &manifest.auth.user, entity)
+    if !crate::supports_crdt_replication(manifest, &manifest.auth.user, entity)
+        || deps.store.has_private_crdt_history(entity).map_err(|e| {
+            let status = crate::store_failure_status(&e.code);
+            CrdtApplyError::new(status, &e.code, e.message)
+        })?
     {
         return Err(CrdtApplyError::new(
             403,
@@ -253,12 +284,12 @@ pub fn apply_crdt_update(
             }
             let status = match e.code.as_str() {
                 "POLICY_DENIED" | "FORBIDDEN_FIELD" => 403,
-                "READONLY_FIELD" | "FIELD_TOO_LONG" | "INVALID_FIELD_TYPE" => 400,
-                "ENTITY_NOT_FOUND" => 404,
+                "READONLY_FIELD" | "FIELD_TOO_LONG" | "INVALID_FIELD_TYPE" | "INVALID_TEXT" => 400,
                 "NOT_SUPPORTED" => 400,
                 "CRDT_DECODE_FAILED" => 400,
                 "CRDT_MISSING_EDITS" => 409,
-                _ => 500,
+                "CRDT_DOC_TOO_LARGE" => 413,
+                code => crate::store_failure_status(code),
             };
             return Err(CrdtApplyError::new(status, &e.code, e.message));
         }
@@ -354,9 +385,13 @@ pub(crate) fn authorize_crdt_merge(
     }
     match deps
         .policy_engine
-        .check_entity_update(entity, auth, existing, Some(&patch))
+        .check_entity_merge(entity, auth, existing, &patch)
     {
         pylon_policy::PolicyResult::Allowed => Ok(()),
+        failed if failed.is_lookup_failure() => Err(pylon_http::DataError {
+            code: crate::mutate::POLICY_CHECK_FAILED.into(),
+            message: "The server could not check the access policy. Try again.".into(),
+        }),
         pylon_policy::PolicyResult::Denied { reason, .. } => Err(pylon_http::DataError {
             code: "POLICY_DENIED".into(),
             message: reason,

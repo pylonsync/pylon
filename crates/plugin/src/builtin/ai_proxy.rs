@@ -120,13 +120,13 @@ impl AiProxyPlugin {
 
     /// Stream a completion request to the configured provider.
     ///
-    /// Calls `on_chunk` for each text token received from the provider.
-    /// Returns the full accumulated response text on success.
+    /// Calls `on_chunk` for each text token received from the provider. When
+    /// it returns false, the connection to the provider closes.
     pub fn stream_completion(
         &self,
         messages: &[AiMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+        on_chunk: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         match &self.provider {
             AiProvider::Anthropic { api_key, model } => {
                 self.stream_anthropic(api_key, model, messages, on_chunk)
@@ -145,9 +145,17 @@ impl AiProxyPlugin {
     /// Non-streaming convenience wrapper. Waits for the full response.
     pub fn completion(&self, messages: &[AiMessage]) -> Result<String, String> {
         let mut full = String::new();
+        let mut too_large = false;
         self.stream_completion(messages, &mut |chunk| {
-            full.push_str(chunk);
+            too_large = full.len() + chunk.len() > MAX_COMPLETION_BYTES;
+            if !too_large {
+                full.push_str(chunk);
+            }
+            !too_large
         })?;
+        if too_large {
+            return Err("The AI provider sent a reply larger than 8 MiB.".into());
+        }
         Ok(full)
     }
 
@@ -160,8 +168,8 @@ impl AiProxyPlugin {
         api_key: &str,
         model: &str,
         messages: &[AiMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+        on_chunk: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         let msgs: Vec<serde_json::Value> = messages
             .iter()
             .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
@@ -195,8 +203,8 @@ impl AiProxyPlugin {
         api_key: &str,
         model: &str,
         messages: &[AiMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+        on_chunk: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         let msgs: Vec<serde_json::Value> = messages
             .iter()
             .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
@@ -230,8 +238,8 @@ impl AiProxyPlugin {
         api_key: &str,
         model: Option<&str>,
         messages: &[AiMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+        on_chunk: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         let is_https = base_url.starts_with("https://");
         let url = base_url
             .strip_prefix("https://")
@@ -295,9 +303,9 @@ impl AiProxyPlugin {
         _path: &str,
         _headers: &[(&str, &str)],
         _body: &str,
-        _on_chunk: &mut dyn FnMut(&str),
+        _on_chunk: &mut dyn FnMut(&str) -> bool,
         _parse_chunk: fn(&str) -> Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         Err(
             "HTTPS streaming requires a TLS library. Configure a TLS-terminating \
              reverse proxy or use a plain-HTTP custom endpoint (e.g. Ollama)."
@@ -313,8 +321,8 @@ impl AiProxyPlugin {
         path: &str,
         api_key: &str,
         body: &str,
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<String, String> {
+        on_chunk: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         let addr = format!("{host}:{port}");
         let mut stream =
             TcpStream::connect(&addr).map_err(|e| format!("Connection failed: {e}"))?;
@@ -344,11 +352,16 @@ impl AiProxyPlugin {
         let mut header_line = String::new();
         let mut status_code: u16 = 0;
         let mut first_line = true;
+        let mut header_bytes = 0;
         loop {
             header_line.clear();
-            reader
-                .read_line(&mut header_line)
-                .map_err(|e| format!("Read failed: {e}"))?;
+            let read = read_line_within(
+                &mut reader,
+                &mut header_line,
+                MAX_HEADER_BYTES - header_bytes,
+            )
+            .map_err(|e| format!("Read failed: {e}"))?;
+            header_bytes += read;
             if first_line {
                 // Parse "HTTP/1.1 200 OK"
                 status_code = header_line
@@ -372,11 +385,10 @@ impl AiProxyPlugin {
         }
 
         // Read SSE data lines.
-        let mut full_response = String::new();
         let mut line = String::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            match read_line_within(&mut reader, &mut line, MAX_EVENT_BYTES) {
                 Ok(0) => break,
                 Ok(_) => {
                     let trimmed = line.trim();
@@ -384,20 +396,47 @@ impl AiProxyPlugin {
                         continue;
                     }
                     if let Some(text) = parse_openai_sse(trimmed) {
-                        full_response.push_str(&text);
-                        on_chunk(&text);
+                        if !on_chunk(&text) {
+                            break;
+                        }
                     }
                     // Check for [DONE] sentinel.
                     if trimmed == "data: [DONE]" {
                         break;
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(format!("Read failed: {e}"));
+                }
                 Err(_) => break,
             }
         }
 
-        Ok(full_response)
+        Ok(())
     }
+}
+
+/// The most bytes of the provider's response head.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// The most bytes of one line of the provider's stream.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// The most text [`AiProxyPlugin::completion`] collects.
+const MAX_COMPLETION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read one line of at most `max` bytes. A longer line is an error.
+fn read_line_within(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    let read = std::io::Read::take(&mut *reader, max as u64 + 1).read_line(line)?;
+    if read > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the provider sent a line that is too long",
+        ));
+    }
+    Ok(read)
 }
 
 impl Plugin for AiProxyPlugin {
@@ -556,6 +595,60 @@ mod tests {
         let msgs = vec![AiMessage::user("hi")];
         let result = plugin.completion(&msgs);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_an_error() {
+        let mut line = String::new();
+        let mut input = std::io::Cursor::new(b"data: 1\ndata: 22222\n".to_vec());
+        assert_eq!(read_line_within(&mut input, &mut line, 8).unwrap(), 8);
+        assert!(read_line_within(&mut input, &mut line, 8).is_err());
+    }
+
+    /// Port 80 cannot be bound in a test, so this drives the reader directly
+    /// through `stream_http_request` on a free port.
+    fn stream_from(reply: Vec<u8>, on_chunk: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut socket, &mut request);
+            let _ = socket.write_all(&reply);
+        });
+        let result = AiProxyPlugin::custom("http://127.0.0.1", "").stream_http_request(
+            "127.0.0.1",
+            port,
+            "/",
+            "",
+            "{}",
+            on_chunk,
+        );
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn the_stream_stops_when_the_reader_is_gone() {
+        let event = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{}", event.repeat(50));
+        let mut chunks = 0;
+        stream_from(reply.into_bytes(), &mut |_| {
+            chunks += 1;
+            chunks < 3
+        })
+        .unwrap();
+        assert_eq!(chunks, 3);
+    }
+
+    #[test]
+    fn an_endless_line_ends_the_stream() {
+        let mut reply = b"HTTP/1.1 200 OK\r\n\r\ndata: ".to_vec();
+        reply.resize(MAX_EVENT_BYTES * 2, b'a');
+        assert!(stream_from(reply, &mut |_| true).is_err());
+        let mut head = b"HTTP/1.1 200 OK\r\nx: ".to_vec();
+        head.resize(MAX_HEADER_BYTES * 2, b'a');
+        assert!(stream_from(head, &mut |_| true).is_err());
     }
 
     #[test]

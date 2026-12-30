@@ -297,7 +297,8 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
     // Pre-load the existing row when policy needs to authorize
     // against authoritative state. Pre-delete snapshot lives here
     // too — it's the data we emit on the change event for row-scoped
-    // read policies on subscribers.
+    // read policies on subscribers. The row stays locked until the commit, so
+    // the rule holds for the row that the write changes.
     //
     // Update/Link/Unlink: row missing → NotFound short-circuit; you
     // can't authorize against a row that doesn't exist.
@@ -310,9 +311,9 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
         MutationOp::Insert { .. } => None,
         MutationOp::Update { row_id, .. }
         | MutationOp::Link { row_id, .. }
-        | MutationOp::Unlink { row_id, .. } => match ctx.store.get_by_id(&entity, row_id) {
+        | MutationOp::Unlink { row_id, .. } => match lock_row(ctx.store, &entity, row_id) {
             Ok(Some(row)) => Some(row),
-            Ok(None) => return Err(MutationError::NotFound),
+            Ok(None) => return Err(missing_row(ctx, &op)),
             Err(e) => {
                 return Err(MutationError::Store {
                     code: e.code,
@@ -320,7 +321,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                 });
             }
         },
-        MutationOp::Delete { row_id, .. } => match ctx.store.get_by_id(&entity, row_id) {
+        MutationOp::Delete { row_id, .. } => match lock_row(ctx.store, &entity, row_id) {
             Ok(Some(row)) => Some(row),
             Ok(None) => None,
             Err(e) => {
@@ -388,15 +389,18 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                     .check_entity_delete(&entity, ctx.auth, pre_row.as_ref())
             }
         };
-        if let PolicyResult::Denied {
-            policy_name,
-            reason,
-        } = policy_result
-        {
-            return Err(MutationError::PolicyDenied {
-                policy: policy_name,
-                reason,
-            });
+        if let Some(denied) = match op {
+            MutationOp::Insert { .. } => write_denial(&entity, None, policy_result),
+            _ => row_write_denial(
+                ctx.policy,
+                ctx.auth,
+                &entity,
+                pre_row.as_ref(),
+                kind == ChangeKind::Delete,
+                policy_result,
+            ),
+        } {
+            return Err(denied);
         }
     }
 
@@ -566,6 +570,122 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
     })
 }
 
+/// Read a row for a write, locked where the store can lock it.
+pub(crate) fn lock_row(
+    store: &dyn DataStore,
+    entity: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+    match store.lock_row(entity, id) {
+        Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => store.get_by_id(entity, id),
+        read => read,
+    }
+}
+
+pub use pylon_kernel::errors::POLICY_CHECK_FAILED;
+
+/// The error for a denied write. `None` when `result` allows it.
+fn write_denial(entity: &str, row_id: Option<&str>, result: PolicyResult) -> Option<MutationError> {
+    let failed = result.is_lookup_failure();
+    let PolicyResult::Denied {
+        policy_name: policy,
+        reason,
+    } = result
+    else {
+        return None;
+    };
+    tracing::warn!(
+        "[policy] write to {entity}/{} denied by \"{policy}\": {reason}",
+        row_id.unwrap_or("(new)")
+    );
+    Some(if failed {
+        policy_unchecked()
+    } else {
+        MutationError::PolicyDenied { policy, reason }
+    })
+}
+
+/// The error of a write whose rule could not be checked.
+pub(crate) fn policy_unchecked() -> MutationError {
+    MutationError::Store {
+        code: POLICY_CHECK_FAILED.into(),
+        message: POLICY_CHECK_FAILED_MESSAGE.into(),
+    }
+}
+
+const POLICY_CHECK_FAILED_MESSAGE: &str =
+    "The server could not check the access policy. Try again.";
+
+/// The error for a denied update or `delete` of a row. A caller who may not
+/// read the row gets the answer for a missing row. A caller who may not write
+/// any row of the entity is told so in both cases.
+pub(crate) fn row_write_denial(
+    policy: &PolicyEngine,
+    auth: &AuthContext,
+    entity: &str,
+    row: Option<&serde_json::Value>,
+    delete: bool,
+    result: PolicyResult,
+) -> Option<MutationError> {
+    let row_id = row.and_then(|r| r["id"].as_str());
+    let denial = write_denial(entity, row_id, result)?;
+    if !matches!(denial, MutationError::PolicyDenied { .. })
+        || policy.write_denied_for_every_row(entity, auth, delete)
+    {
+        return Some(denial);
+    }
+    let Some(row) = row else {
+        return Some(MutationError::NotFound);
+    };
+    let read = policy.check_entity_read(entity, auth, Some(row));
+    Some(if read.is_lookup_failure() {
+        write_denial(entity, row_id, read).unwrap_or(MutationError::NotFound)
+    } else if read.is_allowed() {
+        denial
+    } else {
+        MutationError::NotFound
+    })
+}
+
+/// The error for an update of a row that does not exist: the one a caller gets
+/// for a row that is hidden from them.
+fn missing_row(ctx: &MutationCtx, op: &MutationOp) -> MutationError {
+    if ctx.bypass_policy {
+        return MutationError::NotFound;
+    }
+    let result = ctx
+        .policy
+        .check_entity_update(op.entity(), ctx.auth, None, None);
+    row_write_denial(ctx.policy, ctx.auth, op.entity(), None, false, result)
+        .unwrap_or(MutationError::NotFound)
+}
+
+/// The response for a read or a write that a policy refuses. The rule goes to
+/// the server log only.
+pub(crate) fn denied_response(what: &str, denied: &PolicyResult) -> (u16, String) {
+    if let PolicyResult::Denied {
+        policy_name,
+        reason,
+    } = denied
+    {
+        tracing::warn!("[policy] {what} denied by \"{policy_name}\": {reason}");
+    }
+    if denied.is_lookup_failure() {
+        return (
+            503,
+            crate::json_error(POLICY_CHECK_FAILED, POLICY_CHECK_FAILED_MESSAGE),
+        );
+    }
+    (
+        403,
+        crate::json_error_with_hint(
+            "POLICY_DENIED",
+            "Access denied by policy",
+            "Check your auth token or the policy rules in your schema",
+        ),
+    )
+}
+
 /// The FK column `relation` sets on `entity`, from the manifest. `None` when
 /// the entity or relation is unknown; the store call then fails with its own
 /// error.
@@ -604,10 +724,10 @@ fn reread(
 /// `MutationError` directly instead.
 pub fn error_response(err: &MutationError) -> (u16, String, String) {
     match err {
-        MutationError::PolicyDenied { reason, .. } => (
+        MutationError::PolicyDenied { .. } => (
             403,
             "POLICY_DENIED".to_string(),
-            format!("Access denied by policy: {reason}"),
+            "Access denied by policy".to_string(),
         ),
         MutationError::Hook {
             status,
@@ -620,7 +740,7 @@ pub fn error_response(err: &MutationError) -> (u16, String, String) {
                 "ENTITY_NOT_FOUND" | "ROW_NOT_FOUND" => 404,
                 crate::CHANGE_CAPTURE_FAILED => 500,
                 "NOT_SUPPORTED" | "INVALID_INPUT" => 400,
-                _ => 400,
+                code => crate::query_failure_status(code),
             };
             (status, code.clone(), message.clone())
         }

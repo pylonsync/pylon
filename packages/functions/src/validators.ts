@@ -41,7 +41,7 @@ export const v = {
   /** String value. */
   string: (): Validator<string, false> => validator("string"),
 
-  /** Number (float64). Same as `v.float()`. */
+  /** Finite number (float64). Same as `v.float()`. */
   number: (): Validator<number, false> => validator("number"),
 
   /**
@@ -50,7 +50,7 @@ export const v = {
    */
   float: (): Validator<number, false> => validator("number"),
 
-  /** Integer. */
+  /** Whole number. A value with a fraction is refused. */
   int: (): Validator<number, false> => validator("int"),
 
   /** Boolean. Same as `v.bool()`. */
@@ -63,10 +63,12 @@ export const v = {
   bool: (): Validator<boolean, false> => validator("boolean"),
 
   /**
-   * ISO-8601 datetime string. Validates the shape of a string value; the
+   * ISO-8601 date or date and time, with or without a time zone:
+   * `2026-05-01`, `2026-05-01T09:30`, `2026-05-01T09:30:00.000Z`. The value
+   * must be a real date. The handler gets the string as it was sent; the
    * stored column type comes from the schema (`field.datetime()`).
    */
-  datetime: (): Validator<string, false> => validator("string"),
+  datetime: (): Validator<string, false> => validator("datetime"),
 
   /**
    * Richtext string. Same runtime validation as `v.string()`; named
@@ -226,6 +228,30 @@ function declaredValue(
   }
 }
 
+const ISO_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?(?:[Zz]|[+-](\d{2}):?(\d{2}))?)?$/;
+
+/** True for an ISO-8601 date, or date and time, that exists. */
+function isIsoDateTime(value: string): boolean {
+  const m = ISO_DATE_TIME.exec(value);
+  if (!m) return false;
+  const [year, month, day, hour, minute, second, zoneHour, zoneMinute] = m
+    .slice(1)
+    .map((part) => Number(part ?? 0)) as [number, number, number, number, number, number, number, number];
+  if (month < 1 || month > 12) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  return (
+    day >= 1 &&
+    day <= days &&
+    hour <= 23 &&
+    minute <= 59 &&
+    second <= 59 &&
+    zoneHour <= 23 &&
+    zoneMinute <= 59
+  );
+}
+
 function validateValue(
   value: unknown,
   validator: Validator,
@@ -237,10 +263,16 @@ function validateValue(
         ? null
         : `${path}: expected string, got ${typeof value}`;
     case "number":
+      if (typeof value !== "number") return `${path}: expected number, got ${typeof value}`;
+      return Number.isFinite(value) ? null : `${path}: expected a finite number, got ${value}`;
     case "int":
-      return typeof value === "number"
+      if (typeof value !== "number") return `${path}: expected whole number, got ${typeof value}`;
+      return Number.isInteger(value) ? null : `${path}: expected whole number, got ${value}`;
+    case "datetime":
+      if (typeof value !== "string") return `${path}: expected datetime string, got ${typeof value}`;
+      return isIsoDateTime(value)
         ? null
-        : `${path}: expected number, got ${typeof value}`;
+        : `${path}: expected an ISO 8601 date or datetime, such as 2026-05-01T09:30:00Z`;
     case "boolean":
       return typeof value === "boolean"
         ? null

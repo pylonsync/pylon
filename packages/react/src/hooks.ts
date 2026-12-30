@@ -733,61 +733,49 @@ export function useInfiniteQuery<T = Row>(
   options: { pageSize?: number } = {}
 ): UseInfiniteQueryReturn<T> {
   const pageSize = options.pageSize ?? 20;
-  const [data, setData] = useState<T[]>([]);
-  const [hasMore, setHasMore] = useState(true);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-  const offsetRef = useRef<number>(0);
+  const [query] = useState(() => sync.createInfiniteQuery(entity, { pageSize }));
+  const read = () => ({
+    data: query.data as T[],
+    hasMore: query.hasMore,
+    loading: query.loading,
+    error: null as Error | null,
+  });
+  const [state, setState] = useState(read);
 
-  // Mounted guard + in-flight ref. Two related issues:
-  //   1. setState after unmount — same problem as useMutation.
-  //   2. Concurrent loadMore() calls read stale `loading`/`hasMore` from
-  //      the render closure (the guard at the top of loadMore reads the
-  //      last-rendered value, not the live one). Use a ref for the
-  //      in-flight bit so back-to-back loadMore() can't queue duplicate
-  //      `loadPage` calls.
+  // setState after unmount is skipped. The query itself ignores a second
+  // loadMore() while one runs.
   const mounted = useRef(true);
-  const inFlight = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
 
   const loadMore = useCallback(() => {
-    if (inFlight.current || !hasMore) return;
-    inFlight.current = true;
-    if (mounted.current) setLoading(true);
-    if (mounted.current) setError(null);
-    sync
-      .loadPage(entity, { offset: offsetRef.current, limit: pageSize })
-      .then((result) => {
-        offsetRef.current += result.data.length;
-        if (mounted.current) {
-          setHasMore(result.hasMore);
-          setData((prev) => [...prev, ...(result.data as T[])]);
-        }
-      })
-      .catch((e: unknown) => {
-        if (mounted.current) {
-          setError(e instanceof Error ? e : new Error(String(e)));
-        }
-      })
-      .finally(() => {
-        inFlight.current = false;
-        if (mounted.current) setLoading(false);
-      });
-  }, [sync, entity, pageSize, hasMore]);
-
-  // Load first page on mount.
-  useEffect(() => {
-    if (data.length === 0 && hasMore && !loading) {
-      loadMore();
-    }
+    if (!query.hasMore || query.loading) return;
+    const done = query.loadMore();
+    const show = (error: Error | null) => {
+      if (mounted.current) setState({ ...read(), error });
+    };
+    show(null);
+    done.then(
+      () => show(null),
+      (e: unknown) => show(e instanceof Error ? e : new Error(String(e))),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [query]);
 
+  // Load the first page on mount, and again when the rows were dropped
+  // because another user or organization is active now.
+  useEffect(() => {
+    mounted.current = true;
+    const loadFirst = () => {
+      if (query.data.length === 0 && query.hasMore && !query.loading) loadMore();
+    };
+    const stop = query.subscribe(loadFirst);
+    loadFirst();
+    return () => {
+      mounted.current = false;
+      stop();
+    };
+  }, [query, loadMore]);
+
+  const { data, loading, hasMore, error } = state;
   return { data, loading, hasMore, loadMore, error };
 }
 

@@ -89,6 +89,16 @@ pub fn ensure_sidecar(client: &mut Client) -> Result<(), LoroStoreError> {
 /// A Postgres error with its server message and SQLSTATE (`postgres::Error`
 /// displays only "db error").
 pub(crate) fn pg_err(what: &str, e: postgres::Error) -> LoroStoreError {
+    let code = pylon_storage::pg_tx_store::pg_error_code(&e);
+    if code == "PG_TX_QUERY_FAILED" {
+        return LoroStoreError::Database {
+            code: code.into(),
+            message: format!(
+                "{what}: {}",
+                pylon_storage::pg_tx_store::pg_err_to_data(e).message
+            ),
+        };
+    }
     match e.as_db_error() {
         Some(db) => LoroStoreError::Storage(format!(
             "{what}: {} (SQLSTATE {})",
@@ -796,6 +806,7 @@ impl PgLoroStore {
         let (before, touched) = merge_client_update(
             &mut PgSide(conn),
             &doc,
+            head.as_ref(),
             &self.peers,
             entity,
             row_id,
@@ -1066,7 +1077,7 @@ impl PgCrdtHook for PgCrdtHookImpl {
         self.crdt
             .apply_patch(tx, entity, &id, &crdt_fields, data)
             .map_err(|e| pylon_http::DataError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("crdt write {entity}/{id}: {e}"),
             })?;
 
@@ -1102,7 +1113,7 @@ impl PgCrdtHook for PgCrdtHookImpl {
             .crdt
             .apply_patch_locked(tx, entity, id, &crdt_fields, &row, data)
             .map_err(|e| pylon_http::DataError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("crdt update {entity}/{id}: {e}"),
             })?;
         Ok(
@@ -1140,7 +1151,7 @@ impl PgCrdtHook for PgCrdtHookImpl {
             .map(|row| row["id"].as_str().expect("id set above"))
             .collect();
         let crdt_err = |e: LoroStoreError| pylon_http::DataError {
-            code: "CRDT_APPLY_FAILED".into(),
+            code: e.code_or("CRDT_APPLY_FAILED"),
             message: format!("crdt write {entity}: {e}"),
         };
         pylon_storage::pg_tx_store::lock_crdt_rows(tx, entity, &ids)
@@ -1177,7 +1188,7 @@ impl PgCrdtHook for PgCrdtHookImpl {
             .crdt
             .apply_patches_locked(tx, entity, &crdt_fields, &items)
             .map_err(|e| pylon_http::DataError {
-                code: "CRDT_APPLY_FAILED".into(),
+                code: e.code_or("CRDT_APPLY_FAILED"),
                 message: format!("crdt update {entity}: {e}"),
             })?;
         Ok(rows
@@ -1204,7 +1215,7 @@ impl PgCrdtHook for PgCrdtHookImpl {
         // Drop the sidecar row inside the same tx; runtime evicts
         // cache entry on commit via after_commit/on_rollback.
         delete_row_records(tx, entity, id).map_err(|e| pylon_http::DataError {
-            code: "CRDT_SIDECAR_DELETE_FAILED".into(),
+            code: e.code_or("CRDT_SIDECAR_DELETE_FAILED"),
             message: format!("delete pg crdt snapshot {entity}/{id}: {e}"),
         })
     }

@@ -71,6 +71,19 @@ impl ShardAuth {
 // SimState — user-defined game/simulation logic
 // ---------------------------------------------------------------------------
 
+/// The time a tick has used, and the time it may use (see
+/// [`SimState::tick_time`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickTime {
+    pub used: Duration,
+    pub budget: Duration,
+}
+
+/// The parts of a tick's time budget that inputs may use: one subscriber's,
+/// and all together. The inputs that remain wait for the next tick.
+const SUBSCRIBER_INPUT_SHARE: u32 = 10;
+const ALL_INPUTS_SHARE: u32 = 2;
+
 /// User-defined simulation state for a shard.
 ///
 /// Implemented once per game type / workload. The [`Shard`] owns an instance
@@ -106,6 +119,13 @@ pub trait SimState: Send + 'static {
 
     /// Advance simulation time by `dt`.
     fn tick(&mut self, dt: Duration);
+
+    /// The time budget of the running tick, for a simulation that has one.
+    /// The shard then stops applying inputs before they use the whole tick
+    /// (see [`Shard::run_tick`]). Default: none.
+    fn tick_time(&self) -> Option<TickTime> {
+        None
+    }
 
     /// Produce a broadcast snapshot.
     fn snapshot(&self) -> Self::Snapshot;
@@ -441,7 +461,50 @@ struct SubscriberInputs {
     last_log: Option<Instant>,
 }
 
+impl SubscriberInputs {
+    fn new(config: &ShardConfig, now: Instant) -> Self {
+        Self {
+            queued: 0,
+            tokens: config.input_burst_per_subscriber.max(1.0),
+            last_refill: now,
+            dropped_since_log: 0,
+            last_log: None,
+        }
+    }
+}
+
 type InputRecorder<I> = Box<dyn Fn(u64, &SubscriberId, &I) + Send + Sync>;
+
+/// The part of a tick's time budget that its inputs have used.
+#[derive(Default)]
+struct InputTime {
+    all: Duration,
+    by_subscriber: HashMap<SubscriberId, Duration>,
+    budget: Option<Duration>,
+}
+
+impl InputTime {
+    /// Whether an input of `subscriber` waits for the next tick. The
+    /// server's inputs (the empty id) have no share of their own.
+    fn is_used_up(&self, subscriber: &SubscriberId) -> bool {
+        let Some(budget) = self.budget else {
+            return false;
+        };
+        self.all >= budget / ALL_INPUTS_SHARE
+            || (!subscriber.as_str().is_empty()
+                && self
+                    .by_subscriber
+                    .get(subscriber)
+                    .is_some_and(|used| *used >= budget / SUBSCRIBER_INPUT_SHARE))
+    }
+
+    fn count(&mut self, subscriber: SubscriberId, used_before: Duration, time: TickTime) {
+        let used = time.used.saturating_sub(used_before);
+        self.budget = Some(time.budget);
+        self.all += used;
+        *self.by_subscriber.entry(subscriber).or_default() += used;
+    }
+}
 
 /// Log dropped inputs for one subscriber at most this often.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -1244,24 +1307,29 @@ impl<S: SimState> Shard<S> {
             return Err(ShardError::Stopped);
         }
         let now = Instant::now();
+        self.take_input_token(&subscriber_id, now)?;
+        self.queue_input(subscriber_id, input, client_seq, view_tick, now)
+    }
+
+    /// Count an input against its subscriber's limits, before any work is
+    /// done for it.
+    fn take_input_token(
+        &self,
+        subscriber_id: &SubscriberId,
+        now: Instant,
+    ) -> Result<(), ShardError> {
         {
             let mut q = self.inputs.lock().unwrap();
             // Under the inputs lock, which `begin_hand_off` also takes: an
             // input is refused, or queued before the hand-off drops it.
-            if self.transferring.lock().unwrap().contains(&subscriber_id) {
+            if self.transferring.lock().unwrap().contains(subscriber_id) {
                 return Err(ShardError::Transferring);
             }
             let cfg = &self.config;
             let entry = q
                 .per_subscriber
                 .entry(subscriber_id.clone())
-                .or_insert_with(|| SubscriberInputs {
-                    queued: 0,
-                    tokens: cfg.input_burst_per_subscriber.max(1.0),
-                    last_refill: now,
-                    dropped_since_log: 0,
-                    last_log: None,
-                });
+                .or_insert_with(|| SubscriberInputs::new(cfg, now));
 
             // This subscriber's limits first, so one client flooding the
             // shard only loses its own inputs. The server's inputs (the
@@ -1299,14 +1367,31 @@ impl<S: SimState> Shard<S> {
                 self.stats.lock().unwrap().input_rate_limited();
                 return Err(ShardError::InputRateLimited);
             }
+        }
+        Ok(())
+    }
 
+    fn queue_input(
+        &self,
+        subscriber_id: SubscriberId,
+        input: S::Input,
+        client_seq: Option<u64>,
+        view_tick: Option<f64>,
+        now: Instant,
+    ) -> Result<u64, ShardError> {
+        {
+            let mut q = self.inputs.lock().unwrap();
+            if self.transferring.lock().unwrap().contains(&subscriber_id) {
+                return Err(ShardError::Transferring);
+            }
+            let cfg = &self.config;
             if cfg.max_input_queue > 0 && q.queue.len() >= cfg.max_input_queue {
                 self.stats.lock().unwrap().input_queue_full();
                 return Err(ShardError::InputQueueFull);
             }
             q.per_subscriber
-                .get_mut(&subscriber_id)
-                .expect("entry inserted above")
+                .entry(subscriber_id.clone())
+                .or_insert_with(|| SubscriberInputs::new(cfg, now))
                 .queued += 1;
             // 0 for an id with no live connection: its ack is never recorded.
             let generation = self
@@ -1376,6 +1461,13 @@ impl<S: SimState> Shard<S> {
                 )));
             }
         }
+        if !self.is_running() {
+            return Err(ShardError::Stopped);
+        }
+        let now = Instant::now();
+        // Before the authorize hook, which runs under the state lock: a
+        // refused input costs its sender a token too.
+        self.take_input_token(&subscriber_id, now)?;
         {
             let state = self.state.lock().unwrap();
             if let Err(reason) = state.authorize_input(&subscriber_id, auth, &input) {
@@ -1387,7 +1479,10 @@ impl<S: SimState> Shard<S> {
                 return Err(ShardError::Unauthorized(reason));
             }
         }
-        self.push_input_at(subscriber_id, input, client_seq, view_tick)
+        if !self.is_running() {
+            return Err(ShardError::Stopped);
+        }
+        self.queue_input(subscriber_id, input, client_seq, view_tick, now)
     }
 
     // -----------------------------------------------------------------------
@@ -1397,7 +1492,9 @@ impl<S: SimState> Shard<S> {
     /// Advance the shard by one tick:
     /// 1. Drain the input queue, applying each input to state (at most
     ///    `max_inputs_per_subscriber_per_tick` per subscriber; the rest wait
-    ///    for the next tick).
+    ///    for the next tick). When the simulation has a time budget
+    ///    ([`SimState::tick_time`]), one subscriber's inputs use at most a
+    ///    tenth of it and all inputs half; the rest wait too.
     /// 2. Advance simulation time by `dt`.
     /// 3. Run the user's `on_tick` hook if set.
     /// 4. Take a per-subscriber snapshot.
@@ -1703,7 +1800,15 @@ impl<S: SimState> Shard<S> {
             } else {
                 dt.as_secs_f64() * 1000.0
             };
+            let mut input_time = InputTime::default();
+            let mut waiting: Vec<PendingInput<S::Input>> = Vec::new();
             for pending in drained {
+                if input_time.is_used_up(&pending.subscriber_id) {
+                    waiting.push(pending);
+                    continue;
+                }
+                let applying = pending.subscriber_id.clone();
+                let used_before = state.tick_time().map_or(Duration::ZERO, |t| t.used);
                 if let Some(record) = &*recorder {
                     record(tick_number, &pending.subscriber_id, &pending.input);
                 }
@@ -1747,11 +1852,17 @@ impl<S: SimState> Shard<S> {
                         },
                     ));
                 }
+                if let Some(time) = state.tick_time() {
+                    input_time.count(applying, used_before, time);
+                }
             }
             drop(replicator);
             drop(acks);
             drop(generations);
             drop(recorder);
+            if !waiting.is_empty() {
+                self.put_back_inputs(waiting, now);
+            }
             let applied = Instant::now();
             phases.inputs = applied - started;
 
@@ -1894,6 +2005,25 @@ impl<S: SimState> Shard<S> {
                 drop(idle);
                 self.end();
             }
+        }
+    }
+
+    /// Put inputs that this tick took but did not apply back at the front of
+    /// the queue, in order. Called under the state lock.
+    fn put_back_inputs(&self, waiting: Vec<PendingInput<S::Input>>, now: Instant) {
+        let mut q = self.inputs.lock().unwrap();
+        // A subscriber that moves to another shard meanwhile loses its
+        // queued inputs (see `begin_hand_off`).
+        let transferring = self.transferring.lock().unwrap();
+        for pending in waiting.into_iter().rev() {
+            if transferring.contains(&pending.subscriber_id) {
+                continue;
+            }
+            q.per_subscriber
+                .entry(pending.subscriber_id.clone())
+                .or_insert_with(|| SubscriberInputs::new(&self.config, now))
+                .queued += 1;
+            q.queue.push_front(pending);
         }
     }
 
@@ -2105,6 +2235,7 @@ mod tests {
         let auth = |iat: u64| ShardAuth {
             user_id: Some("u_1".into()),
             ticket: Some(ShardTicket {
+                origin: Default::default(),
                 shard: "west".into(),
                 sid: "p1".into(),
                 user_id: Some("u_1".into()),
@@ -2239,6 +2370,7 @@ mod tests {
         };
         let ticket = ShardAuth {
             ticket: Some(crate::ShardTicket {
+                origin: Default::default(),
                 shard: "west".into(),
                 sid: "p1".into(),
                 user_id: Some("alice".into()),
@@ -2689,6 +2821,119 @@ mod tests {
         assert_eq!(shard.input_queue_len(), 0);
     }
 
+    /// A simulation with a 100 ms budget, where an input is the time it
+    /// takes in milliseconds. It refuses negative inputs.
+    struct Costly {
+        used: Duration,
+        applied: Vec<(String, i64)>,
+        authorized: Arc<AtomicU64>,
+    }
+
+    impl SimState for Costly {
+        type Input = i64;
+        type Snapshot = u64;
+        type Error = String;
+
+        fn apply_input(&mut self, id: &SubscriberId, ms: i64, _: Instant) -> Result<(), String> {
+            self.used += Duration::from_millis(ms as u64);
+            self.applied.push((id.as_str().to_string(), ms));
+            Ok(())
+        }
+        fn tick(&mut self, _: Duration) {}
+        fn tick_time(&self) -> Option<TickTime> {
+            Some(TickTime {
+                used: self.used,
+                budget: Duration::from_millis(100),
+            })
+        }
+        fn authorize_input(&self, _: &SubscriberId, _: &ShardAuth, ms: &i64) -> Result<(), String> {
+            self.authorized.fetch_add(1, Ordering::Relaxed);
+            if *ms < 0 {
+                return Err("no".into());
+            }
+            Ok(())
+        }
+        fn snapshot(&self) -> u64 {
+            0
+        }
+    }
+
+    fn costly(config: ShardConfig) -> (Arc<Shard<Costly>>, Arc<AtomicU64>) {
+        let authorized = Arc::new(AtomicU64::new(0));
+        let state = Costly {
+            used: Duration::ZERO,
+            applied: Vec::new(),
+            authorized: Arc::clone(&authorized),
+        };
+        (Shard::new("t", state, config), authorized)
+    }
+
+    #[test]
+    fn inputs_do_not_use_up_a_ticks_time() {
+        let (shard, _) = costly(ShardConfig {
+            max_inputs_per_subscriber_per_tick: 0,
+            ..Default::default()
+        });
+        let tick = || {
+            shard.state.lock().unwrap().applied.clear();
+            shard.run_tick();
+            shard.state.lock().unwrap().applied.clone()
+        };
+        let of = |id: &str, inputs: &[i64]| -> Vec<(String, i64)> {
+            inputs.iter().map(|ms| (id.to_string(), *ms)).collect()
+        };
+        let a = SubscriberId::new("a");
+        for ms in [4, 5, 6, 7] {
+            shard.push_input(a.clone(), ms, None).unwrap();
+        }
+        shard.push_input(SubscriberId::new("b"), 1, None).unwrap();
+        // `a` has used 15 ms after three inputs; `b` is not held up.
+        assert_eq!(tick(), [of("a", &[4, 5, 6]), of("b", &[1])].concat());
+        assert_eq!(shard.input_queue_len(), 1);
+        shard.push_input(a.clone(), 8, None).unwrap();
+        // The input that waited goes first.
+        assert_eq!(tick(), of("a", &[7, 8]));
+
+        // All inputs together stop at half of the budget.
+        for i in 0..8 {
+            shard
+                .push_input(SubscriberId::new(format!("p{i}")), 12, None)
+                .unwrap();
+        }
+        assert_eq!(tick().len(), 5);
+        assert_eq!(tick().len(), 3);
+
+        // The server's inputs have no share of their own.
+        for _ in 0..3 {
+            shard.push_server_input(12).unwrap();
+        }
+        assert_eq!(tick().len(), 3);
+    }
+
+    #[test]
+    fn a_refused_input_costs_a_token_and_a_limited_one_is_not_authorized() {
+        let (shard, authorized) = costly(ShardConfig {
+            input_rate_per_subscriber: 0.001,
+            input_burst_per_subscriber: 5.0,
+            ..Default::default()
+        });
+        let id = SubscriberId::new("admin");
+        shard
+            .add_queued_subscriber_authorized(id.clone(), &ShardAuth::admin())
+            .unwrap();
+        for i in 0..20 {
+            let refused = shard
+                .push_input_authorized(id.clone(), -1, None, &ShardAuth::admin())
+                .unwrap_err();
+            assert_eq!(
+                matches!(refused, ShardError::InputRateLimited),
+                i >= 5,
+                "{refused}"
+            );
+        }
+        assert_eq!(authorized.load(Ordering::Relaxed), 5);
+    }
+
     #[test]
     fn the_token_bucket_refills_over_time() {
         let config = ShardConfig {
@@ -2895,6 +3140,7 @@ mod tests {
         ShardAuth {
             user_id: Some("u_1".into()),
             ticket: Some(ShardTicket {
+                origin: Default::default(),
                 shard: shard.into(),
                 sid: sid.into(),
                 user_id: Some("u_1".into()),

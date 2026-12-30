@@ -605,7 +605,7 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
     assert!(cookie_named(&r.set_cookies, &env.session_cookie).is_none());
 
     // ── The owner of the address proves it while a handoff waits. The proof
-    //    removes the account link, so the handoff signs nobody in. ────────
+    //    cancels every pending handoff of the account. ───────────────────
     let (handoff, binding) = sign_in_until_handoff(&env);
     let r = request(
         port,
@@ -647,8 +647,8 @@ fn oauth_sign_in_is_handed_to_the_tenant_host() {
         None,
         &[("Cookie", binding.as_str())],
     );
-    assert_eq!(r.status, 409, "{}", r.body);
-    assert!(r.body.contains("ACCOUNT_LINK_REMOVED"), "{}", r.body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("HANDOFF_INVALID"), "{}", r.body);
     assert!(cookie_named(&r.set_cookies, &env.session_cookie).is_none());
 }
 

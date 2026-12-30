@@ -415,6 +415,7 @@ mod tests {
         };
         let ticket = |shard: &str, sid: &str, exp: u64| ShardAuth {
             ticket: Some(ShardTicket {
+                origin: Default::default(),
                 shard: shard.into(),
                 sid: sid.into(),
                 user_id: None,

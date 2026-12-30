@@ -1587,7 +1587,11 @@ export interface Shards {
 export interface ShardTransfer {
   /** The shard the player is in now. */
   shard: string;
-  /** A ticket for it, which the transfer frame also carried. */
+  /**
+   * A ticket for it, which the transfer frame also carried. Empty when the
+   * player signed out since its first ticket, or got that ticket more than
+   * 24 hours ago: issue a new one with `ctx.shards.ticket`.
+   */
   ticket: string;
 }
 

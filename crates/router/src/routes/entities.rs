@@ -7,28 +7,53 @@
 //! sidestep ownership rules by omitting the ownership field from
 //! their patch.
 
-use crate::mutate::{apply_mutation, MutationCtx, MutationOp};
+use crate::mutate::{apply_mutation, denied_response, MutationCtx, MutationOp};
+use crate::sealed_cursor::CursorSeal;
 use crate::{
     handle_delete, handle_get, handle_insert, handle_list, handle_update, json_error,
-    json_error_safe, json_error_with_hint, RouterContext,
+    json_error_safe, RouterContext,
 };
 use pylon_http::HttpMethod;
 
 /// Prefix of the cursor a capped replication fetch hands out. The rest is
-/// `<rows emitted so far>.<id to continue below>`. Clients pass a cursor
-/// back unread, so its form is the server's own.
+/// sealed: the rows emitted so far and the id to continue below. Clients
+/// pass a cursor back unread, so its form is the server's own.
 const TAIL_CURSOR_PREFIX: &str = "tail.";
 
+/// Prefix of the cursor of a page that ended at the scan budget. The rest is
+/// sealed: the id to continue after, and how many pages of the fetch ended
+/// so. A server of an older version reads the
+/// cursor as a row id; this prefix sorts before every id, with punctuation
+/// counted or not, so that server starts again at the first row.
+const SCAN_CURSOR_PREFIX: &str = "-0000000000000000000000000000000000000000.";
+
 /// Where a capped replication fetch continues: the rows earlier pages
-/// emitted, and the id to read below. Anything else starts at the newest row.
-fn parse_tail_cursor(after: Option<&str>) -> (usize, Option<String>) {
-    after
-        .and_then(|a| a.strip_prefix(TAIL_CURSOR_PREFIX))
-        .and_then(|rest| rest.split_once('.'))
-        .and_then(|(n, id)| Some((n.parse::<usize>().ok()?, id)))
-        .filter(|(_, id)| !id.is_empty())
-        .map(|(n, id)| (n, Some(id.to_string())))
-        .unwrap_or((0, None))
+/// emitted, the id to read below, and how many of the pages ended at the
+/// scan budget. Anything else starts at the newest row. A server of an older
+/// version hands out `<rows>.<id>` in the open.
+fn parse_tail_cursor(seal: &CursorSeal, after: Option<&str>) -> (usize, Option<String>, u32) {
+    let Some(rest) = after.and_then(|a| a.strip_prefix(TAIL_CURSOR_PREFIX)) else {
+        return (0, None, 0);
+    };
+    let position = match rest.split_once('.') {
+        Some((n, id)) => n.parse::<usize>().ok().map(|n| (n, id.to_string(), 0)),
+        None => seal
+            .open(rest)
+            .and_then(|position| serde_json::from_value(position).ok()),
+    };
+    match position {
+        Some((emitted, id, short_pages)) if !id.is_empty() => (emitted, Some(id), short_pages),
+        _ => (0, None, 0),
+    }
+}
+
+/// Rows one page of a replication fetch may read, visible or not, after
+/// `short_pages` pages that ended at this budget. A client stops after 20
+/// pages and starts again at the first row next time, so the budget grows:
+/// each fetch gets to the end of a table whose visible rows are far apart.
+fn replication_scan_budget(short_pages: u32) -> usize {
+    crate::routes::sync::snapshot_scan_budget()
+        .saturating_mul(1 << short_pages.saturating_sub(3).min(10))
 }
 
 /// One page of a replication fetch (`?sync=1`) of an entity with a
@@ -44,6 +69,7 @@ fn parse_tail_cursor(after: Option<&str>) -> (usize, Option<String>) {
 /// `None`: the store cannot scan backwards and nothing was read.
 fn capped_replication_page(
     ctx: &RouterContext,
+    seal: &CursorSeal,
     entity_name: &str,
     cap: usize,
     after: Option<&str>,
@@ -52,7 +78,7 @@ fn capped_replication_page(
     const RAW_CHUNK: usize = 200;
     const FILTERED_CHUNK: usize = 1000;
     let limit = limit.max(1);
-    let (mut emitted, mut before) = parse_tail_cursor(after);
+    let (mut emitted, mut before, mut short_pages) = parse_tail_cursor(seal, after);
     let fresh_start = before.is_none();
     let scope_filter = ctx
         .policy_engine
@@ -75,8 +101,7 @@ fn capped_replication_page(
         Some(_) => FILTERED_CHUNK,
         None => RAW_CHUNK,
     };
-    // Rows read per request, visible or not, as the snapshot bounds them.
-    let scan_budget = crate::routes::sync::snapshot_scan_budget();
+    let scan_budget = replication_scan_budget(short_pages);
     let manifest = ctx.store.manifest();
     let auth_user = &manifest.auth.user;
     let mut page: Vec<serde_json::Value> = Vec::new();
@@ -97,7 +122,12 @@ fn capped_replication_page(
                 exhausted = true;
                 break;
             }
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => {
+                return Some((
+                    crate::query_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                ))
+            }
         };
         let last_chunk = rows.len() < chunk;
         for row in rows {
@@ -106,15 +136,15 @@ fn capped_replication_page(
             };
             before = Some(row_id);
             scanned += 1;
-            let visible = matches!(
-                ctx.policy_engine
-                    .check_entity_read(entity_name, ctx.auth_ctx, Some(&row)),
-                pylon_policy::PolicyResult::Allowed
-            ) && matches!(
-                ctx.policy_engine
-                    .check_sync_scope(entity_name, ctx.auth_ctx, Some(&row)),
-                pylon_policy::PolicyResult::Allowed
-            );
+            // The client removes rows that are not in the pages it gets, so
+            // a page is complete or an error.
+            let visible = match ctx
+                .policy_engine
+                .in_replica(entity_name, ctx.auth_ctx, Some(&row))
+            {
+                Ok(visible) => visible,
+                Err(e) => return Some(crate::mutate::denied_response(entity_name, &e)),
+            };
             if visible {
                 page.push(crate::project_row_for_replication(
                     manifest,
@@ -128,6 +158,7 @@ fn capped_replication_page(
                 }
             }
             if scanned >= scan_budget {
+                short_pages += 1;
                 break 'walk;
             }
         }
@@ -138,7 +169,10 @@ fn capped_replication_page(
     }
     let has_more = emitted < cap && !exhausted;
     let next_cursor = match (&before, has_more) {
-        (Some(id), true) => Some(format!("{TAIL_CURSOR_PREFIX}{emitted}.{id}")),
+        (Some(id), true) => {
+            let position = seal.seal(&serde_json::json!([emitted, id, short_pages]));
+            Some(format!("{TAIL_CURSOR_PREFIX}{position}"))
+        }
         _ => None,
     };
     let mut response = serde_json::json!({
@@ -180,24 +214,11 @@ pub(crate) fn handle(
                 // `data.orgId` to Null at pre-check time, the
                 // comparison resolves to false, and every tenant-
                 // scoped cursor returns 403 to legitimate members.
-                if let pylon_policy::PolicyResult::Denied {
-                    policy_name,
-                    reason,
-                } = ctx
+                let scan = ctx
                     .policy_engine
-                    .check_entity_scan(entity_name, ctx.auth_ctx)
-                {
-                    tracing::warn!(
-                        "[policy] cursor {entity_name} denied by \"{policy_name}\": {reason}"
-                    );
-                    return Some((
-                        403,
-                        json_error_with_hint(
-                            "POLICY_DENIED",
-                            "Access denied by policy",
-                            "Check your auth token or the policy rules in your schema",
-                        ),
-                    ));
+                    .check_entity_scan(entity_name, ctx.auth_ctx);
+                if !scan.is_allowed() {
+                    return Some(denied_response(&format!("cursor {entity_name}"), &scan));
                 }
                 let after: Option<&str> = url
                     .split("after=")
@@ -248,7 +269,11 @@ pub(crate) fn handle(
                     .and_then(|s| s.split('&').next())
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(20)
-                    .min(limit_cap);
+                    .clamp(1, limit_cap);
+                let seal = match CursorSeal::new(ctx, &format!("entity:{entity_name}")) {
+                    Ok(seal) => seal,
+                    Err(refused) => return Some(refused),
+                };
 
                 // A capped entity (`sync: { limit }`) replicates the newest
                 // `cap` rows the caller can see. `None` means the store
@@ -268,7 +293,7 @@ pub(crate) fn handle(
                     let legacy_cursor = after.is_some_and(|a| !a.starts_with(TAIL_CURSOR_PREFIX));
                     if let Some(cap) = cap.filter(|_| !legacy_cursor) {
                         if let Some(response) =
-                            capped_replication_page(ctx, entity_name, cap, after, limit)
+                            capped_replication_page(ctx, &seal, entity_name, cap, after, limit)
                         {
                             return Some(response);
                         }
@@ -285,7 +310,24 @@ pub(crate) fn handle(
                 // scan cursor advances by the last RAW id processed so
                 // we don't re-fetch the same hidden tail; the external
                 // `next_cursor` returned to the client is the last
-                // visible id (the contract callers depend on).
+                // visible id. A page that ends at the scan budget instead
+                // returns the rows found so far, perhaps none, and a sealed
+                // cursor: the last row read can be a hidden one.
+                let (mut current_after, mut short_pages): (Option<String>, u32) =
+                    match after.map(|a| (a, a.strip_prefix(SCAN_CURSOR_PREFIX))) {
+                        Some((_, Some(sealed))) => seal
+                            .open(sealed)
+                            .and_then(|position| serde_json::from_value(position).ok())
+                            .unwrap_or_default(),
+                        Some((id, None)) => (Some(id.to_string()), 0),
+                        None => (None, 0),
+                    };
+                let scan_budget = if replication_fetch {
+                    replication_scan_budget(short_pages)
+                } else {
+                    crate::routes::sync::snapshot_scan_budget()
+                };
+                let mut scanned = 0usize;
                 const RAW_BATCH: usize = 200;
                 // Push down read policy (and replication scope on `?sync=1`)
                 // into the storage query where possible so multi-tenant scans
@@ -310,17 +352,17 @@ pub(crate) fn handle(
                         .to_string(),
                     ));
                 }
-                let raw_batch = match scope_filter {
+                let full_batch = match scope_filter {
                     Some(_) => (limit + 1).clamp(RAW_BATCH, 1000),
                     None => RAW_BATCH,
                 };
                 let manifest = ctx.store.manifest();
                 let auth_user = &manifest.auth.user;
                 let mut visible: Vec<serde_json::Value> = Vec::new();
-                let mut current_after: Option<String> = after.map(String::from);
                 let mut source_exhausted = false;
                 let mut fetch_error: Option<pylon_http::DataError> = None;
-                while visible.len() <= limit && !source_exhausted {
+                while visible.len() <= limit && !source_exhausted && scanned < scan_budget {
+                    let raw_batch = full_batch.min(scan_budget - scanned);
                     let read = match &scope_filter {
                         Some(filter) => ctx.store.list_after_filtered(
                             entity_name,
@@ -343,6 +385,7 @@ pub(crate) fn handle(
                     if raw.len() < raw_batch {
                         source_exhausted = true;
                     }
+                    scanned += raw.len();
                     for row in raw {
                         let row_id = row.get("id").and_then(|v| v.as_str()).map(String::from);
                         // Always advance the internal scan cursor — even
@@ -351,31 +394,25 @@ pub(crate) fn handle(
                         if row_id.is_some() {
                             current_after = row_id;
                         }
-                        let allowed = matches!(
-                            ctx.policy_engine.check_entity_read(
-                                entity_name,
-                                ctx.auth_ctx,
-                                Some(&row),
-                            ),
-                            pylon_policy::PolicyResult::Allowed
-                        );
-                        if !allowed {
-                            continue;
-                        }
                         // Replication scope, on top of the read policy and
                         // only for a replication fetch. Same layering as the
-                        // snapshot path in routes/sync.rs.
-                        if replication_fetch
-                            && !matches!(
-                                ctx.policy_engine.check_sync_scope(
-                                    entity_name,
-                                    ctx.auth_ctx,
-                                    Some(&row)
-                                ),
-                                pylon_policy::PolicyResult::Allowed
-                            )
-                        {
-                            continue;
+                        // snapshot path in routes/sync.rs. The client removes
+                        // rows that are not in the pages it gets, so a page
+                        // is complete or an error.
+                        let allowed = if replication_fetch {
+                            ctx.policy_engine
+                                .in_replica(entity_name, ctx.auth_ctx, Some(&row))
+                        } else {
+                            ctx.policy_engine
+                                .check_entity_read(entity_name, ctx.auth_ctx, Some(&row))
+                                .decided()
+                        };
+                        match allowed {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(e) => {
+                                return Some(crate::mutate::denied_response(entity_name, &e));
+                            }
                         }
                         // Apply both wire projections: User-entity
                         // allowlist + `serverOnly` field strip.
@@ -401,15 +438,31 @@ pub(crate) fn handle(
                     }
                 }
                 if let Some(e) = fetch_error {
-                    return Some((400, json_error(&e.code, &e.message)));
+                    return Some((
+                        crate::query_failure_status(&e.code),
+                        json_error(&e.code, &e.message),
+                    ));
                 }
-                let has_more = visible.len() > limit;
+                let page_full = visible.len() > limit;
+                let has_more = page_full || !source_exhausted;
                 let page: Vec<serde_json::Value> = visible.into_iter().take(limit).collect();
-                let next_cursor = page
+                let last_visible = page
                     .last()
                     .and_then(|r| r.get("id"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                let scan_cursor = |id: &Option<String>, short_pages: u32| {
+                    let position = serde_json::json!([id, short_pages]);
+                    Some(format!("{SCAN_CURSOR_PREFIX}{}", seal.seal(&position)))
+                };
+                let next_cursor = if has_more && !page_full {
+                    short_pages += 1;
+                    scan_cursor(&current_after, short_pages)
+                } else if has_more && replication_fetch && short_pages > 0 {
+                    scan_cursor(&last_visible, short_pages)
+                } else {
+                    last_visible
+                };
                 let mut response = serde_json::json!({
                     "next_cursor": next_cursor,
                     "has_more": has_more,
@@ -608,7 +661,15 @@ pub(crate) fn handle(
         let existing_row_for_policy: Option<serde_json::Value> = match (method, entity_id) {
             (HttpMethod::Get, Some(id))
             | (HttpMethod::Patch, Some(id))
-            | (HttpMethod::Delete, Some(id)) => ctx.store.get_by_id(entity_name, id).ok().flatten(),
+            | (HttpMethod::Delete, Some(id)) => match ctx.store.get_by_id(entity_name, id) {
+                Ok(row) => row,
+                Err(e) if crate::store_failure_status(&e.code) == 503 => {
+                    return Some((503, json_error(&e.code, &e.message)));
+                }
+                // The policy decides without the row; the read or write
+                // below meets the error again.
+                Err(_) => None,
+            },
             _ => None,
         };
 
@@ -632,7 +693,7 @@ pub(crate) fn handle(
             }
         }
 
-        let policy_check = match method {
+        let check = |row: Option<&serde_json::Value>| match method {
             // GET-by-id authorizes against the fetched row. GET-list has no
             // row at the edge, so a data-dependent read policy can't be
             // evaluated here — use the scan-level gate (rejects only
@@ -645,11 +706,9 @@ pub(crate) fn handle(
             HttpMethod::Get if entity_id.is_none() => ctx
                 .policy_engine
                 .check_entity_scan(entity_name, ctx.auth_ctx),
-            HttpMethod::Get => ctx.policy_engine.check_entity_read(
-                entity_name,
-                ctx.auth_ctx,
-                existing_row_for_policy.as_ref(),
-            ),
+            HttpMethod::Get => ctx
+                .policy_engine
+                .check_entity_read(entity_name, ctx.auth_ctx, row),
             HttpMethod::Post => ctx.policy_engine.check_entity_insert(
                 entity_name,
                 ctx.auth_ctx,
@@ -660,31 +719,36 @@ pub(crate) fn handle(
             HttpMethod::Patch => ctx.policy_engine.check_entity_update(
                 entity_name,
                 ctx.auth_ctx,
-                existing_row_for_policy.as_ref(),
+                row,
                 parsed_body_for_policy.as_ref(),
             ),
-            HttpMethod::Delete => ctx.policy_engine.check_entity_delete(
-                entity_name,
-                ctx.auth_ctx,
-                existing_row_for_policy.as_ref(),
-            ),
+            HttpMethod::Delete => {
+                ctx.policy_engine
+                    .check_entity_delete(entity_name, ctx.auth_ctx, row)
+            }
             _ => pylon_policy::PolicyResult::Allowed,
         };
-        if let pylon_policy::PolicyResult::Denied {
-            policy_name,
-            reason,
-        } = policy_check
-        {
-            tracing::warn!(
-                "[policy] {method:?} {entity_name} denied by \"{policy_name}\": {reason}"
-            );
-            return Some((
-                403,
-                json_error_with_hint(
-                    "POLICY_DENIED",
-                    "Access denied by policy",
-                    "Check your auth token or the policy rules in your schema",
-                ),
+        let row = existing_row_for_policy.as_ref();
+        let mut policy_check = check(row);
+        if let (Some(id), Some(_), false) = (entity_id, row, policy_check.is_allowed()) {
+            // A row the caller may not read gets the answer for a missing
+            // row. For a write, `write_one` refuses the row the same way.
+            let read = ctx
+                .policy_engine
+                .check_entity_read(entity_name, ctx.auth_ctx, row);
+            if read.is_lookup_failure() {
+                policy_check = read;
+            } else if !read.is_allowed() && !policy_check.is_lookup_failure() {
+                policy_check = check(None);
+                if policy_check.is_allowed() && method == HttpMethod::Get {
+                    return Some(crate::row_not_found(entity_name, id));
+                }
+            }
+        }
+        if !policy_check.is_allowed() {
+            return Some(denied_response(
+                &format!("{method:?} {entity_name}"),
+                &policy_check,
             ));
         }
 

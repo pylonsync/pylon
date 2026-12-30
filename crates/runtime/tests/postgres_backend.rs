@@ -2166,6 +2166,12 @@ fn encryption_key_rotation_reencrypts_postgres_rows() {
     let Some(url) = pg_url() else {
         return;
     };
+    for crdt in [false, true] {
+        check_key_rotation(&url, crdt);
+    }
+}
+
+fn check_key_rotation(url: &str, crdt: bool) {
     const OLD_KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const NEW_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     let field = |name: &str, encrypted: bool| ManifestField {
@@ -2189,14 +2195,14 @@ fn encryption_key_rotation_reencrypts_postgres_rows() {
             fields: vec![field("name", false), field("ssn", true)],
             indexes: vec![],
             relations: vec![],
-            crdt: false,
+            crdt,
             sync: true,
             search: None,
             ..Default::default()
         }],
         ..empty_manifest()
     };
-    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(url).unwrap();
     adapter
         .exec_raw("DROP TABLE IF EXISTS \"Secret\" CASCADE")
         .unwrap();
@@ -2209,13 +2215,13 @@ fn encryption_key_rotation_reencrypts_postgres_rows() {
             Some(p) => std::env::set_var("PYLON_ENCRYPTION_PREVIOUS_KEYS", p),
             None => std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS"),
         }
-        let rt = Runtime::open_postgres(&url, manifest.clone()).unwrap();
+        let rt = Runtime::open_postgres(url, manifest.clone()).unwrap();
         std::env::remove_var("PYLON_ENCRYPTION_KEY");
         std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
         rt
     };
     let raw = |id: &str| -> String {
-        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
         client
             .query_one("SELECT ssn FROM \"Secret\" WHERE id = $1", &[&id])
             .unwrap()
@@ -2235,7 +2241,31 @@ fn encryption_key_rotation_reencrypts_postgres_rows() {
         rt.get_by_id("Secret", &id).unwrap().unwrap()["ssn"],
         "123-45-6789"
     );
-    let report = rt.rotate_encrypted_fields(100).unwrap();
+    // Another write has the row's document and now takes the row, in the
+    // order of every write of a CRDT row. The rotation waits for it, without
+    // holding the row.
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let mut writer = client.transaction().unwrap();
+    if crdt {
+        pylon_storage::pg_tx_store::lock_crdt_row(&mut writer, "Secret", &id).unwrap();
+    }
+    let report = std::thread::scope(|threads| {
+        let rotation = threads.spawn(|| rt.rotate_encrypted_fields(100).unwrap());
+        let mut watch = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND \
+                     NOT granted AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database()))";
+        while crdt && !watch.query_one(waits, &[]).unwrap().get::<_, bool>(0) {
+            assert!(!rotation.is_finished(), "the rotation did not wait");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let row = "SELECT id FROM \"Secret\" WHERE id = $1 FOR UPDATE NOWAIT";
+        if crdt {
+            writer.query_one(row, &[&id]).unwrap();
+        }
+        writer.commit().unwrap();
+        rotation.join().unwrap()
+    });
     assert_eq!((report.rotated, report.failed), (1, 0), "{report:?}");
     let after = raw(&id);
     assert_ne!(before, after);

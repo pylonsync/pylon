@@ -430,37 +430,34 @@ fn late_reuse_of_a_rotated_refresh_token_revokes_the_grant() {
     let first = code_flow(&p, "openid offline_access");
     let rt1 = str_of(&first, "refresh_token");
     let second = refresh(&rt1, CLIENT, SECRET, None).json();
+    let (access2, rt2) = (
+        str_of(&second, "access_token"),
+        str_of(&second, "refresh_token"),
+    );
     // Move the rotation two minutes into the past: the store keeps the
-    // first rotation time, so rewrite the row.
+    // first rotation time, so rewrite the rows.
     let store = provider().tokens.clone();
-    let mut row = store
-        .find(&pylon_auth::oidc_tokens::hash_token(&rt1), now())
-        .unwrap()
-        .expect("a rotated token stays in the store");
-    assert!(row.rotated_at.is_some());
-    row.rotated_at = Some(now() - 120);
-    store.revoke_grant(&row.grant_id).unwrap();
-    store.insert(&row).unwrap();
-    // A live token of the same grant, for the theft response to remove.
-    let live = provider()
-        .issue_tokens(
-            Some(&row.grant_id),
-            &p.user_id,
-            CLIENT,
-            &row.scopes,
-            Some(&row.scopes),
-        )
-        .unwrap();
-    assert_eq!(userinfo_status(&live.access_token), 200);
+    let mut rows = [&rt1, &rt2, &access2].map(|token| {
+        store
+            .find(&pylon_auth::oidc_tokens::hash_token(token), now())
+            .unwrap()
+            .expect("a rotated token stays in the store")
+    });
+    assert!(rows[0].rotated_at.is_some());
+    rows[0].rotated_at = Some(now() - 120);
+    store.revoke_grant(&rows[0].grant_id).unwrap();
+    for row in &rows {
+        store.insert(row).unwrap();
+    }
+    assert_eq!(userinfo_status(&access2), 200);
 
     let r = refresh(&rt1, CLIENT, SECRET, None);
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.body.contains("invalid_grant"), "{}", r.body);
-    assert_eq!(userinfo_status(&live.access_token), 401, "grant revoked");
-    let r = refresh(live.refresh_token.as_deref().unwrap(), CLIENT, SECRET, None);
+    // The tokens the honest refresh got are part of the grant too.
+    assert_eq!(userinfo_status(&access2), 401, "grant revoked");
+    let r = refresh(&rt2, CLIENT, SECRET, None);
     assert_eq!(r.status, 400, "the whole grant is gone: {}", r.body);
-    // The token the honest refresh got is part of the grant too.
-    assert_eq!(userinfo_status(&str_of(&second, "access_token")), 401);
 }
 
 #[test]
@@ -742,6 +739,7 @@ fn auth_op(
     token: Option<&str>,
 ) -> pylon_functions::protocol::AuthOpMessage {
     pylon_functions::protocol::AuthOpMessage {
+        op_id: None,
         call_id: "c".into(),
         op: op.into(),
         provider: provider.map(String::from),

@@ -402,9 +402,9 @@ final class ReconcileRaceTests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
-    /// A delete confirmed after a replica reset changes nothing in the new
-    /// replica.
-    func testADeleteConfirmedAfterAReplicaResetLeavesTheNewReplicaAlone() async throws {
+    /// A delete confirmed after a replica reset hides the row until the new
+    /// replica holds the change, and changes no server row itself.
+    func testADeleteConfirmedAfterAReplicaResetWaitsForItsChange() async throws {
         let engine = await makeDeleteEngine(deleteSeq: 5, pushDelayMs: 150)
         let store = await engine.store
         store.applyChange(ChangeEvent(
@@ -418,7 +418,14 @@ final class ReconcileRaceTests: XCTestCase {
             seq: 1, entity: "Note", row_id: "n1", kind: .insert,
             data: ["id": .string("n1"), "title": .string("new replica")], timestamp: ""))
         await deleting.value
-        XCTAssertEqual(fresh.get("Note", id: "n1")?["title"]?.stringValue, "new replica")
+        XCTAssertNil(fresh.get("Note", id: "n1"))
+        XCTAssertEqual(fresh.serverGet("Note", id: "n1")?["title"]?.stringValue, "new replica")
+        // Another client made the row again after the delete.
+        fresh.applyChange(ChangeEvent(
+            seq: 6, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("made again")], timestamp: ""))
+        fresh.releaseAcked(6)
+        XCTAssertEqual(fresh.get("Note", id: "n1")?["title"]?.stringValue, "made again")
     }
 
     func testAFetchThatAReplicaResetInterruptedIsNotApplied() async throws {

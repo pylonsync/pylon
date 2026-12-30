@@ -33,6 +33,61 @@ pub(super) struct AuthStores {
     pub(super) saml: Arc<dyn pylon_auth::saml::SamlStore>,
 }
 
+/// What runs after a write deletes a User row: everything the user could still
+/// sign in with goes. A function's `ctx.db.delete` and a retention sweep end
+/// up here too; the entity routes also do it themselves. Nothing goes while it
+/// is unknown whether the user is back.
+pub(super) fn end_deleted_users(
+    runtime: &Arc<crate::Runtime>,
+    sessions: &Arc<SessionStore>,
+    api_keys: &Arc<pylon_auth::api_key::ApiKeyStore>,
+    passkeys: &Arc<pylon_auth::webauthn::PasskeyStore>,
+    verification: &Arc<pylon_auth::verification::VerificationStore>,
+    accounts: &Arc<pylon_auth::AccountStore>,
+    trusted_devices: &Arc<dyn pylon_auth::trusted_device::TrustedDeviceStore>,
+) -> crate::datastore::UserDeleted {
+    use pylon_http::DataStore;
+    // Weak: the runtime keeps the notifier that keeps this.
+    let runtime = Arc::downgrade(runtime);
+    let (sessions, api_keys, passkeys) = (
+        Arc::clone(sessions),
+        Arc::clone(api_keys),
+        Arc::clone(passkeys),
+    );
+    let (verification, accounts, trusted_devices) = (
+        Arc::clone(verification),
+        Arc::clone(accounts),
+        Arc::clone(trusted_devices),
+    );
+    super::deleted_users::with_retries(Arc::new(move |user_id: &str| {
+        let Some(runtime) = runtime.upgrade() else {
+            return Ok(());
+        };
+        let store: &dyn DataStore = &*runtime;
+        // One transaction can delete a row and put it back.
+        let entity = &store.manifest().auth.user.entity;
+        match store.get_by_id(entity, user_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(()),
+            Err(e) => return Err(format!("reading the user: {}", e.message)),
+        }
+        let removed = pylon_router::UserAuthStores {
+            store,
+            sessions: &sessions,
+            api_keys: &api_keys,
+            passkeys: &passkeys,
+            verification: &verification,
+            accounts: &accounts,
+            trusted_devices: &*trusted_devices,
+        }
+        .remove_deleted_user(user_id);
+        match removed.failures() {
+            [] => Ok(()),
+            failures => Err(failures.join("; ")),
+        }
+    }))
+}
+
 // Memoized env reads — auth resolver runs PER REQUEST so we can't
 // afford `std::env::var` syscalls there. OnceLock initialized
 // lazily on first lookup; tests that mutate env between cases
@@ -161,6 +216,25 @@ pub(super) fn code_guard(
     let policy =
         pylon_auth::code_policy::CodePolicy::from_env().map_err(|e| format!("[pylon] {e}"))?;
     Ok(pylon_auth::code_policy::CodeGuard::new(policy, ledger))
+}
+
+/// Stop the boot for a sign-in setting that cannot work, with an error that
+/// names the setting.
+pub(super) fn check_auth_settings() -> Result<(), String> {
+    // A sign-in with Apple fails without the key. The rest of the app works.
+    let apple = pylon_auth::OAuthRegistry::shared()
+        .get("apple")
+        .and_then(|config| config.apple.as_ref());
+    if let Some(Err(e)) = apple.map(pylon_auth::apple_jwt::check_key) {
+        tracing::error!(
+            "[auth] Sign in with Apple does not work: {e}. Check PYLON_OAUTH_APPLE_PRIVATE_KEY."
+        );
+    }
+    pylon_auth::captcha::CaptchaConfig::from_env()
+        .map(drop)
+        .and_then(|()| pylon_auth::webauthn::requires_user_verification().map(drop))
+        .and_then(|()| pylon_auth::audit::retention_days().map(drop))
+        .map_err(|e| format!("[pylon] {e}"))
 }
 
 /// Every auth store in memory. Only for tests and explicit
@@ -503,13 +577,10 @@ mod auth_store_persistence_tests {
             .phone_codes
             .try_verify("+15551234567", &phone_code)
             .is_ok());
-        assert_eq!(
-            reopened
-                .siwe
-                .take("0x1111222233334444555566667777888899990000")
-                .as_deref(),
-            Some(siwe_nonce.as_str())
-        );
+        assert!(reopened
+            .siwe
+            .take_matching("0x1111222233334444555566667777888899990000", &siwe_nonce)
+            .unwrap());
 
         // Every table created in the auth SQLite DB must be listed in db_copy::AUTH_TABLES.
         let conn = rusqlite::Connection::open(path_str).unwrap();
@@ -529,5 +600,67 @@ mod auth_store_persistence_tests {
                 "auth SQLite table {table} missing from db_copy::AUTH_TABLES"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod deleted_user_tests {
+    use super::*;
+    use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, MANIFEST_VERSION};
+    use std::time::{Duration, Instant};
+
+    /// While the User table cannot be read, a deleted user may be back:
+    /// nothing goes until it is known.
+    #[test]
+    fn only_a_user_who_is_gone_loses_the_credentials() {
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "deleted-users".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "User".into(),
+                fields: vec![ManifestField {
+                    name: "email".into(),
+                    field_type: "string".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let runtime = Arc::new(crate::Runtime::in_memory(manifest).unwrap());
+        let stores = in_memory_auth_stores(3600).unwrap();
+        let deleted = end_deleted_users(
+            &runtime,
+            &stores.session_store,
+            &stores.api_keys,
+            &stores.passkeys,
+            &stores.verification,
+            &stores.account_store,
+            &stores.trusted_devices,
+        );
+        let user = serde_json::json!({ "email": "back@example.com" });
+        let back = runtime.insert("User", &user).unwrap();
+        let sessions = |user: &str| stores.session_store.list_for_user(user).len();
+        stores.session_store.create(back.clone());
+        stores.session_store.create("gone".into());
+        let rename = |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+            let conn = runtime.lock_conn_pub().unwrap();
+            conn.execute_batch(&sql).unwrap();
+        };
+
+        rename("User", "Away");
+        deleted(&back);
+        deleted("gone");
+        assert_eq!((sessions(&back), sessions("gone")), (1, 1));
+        rename("Away", "User");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sessions("gone") > 0 {
+            assert!(Instant::now() < deadline, "not removed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        deleted(&back);
+        assert_eq!(sessions(&back), 1);
     }
 }

@@ -143,9 +143,12 @@ Both changes to the record are ordinary writes, so the entity's policies apply. 
 
 The rules:
 
-- A file is uploaded only as the user who queued it. When another user signs in, the queued file is discarded.
+- A file is uploaded only as the user who queued it. When another account signs in, the queued file is deleted. A guest's file is uploaded as an account only when the sign-in merged that guest into the account.
+- A file queued right after a sign-in is uploaded when the server names the user, also after a restart with the same session token. When it is not known who queued a file, it stays stored. It is not shown and not uploaded.
+- `useFileUrl` returns `null` for a file that another user queued.
 - A file the server refuses (type, size, policy) stays in the outbox as a failed write with `kind: "upload"`. It is not sent again until you retry it. Retry and dismiss it like any failed write.
 - A dropped connection leaves the file queued. It is sent again on the next reconnect.
+- A file is sent only while the organization that was active when it was queued is active. It waits while the user works in another one. A file queued without an active organization waits while one is active.
 - The queue holds at most 200 MB (`maxQueuedUploadBytes` on the sync engine). Past that, `queueUpload` throws `UploadQueueFullError`.
 - Another device sees `local:<localId>` until the upload finishes. `useFileUrl` returns `null` for it.
 

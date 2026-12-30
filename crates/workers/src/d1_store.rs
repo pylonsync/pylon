@@ -69,7 +69,49 @@ impl<E: D1Executor> D1DataStore<E> {
     }
 }
 
-use pylon_kernel::util::quote_ident;
+/// The key that seals page cursors, the same for every request of the app.
+/// The first call stores `fresh`, which must be random.
+///
+/// `query` runs a statement on D1 and gives its rows. It is asynchronous,
+/// unlike [`D1Executor`], so the handler can await the key before it calls
+/// the synchronous router.
+pub async fn cursor_key<F, Fut>(query: F, fresh: [u8; 32]) -> Result<[u8; 32], String>
+where
+    F: Fn(&'static str, Vec<Value>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    const READ: &str = "SELECT cursor_key FROM _pylon_change_state WHERE id = 1";
+    // Fails while the table does not exist.
+    let mut rows = query(READ, vec![]).await.unwrap_or_default();
+    if rows.is_empty() {
+        query(
+            "CREATE TABLE IF NOT EXISTS _pylon_change_state (\
+             id INTEGER PRIMARY KEY CHECK (id = 1), cursor_key TEXT NOT NULL)",
+            vec![],
+        )
+        .await?;
+        let hex: String = fresh.iter().map(|b| format!("{b:02x}")).collect();
+        query(
+            "INSERT INTO _pylon_change_state (id, cursor_key) VALUES (1, ?1) \
+             ON CONFLICT (id) DO NOTHING",
+            vec![hex.into()],
+        )
+        .await?;
+        rows = query(READ, vec![]).await?;
+    }
+    let stored = rows
+        .first()
+        .and_then(|row| row["cursor_key"].as_str())
+        .filter(|stored| stored.len() == 64 && stored.is_ascii())
+        .ok_or("the stored cursor key is not 32 bytes of hex")?;
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&stored[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(key)
+}
+
+use pylon_kernel::util::{generate_id, quote_ident};
 
 /// `maxLength` (`field.string().max(n)`), as every other store enforces it.
 fn check_max_lengths(ent: &ManifestEntity, data: &Value) -> Result<(), DataError> {
@@ -80,15 +122,6 @@ fn check_max_lengths(ent: &ManifestEntity, data: &Value) -> Result<(), DataError
         }),
         None => Ok(()),
     }
-}
-
-fn generate_id() -> String {
-    // Simple time-based ID. D1 runs in isolates with precise time.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{:x}", now)
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +611,63 @@ mod tests {
             crons: vec![],
             fonts: vec![],
         }
+    }
+
+    /// Runs `future` to its end. It must not wait for anything external.
+    fn finish<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_cursor_key_is_stored_and_read_again() {
+        // `None`: no table. `Some(None)`: an empty table.
+        let state: Mutex<Option<Option<Value>>> = Mutex::new(None);
+        let query = |sql: &'static str, params: Vec<Value>| {
+            let mut state = state.lock().unwrap();
+            let rows = if sql.starts_with("CREATE") {
+                state.get_or_insert(None);
+                Ok(vec![])
+            } else if let Some(stored) = state.as_mut() {
+                if sql.starts_with("INSERT") {
+                    stored.get_or_insert(params[0].clone());
+                    Ok(vec![])
+                } else {
+                    Ok(stored
+                        .iter()
+                        .map(|key| serde_json::json!({ "cursor_key": key }))
+                        .collect())
+                }
+            } else {
+                Err("no such table: _pylon_change_state".to_string())
+            };
+            drop(state);
+            async move {
+                // As D1 does, answer on a later poll.
+                let mut asked = false;
+                std::future::poll_fn(|_| {
+                    if std::mem::replace(&mut asked, true) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                rows
+            }
+        };
+        assert_eq!(finish(cursor_key(query, [7; 32])), Ok([7; 32]));
+        assert_eq!(finish(cursor_key(query, [1; 32])), Ok([7; 32]));
+
+        let no_key = |_: &'static str, _: Vec<Value>| async { Ok(vec![]) };
+        assert!(finish(cursor_key(no_key, [1; 32])).is_err());
+        let down = |_: &'static str, _: Vec<Value>| async { Err("D1 is down".to_string()) };
+        assert_eq!(finish(cursor_key(down, [1; 32])), Err("D1 is down".into()));
     }
 
     #[test]

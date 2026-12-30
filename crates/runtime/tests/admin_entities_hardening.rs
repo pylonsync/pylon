@@ -300,6 +300,15 @@ fn admin_entities_rejects_tenant_scoped_admin_session() {
         "tenant-scoped admin session must be rejected: {}",
         scoped_resp.body
     );
+    for (method, path) in [
+        ("GET", "/api/admin/encryption"),
+        ("POST", "/api/admin/encryption/rotate"),
+    ] {
+        let scoped = http(port, method, path, Some(&scoped_token), Some("{}"));
+        assert_eq!(scoped.status, 403, "{method} {path}: {}", scoped.body);
+        let global = http(port, method, path, Some(&unscoped_token), Some("{}"));
+        assert_eq!(global.status, 200, "{method} {path}: {}", global.body);
+    }
 
     let unscoped_resp = http(
         port,

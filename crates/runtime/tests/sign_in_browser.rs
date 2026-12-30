@@ -52,20 +52,27 @@ fn test_manifest() -> AppManifest {
         manifest_version: 1,
         name: "sign-in-browser".into(),
         version: "0.1.0".into(),
-        entities: vec![ManifestEntity {
-            name: "User".into(),
-            fields: vec![
-                string_field("email", false, true),
-                string_field("emailVerified", true, false),
-                string_field("displayName", true, false),
-            ],
-            indexes: vec![],
-            relations: vec![],
-            search: None,
-            crdt: true,
-            sync: true,
-            ..Default::default()
-        }],
+        entities: vec![
+            ManifestEntity {
+                name: "User".into(),
+                fields: vec![
+                    string_field("email", false, true),
+                    string_field("emailVerified", true, false),
+                    string_field("displayName", true, false),
+                ],
+                indexes: vec![],
+                relations: vec![],
+                search: None,
+                crdt: true,
+                sync: true,
+                ..Default::default()
+            },
+            ManifestEntity {
+                name: "Org".into(),
+                fields: vec![string_field("name", false, false)],
+                ..Default::default()
+            },
+        ],
         routes: vec![],
         queries: vec![],
         actions: vec![],
@@ -146,6 +153,8 @@ fn server() -> &'static Server {
         pylon_auth::oidc_provider::OidcKeyStore::load_or_generate(&key_path).unwrap();
 
         let rt = Arc::new(Runtime::in_memory(test_manifest()).unwrap());
+        rt.insert("Org", &serde_json::json!({ "id": ORG, "name": "Acme" }))
+            .unwrap();
         std::thread::spawn(move || {
             let _ = pylon_runtime::server::start(rt, port);
         });
@@ -638,7 +647,7 @@ fn a_sign_in_from_before_the_update_starts_again() {
     let state = start["state"].as_str().unwrap();
     let mut old = states.take(state, 0).unwrap();
     old.client_binding = None;
-    states.put(state, &old);
+    states.put(state, &old).unwrap();
 
     let mut browser = Browser::default();
     let r = browser.get(&callback);
@@ -648,7 +657,7 @@ fn a_sign_in_from_before_the_update_starts_again() {
     assert_signed_in(&mut browser, &r);
 }
 
-const ORG: &str = "org_browser";
+const ORG: &str = "00000000000000000000000000000000000000a1";
 
 /// The callback runs the provider's checks only after the browser check, so
 /// what the redirect reports shows which one refused.

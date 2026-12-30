@@ -2,7 +2,7 @@
 //! database, and the same copy at boot when `PYLON_IMPORT_FROM_SQLITE` is set.
 //!
 //! ```sh
-//! pylon db copy --from /data/pylon.db --to postgres://… [--check]
+//! pylon db copy --from /data/pylon.db --to postgres://… [--check] [--remove-nul]
 //! ```
 //!
 //! `--to` defaults to `DATABASE_URL`. `--manifest` defaults to
@@ -11,7 +11,7 @@
 //! `pylon_runtime::db_copy::SqliteSource::from_env`).
 
 use pylon_kernel::ExitCode;
-use pylon_runtime::db_copy::{self, CopyError, CopyMode, CopyOutcome, SqliteSource};
+use pylon_runtime::db_copy::{self, CopyError, CopyMode, CopyOutcome, NulText, SqliteSource};
 
 use crate::commands::args::flag_value;
 use crate::output::{print_error, print_json};
@@ -19,7 +19,9 @@ use crate::output::{print_error, print_json};
 pub fn run(args: &[String], json_mode: bool) -> ExitCode {
     let Some(from) = flag_value(args, "--from") else {
         print_error("--from <path to the SQLite app database> is required");
-        eprintln!("Usage: pylon db copy --from <pylon.db> [--to <postgres url>] [--check]");
+        eprintln!(
+            "Usage: pylon db copy --from <pylon.db> [--to <postgres url>] [--check] [--remove-nul]"
+        );
         return ExitCode::Usage;
     };
     let Some(to) = flag_value(args, "--to").or_else(|| std::env::var("DATABASE_URL").ok()) else {
@@ -38,6 +40,7 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
     } else {
         CopyMode::Write
     };
+    let nul_text = nul_rule(args.iter().any(|a| a == "--remove-nul"));
 
     let manifest = match crate::manifest::load_manifest(&manifest_path) {
         Ok(m) => m,
@@ -56,9 +59,17 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
         }
     };
     let source = SqliteSource::from_env(&from);
-    let result = db_copy::copy(&runtime, &source, mode);
+    let result = db_copy::copy(&runtime, &source, mode, nul_text);
     pylon_runtime::pg_boot_guard::release();
-    report(result, json_mode)
+    report(result, nul_text, json_mode)
+}
+
+fn nul_rule(remove: bool) -> NulText {
+    if remove {
+        NulText::Remove
+    } else {
+        NulText::Refuse
+    }
 }
 
 /// Run the copy during `pylon start`. Returns false when the server must
@@ -83,7 +94,9 @@ pub(crate) fn run_at_boot(
         println!("  Copying SQLite data from {sqlite_path} into Postgres");
     }
     let source = SqliteSource::from_env(sqlite_path);
-    let result = db_copy::copy(runtime, &source, CopyMode::Write);
+    let remove_nul =
+        std::env::var("PYLON_IMPORT_REMOVE_NUL").is_ok_and(|v| v == "1" || v == "true");
+    let result = db_copy::copy(runtime, &source, CopyMode::Write, nul_rule(remove_nul));
     if let Err(e) = &result {
         if let Err(record_err) = db_copy::record_failure(runtime, e) {
             print_error(&format!(
@@ -91,10 +104,13 @@ pub(crate) fn run_at_boot(
             ));
         }
     }
-    matches!(report(result, json_mode), ExitCode::Ok)
+    matches!(
+        report(result, nul_rule(remove_nul), json_mode),
+        ExitCode::Ok
+    )
 }
 
-fn report(result: Result<CopyOutcome, CopyError>, json_mode: bool) -> ExitCode {
+fn report(result: Result<CopyOutcome, CopyError>, nul_text: NulText, json_mode: bool) -> ExitCode {
     match result {
         Ok(outcome) => {
             if json_mode {
@@ -110,17 +126,20 @@ fn report(result: Result<CopyOutcome, CopyError>, json_mode: bool) -> ExitCode {
                     println!("    {:<32} {:>8}", "jobs", report.jobs);
                     println!("    {:<32} {:>8}", "workflow runs", report.workflows);
                     println!("    {:<32} {:>8}", "change sequence", report.change_seq);
+                    print_nul_removed(report.nul_removed);
                     print_skipped(&report.skipped, &report.skipped_columns);
                 }
                 CopyOutcome::Checked {
                     tables,
                     skipped,
                     skipped_columns,
+                    nul_removed,
                 } => {
                     println!("  All values convert. A copy now would write:");
                     for t in tables.iter().filter(|t| t.rows > 0) {
                         println!("    {:<32} {:>8} rows", t.table, t.rows);
                     }
+                    print_nul_removed(nul_removed);
                     print_skipped(&skipped, &skipped_columns);
                 }
                 CopyOutcome::AlreadyCopied { copied_at, source } => {
@@ -145,9 +164,21 @@ fn report(result: Result<CopyOutcome, CopyError>, json_mode: bool) -> ExitCode {
                 print_json(&serde_json::json!({ "code": code, "error": detail }));
             } else {
                 print_error(&format!("SQLite copy failed: {e}"));
+                if matches!(nul_text, NulText::Refuse) && e.to_string().contains("NUL character") {
+                    eprintln!(
+                        "To copy the values without the NUL character, add --remove-nul \
+                         (at boot: PYLON_IMPORT_REMOVE_NUL=1)."
+                    );
+                }
             }
             ExitCode::Error
         }
+    }
+}
+
+fn print_nul_removed(count: u64) {
+    if count > 0 {
+        println!("    {:<32} {:>8}", "values without their NUL", count);
     }
 }
 

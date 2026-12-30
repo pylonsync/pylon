@@ -84,10 +84,24 @@ public enum PylonCrdtWire {
 /// Use `attach(to:)` to wire it into a `SyncEngine`. The engine handles
 /// the subscribe/unsubscribe handshake; this type just owns the document
 /// and routes payloads.
+///
+/// When another user signs in, `doc` is replaced with an empty one, which
+/// the new user's connection fills if they can read the row. Read `doc`
+/// again in `onReplaced`; do not keep a reference to it.
 public final class PylonLoroDoc: @unchecked Sendable {
     public let entity: String
     public let rowId: String
-    public let doc: LoroDoc
+    private let lock = NSLock()
+    private var _doc: LoroDoc
+    private var _onReplaced: (@Sendable () -> Void)?
+
+    public var doc: LoroDoc { lock.withLock { _doc } }
+
+    /// Called after `doc` was replaced because another user signed in.
+    public var onReplaced: (@Sendable () -> Void)? {
+        get { lock.withLock { _onReplaced } }
+        set { lock.withLock { _onReplaced = newValue } }
+    }
 
     private var unsubscribe: (() -> Void)?
     private var unsubscribeCrdt: (() async -> Void)?
@@ -95,7 +109,15 @@ public final class PylonLoroDoc: @unchecked Sendable {
     public init(entity: String, rowId: String, doc: LoroDoc = LoroDoc()) {
         self.entity = entity
         self.rowId = rowId
-        self.doc = doc
+        self._doc = doc
+    }
+
+    private func replaceDoc() {
+        let replaced = lock.withLock {
+            _doc = LoroDoc()
+            return _onReplaced
+        }
+        replaced?()
     }
 
     deinit {
@@ -107,17 +129,16 @@ public final class PylonLoroDoc: @unchecked Sendable {
     public func attach(to engine: SyncEngine) async {
         let entity = self.entity
         let rowId = self.rowId
-        let doc = self.doc
         let myEntity = entity
         let myRowId = rowId
         let cancel = await engine.onBinaryFrame { [weak self] data in
-            guard self != nil else { return }
+            guard let self else { return }
             guard let frame = PylonCrdtWire.decode(data) else { return }
             guard frame.entity == myEntity, frame.rowId == myRowId else { return }
             do {
                 switch frame.kind {
                 case .snapshot, .update:
-                    _ = try doc.import(bytes: frame.payload)
+                    _ = try self.doc.import(bytes: frame.payload)
                 }
             } catch {
                 // Loro import failed — the frame was malformed or out of
@@ -125,7 +146,11 @@ public final class PylonLoroDoc: @unchecked Sendable {
                 // snapshot frame should resync.
             }
         }
-        unsubscribe = cancel
+        let stopWatching = await engine.onUserChange { [weak self] in self?.replaceDoc() }
+        unsubscribe = {
+            cancel()
+            stopWatching()
+        }
         await engine.subscribeCrdt(entity: entity, rowId: rowId)
         unsubscribeCrdt = { [weak engine] in
             guard let engine else { return }

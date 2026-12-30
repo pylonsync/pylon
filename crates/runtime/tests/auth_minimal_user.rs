@@ -83,8 +83,21 @@ fn start() -> (u16, Arc<Runtime>) {
 }
 
 fn post(port: u16, path: &str, body: &str) -> (u16, serde_json::Value) {
+    request(port, "POST", path, body, None)
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    token: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
         body.len()
     );
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -142,4 +155,44 @@ fn magic_code_and_password_sign_up_work_on_a_minimal_user_entity() {
         .lookup("User", "email", "pw@seller.test")
         .unwrap()
         .is_some());
+}
+
+/// `/api/auth/me` names the guest whose rows moved into the account, also
+/// after a token refresh.
+#[test]
+fn a_session_names_the_guest_that_was_merged_into_it() {
+    let (port, _rt) = start();
+    let (status, guest) = post(port, "/api/auth/guest", "{}");
+    assert!(status == 200 || status == 201, "{guest}");
+    let guest_token = guest["token"].as_str().unwrap();
+    let guest_id = guest["user_id"].as_str().unwrap();
+    let me = |token: &str| request(port, "GET", "/api/auth/me", "", Some(token)).1;
+    // Null, not left out: a client takes a missing field for an old server.
+    let none = Some(&serde_json::Value::Null);
+    assert_eq!(me(guest_token).get("merged_guest_id"), none);
+    let signed_out = request(port, "GET", "/api/auth/me", "", None).1;
+    assert_eq!(signed_out.get("merged_guest_id"), none);
+
+    let password = format!("Mls-{}-{}", rand::random::<u64>(), rand::random::<u64>());
+    let sign_up = |email: &str, token: Option<&str>| {
+        let (status, account) = request(
+            port,
+            "POST",
+            "/api/auth/password/register",
+            &serde_json::json!({ "email": email, "password": password }).to_string(),
+            token,
+        );
+        assert!(status == 200 || status == 201, "{account}");
+        account["token"].as_str().unwrap().to_string()
+    };
+    let token = sign_up("was-guest@seller.test", Some(guest_token));
+    assert_eq!(me(&token)["merged_guest_id"], guest_id);
+
+    let (status, refreshed) = request(port, "POST", "/api/auth/refresh", "", Some(&token));
+    assert_eq!(status, 200, "{refreshed}");
+    let token = refreshed["token"].as_str().unwrap();
+    assert_eq!(me(token)["merged_guest_id"], guest_id);
+
+    let token = sign_up("never-guest@seller.test", None);
+    assert_eq!(me(&token).get("merged_guest_id"), none);
 }

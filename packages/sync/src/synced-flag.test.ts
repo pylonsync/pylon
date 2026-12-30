@@ -15,7 +15,7 @@ class WarmCache implements ReplicaPersistence {
     return { entities: this.rows, cursor: this.cursor, hadCache: true };
   }
   async loadIdentity() {
-    return undefined;
+    return null;
   }
   async saveIdentity() {
     return true;

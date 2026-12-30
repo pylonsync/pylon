@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::Plugin;
@@ -32,12 +32,27 @@ struct CacheEntry {
     last_accessed: Instant,
 }
 
+const OUT_OF_RANGE: &str = "increment or decrement would overflow";
+
+/// Longest lifetime of a key: 100 years. A longer one counts as this one.
+pub const MAX_TTL_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+fn expires_in(seconds: u64) -> Instant {
+    Instant::now() + Duration::from_secs(seconds.min(MAX_TTL_SECS))
+}
+
+/// Lock `mutex`, also after a thread panicked while it held it: every
+/// operation leaves the store usable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl CacheEntry {
     fn new(value: CacheValue, ttl: Option<u64>) -> Self {
         let now = Instant::now();
         Self {
             value,
-            expires_at: ttl.map(|s| now + Duration::from_secs(s)),
+            expires_at: ttl.map(expires_in),
             created_at: now,
             last_accessed: now,
         }
@@ -145,12 +160,12 @@ impl CachePlugin {
 
     /// Record a cache hit.
     fn record_hit(&self) {
-        self.stats.lock().unwrap().hits += 1;
+        lock(&self.stats).hits += 1;
     }
 
     /// Record a cache miss.
     fn record_miss(&self) {
-        self.stats.lock().unwrap().misses += 1;
+        lock(&self.stats).misses += 1;
     }
 
     /// Evict the LRU keys needed to fit `incoming` new keys into the store.
@@ -174,7 +189,7 @@ impl CachePlugin {
             }
         }
         if evicted > 0 {
-            self.stats.lock().unwrap().evictions += evicted as u64;
+            lock(&self.stats).evictions += evicted as u64;
         }
     }
 
@@ -188,7 +203,7 @@ impl CachePlugin {
             .unwrap_or(false);
         if expired {
             inner.remove(key);
-            self.stats.lock().unwrap().expired += 1;
+            lock(&self.stats).expired += 1;
         }
         expired
     }
@@ -199,19 +214,19 @@ impl CachePlugin {
 
     /// SET key value [EX seconds]
     pub fn set(&self, key: &str, value: &str, ttl: Option<u64>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let incoming = if inner.store.contains_key(key) { 0 } else { 1 };
         self.evict_lru(&mut inner, incoming);
         inner.store.insert(
             key.to_string(),
             CacheEntry::new(CacheValue::String(value.to_string()), ttl),
         );
-        self.stats.lock().unwrap().sets += 1;
+        lock(&self.stats).sets += 1;
     }
 
     /// GET key -- returns None if expired or missing.
     pub fn get(&self, key: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             self.record_miss();
             return None;
@@ -240,17 +255,17 @@ impl CachePlugin {
 
     /// DEL key -- returns true if key existed.
     pub fn del(&self, key: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let existed = inner.remove(key).is_some();
         if existed {
-            self.stats.lock().unwrap().deletes += 1;
+            lock(&self.stats).deletes += 1;
         }
         existed
     }
 
     /// EXISTS key
     pub fn exists(&self, key: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -269,7 +284,7 @@ impl CachePlugin {
 
     /// INCRBY key amount
     pub fn incrby(&self, key: &str, amount: i64) -> Result<i64, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -278,12 +293,12 @@ impl CachePlugin {
                 entry.touch();
                 match &mut entry.value {
                     CacheValue::Int(n) => {
-                        *n += amount;
+                        *n = n.checked_add(amount).ok_or(OUT_OF_RANGE)?;
                         Ok(*n)
                     }
                     CacheValue::String(s) => match s.parse::<i64>() {
                         Ok(n) => {
-                            let new_val = n + amount;
+                            let new_val = n.checked_add(amount).ok_or(OUT_OF_RANGE)?;
                             entry.value = CacheValue::Int(new_val);
                             Ok(new_val)
                         }
@@ -308,7 +323,7 @@ impl CachePlugin {
 
     /// SETNX -- set only if key doesn't exist. Returns true if set.
     pub fn setnx(&self, key: &str, value: &str, ttl: Option<u64>) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -320,13 +335,13 @@ impl CachePlugin {
             key.to_string(),
             CacheEntry::new(CacheValue::String(value.to_string()), ttl),
         );
-        self.stats.lock().unwrap().sets += 1;
+        lock(&self.stats).sets += 1;
         true
     }
 
     /// GETSET -- set new value and return old value.
     pub fn getset(&self, key: &str, value: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         let old = inner.store.get(key).and_then(|entry| match &entry.value {
@@ -342,13 +357,13 @@ impl CachePlugin {
             key.to_string(),
             CacheEntry::new(CacheValue::String(value.to_string()), None),
         );
-        self.stats.lock().unwrap().sets += 1;
+        lock(&self.stats).sets += 1;
         old
     }
 
     /// MGET -- get multiple keys.
     pub fn mget(&self, keys: &[&str]) -> Vec<Option<String>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             if self.remove_if_expired(&mut inner, key) {
@@ -387,7 +402,7 @@ impl CachePlugin {
     /// cache no longer triggers an O(M * n) HashMap scan per insert (where M
     /// is the store size). This is the hot path under load.
     pub fn mset(&self, pairs: &[(&str, &str)]) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         // Two-phase eviction:
         //   (1) Evict enough existing entries up front to fit the NEW keys
         //       coming in (this handles the common "cache full, insert n
@@ -421,14 +436,14 @@ impl CachePlugin {
             }
         }
         if local_evictions > 0 {
-            self.stats.lock().unwrap().evictions += local_evictions;
+            lock(&self.stats).evictions += local_evictions;
         }
-        self.stats.lock().unwrap().sets += pairs.len() as u64;
+        lock(&self.stats).sets += pairs.len() as u64;
     }
 
     /// TTL key -- returns remaining seconds, -1 if no expiry, -2 if key doesn't exist.
     pub fn ttl(&self, key: &str) -> i64 {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return -2;
         }
@@ -450,13 +465,13 @@ impl CachePlugin {
 
     /// EXPIRE key seconds -- set expiry on existing key.
     pub fn expire(&self, key: &str, seconds: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
         match inner.store.get_mut(key) {
             Some(entry) => {
-                entry.expires_at = Some(Instant::now() + Duration::from_secs(seconds));
+                entry.expires_at = Some(expires_in(seconds));
                 true
             }
             None => false,
@@ -465,7 +480,7 @@ impl CachePlugin {
 
     /// PERSIST key -- remove expiry.
     pub fn persist(&self, key: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -481,7 +496,7 @@ impl CachePlugin {
 
     /// KEYS pattern -- find keys matching glob pattern.
     pub fn keys(&self, pattern: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
 
         // First collect expired keys so we can remove them.
         let expired: Vec<String> = inner
@@ -494,7 +509,7 @@ impl CachePlugin {
             inner.remove(k);
         }
         {
-            let mut stats = self.stats.lock().unwrap();
+            let mut stats = lock(&self.stats);
             stats.expired += expired.len() as u64;
         }
 
@@ -512,7 +527,7 @@ impl CachePlugin {
 
     /// LPUSH key value -- push to front, creates list if needed.
     pub fn lpush(&self, key: &str, value: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -546,7 +561,7 @@ impl CachePlugin {
 
     /// RPUSH key value -- push to back.
     pub fn rpush(&self, key: &str, value: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -580,7 +595,7 @@ impl CachePlugin {
 
     /// LPOP key -- pop from front.
     pub fn lpop(&self, key: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -601,7 +616,7 @@ impl CachePlugin {
 
     /// RPOP key -- pop from back.
     pub fn rpop(&self, key: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -622,7 +637,7 @@ impl CachePlugin {
 
     /// LRANGE key start stop -- get range (inclusive, supports negative indices).
     pub fn lrange(&self, key: &str, start: i64, stop: i64) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return vec![];
         }
@@ -662,7 +677,7 @@ impl CachePlugin {
 
     /// LLEN key -- list length.
     pub fn llen(&self, key: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return 0;
         }
@@ -684,7 +699,7 @@ impl CachePlugin {
 
     /// SADD key member -- add to set. Returns true if the member was newly added.
     pub fn sadd(&self, key: &str, member: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -715,7 +730,7 @@ impl CachePlugin {
 
     /// SREM key member -- remove from set.
     pub fn srem(&self, key: &str, member: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -738,7 +753,7 @@ impl CachePlugin {
 
     /// SMEMBERS key -- all members.
     pub fn smembers(&self, key: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return vec![];
         }
@@ -761,7 +776,7 @@ impl CachePlugin {
 
     /// SISMEMBER key member
     pub fn sismember(&self, key: &str, member: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -779,7 +794,7 @@ impl CachePlugin {
 
     /// SCARD key -- set size.
     pub fn scard(&self, key: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return 0;
         }
@@ -797,7 +812,7 @@ impl CachePlugin {
 
     /// SINTER key1 key2 -- intersection of two sets.
     pub fn sinter(&self, key1: &str, key2: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key1);
         self.remove_if_expired(&mut inner, key2);
 
@@ -821,7 +836,7 @@ impl CachePlugin {
 
     /// SUNION key1 key2 -- union of two sets.
     pub fn sunion(&self, key1: &str, key2: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key1);
         self.remove_if_expired(&mut inner, key2);
 
@@ -850,7 +865,7 @@ impl CachePlugin {
 
     /// HSET key field value
     pub fn hset(&self, key: &str, field: &str, value: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -879,7 +894,7 @@ impl CachePlugin {
 
     /// HGET key field
     pub fn hget(&self, key: &str, field: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -905,7 +920,7 @@ impl CachePlugin {
 
     /// HDEL key field
     pub fn hdel(&self, key: &str, field: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -928,7 +943,7 @@ impl CachePlugin {
 
     /// HGETALL key -- all field-value pairs.
     pub fn hgetall(&self, key: &str) -> HashMap<String, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return HashMap::new();
         }
@@ -951,7 +966,7 @@ impl CachePlugin {
 
     /// HEXISTS key field
     pub fn hexists(&self, key: &str, field: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -969,7 +984,7 @@ impl CachePlugin {
 
     /// HLEN key
     pub fn hlen(&self, key: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return 0;
         }
@@ -987,7 +1002,7 @@ impl CachePlugin {
 
     /// HKEYS key -- all field names.
     pub fn hkeys(&self, key: &str) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return vec![];
         }
@@ -1010,7 +1025,7 @@ impl CachePlugin {
 
     /// HINCRBY key field amount
     pub fn hincrby(&self, key: &str, field: &str, amount: i64) -> Result<i64, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -1024,7 +1039,7 @@ impl CachePlugin {
                             .map_err(|_| "hash value is not an integer".to_string())?,
                         None => 0,
                     };
-                    let new_val = current + amount;
+                    let new_val = current.checked_add(amount).ok_or(OUT_OF_RANGE)?;
                     hash.insert(field.to_string(), new_val.to_string());
                     Ok(new_val)
                 } else {
@@ -1053,7 +1068,7 @@ impl CachePlugin {
 
     /// ZADD key score member
     pub fn zadd(&self, key: &str, score: f64, member: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         self.remove_if_expired(&mut inner, key);
 
         if inner.store.contains_key(key) {
@@ -1082,7 +1097,7 @@ impl CachePlugin {
 
     /// ZREM key member
     pub fn zrem(&self, key: &str, member: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return false;
         }
@@ -1105,7 +1120,7 @@ impl CachePlugin {
 
     /// ZSCORE key member
     pub fn zscore(&self, key: &str, member: &str) -> Option<f64> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -1129,7 +1144,7 @@ impl CachePlugin {
 
     /// ZRANK key member -- rank by score (0-based).
     pub fn zrank(&self, key: &str, member: &str) -> Option<usize> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -1166,7 +1181,7 @@ impl CachePlugin {
 
     /// ZRANGE key start stop -- members by rank range (inclusive).
     pub fn zrange(&self, key: &str, start: usize, stop: usize) -> Vec<(String, f64)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return vec![];
         }
@@ -1215,7 +1230,7 @@ impl CachePlugin {
 
     /// ZCARD key -- sorted set size.
     pub fn zcard(&self, key: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return 0;
         }
@@ -1237,26 +1252,26 @@ impl CachePlugin {
 
     /// DBSIZE -- total key count (excluding expired).
     pub fn dbsize(&self) -> usize {
-        let inner = self.inner.lock().unwrap();
+        let inner = lock(&self.inner);
         inner.store.values().filter(|e| !e.is_expired()).count()
     }
 
     /// FLUSHALL -- delete everything.
     pub fn flushall(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         inner.store.clear();
-        let mut stats = self.stats.lock().unwrap();
+        let mut stats = lock(&self.stats);
         *stats = CacheStats::default();
     }
 
     /// INFO -- cache statistics.
     pub fn info(&self) -> CacheStats {
-        self.stats.lock().unwrap().clone()
+        lock(&self.stats).clone()
     }
 
     /// TYPE key -- returns the type of value stored.
     pub fn key_type(&self, key: &str) -> Option<&'static str> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if self.remove_if_expired(&mut inner, key) {
             return None;
         }
@@ -1273,7 +1288,7 @@ impl CachePlugin {
 
     /// Cleanup expired keys (call periodically). Returns number of keys removed.
     pub fn cleanup_expired(&self) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let expired: Vec<String> = inner
             .store
             .iter()
@@ -1284,7 +1299,7 @@ impl CachePlugin {
         for k in &expired {
             inner.remove(k);
         }
-        self.stats.lock().unwrap().expired += count as u64;
+        lock(&self.stats).expired += count as u64;
         count
     }
 }
@@ -1311,6 +1326,42 @@ mod tests {
 
     fn cache() -> CachePlugin {
         CachePlugin::new(1000)
+    }
+
+    #[test]
+    fn a_huge_ttl_keeps_the_cache_working() {
+        let c = cache();
+        c.set("a", "1", Some(u64::MAX));
+        assert!(c.setnx("b", "2", Some(u64::MAX)));
+        assert!(c.expire("a", u64::MAX));
+        assert_eq!(c.get("a"), Some("1".to_string()));
+        assert!(c.ttl("a") > 0);
+    }
+
+    #[test]
+    fn an_increment_out_of_range_is_an_error() {
+        let c = cache();
+        c.set("n", &i64::MAX.to_string(), None);
+        assert!(c.incr("n").is_err());
+        assert_eq!(c.incrby("m", i64::MAX).unwrap(), i64::MAX);
+        assert!(c.incr("m").is_err());
+        assert_eq!(c.incrby("m", 0).unwrap(), i64::MAX);
+        c.hset("h", "f", &i64::MAX.to_string());
+        assert!(c.hincrby("h", "f", 1).is_err());
+        assert_eq!(c.get("m"), Some(i64::MAX.to_string()));
+    }
+
+    #[test]
+    fn a_panic_under_the_lock_does_not_stop_the_cache() {
+        let c = std::sync::Arc::new(cache());
+        let held = std::sync::Arc::clone(&c);
+        let _ = thread::spawn(move || {
+            let _guard = held.inner.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        c.set("a", "1", None);
+        assert_eq!(c.get("a"), Some("1".to_string()));
     }
 
     // -- String operations --------------------------------------------------

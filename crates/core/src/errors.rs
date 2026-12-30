@@ -21,6 +21,9 @@ pub const SESSION_EXPIRED: &str = "SESSION_EXPIRED";
 pub const SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
 pub const FORBIDDEN: &str = "FORBIDDEN";
 pub const POLICY_DENIED: &str = "POLICY_DENIED";
+/// A policy could not be checked, because its `exists(...)` could not be
+/// read. The request can be tried again.
+pub const POLICY_CHECK_FAILED: &str = "POLICY_CHECK_FAILED";
 pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
 
 // ---------------------------------------------------------------------------
@@ -109,6 +112,7 @@ pub const ALL_CODES: &[&str] = &[
     SESSION_NOT_FOUND,
     FORBIDDEN,
     POLICY_DENIED,
+    POLICY_CHECK_FAILED,
     UNAUTHORIZED,
     INVALID_JSON,
     INVALID_ARGS,

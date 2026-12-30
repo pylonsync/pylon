@@ -77,6 +77,27 @@ fn a_revoked_session_ends_on_every_server() {
     });
 }
 
+#[test]
+fn a_session_made_for_a_user_ends_with_its_issuer_on_every_server() {
+    on_each_database("issued", |server, user| {
+        let (a, b) = (server(), server());
+        let issuer = format!("op_{user}");
+        let own = a.create(user.into());
+        let made = a.create_issued(None, user.into(), issuer.clone());
+        let refreshed = b.refresh(&made.token).unwrap().unwrap();
+        let second = a.create_from(&refreshed.token).unwrap();
+        assert_eq!(server().get(&second.token), Some(second.clone()));
+        assert_eq!(second.issuer, Some(issuer.clone()));
+
+        assert_eq!(b.try_revoke_issued_by(&issuer), Ok(2));
+        forget(&a, user);
+        for ended in [&made, &refreshed, &second] {
+            assert_eq!(a.get(&ended.token), None);
+        }
+        assert!(a.get(&own.token).is_some());
+    });
+}
+
 /// The cluster message can be lost. The recheck interval is the bound then.
 #[test]
 fn a_revocation_nobody_announced_is_found_within_seconds() {

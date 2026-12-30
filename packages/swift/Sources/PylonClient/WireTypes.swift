@@ -63,6 +63,9 @@ public struct PullResponse: Sendable, Codable {
     public var snapshot_after: String?
     /// True for pages of current rows, including rows at sequence zero.
     public var snapshot: Bool?
+    /// On the last page of a snapshot: the entities it covers. A local row
+    /// of one of them that no page held is gone from the server.
+    public var snapshot_entities: [String]?
 }
 
 /// Outgoing mutation in `POST /api/sync/push`.
@@ -93,10 +96,33 @@ public struct ClientChange: Sendable, Codable, Hashable {
 public struct PushRequest: Sendable, Codable {
     public var changes: [ClientChange]
     public var client_id: String
+    /// Whose writes these are. A server that resolves the request to
+    /// another user answers 409 `SESSION_CHANGED` and applies nothing.
+    /// `nil` leaves the check out; older servers ignore it.
+    public var expected_user: ExpectedUser?
 
-    public init(changes: [ClientChange], client_id: String) {
+    public init(changes: [ClientChange], client_id: String, expected_user: ExpectedUser? = nil) {
         self.changes = changes
         self.client_id = client_id
+        self.expected_user = expected_user
+    }
+
+    /// The user a request is meant for, sent as the id, or as JSON `null`
+    /// for nobody signed in.
+    public struct ExpectedUser: Sendable, Codable, Hashable {
+        public var userId: String?
+
+        public init(_ userId: String?) { self.userId = userId }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            userId = c.decodeNil() ? nil : try c.decode(String.self)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            if let userId { try c.encode(userId) } else { try c.encodeNil() }
+        }
     }
 }
 
@@ -145,6 +171,11 @@ public struct PushOpResult: Sendable, Codable {
     /// "error" (failure).
     public var status: String?
     public var seq: Int64?
+    /// With "pending": a temporary server failure stopped the write. Send it
+    /// again after this many milliseconds. Without it, send it again at once:
+    /// another request with the same op id is still running, or the push had
+    /// too many writes.
+    public var retry_after_ms: Int64?
     public var error: PushOpError?
 }
 
@@ -175,19 +206,53 @@ public struct ResolvedSession: Sendable, Codable, Hashable {
     /// Provider profile picture (OAuth `picture` claim). `nil` for
     /// password/magic-link users and on servers older than 0.4.2.
     public var avatarUrl: String?
+    /// The guest user that this session's sign-in merged into the account.
+    /// `nil` when it merged none, and on older servers.
+    public var mergedGuestId: String?
+    /// Whether the server said which guest was merged, or that none was.
+    /// False on older servers, which do not send the field.
+    public let reportsMergedGuest: Bool
 
     public init(
         userId: String? = nil,
         tenantId: String? = nil,
         isAdmin: Bool = false,
         roles: [String] = [],
-        avatarUrl: String? = nil
+        avatarUrl: String? = nil,
+        mergedGuestId: String? = nil
     ) {
         self.userId = userId
         self.tenantId = tenantId
         self.isAdmin = isAdmin
         self.roles = roles
         self.avatarUrl = avatarUrl
+        self.mergedGuestId = mergedGuestId
+        self.reportsMergedGuest = mergedGuestId != nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userId = try c.decodeIfPresent(String.self, forKey: .userId)
+        tenantId = try c.decodeIfPresent(String.self, forKey: .tenantId)
+        isAdmin = try c.decode(Bool.self, forKey: .isAdmin)
+        roles = try c.decode([String].self, forKey: .roles)
+        avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl)
+        mergedGuestId = try c.decodeIfPresent(String.self, forKey: .mergedGuestId)
+        reportsMergedGuest = c.contains(.mergedGuestId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(userId, forKey: .userId)
+        try c.encodeIfPresent(tenantId, forKey: .tenantId)
+        try c.encode(isAdmin, forKey: .isAdmin)
+        try c.encode(roles, forKey: .roles)
+        try c.encodeIfPresent(avatarUrl, forKey: .avatarUrl)
+        if reportsMergedGuest {
+            try c.encode(mergedGuestId, forKey: .mergedGuestId)
+        } else {
+            try c.encodeIfPresent(mergedGuestId, forKey: .mergedGuestId)
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -196,6 +261,7 @@ public struct ResolvedSession: Sendable, Codable, Hashable {
         case isAdmin = "is_admin"
         case roles
         case avatarUrl = "avatar_url"
+        case mergedGuestId = "merged_guest_id"
     }
 }
 

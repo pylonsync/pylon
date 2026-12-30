@@ -873,7 +873,10 @@ namespace Pylon.Realtime
                 {
                     previous = _shardId;
                     _shardId = notice.Shard;
-                    _transferTicket = notice.Ticket;
+                    // An empty ticket means the server cannot issue one: the
+                    // provider gives it, else the client connects without a
+                    // ticket (a fixed one names the old shard).
+                    _transferTicket = notice.Ticket.Length == 0 && _options.TicketProvider != null ? null : notice.Ticket;
                     _codec = null;
                     _attempts = 0;
                     _transferring = true;
@@ -1214,7 +1217,7 @@ namespace Pylon.Realtime
         }
 
         /// <summary>The ticket for the next connection: a transfer's until the new shard answers, else the provider's, else the configured one.</summary>
-        async Task<string?> NextTicketAsync(CancellationToken ct)
+        internal async Task<string?> NextTicketAsync(CancellationToken ct)
         {
             string shard;
             string? transfer;
@@ -1224,9 +1227,11 @@ namespace Pylon.Realtime
                 if (_transferTicket != null && ShardTicket.Expired(_transferTicket))
                 {
                     // An expired transfer ticket: a provider gives a new one;
-                    // a fixed ticket still works for the shard it names.
+                    // a fixed ticket still works for the shard it names;
+                    // with neither, the client connects with its session.
                     _transferTicket = null;
-                    if (_options.TicketProvider == null && _shardId != _initialShardId)
+                    if (_options.TicketProvider == null && !string.IsNullOrEmpty(_options.Ticket) &&
+                        _shardId != _initialShardId)
                     {
                         _state = ShardConnectionState.Failed;
                         var reason =

@@ -52,3 +52,29 @@ describe("validateArgs keeps only declared fields", () => {
     expect((args as { isAdmin?: boolean }).isAdmin).toBeUndefined();
   });
 });
+
+test("int refuses fractions and values that are not finite", () => {
+  const ok = (value: unknown) => validateArgs({ n: value }, { n: v.int() }).valid;
+  for (const n of [0, -3, 9_007_199_254_740_991]) expect(ok(n)).toBe(true);
+  for (const n of [1.5, NaN, Infinity, "3"]) expect(ok(n)).toBe(false);
+  expect(validateArgs({ n: 1.5 }, { n: v.float() }).valid).toBe(true);
+  expect(validateArgs({ n: NaN }, { n: v.number() }).valid).toBe(false);
+});
+
+test("datetime accepts ISO dates and datetimes that exist", () => {
+  const check = (value: unknown) => validateArgs({ at: value }, { at: v.datetime() });
+  for (const at of [
+    "2026-05-01",
+    "2024-02-29",
+    "2026-05-01T09:30",
+    "2026-05-01 09:30:15",
+    "2026-05-01T09:30:15.123Z",
+    "2026-05-01T09:30:15+05:30",
+    new Date().toISOString(),
+  ]) {
+    expect(check(at)).toMatchObject({ valid: true, args: { at } });
+  }
+  for (const at of ["", "tomorrow", "2026-02-29", "2026-13-01", "2026-05-01T24:00Z", "1 May 2026", "2026-05-01T09:30Z; x", 1]) {
+    expect(check(at).valid).toBe(false);
+  }
+});

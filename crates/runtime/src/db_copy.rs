@@ -119,6 +119,8 @@ pub struct CopyReport {
     /// Entity columns that are not copied: fields the manifest no longer
     /// declares. Their data stays in the SQLite file.
     pub skipped_columns: Vec<SkippedColumn>,
+    /// Values copied without their NUL characters ([`NulText::Remove`]).
+    pub nul_removed: u64,
 }
 
 /// A column of a field the manifest dropped, and how many rows hold a value.
@@ -136,6 +138,16 @@ pub enum CopyMode {
     Write,
 }
 
+/// What the copy does with text and JSON that hold the NUL character
+/// (U+0000), which Postgres stores in no text or JSON column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NulText {
+    /// Report the value, as any other value Postgres refuses.
+    Refuse,
+    /// Copy the value without the character. The SQLite file is not changed.
+    Remove,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum CopyOutcome {
@@ -146,6 +158,7 @@ pub enum CopyOutcome {
         tables: Vec<TableCount>,
         skipped: Vec<TableCount>,
         skipped_columns: Vec<SkippedColumn>,
+        nul_removed: u64,
     },
     /// An earlier copy finished. Nothing was written.
     AlreadyCopied {
@@ -247,6 +260,8 @@ struct TablePlan {
     /// Postgres runtime opened): the copy adds to it instead of requiring it
     /// empty, and skips entries it already holds.
     merge: bool,
+    /// Text columns that hold JSON: fields of type `json`.
+    json_columns: Vec<String>,
 }
 
 impl TablePlan {
@@ -259,6 +274,7 @@ impl TablePlan {
             dropped: &[],
             entity: false,
             merge: MERGED_TABLES.contains(&name),
+            json_columns: Vec::new(),
         }
     }
 
@@ -303,6 +319,9 @@ const APP_DB_NOT_COPIED: &[&str] = &[
     // Moved into the Postgres head row (`pylon_change_head`).
     "_pylon_change_seq",
     "_pylon_change_head",
+    // The key of page cursors. Postgres makes its own, and a client whose
+    // cursor does not open starts its read again.
+    "_pylon_change_state",
     // SQLite schema bookkeeping. Postgres keeps `_pylon_schema_state`,
     // which the schema step writes.
     "_pylon_schema_history",
@@ -337,7 +356,7 @@ pub(crate) const AUTH_TABLES: &[&str] = &[
     "_pylon_passkeys",
     "_pylon_passkey_challenges",
     "_pylon_phone_codes",
-    "_pylon_siwe_nonces",
+    "_pylon_siwe_challenges",
     "_pylon_verification_tokens",
     "_pylon_audit_events",
     "_pylon_trusted_devices",
@@ -348,6 +367,10 @@ pub(crate) const AUTH_TABLES: &[&str] = &[
     "_pylon_org_saml",
     "_pylon_org_saml_state",
 ];
+
+/// Auth tables that stay behind. Servers up to 0.22.110 keep wallet sign-in
+/// nonces here, valid for 5 minutes.
+const AUTH_DB_NOT_COPIED: &[&str] = &["_pylon_siwe_nonces"];
 
 /// Tables the job and workflow stores write.
 const JOB_WORKFLOW_TABLES: &[&str] = &[
@@ -366,6 +389,7 @@ fn change_log_plan() -> TablePlan {
         dropped: &[],
         entity: false,
         merge: false,
+        json_columns: Vec::new(),
     }
 }
 
@@ -376,6 +400,12 @@ fn build_plan(runtime: &Runtime) -> Vec<TablePlan> {
         .iter()
         .map(|e| TablePlan {
             entity: true,
+            json_columns: e
+                .fields
+                .iter()
+                .filter(|f| f.field_type == "json")
+                .map(|f| f.name.clone())
+                .collect(),
             ..TablePlan::same(SourceDb::App, &e.name)
         })
         .collect();
@@ -406,6 +436,7 @@ pub fn copy(
     runtime: &Runtime,
     source: &SqliteSource,
     mode: CopyMode,
+    nul_text: NulText,
 ) -> Result<CopyOutcome, CopyError> {
     let pg = runtime
         .pg_data_store_pub()
@@ -490,14 +521,16 @@ pub fn copy(
     // Check every value before writing any.
     let mut problems = Vec::new();
     let mut checked = Vec::with_capacity(shapes.len());
+    let mut nul = NulFilter::new(nul_text);
     for shape in &shapes {
         let conn = source_conn(shape.plan.db).expect("shaped tables have a source");
-        let rows = scan_table(conn, shape, Some(&mut problems), |_| Ok(()))?;
+        let rows = scan_table(conn, shape, &mut nul, Some(&mut problems), |_| Ok(()))?;
         checked.push(TableCount {
             table: shape.plan.target.clone(),
             rows,
         });
     }
+    let queued = Queued::read(source, &mut nul, &mut problems)?;
     if !problems.is_empty() {
         let total = problems.len();
         problems.truncate(MAX_LISTED_PROBLEMS);
@@ -511,6 +544,7 @@ pub fn copy(
             tables: checked,
             skipped,
             skipped_columns,
+            nul_removed: nul.removed,
         });
     }
 
@@ -521,8 +555,18 @@ pub fn copy(
         &app,
         &source_conn,
         &shapes,
-        (skipped, skipped_columns),
-    );
+        &queued,
+        NulFilter::new(nul_text),
+    )
+    .map(|written| CopyReport {
+        tables: written.tables,
+        jobs: queued.jobs.len() as u64,
+        workflows: queued.workflows.len() as u64,
+        change_seq: written.change_seq,
+        skipped,
+        skipped_columns,
+        nul_removed: nul.removed,
+    });
     if result.is_err() {
         if let Err(e) = empty_tables(pg, &target_tables) {
             tracing::error!("[db-copy] could not empty the partly copied tables: {e}");
@@ -531,6 +575,12 @@ pub fn copy(
     result.map(CopyOutcome::Copied)
 }
 
+struct Written {
+    tables: Vec<TableCount>,
+    change_seq: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_all<'a>(
     runtime: &Runtime,
     pg: &pylon_storage::pg_datastore::PostgresDataStore,
@@ -538,10 +588,11 @@ fn write_all<'a>(
     app: &Connection,
     source_conn: &'a dyn Fn(SourceDb) -> Option<&'a Connection>,
     shapes: &[TableShape],
-    (skipped, skipped_columns): (Vec<TableCount>, Vec<SkippedColumn>),
-) -> Result<CopyReport, CopyError> {
-    let jobs = copy_jobs(pg, &source.jobs_db)?;
-    let workflows = copy_workflows(pg, &source.workflows_db)?;
+    queued: &Queued,
+    mut nul: NulFilter,
+) -> Result<Written, CopyError> {
+    copy_jobs(pg, &queued.jobs)?;
+    copy_workflows(pg, &queued.workflows)?;
     let head = sqlite_change_head(app)?;
     let change_seq = head.seq;
     let manifest = runtime.manifest();
@@ -550,7 +601,9 @@ fn write_all<'a>(
         let mut counts = Vec::with_capacity(shapes.len());
         for shape in shapes {
             let conn = source_conn(shape.plan.db).expect("shaped tables have a source");
-            let read = scan_table(conn, shape, None, |rows| insert_rows(tx, shape, rows))?;
+            let read = scan_table(conn, shape, &mut nul, None, |rows| {
+                insert_rows(tx, shape, rows)
+            })?;
             let target = &shape.plan.target;
             let landed: i64 = tx
                 .query_one(&format!("SELECT count(*) FROM {}", quote(target)), &[])?
@@ -572,6 +625,18 @@ fn write_all<'a>(
                 table: target.clone(),
                 rows: read,
             });
+        }
+        if sqlite_table_exists(app, "_pylon_crdt_snapshots")?
+            && !sqlite_table_exists(app, "_pylon_crdt_private_entities")?
+        {
+            // An old file has no record of the private fields that were
+            // removed from the schema, so every entity with CRDT history
+            // counts as private, as when SQLite opens such a file.
+            tx.execute(
+                "INSERT INTO _pylon_crdt_private_entities (entity) \
+                 SELECT DISTINCT entity FROM _pylon_crdt_snapshots ON CONFLICT DO NOTHING",
+                &[],
+            )?;
         }
         for entity in &manifest.entities {
             fill_search_index(tx, manifest, &entity.name)?;
@@ -601,14 +666,142 @@ fn write_all<'a>(
         Ok(counts)
     })?;
 
-    Ok(CopyReport {
-        tables,
-        jobs,
-        workflows,
-        change_seq,
-        skipped,
-        skipped_columns,
-    })
+    Ok(Written { tables, change_seq })
+}
+
+/// Applies [`NulText`] to converted values and counts the values it changes.
+struct NulFilter {
+    rule: NulText,
+    removed: u64,
+}
+
+impl NulFilter {
+    fn new(rule: NulText) -> Self {
+        Self { rule, removed: 0 }
+    }
+
+    /// The JSON value without NUL characters.
+    fn json(&mut self, value: &mut serde_json::Value) -> Result<(), String> {
+        if !pylon_kernel::util::holds_nul(value) {
+            return Ok(());
+        }
+        self.found()?;
+        remove_nul(value)
+    }
+
+    /// `is_json` marks text that holds JSON, where the character is escaped.
+    fn apply(&mut self, value: &mut CopyValue, is_json: bool) -> Result<(), String> {
+        match value {
+            CopyValue::Json(json) => self.json(json),
+            CopyValue::Text(text) => {
+                if text.contains('\0') {
+                    self.found()?;
+                    text.retain(|c| c != '\0');
+                } else if is_json && text.contains("\\u0000") {
+                    if let Ok(mut json) = serde_json::from_str(text) {
+                        self.json(&mut json)?;
+                        *text = json.to_string();
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn found(&mut self) -> Result<(), String> {
+        match self.rule {
+            NulText::Refuse => Err("holds the NUL character (U+0000)".into()),
+            NulText::Remove => {
+                self.removed += 1;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Fails when two keys of an object differ only by the character: one of the
+/// two values would be lost.
+fn remove_nul(value: &mut serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.retain(|c| c != '\0'),
+        Value::Array(items) => return items.iter_mut().try_for_each(remove_nul),
+        Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                remove_nul(&mut item)?;
+                let key = key.replace('\0', "");
+                if map.contains_key(&key) {
+                    return Err(format!(
+                        "holds two keys that are both {key:?} without the NUL character (U+0000)"
+                    ));
+                }
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The jobs and workflow runs to copy.
+struct Queued {
+    jobs: Vec<crate::jobs::Job>,
+    workflows: Vec<crate::workflows::WorkflowInstance>,
+}
+
+impl Queued {
+    fn read(
+        source: &SqliteSource,
+        nul: &mut NulFilter,
+        problems: &mut Vec<Problem>,
+    ) -> Result<Self, CopyError> {
+        let mut jobs = Vec::new();
+        if source.jobs_db.exists() {
+            jobs = crate::job_store::read_all(&open_read_only(&source.jobs_db)?)
+                .map_err(|e| failed("read jobs", e))?;
+        }
+        let mut workflows = Vec::new();
+        if source.workflows_db.exists() {
+            workflows = crate::workflow_store::read_all(&open_read_only(&source.workflows_db)?)
+                .map_err(|e| failed("read workflows", e))?;
+        }
+        for job in &mut jobs {
+            check_queued(job, "_pylon_jobs", nul, problems)?;
+        }
+        for run in &mut workflows {
+            check_queued(run, "_pylon_workflows", nul, problems)?;
+        }
+        Ok(Self { jobs, workflows })
+    }
+}
+
+/// Apply the NUL rule to every string of a job or a workflow run.
+fn check_queued<T: serde::Serialize + serde::de::DeserializeOwned>(
+    item: &mut T,
+    table: &str,
+    nul: &mut NulFilter,
+    problems: &mut Vec<Problem>,
+) -> Result<(), CopyError> {
+    let mut json = serde_json::to_value(&*item).map_err(|e| failed(table, e))?;
+    if !pylon_kernel::util::holds_nul(&json) {
+        return Ok(());
+    }
+    let row = json["id"].as_str().unwrap_or("?").to_string();
+    let fields = json.as_object_mut().expect("a struct is an object");
+    for (column, value) in fields {
+        if let Err(message) = nul.json(value) {
+            problems.push(Problem {
+                table: table.to_string(),
+                column: column.clone(),
+                row,
+                message,
+            });
+            return Ok(());
+        }
+    }
+    *item = serde_json::from_value(json).map_err(|e| failed(table, e))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -812,11 +1005,37 @@ fn pg_type(udt: &str) -> Option<Type> {
 // ---------------------------------------------------------------------------
 
 fn open_read_only(path: &Path) -> Result<Connection, CopyError> {
-    Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| failed(&format!("open {}", path.display()), e))
+    let open = |uri: Option<&str>| -> rusqlite::Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match uri {
+            Some(uri) => Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?,
+            None => Connection::open_with_flags(path, flags)?,
+        };
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(conn)
+    };
+    let error = match open(None) {
+        Ok(conn) => return Ok(conn),
+        Err(e) => e,
+    };
+    // In WAL mode a reader makes a file beside the database, which a
+    // read-only directory refuses. With no WAL to read, nothing writes to
+    // this database, and SQLite can read it without that file.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let has_wal = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+    let uri = path
+        .canonicalize()
+        .ok()
+        .filter(|_| !has_wal)
+        .and_then(|path| url::Url::from_file_path(path).ok());
+    if let Some(mut uri) = uri {
+        uri.set_query(Some("immutable=1"));
+        if let Ok(conn) = open(Some(uri.as_str())) {
+            return Ok(conn);
+        }
+    }
+    Err(failed(&format!("open {}", path.display()), error))
 }
 
 /// Tables in a SQLite file that the plan does not copy and that are not
@@ -837,6 +1056,7 @@ fn unplanned_tables(
     for name in names {
         let planned = plan.iter().any(|t| t.db == db && t.source == name);
         let known = name.starts_with("sqlite_")
+            || (db == SourceDb::Sessions && AUTH_DB_NOT_COPIED.contains(&name.as_str()))
             || (db == SourceDb::App
                 && (APP_DB_NOT_COPIED.contains(&name.as_str()) || is_sqlite_search_table(&name)));
         if planned || known {
@@ -993,6 +1213,7 @@ fn shape_table(
 fn scan_table(
     conn: &Connection,
     shape: &TableShape,
+    nul: &mut NulFilter,
     mut problems: Option<&mut Vec<Problem>>,
     mut on_rows: impl FnMut(&[Vec<CopyValue>]) -> Result<(), CopyError>,
 ) -> Result<u64, CopyError> {
@@ -1019,9 +1240,13 @@ fn scan_table(
     let mut read = 0u64;
     while let Some(row) = rows.next().map_err(read_err)? {
         let mut values = Vec::with_capacity(shape.pairs.len());
-        for (i, (_, to, tc)) in shape.pairs.iter().enumerate() {
+        for (i, (from, to, tc)) in shape.pairs.iter().enumerate() {
             let raw = row.get_ref(i).map_err(read_err)?;
-            match convert(raw, tc) {
+            let converted = convert(raw, tc).and_then(|mut value| {
+                nul.apply(&mut value, plan.json_columns.contains(from))?;
+                Ok(value)
+            });
+            match converted {
                 Ok(v) => values.push(v),
                 Err(message) => {
                     let problem = Problem {
@@ -1336,16 +1561,13 @@ fn fill_search_index(
 /// its lease expires, and a copied job has no lease.
 fn copy_jobs(
     pg: &pylon_storage::pg_datastore::PostgresDataStore,
-    path: &Path,
-) -> Result<u64, CopyError> {
-    if !path.exists() {
-        return Ok(0);
+    jobs: &[crate::jobs::Job],
+) -> Result<(), CopyError> {
+    if jobs.is_empty() {
+        return Ok(());
     }
-    let source = crate::job_store::JobStore::open(&path.to_string_lossy())
-        .map_err(|e| failed("open the SQLite job store", e))?;
     let target = crate::pg_job_store::PgJobStore::open(pg.shared_pool(), "db-copy".into())
         .map_err(|e| failed("open the Postgres job store", e))?;
-    let jobs = source.load_all().map_err(|e| failed("read jobs", e))?;
     for mut job in jobs.iter().cloned() {
         if job.status == JobStatus::Running {
             job.status = JobStatus::Pending;
@@ -1355,24 +1577,21 @@ fn copy_jobs(
             .enqueue(&job)
             .map_err(|e| failed(&format!("copy job {}", job.id), e))?;
     }
-    Ok(jobs.len() as u64)
+    Ok(())
 }
 
 /// Copy workflow runs with their steps and unread events.
 fn copy_workflows(
     pg: &pylon_storage::pg_datastore::PostgresDataStore,
-    path: &Path,
-) -> Result<u64, CopyError> {
-    if !path.exists() {
-        return Ok(0);
+    workflows: &[crate::workflows::WorkflowInstance],
+) -> Result<(), CopyError> {
+    if workflows.is_empty() {
+        return Ok(());
     }
-    let source = crate::workflow_store::WorkflowStore::open(&path.to_string_lossy())
-        .map_err(|e| failed("open the SQLite workflow store", e))?;
     let target =
         crate::pg_workflow_store::PgWorkflowStore::open(pg.shared_pool(), "db-copy".into())
             .map_err(|e| failed("open the Postgres workflow store", e))?;
-    let workflows = source.load_all().map_err(|e| failed("read workflows", e))?;
-    for wf in &workflows {
+    for wf in workflows {
         let mut run = wf.clone();
         // The SQLite store keeps an event until the run consumes it, so every
         // stored event is unread. Postgres numbers events itself.
@@ -1380,12 +1599,12 @@ fn copy_workflows(
         run.consumed_events.clear();
         target
             .save(&run)
-            .map_err(|e| failed(&format!("copy workflow {}", run.id), e))?;
+            .map_err(|e| failed(&format!("copy workflow {}", run.id), String::from(e)))?;
         target
             .restore_events(&run.id, &events)
             .map_err(|e| failed(&format!("copy the events of workflow {}", run.id), e))?;
     }
-    Ok(workflows.len() as u64)
+    Ok(())
 }
 
 /// The change-log head the Postgres database must start from. A client's

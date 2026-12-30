@@ -8,10 +8,11 @@
 //! at create time) so the callback handler doesn't need any env var
 //! to know where to redirect after success or failure.
 //!
-//! Cleanup happens lazily — when `take()` finds an expired token it
-//! returns None and the row sticks around until VACUUM. At the
-//! volumes OAuth flows actually generate this is never a problem.
+//! `take()` removes the row it reads. `put()` removes the expired rows of
+//! sign-ins that never came back: once a minute at most in each process, and
+//! 1000 rows at most each time.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pylon_auth::{OAuthState, OAuthStateBackend};
@@ -19,12 +20,33 @@ use rusqlite::Connection;
 
 const TABLE: &str = "_pylon_oauth_state";
 
+const SWEEP_EVERY_SECS: u64 = 60;
+const SWEEP_ROWS: i64 = 1000;
+
+/// When this process last removed expired rows.
+#[derive(Default)]
+struct SweepClock(AtomicU64);
+
+impl SweepClock {
+    /// Whether a sweep is due at `now`. Only one caller gets `true` in each
+    /// interval.
+    fn due(&self, now: u64) -> bool {
+        let last = self.0.load(Ordering::Relaxed);
+        now >= last.saturating_add(SWEEP_EVERY_SECS)
+            && self
+                .0
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SQLite backend
 // ---------------------------------------------------------------------------
 
 pub struct SqliteOAuthBackend {
     conn: Arc<Mutex<Connection>>,
+    swept: SweepClock,
 }
 
 impl SqliteOAuthBackend {
@@ -95,29 +117,28 @@ impl SqliteOAuthBackend {
         );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            swept: SweepClock::default(),
         })
     }
 }
 
 impl OAuthStateBackend for SqliteOAuthBackend {
-    fn put(&self, token: &str, state: &OAuthState) {
-        // Log failures loudly — silent state-write failure is the root
-        // of an unsolvable OAUTH_INVALID_STATE on the callback, because
-        // the callback's `take` finds nothing and the operator has no
-        // breadcrumb of why. Pre-0.3.93 the result was `let _ =`'d
-        // away entirely.
-        let guard = match self.conn.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!(
-                    token_prefix = &token[..token.len().min(8)],
-                    error = %e,
-                    "[oauth-state] SQLite mutex poisoned on put — state will not be stored, callback will 403"
-                );
-                return;
+    fn put(&self, token: &str, state: &OAuthState) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = pylon_kernel::util::now_epoch_secs();
+        if self.swept.due(now) {
+            // The sign-in goes on when only the sweep fails.
+            if let Err(e) = guard.execute(
+                &format!(
+                    "DELETE FROM {TABLE} WHERE token IN
+                       (SELECT token FROM {TABLE} WHERE expires_at <= ?1 LIMIT ?2)"
+                ),
+                rusqlite::params![now as i64, SWEEP_ROWS],
+            ) {
+                tracing::warn!("[oauth-state] removing expired rows failed: {e}");
             }
-        };
-        if let Err(e) = guard.execute(
+        }
+        guard.execute(
             &format!(
                 "INSERT INTO {TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -142,13 +163,9 @@ impl OAuthStateBackend for SqliteOAuthBackend {
                 state.guest_binding,
                 state.client_binding,
             ],
-        ) {
-            tracing::error!(
-                token_prefix = &token[..token.len().min(8)],
-                error = %e,
-                "[oauth-state] SQLite put failed — state will not be stored, callback will 403 with OAUTH_INVALID_STATE"
-            );
-        }
+        )
+        .map(|_| ())
+        .map_err(|e| format!("store OAuth state: {e}"))
     }
 
     fn take(&self, token: &str, now_unix_secs: u64) -> Option<OAuthState> {
@@ -236,6 +253,7 @@ mod pg {
 
     pub struct PostgresOAuthBackend {
         conn: std::sync::Arc<PgPool>,
+        swept: SweepClock,
     }
 
     impl PostgresOAuthBackend {
@@ -290,20 +308,34 @@ mod pg {
             })
             .map_err(|e| format!("PG OAuth backend probe cleanup: {e}"))?;
 
-            Ok(Self { conn })
+            Ok(Self {
+                conn,
+                swept: SweepClock::default(),
+            })
         }
     }
 
     impl OAuthStateBackend for PostgresOAuthBackend {
-        fn put(&self, token: &str, state: &OAuthState) {
-            // Log failures loudly. Pre-0.3.93 this was `let _ = c.execute(...)`
-            // which threw away every error: connection dropped, schema drift,
-            // network blip, anything. The state silently wasn't written; the
-            // callback then 403'd with OAUTH_INVALID_STATE and the operator
-            // had no log of the put failing. This is exactly the failure
-            // pylon-cloud hit — same machine, 5 seconds apart, callback
-            // couldn't find state that was "stored" 5 seconds earlier.
-            if let Err(e) = self.conn.with_client(|c| {
+        fn put(&self, token: &str, state: &OAuthState) -> Result<(), String> {
+            let now = pylon_kernel::util::now_epoch_secs();
+            if self.swept.due(now) {
+                // The sign-in goes on when only the sweep fails. Rows that
+                // another server removes at the same time are skipped.
+                if let Err(e) = self.conn.with_client(|c| {
+                    c.execute(
+                        &format!(
+                            "DELETE FROM {PG_TABLE} WHERE token IN
+                               (SELECT token FROM {PG_TABLE} WHERE expires_at <= $1
+                                LIMIT $2 FOR UPDATE SKIP LOCKED)"
+                        ),
+                        &[&(now as i64), &SWEEP_ROWS],
+                    )
+                }) {
+                    tracing::warn!("[oauth-state] removing expired rows failed: {e}");
+                }
+            }
+            self.conn
+                .with_client(|c| {
                 c.execute(
                     &format!(
                         "INSERT INTO {PG_TABLE} (token, provider, callback_url, error_callback_url, pkce_verifier, handoff_binding, expires_at, guest_binding, client_binding)
@@ -330,13 +362,9 @@ mod pg {
                         &state.client_binding,
                     ],
                 )
-            }) {
-                tracing::error!(
-                    token_prefix = &token[..token.len().min(8)],
-                    error = %e,
-                    "[oauth-state] PG put failed — state will not be stored, callback will 403 with OAUTH_INVALID_STATE"
-                );
-            }
+            })
+                .map(|_| ())
+                .map_err(|e| format!("store OAuth state: {e}"))
         }
 
         fn take(&self, token: &str, now_unix_secs: u64) -> Option<OAuthState> {
@@ -423,7 +451,7 @@ mod tests {
     fn put_then_take_returns_full_state() {
         let b = SqliteOAuthBackend::in_memory().unwrap();
         let s = fixture("google", "http://localhost:3000/dashboard");
-        b.put("tok1", &s);
+        b.put("tok1", &s).unwrap();
         let got = b.take("tok1", 100).expect("present");
         assert_eq!(got.provider, "google");
         assert_eq!(got.callback_url, "http://localhost:3000/dashboard");
@@ -448,7 +476,8 @@ mod tests {
         ))
         .unwrap();
         let b = SqliteOAuthBackend::from_connection(conn).unwrap();
-        b.put("tok", &fixture("github", "https://feedback.acme.com/p"));
+        b.put("tok", &fixture("github", "https://feedback.acme.com/p"))
+            .unwrap();
         let got = b.take("tok", 100).unwrap();
         assert_eq!(got.handoff_binding.as_deref(), Some("b1"));
         assert_eq!(got.guest_binding.as_deref(), Some("guest_g1"));
@@ -458,7 +487,8 @@ mod tests {
     #[test]
     fn take_is_single_use() {
         let b = SqliteOAuthBackend::in_memory().unwrap();
-        b.put("tok2", &fixture("github", "http://localhost:3000/dash"));
+        b.put("tok2", &fixture("github", "http://localhost:3000/dash"))
+            .unwrap();
         assert!(b.take("tok2", 100).is_some());
         assert!(b.take("tok2", 100).is_none());
     }
@@ -468,7 +498,7 @@ mod tests {
         let b = SqliteOAuthBackend::in_memory().unwrap();
         let mut s = fixture("google", "http://localhost:3000/dash");
         s.expires_at = 100;
-        b.put("tok3", &s);
+        b.put("tok3", &s).unwrap();
         assert!(b.take("tok3", 200).is_none());
     }
 
@@ -476,5 +506,49 @@ mod tests {
     fn missing_token_returns_none() {
         let b = SqliteOAuthBackend::in_memory().unwrap();
         assert!(b.take("never_existed", 0).is_none());
+    }
+
+    fn count(b: &SqliteOAuthBackend) -> i64 {
+        b.conn
+            .lock()
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {TABLE}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_new_state_removes_expired_ones() {
+        let b = SqliteOAuthBackend::in_memory().unwrap();
+        let mut old = fixture("google", "/dash");
+        old.expires_at = 100;
+        b.put("live", &fixture("google", "/dash")).unwrap();
+        for i in 0..5 {
+            b.put(&format!("old{i}"), &old).unwrap();
+        }
+        assert_eq!(count(&b), 6, "one sweep a minute");
+        b.swept.0.store(0, Ordering::Relaxed);
+        b.put("next", &fixture("google", "/dash")).unwrap();
+        assert_eq!(count(&b), 2);
+        assert!(b.take("live", 100).is_some());
+    }
+
+    #[test]
+    fn a_state_that_is_not_stored_is_an_error() {
+        let b = SqliteOAuthBackend::in_memory().unwrap();
+        b.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!("DROP TABLE {TABLE}"))
+            .unwrap();
+        assert!(b.put("tok", &fixture("google", "/dash")).is_err());
+    }
+
+    #[test]
+    fn one_caller_sweeps_in_each_interval() {
+        let clock = SweepClock::default();
+        assert!(clock.due(1_000));
+        assert!(!clock.due(1_000));
+        assert!(!clock.due(1_059));
+        assert!(clock.due(1_060));
     }
 }

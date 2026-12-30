@@ -58,10 +58,10 @@
 //!     outbox drains all honor `shutdown_notify` and drop the connection driver
 //!     immediately on timeout or shutdown.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -97,6 +97,20 @@ const PUBLISH_QUEUE_CAP: usize = 512;
 /// cannot indefinitely block request threads (e.g. `WsSseNotifier::notify`).
 const PUBLISH_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Presence frames that wait for the publisher. They never hold up a caller.
+const PRESENCE_QUEUE_CAP: usize = 512;
+
+/// The largest envelope the outbox takes. A larger change goes as a notice
+/// (see [`Envelope::notice`]).
+const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The payload bytes a recovery scan reads in one query.
+const SCAN_GROUP_BYTES: i64 = 4 * 1024 * 1024;
+
+/// A row that times out this often in a recovery scan is left out. The change
+/// log still has its change.
+const MAX_ROW_TIMEOUTS: u32 = 3;
+
 /// Bounded buffer for `try_publish` (at-most-once traffic).
 const BEST_EFFORT_QUEUE_CAP: usize = 256;
 
@@ -109,8 +123,8 @@ const MAX_PENDING_OUTBOX: usize = 512;
 /// `tokio-postgres` connection driver or marking envelopes delivered early.
 const DISPATCH_QUEUE_CAP: usize = 256;
 
-/// Bounded page size for durable outbox overflow/reconnect recovery scans so
-/// large backlogs make incremental progress without timing out.
+/// Rows listed in one step of a recovery scan. The payloads come in groups of
+/// [`SCAN_GROUP_BYTES`].
 const OUTBOX_SCAN_PAGE_SIZE: i64 = 128;
 
 /// Retention window for `_pylon_cluster_outbox` rows (matched in SQL).
@@ -634,12 +648,8 @@ async fn publish_on_client(
     client: &mut Client,
     channel: &str,
     namespace: &str,
-    publish_id: &str,
-    envelope: &Envelope,
+    message: &Outbound,
 ) -> Result<(), String> {
-    let json =
-        serde_json::to_string(envelope).map_err(|e| format!("serialize cluster envelope: {e}"))?;
-
     // Store EVERY envelope in `_pylon_cluster_outbox` and emit ONLY an opaque
     // pointer via `pg_notify` inside ONE transaction so:
     //  1. Raw row/session data is never exposed over DB-wide Postgres NOTIFY.
@@ -657,7 +667,13 @@ async fn publish_on_client(
                  VALUES ($1, $2, $3, $4, $5) \
                  ON CONFLICT (publish_id) WHERE publish_id IS NOT NULL DO NOTHING \
                  RETURNING id",
-                &[&publish_id, &channel, &namespace, &envelope.instance_id, &json],
+                &[
+                    &message.publish_id,
+                    &channel,
+                    &namespace,
+                    &message.instance_id,
+                    &message.json,
+                ],
             )
             .await
             .map_err(|e| format!("pg_bus outbox insert: {e}"))?;
@@ -665,7 +681,7 @@ async fn publish_on_client(
             let outbox_id: i64 = row.get(0);
             let pointer = serde_json::to_string(&OutboxPointer {
                 outbox_id,
-                instance_id: envelope.instance_id.clone(),
+                instance_id: message.instance_id.clone(),
             })
             .map_err(|e| format!("serialize outbox pointer: {e}"))?;
             tx.execute("SELECT pg_notify($1, $2)", &[&channel, &pointer])
@@ -794,10 +810,103 @@ fn is_transient_lookup_error(err: &tokio_postgres::Error) -> bool {
         || code == "55P03"
 }
 
-struct PublishReq {
+/// An encoded envelope for the outbox.
+struct Outbound {
     publish_id: String,
-    envelope: Envelope,
+    instance_id: String,
+    json: String,
+}
+
+impl Outbound {
+    /// `None`, with a log line, when the envelope cannot go out.
+    fn new(envelope: &Envelope) -> Option<Self> {
+        Self::within(envelope, MAX_ENVELOPE_BYTES)
+    }
+
+    fn within(envelope: &Envelope, max_bytes: usize) -> Option<Self> {
+        let encode = |envelope: &Envelope| match serde_json::to_string(envelope) {
+            Ok(json) => Some(json),
+            Err(e) => {
+                error!(kind = %envelope.kind, error = %e, "[pg-bus] envelope not sent");
+                None
+            }
+        };
+        let mut json = encode(envelope)?;
+        if json.len() > max_bytes {
+            let Some(notice) = envelope.notice() else {
+                error!(
+                    kind = %envelope.kind,
+                    bytes = json.len(),
+                    max_bytes,
+                    "[pg-bus] envelope not sent: it is too large"
+                );
+                return None;
+            };
+            json = encode(&notice)?;
+        }
+        Some(Self {
+            publish_id: random_hex_id(),
+            instance_id: envelope.instance_id.clone(),
+            json,
+        })
+    }
+}
+
+struct PublishReq {
+    message: Outbound,
     ack: oneshot::Sender<()>,
+}
+
+/// Room traffic for the other servers. When it is full, the oldest presence
+/// update goes first: the next one replaces it.
+#[derive(Default)]
+struct PresenceQueue {
+    waiting: Mutex<VecDeque<(bool, Outbound)>>,
+    added: Notify,
+    dropped: AtomicU64,
+}
+
+impl PresenceQueue {
+    fn push(&self, envelope: &Envelope) {
+        let replaceable = envelope.payload.get("type").and_then(|v| v.as_str()) == Some("presence");
+        let Some(message) = Outbound::new(envelope) else {
+            return;
+        };
+        let full = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let full = waiting.len() >= PRESENCE_QUEUE_CAP;
+            if full {
+                let oldest = waiting.iter().position(|(r, _)| *r).unwrap_or(0);
+                waiting.remove(oldest);
+            }
+            waiting.push_back((replaceable, message));
+            full
+        };
+        if full {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                warn!(
+                    dropped,
+                    "[pg-bus] room events arrive faster than Postgres takes them; dropped the oldest"
+                );
+            }
+        }
+        self.added.notify_one();
+    }
+
+    async fn next(&self) -> Outbound {
+        loop {
+            let first = self
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            if let Some((_, message)) = first {
+                return message;
+            }
+            self.added.notified().await;
+        }
+    }
 }
 
 /// Postgres `LISTEN`/`NOTIFY`-backed [`ClusterBus`].
@@ -805,7 +914,8 @@ pub struct PgBus {
     channel: String,
     instance_id: String,
     publish_tx: Mutex<Option<tokio_mpsc::Sender<PublishReq>>>,
-    best_effort_tx: Mutex<Option<tokio_mpsc::Sender<(String, Envelope)>>>,
+    presence: Arc<PresenceQueue>,
+    best_effort_tx: Mutex<Option<tokio_mpsc::Sender<Outbound>>>,
     handlers: Arc<Mutex<Vec<SubscriberHandler>>>,
     deferred_drain: bool,
     drain_ready: Arc<AtomicBool>,
@@ -861,7 +971,8 @@ impl PgBus {
         let shutdown_notify = Arc::new(Notify::new());
 
         let (pub_tx, pub_rx) = tokio_mpsc::channel::<PublishReq>(PUBLISH_QUEUE_CAP);
-        let (be_tx, be_rx) = tokio_mpsc::channel::<(String, Envelope)>(BEST_EFFORT_QUEUE_CAP);
+        let (be_tx, be_rx) = tokio_mpsc::channel::<Outbound>(BEST_EFFORT_QUEUE_CAP);
+        let presence = Arc::new(PresenceQueue::default());
         let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         // Dedicated non-Tokio OS thread with a BOUNDED handoff channel for
@@ -894,6 +1005,7 @@ impl PgBus {
             let instance_owned = instance_id.clone();
             let drain_ready_ref = Arc::clone(&drain_ready);
             let drain_notify_ref = Arc::clone(&drain_notify);
+            let presence_ref = Arc::clone(&presence);
             let shutdown_ref = Arc::clone(&shutdown);
             let shutdown_notify_ref = Arc::clone(&shutdown_notify);
 
@@ -969,6 +1081,7 @@ impl PgBus {
                             ns_owned.clone(),
                             Some(pub_active),
                             pub_rx,
+                            presence_ref,
                             Arc::clone(&shutdown_ref),
                             Arc::clone(&shutdown_notify_ref),
                         ));
@@ -1029,6 +1142,7 @@ impl PgBus {
             channel,
             instance_id,
             publish_tx: Mutex::new(Some(pub_tx)),
+            presence,
             best_effort_tx: Mutex::new(Some(be_tx)),
             handlers,
             deferred_drain,
@@ -1059,6 +1173,12 @@ impl Drop for PgBus {
 
 impl ClusterBus for PgBus {
     fn publish(&self, envelope: &Envelope) {
+        if envelope.kind == "presence" {
+            return self.presence.push(envelope);
+        }
+        let Some(message) = Outbound::new(envelope) else {
+            return;
+        };
         let tx = {
             let guard = self.publish_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -1068,8 +1188,7 @@ impl ClusterBus for PgBus {
         };
         let (ack_tx, mut ack_rx) = oneshot::channel::<()>();
         let req = PublishReq {
-            publish_id: random_hex_id(),
-            envelope: envelope.clone(),
+            message,
             ack: ack_tx,
         };
         // Bounded synchronous enqueue + ack wait so transient queue bursts
@@ -1121,6 +1240,9 @@ impl ClusterBus for PgBus {
     }
 
     fn try_publish(&self, envelope: &Envelope) -> bool {
+        let Some(message) = Outbound::new(envelope) else {
+            return false;
+        };
         let guard = match self.best_effort_tx.try_lock() {
             Ok(g) => g,
             Err(_) => return false,
@@ -1128,7 +1250,7 @@ impl ClusterBus for PgBus {
         let Some(tx) = guard.as_ref() else {
             return false;
         };
-        tx.try_send((random_hex_id(), envelope.clone())).is_ok()
+        tx.try_send(message).is_ok()
     }
 
     fn subscribe(&self, handler: SubscriberHandler) {
@@ -1153,6 +1275,7 @@ async fn publish_loop(
     namespace: String,
     mut active: Option<ActiveClient>,
     mut rx: tokio_mpsc::Receiver<PublishReq>,
+    presence: Arc<PresenceQueue>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
@@ -1160,26 +1283,22 @@ async fn publish_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let req = tokio::select! {
+        // In this order: changes and session events go before room traffic.
+        let (message, ack) = tokio::select! {
             biased;
             _ = shutdown_notify.notified() => break,
             maybe = rx.recv() => match maybe {
-                Some(r) => r,
+                Some(r) => (r.message, Some(r.ack)),
                 None => break,
             },
+            message = presence.next() => (message, None),
         };
 
         let mut published = false;
         if let Some(a) = active.as_mut() {
-            if publish_on_client(
-                &mut a.client,
-                &channel,
-                &namespace,
-                &req.publish_id,
-                &req.envelope,
-            )
-            .await
-            .is_ok()
+            if publish_on_client(&mut a.client, &channel, &namespace, &message)
+                .await
+                .is_ok()
             {
                 published = true;
             } else {
@@ -1192,17 +1311,11 @@ async fn publish_loop(
                     if let Err(e) = ensure_outbox_table(&fresh.client).await {
                         warn!("[pg-bus] reconnect outbox check failed: {e}");
                     }
-                    // Same `req.publish_id`: if the previous attempt committed
+                    // Same `publish_id`: if the previous attempt committed
                     // before its response was lost, `ON CONFLICT DO NOTHING`
                     // avoids inserting or notifying a second time.
-                    if let Err(e) = publish_on_client(
-                        &mut fresh.client,
-                        &channel,
-                        &namespace,
-                        &req.publish_id,
-                        &req.envelope,
-                    )
-                    .await
+                    if let Err(e) =
+                        publish_on_client(&mut fresh.client, &channel, &namespace, &message).await
                     {
                         warn!("[pg-bus] publish failed after reconnect: {e}");
                     } else {
@@ -1218,7 +1331,9 @@ async fn publish_loop(
                 }
             }
         }
-        let _ = req.ack.send(());
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
     }
 }
 
@@ -1305,9 +1420,105 @@ async fn reserve_dispatch_permit<'a>(
     }
 }
 
+/// What a recovery scan keeps across reconnects.
+struct ScanLimits {
+    /// Payload bytes to ask for in one query. Halved after each timeout.
+    group_bytes: i64,
+    /// The row that was read alone and timed out, and how often.
+    slow_row: Option<(i64, u32)>,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            group_bytes: SCAN_GROUP_BYTES,
+            slow_row: None,
+        }
+    }
+}
+
+impl ScanLimits {
+    /// How many of `sizes` fit one query. Always the first.
+    fn group_len(&self, sizes: impl Iterator<Item = i64>) -> usize {
+        let mut total = 0i64;
+        sizes
+            .take_while(|size| {
+                let first = total == 0;
+                total = total.saturating_add((*size).max(1));
+                first || total <= self.group_bytes
+            })
+            .count()
+    }
+
+    /// A read of `ids` timed out. True when its only row must be left out.
+    fn timed_out(&mut self, ids: &[i64]) -> bool {
+        if let [id] = ids {
+            let times = match self.slow_row {
+                Some((slow, times)) if slow == *id => times + 1,
+                _ => 1,
+            };
+            self.slow_row = Some((*id, times));
+            return times >= MAX_ROW_TIMEOUTS;
+        }
+        self.group_bytes = (self.group_bytes / 2).max(1);
+        false
+    }
+}
+
+enum ScanQueryError {
+    Shutdown,
+    TimedOut,
+    Failed(tokio_postgres::Error),
+}
+
+async fn scan_query(
+    client: &Client,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    shutdown_notify: &Notify,
+) -> Result<Vec<tokio_postgres::Row>, ScanQueryError> {
+    tokio::select! {
+        biased;
+        _ = shutdown_notify.notified() => Err(ScanQueryError::Shutdown),
+        res = tokio::time::timeout(QUERY_TIMEOUT, client.query(sql, params)) => match res {
+            Ok(Ok(rows)) => Ok(rows),
+            // The server's statement_timeout.
+            Ok(Err(e)) if e.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
+                Err(ScanQueryError::TimedOut)
+            }
+            Ok(Err(e)) => Err(ScanQueryError::Failed(e)),
+            Err(_) => Err(ScanQueryError::TimedOut),
+        },
+    }
+}
+
+fn scan_failure(error: ScanQueryError, after_id: i64) -> ScanPageOutcome {
+    match error {
+        ScanQueryError::Shutdown => ScanPageOutcome::Shutdown,
+        ScanQueryError::TimedOut => {
+            warn!(
+                after_id,
+                "[pg-bus] outbox recovery read timed out; reconnecting"
+            );
+            ScanPageOutcome::TransientError
+        }
+        ScanQueryError::Failed(e) if is_transient_lookup_error(&e) => {
+            warn!(error = %e, after_id, "[pg-bus] transient outbox recovery error; reconnecting");
+            ScanPageOutcome::TransientError
+        }
+        ScanQueryError::Failed(e) => {
+            error!(error = %e, after_id, "[pg-bus] outbox recovery error; scheduling backed-off retry");
+            ScanPageOutcome::RetryLater
+        }
+    }
+}
+
 /// Recover one bounded page (`OUTBOX_SCAN_PAGE_SIZE`) of unread peer rows from
 /// `_pylon_cluster_outbox` in ascending ID order after an in-memory notification
 /// overflow or reconnect, preserving `scan_after_id` progress across retries.
+///
+/// The page lists the rows with their sizes. Only the payloads of rows not yet
+/// delivered are read, a few megabytes at a time.
 #[allow(clippy::too_many_arguments)]
 async fn recover_outbox_scan_page(
     client: &Client,
@@ -1315,6 +1526,7 @@ async fn recover_outbox_scan_page(
     namespace: &str,
     instance_id: &str,
     scan_after_id: &mut i64,
+    limits: &mut ScanLimits,
     seen: &mut OutboxSeenTracker,
     dispatch_tx: &tokio_mpsc::Sender<Envelope>,
     shutdown: &AtomicBool,
@@ -1324,99 +1536,101 @@ async fn recover_outbox_scan_page(
         return ScanPageOutcome::Shutdown;
     }
     let after_id = *scan_after_id;
-    let limit = OUTBOX_SCAN_PAGE_SIZE;
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
-        [&channel, &namespace, &after_id, &limit];
-    let query_fut = tokio::time::timeout(
-        QUERY_TIMEOUT,
-        client.query(
-            "SELECT id, publish_id, instance_id, payload \
-             FROM _pylon_cluster_outbox \
-             WHERE channel = $1 AND namespace = $2 \
-               AND id > $3 \
-               AND created_at >= NOW() - INTERVAL '2 minutes' \
-             ORDER BY id ASC \
-             LIMIT $4",
-            &params,
-        ),
-    );
-    let rows = tokio::select! {
-        biased;
-        _ = shutdown_notify.notified() => return ScanPageOutcome::Shutdown,
-        res = query_fut => match res {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(e)) => {
-                if is_transient_lookup_error(&e) {
-                    warn!(error = %e, after_id, "[pg-bus] transient outbox recovery page error; reconnecting");
-                    return ScanPageOutcome::TransientError;
-                }
-                error!(error = %e, after_id, "[pg-bus] outbox recovery page error; scheduling backed-off retry");
-                return ScanPageOutcome::RetryLater;
-            }
-            Err(_) => {
-                warn!(after_id, "[pg-bus] outbox recovery page timed out; reconnecting");
-                return ScanPageOutcome::TransientError;
-            }
-        },
+    let rows = match scan_query(
+        client,
+        "SELECT id, publish_id, instance_id, octet_length(payload)::bigint \
+         FROM _pylon_cluster_outbox \
+         WHERE channel = $1 AND namespace = $2 \
+           AND id > $3 AND instance_id <> $4 \
+           AND created_at >= NOW() - INTERVAL '2 minutes' \
+         ORDER BY id ASC \
+         LIMIT $5",
+        &[
+            &channel,
+            &namespace,
+            &after_id,
+            &instance_id,
+            &OUTBOX_SCAN_PAGE_SIZE,
+        ],
+        shutdown_notify,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return scan_failure(e, after_id),
     };
-    let page_len = rows.len() as i64;
+    let full_page = rows.len() as i64 >= OUTBOX_SCAN_PAGE_SIZE;
     let last_row_id = rows.last().map(|r| r.get::<_, i64>(0));
-    // Exclude already-seen and self-originated rows BEFORE awaiting any
-    // dispatch slot so an earlier row's `record_delivered` cannot prune an
-    // already-delivered ID out of `seen` while a later cached row in the same
-    // page is still waiting to be processed.
-    let candidates: Vec<(i64, Option<String>, String, String)> = rows
+    // Exclude already-seen rows BEFORE awaiting any dispatch slot so an
+    // earlier row's `record_delivered` cannot prune an already-delivered ID
+    // out of `seen` while a later row of the same page is still waiting.
+    let mut candidates: VecDeque<(i64, Option<String>, String, i64)> = rows
         .into_iter()
-        .filter_map(|row| {
-            let id: i64 = row.get(0);
-            let publish_id: Option<String> = row.get(1);
-            let row_instance_id: String = row.get(2);
-            let payload: String = row.get(3);
-            if row_instance_id == instance_id || !seen.should_fetch(id) {
-                None
-            } else {
-                Some((id, publish_id, row_instance_id, payload))
-            }
-        })
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .filter(|(id, ..)| seen.should_fetch(*id))
         .collect();
-    for (id, publish_id, row_instance_id, payload) in candidates {
+    while !candidates.is_empty() {
         if shutdown.load(Ordering::Acquire) {
             return ScanPageOutcome::Shutdown;
         }
-        // Keep a handoff-time check in case a duplicate ID appears within the page.
-        if !seen.should_fetch(id) {
-            *scan_after_id = (*scan_after_id).max(id);
-            continue;
-        }
-        match serde_json::from_str::<Envelope>(&payload) {
-            Ok(env) if env.instance_id == row_instance_id => {
-                let Some(permit) =
-                    reserve_dispatch_permit(dispatch_tx, shutdown, shutdown_notify).await
-                else {
-                    return ScanPageOutcome::Shutdown;
-                };
-                if seen.should_fetch(id) && seen.record_delivered(id, publish_id.as_deref()) {
-                    permit.send(env);
-                }
-                *scan_after_id = (*scan_after_id).max(id);
-            }
-            Ok(_) => {
-                warn!(
-                    outbox_id = id,
-                    "[pg-bus] outbox envelope instance_id mismatch; skipping"
-                );
-                *scan_after_id = (*scan_after_id).max(id);
-            }
+        let n = limits.group_len(candidates.iter().map(|(.., size)| *size));
+        let ids: Vec<i64> = candidates.iter().take(n).map(|(id, ..)| *id).collect();
+        let mut payloads: HashMap<i64, String> = match scan_query(
+            client,
+            "SELECT id, payload FROM _pylon_cluster_outbox WHERE id = ANY($1)",
+            &[&ids],
+            shutdown_notify,
+        )
+        .await
+        {
+            Ok(rows) => rows.into_iter().map(|r| (r.get(0), r.get(1))).collect(),
             Err(e) => {
-                warn!(outbox_id = id, error = %e, "[pg-bus] malformed outbox envelope JSON");
-                *scan_after_id = (*scan_after_id).max(id);
+                if matches!(e, ScanQueryError::TimedOut) && limits.timed_out(&ids) {
+                    error!(
+                        outbox_id = ids[0],
+                        "[pg-bus] outbox row left out: every read of it timed out"
+                    );
+                    seen.record_delivered(ids[0], None);
+                }
+                return scan_failure(e, *scan_after_id);
             }
+        };
+        for (id, publish_id, row_instance_id, _) in candidates.drain(..n) {
+            if shutdown.load(Ordering::Acquire) {
+                return ScanPageOutcome::Shutdown;
+            }
+            // A row that is gone expired between the two reads. The second
+            // check of `seen` is for a duplicate ID within the page.
+            let payload = payloads.remove(&id);
+            if let Some(payload) = payload.filter(|_| seen.should_fetch(id)) {
+                match serde_json::from_str::<Envelope>(&payload) {
+                    Ok(env) if env.instance_id == row_instance_id => {
+                        let Some(permit) =
+                            reserve_dispatch_permit(dispatch_tx, shutdown, shutdown_notify).await
+                        else {
+                            return ScanPageOutcome::Shutdown;
+                        };
+                        if seen.should_fetch(id) && seen.record_delivered(id, publish_id.as_deref())
+                        {
+                            permit.send(env);
+                        }
+                    }
+                    Ok(_) => warn!(
+                        outbox_id = id,
+                        "[pg-bus] outbox envelope instance_id mismatch; skipping"
+                    ),
+                    Err(e) => {
+                        warn!(outbox_id = id, error = %e, "[pg-bus] malformed outbox envelope JSON")
+                    }
+                }
+            }
+            *scan_after_id = (*scan_after_id).max(id);
         }
     }
     if let Some(last_id) = last_row_id {
         *scan_after_id = (*scan_after_id).max(last_id);
     }
-    if page_len >= OUTBOX_SCAN_PAGE_SIZE {
+    if full_page {
         ScanPageOutcome::MorePages
     } else {
         ScanPageOutcome::Complete
@@ -1444,6 +1658,7 @@ async fn subscriber_loop(
     let mut seen = OutboxSeenTracker::new(boot_visible_ids);
     let mut need_outbox_scan = false;
     let mut scan_after_id: i64 = 0;
+    let mut scan_limits = ScanLimits::default();
     let mut scan_backoff = Duration::from_secs(1);
     let mut scan_retry_at: Option<Instant> = None;
     let mut defer_followup_scan = false;
@@ -1543,6 +1758,7 @@ async fn subscriber_loop(
                         &namespace,
                         &instance_id,
                         &mut scan_after_id,
+                        &mut scan_limits,
                         &mut seen,
                         &dispatch_tx,
                         &shutdown,
@@ -1551,6 +1767,7 @@ async fn subscriber_loop(
                     .await
                     {
                         ScanPageOutcome::Complete => {
+                            scan_limits = ScanLimits::default();
                             if sub.overflowed.swap(false, Ordering::AcqRel) {
                                 // Drain the driver queue so it regains headroom
                                 // and yield through the main `select!` once to
@@ -1845,7 +2062,7 @@ async fn best_effort_loop(
     template: PgConnectTemplate,
     channel: String,
     namespace: String,
-    mut rx: tokio_mpsc::Receiver<(String, Envelope)>,
+    mut rx: tokio_mpsc::Receiver<Outbound>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
@@ -1854,7 +2071,7 @@ async fn best_effort_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let (publish_id, env) = tokio::select! {
+        let message = tokio::select! {
             biased;
             _ = shutdown_notify.notified() => break,
             maybe = rx.recv() => match maybe {
@@ -1876,9 +2093,7 @@ async fn best_effort_loop(
             }
         }
         if let Some(a) = active.as_mut() {
-            if let Err(e) =
-                publish_on_client(&mut a.client, &channel, &namespace, &publish_id, &env).await
-            {
+            if let Err(e) = publish_on_client(&mut a.client, &channel, &namespace, &message).await {
                 debug!("[pg-bus] best-effort publish failed; resetting conn: {e}");
                 active = None;
             }
@@ -1969,6 +2184,96 @@ mod tests {
         assert!(!bad.contains("secret"));
         assert!(!bad.contains("pass"));
         assert_eq!(bad, "<redacted>");
+    }
+
+    #[test]
+    fn a_scan_reads_payloads_in_groups_and_halves_them_after_a_timeout() {
+        let mut limits = ScanLimits::default();
+        let mib = 1024 * 1024;
+        assert_eq!(limits.group_len([2 * mib, 2 * mib, 1].into_iter()), 2);
+        assert_eq!(limits.group_len([8 * mib, 1].into_iter()), 1);
+        assert!(!limits.timed_out(&[1, 2]));
+        assert_eq!(limits.group_len([2 * mib, 2 * mib].into_iter()), 1);
+        // One row that never arrives is left out in the end.
+        assert!(!limits.timed_out(&[7]));
+        assert!(!limits.timed_out(&[7]));
+        assert!(limits.timed_out(&[7]));
+        assert!(!limits.timed_out(&[8]));
+    }
+
+    #[test]
+    fn a_change_that_is_too_large_goes_out_as_a_notice() {
+        let change = Envelope::change(
+            "a",
+            &pylon_sync::ChangeEvent {
+                seq: 9,
+                entity: "Doc".into(),
+                row_id: "d1".into(),
+                kind: pylon_sync::ChangeKind::Update,
+                data: Some(serde_json::json!({ "body": "x".repeat(2000) })),
+                prev_data: None,
+                timestamp: "t".into(),
+            },
+        );
+        let read = |max: usize| -> Envelope {
+            serde_json::from_str(&Outbound::within(&change, max).unwrap().json).unwrap()
+        };
+        assert!(read(10_000).as_change().is_some());
+        assert_eq!(read(1000).as_change_notice().unwrap().seq, 9);
+        let large = Envelope::presence("a", serde_json::json!({ "d": "x".repeat(2000) }));
+        assert!(Outbound::within(&large, 1000).is_none());
+    }
+
+    #[test]
+    fn a_full_presence_queue_drops_the_oldest_update_and_keeps_messages() {
+        let queue = PresenceQueue::default();
+        let event = |kind: &str, n: usize| {
+            Envelope::presence("a", serde_json::json!({ "type": kind, "n": n }))
+        };
+        queue.push(&event("broadcast", 0));
+        for n in 1..=PRESENCE_QUEUE_CAP {
+            queue.push(&event("presence", n));
+        }
+        let waiting = queue.waiting.lock().unwrap();
+        assert_eq!(waiting.len(), PRESENCE_QUEUE_CAP);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 1);
+        assert!(waiting[0].1.json.contains("broadcast"));
+        assert!(waiting[1].1.json.contains("\"n\":2"));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_recovery_scan_reads_large_backlogs() {
+        let url = std::env::var("PYLON_TEST_PG_URL")
+            .expect("set PYLON_TEST_PG_URL to run live pg_bus test");
+        let ns = format!("test_{}", random_hex_id());
+        let a = PgBus::connect(&url, Some(&ns)).unwrap();
+        // The gate stays shut, so `b` buffers its pointers and scans.
+        let b = PgBus::connect_deferred(&url, Some(&ns)).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        {
+            let got = Arc::clone(&got);
+            b.subscribe(Arc::new(move |e| {
+                got.lock().unwrap().push(e.payload["n"].as_u64().unwrap())
+            }));
+        }
+        let body = "x".repeat(100_000);
+        let total = MAX_PENDING_OUTBOX as u64 + 100;
+        for n in 0..total {
+            a.publish(&Envelope {
+                instance_id: a.instance_id().to_string(),
+                kind: "test".into(),
+                payload: serde_json::json!({ "n": n, "body": body }),
+            });
+        }
+        b.start_draining();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while got.lock().unwrap().len() < total as usize && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut got = got.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
     }
 
     #[test]

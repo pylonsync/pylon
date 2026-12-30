@@ -113,12 +113,28 @@ fn redact_value_at(value: Value, nesting: usize) -> Value {
                     } else {
                         redact_value_at(value, nesting)
                     };
-                    (name, value)
+                    (redact_text_at(&name, nesting), value)
                 })
-                .collect(),
+                .fold(serde_json::Map::new(), keep_field),
         ),
         other => other,
     }
+}
+
+/// Add a field. Two names can be the same after their credentials are
+/// removed; the second one gets a number.
+fn keep_field(
+    mut fields: serde_json::Map<String, Value>,
+    (name, value): (String, Value),
+) -> serde_json::Map<String, Value> {
+    let mut unique = name.clone();
+    let mut n = fields.len();
+    while fields.contains_key(&unique) {
+        n += 1;
+        unique = format!("{name} ({n})");
+    }
+    fields.insert(unique, value);
+    fields
 }
 
 /// The value of a field that holds a credential. A number under a token name
@@ -138,8 +154,8 @@ fn redact_all(name: &str, value: Value) -> Value {
         Value::Object(fields) => Value::Object(
             fields
                 .into_iter()
-                .map(|(field, value)| (field, redact_all(name, value)))
-                .collect(),
+                .map(|(field, value)| (redact_text(&field), redact_all(name, value)))
+                .fold(serde_json::Map::new(), keep_field),
         ),
         other => other,
     }
@@ -498,6 +514,18 @@ mod tests {
         assert!(!redact_text(nested).contains("abc123"));
         assert!(!redact_text("open ![x](/api/files/f?sig=abc123)").contains("abc123"));
         assert!(!redact_text("a=1&token=abc123").contains("abc123"));
+    }
+
+    #[test]
+    fn a_credential_in_a_field_name_is_removed() {
+        let first = signed("v1", json!({ "sub": "u1", "exp": 1 }));
+        let second = signed("v1", json!({ "sub": "u2", "exp": 1 }));
+        let mut sessions = serde_json::Map::new();
+        sessions.insert(first.clone(), json!("a"));
+        sessions.insert(second.clone(), json!("b"));
+        let out = redact_value(json!({ "seen": sessions, "secret": { first: 1 } }));
+        assert!(!out.to_string().contains("c2lnbmF0dXJl"), "{out}");
+        assert_eq!(out["seen"].as_object().unwrap().len(), 2, "{out}");
     }
 
     #[test]

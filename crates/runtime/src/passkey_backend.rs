@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex};
 
 use pylon_auth::webauthn::{
-    ChallengeKind, Passkey, PasskeyBackend, PasskeyChallenge, MAX_PENDING_CHALLENGES,
+    ChallengeKind, Passkey, PasskeyBackend, PasskeyChallenge, CREDENTIAL_TAKEN,
+    MAX_PASSKEYS_PER_USER, MAX_PENDING_CHALLENGES, MAX_PENDING_REGISTRATIONS_PER_USER,
+    TOO_MANY_PASSKEYS,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -25,6 +27,15 @@ fn str_to_kind(s: &str) -> Option<ChallengeKind> {
         "registration" => Some(ChallengeKind::Registration),
         "assertion" => Some(ChallengeKind::Assertion),
         _ => None,
+    }
+}
+
+/// Why the insert of `passkey` stored nothing.
+fn refusal(backend: &dyn PasskeyBackend, passkey: &Passkey) -> String {
+    match backend.get(&passkey.id) {
+        Ok(Some(stored)) if stored.user_id != passkey.user_id => CREDENTIAL_TAKEN.into(),
+        Ok(_) => TOO_MANY_PASSKEYS.into(),
+        Err(e) => e,
     }
 }
 
@@ -108,7 +119,9 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             .execute(
                 "INSERT INTO _pylon_passkeys
                    (id, user_id, public_key, sign_count, name, created_at, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE (SELECT COUNT(*) FROM _pylon_passkeys
+                        WHERE user_id = ?2 AND id <> ?1) < ?8
                  ON CONFLICT(id) DO UPDATE SET
                    public_key = excluded.public_key,
                    sign_count = excluded.sign_count,
@@ -124,14 +137,16 @@ impl PasskeyBackend for SqlitePasskeyBackend {
                     passkey.name,
                     passkey.created_at as i64,
                     passkey.last_used_at.map(|v| v as i64),
+                    MAX_PASSKEYS_PER_USER as i64,
                 ],
             )
             .map_err(|e| {
                 tracing::error!(error = %e, "[passkey] SQLite put failed");
                 format!("sqlite put failed: {e}")
             })?;
+        drop(guard);
         if stored == 0 {
-            return Err(pylon_auth::webauthn::CREDENTIAL_TAKEN.into());
+            return Err(refusal(self, passkey));
         }
         Ok(())
     }
@@ -249,25 +264,35 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             tracing::error!(error = %e, "[passkey] SQLite expired challenge sweep failed");
             format!("sqlite challenge sweep failed: {e}")
         })?;
-        let live_count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM _pylon_passkey_challenges", [], |r| {
-                r.get(0)
-            })
-            .map_err(|e| format!("sqlite challenge count failed: {e}"))?;
-        let cap = self.max_pending_challenges as i64;
-        if live_count >= cap {
-            let to_evict = live_count - cap + 1;
+        let kind = kind_to_str(challenge.kind);
+        if challenge.kind == ChallengeKind::Registration {
             tx.execute(
                 "DELETE FROM _pylon_passkey_challenges
                  WHERE challenge IN (
                    SELECT challenge FROM _pylon_passkey_challenges
-                   ORDER BY expires_at ASC
-                   LIMIT ?1
+                   WHERE kind = ?1 AND user_id = ?2
+                   ORDER BY expires_at DESC, rowid DESC
+                   LIMIT -1 OFFSET ?3
                  )",
-                rusqlite::params![to_evict],
+                rusqlite::params![
+                    kind,
+                    challenge.user_id,
+                    MAX_PENDING_REGISTRATIONS_PER_USER as i64 - 1
+                ],
             )
             .map_err(|e| format!("sqlite challenge evict failed: {e}"))?;
         }
+        tx.execute(
+            "DELETE FROM _pylon_passkey_challenges
+             WHERE challenge IN (
+               SELECT challenge FROM _pylon_passkey_challenges
+               WHERE kind = ?1
+               ORDER BY expires_at DESC, rowid DESC
+               LIMIT -1 OFFSET ?2
+             )",
+            rusqlite::params![kind, self.max_pending_challenges as i64 - 1],
+        )
+        .map_err(|e| format!("sqlite challenge evict failed: {e}"))?;
         tx.execute(
             "INSERT INTO _pylon_passkey_challenges (challenge, user_id, kind, expires_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -278,7 +303,7 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             rusqlite::params![
                 challenge.challenge,
                 challenge.user_id,
-                kind_to_str(challenge.kind),
+                kind,
                 challenge.expires_at as i64,
             ],
         )
@@ -410,10 +435,19 @@ mod pg {
             let stored = self
                 .conn
                 .with_client(|c| {
-                    c.execute(
+                    let mut tx = c.transaction()?;
+                    // One insert at a time for each user, so the count below
+                    // includes the passkeys of parallel requests.
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        &[&format!("_pylon_passkeys:{}", passkey.user_id)],
+                    )?;
+                    let stored = tx.execute(
                         "INSERT INTO _pylon_passkeys
                            (id, user_id, public_key, sign_count, name, created_at, last_used_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)
+                         SELECT $1, $2, $3, $4, $5, $6, $7
+                         WHERE (SELECT COUNT(*) FROM _pylon_passkeys
+                                WHERE user_id = $2 AND id <> $1) < $8
                          ON CONFLICT (id) DO UPDATE SET
                            public_key = EXCLUDED.public_key,
                            sign_count = EXCLUDED.sign_count,
@@ -429,15 +463,18 @@ mod pg {
                             &passkey.name,
                             &(passkey.created_at as i64),
                             &passkey.last_used_at.map(|v| v as i64),
+                            &(MAX_PASSKEYS_PER_USER as i64),
                         ],
-                    )
+                    )?;
+                    tx.commit()?;
+                    Ok(stored)
                 })
                 .map_err(|e| {
                     tracing::error!(error = %e, "[passkey] PG put failed");
                     format!("pg put failed: {e}")
                 })?;
             if stored == 0 {
-                return Err(pylon_auth::webauthn::CREDENTIAL_TAKEN.into());
+                return Err(refusal(self, passkey));
             }
             Ok(())
         }
@@ -531,29 +568,42 @@ mod pg {
             now_unix_secs: u64,
         ) -> Result<(), String> {
             let kind = kind_to_str(challenge.kind);
-            let cap = self.max_pending_challenges as i64;
+            let keep = self.max_pending_challenges as i64 - 1;
+            let keep_for_user = MAX_PENDING_REGISTRATIONS_PER_USER as i64 - 1;
             self.conn
                 .with_client(|c| {
                     let mut tx = c.transaction()?;
+                    // One insert at a time, so parallel ones stay in the limits.
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        &[&"_pylon_passkey_challenges"],
+                    )?;
                     tx.execute(
                         "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= $1",
                         &[&(now_unix_secs as i64)],
                     )?;
-                    let live_count: i64 = tx
-                        .query_one("SELECT COUNT(*) FROM _pylon_passkey_challenges", &[])?
-                        .get(0);
-                    if live_count >= cap {
-                        let to_evict = live_count - cap + 1;
+                    if challenge.kind == ChallengeKind::Registration {
                         tx.execute(
                             "DELETE FROM _pylon_passkey_challenges
                              WHERE challenge IN (
                                SELECT challenge FROM _pylon_passkey_challenges
-                               ORDER BY expires_at ASC
-                               LIMIT $1
+                               WHERE kind = $1 AND user_id = $2
+                               ORDER BY expires_at DESC
+                               OFFSET $3
                              )",
-                            &[&to_evict],
+                            &[&kind, &challenge.user_id, &keep_for_user],
                         )?;
                     }
+                    tx.execute(
+                        "DELETE FROM _pylon_passkey_challenges
+                         WHERE challenge IN (
+                           SELECT challenge FROM _pylon_passkey_challenges
+                           WHERE kind = $1
+                           ORDER BY expires_at DESC
+                           OFFSET $2
+                         )",
+                        &[&kind, &keep],
+                    )?;
                     tx.execute(
                         "INSERT INTO _pylon_passkey_challenges (challenge, user_id, kind, expires_at)
                          VALUES ($1, $2, $3, $4)
@@ -706,17 +756,77 @@ mod tests {
             assert_eq!(b.get("cred-taken").unwrap().unwrap().name, "phone");
             b.delete("cred-taken");
         };
+        on_every_backend(check);
+    }
+
+    fn on_every_backend(check: impl Fn(&dyn PasskeyBackend)) {
         check(&SqlitePasskeyBackend::in_memory().unwrap());
         check(&pylon_auth::webauthn::InMemoryPasskeyBackend::default());
         if let Ok(url) = std::env::var("PYLON_TEST_PG_URL") {
             let pool = pylon_storage::pg_datastore::PgPool::connect(
                 &url,
-                2,
+                4,
                 std::time::Duration::from_secs(5),
             )
             .unwrap();
             check(&PostgresPasskeyBackend::with_pool(pool).unwrap());
         }
+    }
+
+    #[test]
+    fn a_user_has_at_most_the_allowed_passkeys() {
+        on_every_backend(|b| {
+            let user = format!("many-{}", std::process::id());
+            let key = |n: usize| sample_passkey(&format!("{user}-{n}"), &user);
+            for n in 0..MAX_PASSKEYS_PER_USER - 1 {
+                b.put(&key(n)).unwrap();
+            }
+            // Of parallel registrations, one gets the last place.
+            let stored: usize = std::thread::scope(|scope| {
+                let tries: Vec<_> = (0..4)
+                    .map(|n| scope.spawn(move || b.put(&key(1000 + n))))
+                    .collect();
+                let results = tries.into_iter().map(|t| t.join().unwrap());
+                results
+                    .inspect(|r| assert!(r.is_ok() || *r == Err(TOO_MANY_PASSKEYS.into())))
+                    .filter(Result::is_ok)
+                    .count()
+            });
+            assert_eq!(stored, 1);
+            // A passkey that is there can still be replaced.
+            b.put(&key(0)).unwrap();
+            assert_eq!(b.list_for_user(&user).len(), MAX_PASSKEYS_PER_USER);
+            b.delete_for_user(&user).unwrap();
+        });
+    }
+
+    #[test]
+    fn registrations_do_not_end_pending_sign_ins() {
+        on_every_backend(|b| {
+            let now = 1_000;
+            let challenge = |user: &str, kind, n: u64| PasskeyChallenge {
+                challenge: format!("{user}-{n}"),
+                user_id: user.into(),
+                kind,
+                expires_at: now + 10 + n,
+            };
+            b.put_challenge(&challenge("signs-in", ChallengeKind::Assertion, 0), now)
+                .unwrap();
+            b.put_challenge(&challenge("other", ChallengeKind::Registration, 0), now)
+                .unwrap();
+            let count = MAX_PENDING_REGISTRATIONS_PER_USER as u64 + 3;
+            for n in 0..count {
+                b.put_challenge(&challenge("adds", ChallengeKind::Registration, n), now)
+                    .unwrap();
+            }
+            let live = |id: &str, kind| b.take_challenge(id, kind, now).unwrap().is_some();
+            assert!(live("signs-in-0", ChallengeKind::Assertion));
+            assert!(live("other-0", ChallengeKind::Registration));
+            for n in 0..count {
+                let open = live(&format!("adds-{n}"), ChallengeKind::Registration);
+                assert_eq!(open, n >= 3, "{n}");
+            }
+        });
     }
 
     #[test]

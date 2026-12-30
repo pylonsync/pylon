@@ -11,6 +11,7 @@ use pylon_policy::PolicyEngine;
 use pylon_sync::{ChangeKind, ChangeLog};
 use std::cell::RefCell;
 
+pub mod client_query;
 mod logged_write;
 pub mod merge;
 pub mod mutate;
@@ -19,6 +20,8 @@ pub mod org_resync;
 pub mod public_url;
 pub mod raw_response;
 mod routes;
+mod sealed_cursor;
+mod user_rows;
 
 /// Test-only knob for the snapshot scan budget. Re-exported so integration
 /// tests can force pagination WITHOUT `std::env::set_var`, which races every
@@ -33,7 +36,9 @@ pub use routes::sync::{
 pub use routes::crdt::{
     apply_crdt_update, publish_crdt_merge, CrdtApplied, CrdtApplyDeps, CrdtApplyError,
 };
-pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuthGate};
+pub use routes::functions::{
+    check_fn_auth, fn_auth_denial, fn_auth_error, may_call_over_http, rate_identity, FnAuthGate,
+};
 pub use routes::rooms::{check_room_access, row_room, RoomDenied, MAX_ROOM_MESSAGE_BYTES};
 
 pub use logged_write::{
@@ -104,6 +109,10 @@ pub trait ChangeNotifier: Send + Sync {
     /// want low-latency tenant readout can use it without a round
     /// trip. Default impl is a no-op for non-WS backends.
     fn notify_session_changed(&self, _user_id: &str, _tenant_id: Option<&str>) {}
+
+    /// The change log was redacted: tell the other servers to drop the
+    /// events they hold in memory.
+    fn notify_log_redacted(&self) {}
 }
 
 /// No-op notifier for platforms without real-time push.
@@ -438,6 +447,25 @@ pub trait FileOps: Send + Sync {
 /// sites build one with `pylon_kernel::EmailMessage::plain`.
 pub trait EmailSender: Send + Sync {
     fn send(&self, msg: &pylon_kernel::EmailMessage) -> Result<(), String>;
+    /// Queue a mail and return without waiting for the provider. A sender
+    /// without a queue sends it now. What fails is logged, and `mail` hears
+    /// of it.
+    fn send_later(&self, mail: LaterMail) {
+        let sent = (mail.make)().and_then(|msg| self.send(&msg));
+        if let Err(e) = sent {
+            tracing::warn!("[email] sending a mail failed: {e}");
+            (mail.failed)();
+        }
+    }
+}
+
+/// A mail for [`EmailSender::send_later`].
+pub struct LaterMail {
+    /// Makes the mail when it is about to go out, so a token in it is stored
+    /// only for a mail that is sent.
+    pub make: Box<dyn FnOnce() -> Result<pylon_kernel::EmailMessage, String> + Send>,
+    /// Runs when the mail did not go out, for whatever reason.
+    pub failed: Box<dyn FnOnce() + Send>,
 }
 
 /// Access to sharded real-time simulations (game matches, MMO zones, etc.).
@@ -986,6 +1014,7 @@ impl<'a> RouterContext<'a> {
             self.request_headers,
             path_and_query,
             &public_url::PublicOriginConfig::from_env(),
+            self.is_dev,
             |host| (self.tenant_origin)(&format!("https://{host}")),
         )
     }
@@ -1373,6 +1402,13 @@ fn complete_login(
             email_link,
         )?
     };
+    if let Some((status, code, message)) = routes::account_status::refusal(ctx, &user_id) {
+        return Err(OAuthError {
+            status,
+            code,
+            message: message.into(),
+        });
+    }
     let mut session = ctx
         .session_store
         .create_on(ctx.request_host(), user_id.clone(), None);
@@ -1448,10 +1484,23 @@ fn claim_row_if_email_vouched(
     if row_email.as_deref() != Some(canonical_email) {
         return Ok(false);
     }
-    routes::auth::claim_account_by_email_proof(ctx, row).map_err(|e| OAuthError {
-        status: 500,
-        code: "EMAIL_CLAIM_FAILED",
-        message: format!("{}: {}", e.code, e.message),
+    routes::auth::claim_account_by_email_proof(ctx, row).map_err(|e| {
+        let code = match e.code.as_str() {
+            "ACCOUNT_DEACTIVATED" => "ACCOUNT_DEACTIVATED",
+            pylon_auth::CREDENTIAL_CHECK_FAILED => pylon_auth::CREDENTIAL_CHECK_FAILED,
+            _ => {
+                return OAuthError {
+                    status: 500,
+                    code: "EMAIL_CLAIM_FAILED",
+                    message: format!("{}: {}", e.code, e.message),
+                }
+            }
+        };
+        OAuthError {
+            status: store_failure_status(code),
+            code,
+            message: e.message,
+        }
     })?;
     Ok(true)
 }
@@ -1598,6 +1647,13 @@ fn handle_oauth_user_lookup_or_create(
         claim_row_if_email_vouched(ctx, &row, canonical_email, email_link)?;
         ctx.account_store
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
+        ctx.audit.log(
+            routes::auth::audit_sign_in(ctx, pylon_auth::audit::AuditAction::OauthLink)
+                .user(id.clone())
+                .actor(id.clone())
+                .meta("provider", userinfo.provider.clone())
+                .build(),
+        );
         return Ok(id);
     }
     // From here on it is a sign-up.
@@ -1664,7 +1720,7 @@ fn handle_oauth_user_lookup_or_create(
     if let Some(verified) = verified {
         row["emailVerified"] = verified;
     }
-    ctx.store.insert(user_entity_name, &row).map_err(|e| {
+    let created = ctx.store.insert(user_entity_name, &row).map_err(|e| {
         if let Err(e) = ctx.account_store.delete_for_user(&id) {
             tracing::error!("[oauth] removing the link of a failed sign-up failed: {e}");
         }
@@ -1681,7 +1737,9 @@ fn handle_oauth_user_lookup_or_create(
                 e.code, e.message
             ),
         }
-    })
+    })?;
+    routes::auth::audit_sign_up(ctx, &created, &format!("oauth:{}", userinfo.provider));
+    Ok(created)
 }
 
 /// Parse a `key=value&key=value` query string into a map. Uses
@@ -2051,6 +2109,32 @@ fn route_inner(
 // Entity CRUD helpers
 // ---------------------------------------------------------------------------
 
+/// The rows of `entity` that the caller may read, or the 503 when a read
+/// rule could not be checked: a shorter list would look like the whole
+/// answer.
+pub(crate) fn readable_rows(
+    ctx: &RouterContext,
+    entity: &str,
+    mut rows: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, (u16, String)> {
+    let mut failed = None;
+    rows.retain(|row| {
+        failed.is_none()
+            && ctx
+                .policy_engine
+                .check_entity_read(entity, ctx.auth_ctx, Some(row))
+                .decided()
+                .unwrap_or_else(|denied| {
+                    failed = Some(mutate::denied_response(entity, &denied));
+                    false
+                })
+    });
+    match failed {
+        Some(response) => Err(response),
+        None => Ok(rows),
+    }
+}
+
 pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16, String) {
     let _read_memo = pylon_policy::ExistsMemo::fresh_scope();
     let store = ctx.store;
@@ -2065,13 +2149,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
     // eval. An `is_admin ||` short-circuit here would skip that scoping and let
     // an admin-with-tenant (e.g. Studio's tenant view) list every tenant's
     // rows — the cross-tenant leak the per-row fence exists to close.
-    let row_visible = |row: &serde_json::Value| -> bool {
-        matches!(
-            ctx.policy_engine
-                .check_entity_read(entity, ctx.auth_ctx, Some(row)),
-            pylon_policy::PolicyResult::Allowed
-        )
-    };
+    // See `readable_rows`.
     let qp = parse_query_params(url);
 
     // ---- Pagination ---------------------------------------------------
@@ -2166,7 +2244,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
     // Push down `allowRead` predicates (e.g. `auth.tenantId == data.orgId`,
     // `auth.userId == data.userId`, `exists(...)`) into SQL BEFORE `ORDER BY` /
     // `LIMIT` / `OFFSET` so multi-tenant pagination never returns empty pages
-    // or scans other tenants' rows. Per-row `row_visible()` still runs below as
+    // or scans other tenants' rows. Per-row `readable_rows()` still runs below as
     // defense-in-depth for any unpushable sub-predicates.
     let read_filter = ctx
         .policy_engine
@@ -2203,20 +2281,24 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
         count_filter.remove("$offset");
         count_filter.remove("$order");
         let count_filter = serde_json::Value::Object(count_filter);
-        if matches!(
-            ctx.policy_engine
-                .check_entity_read_aggregate(entity, ctx.auth_ctx),
-            pylon_policy::PolicyResult::Allowed
-        ) {
+        if ctx
+            .policy_engine
+            .check_entity_read_aggregate(entity, ctx.auth_ctx)
+            .is_allowed()
+        {
             store.count_filtered(entity, &count_filter).ok()
         } else {
             let rows_res = match &read_filter {
                 Some(rf) => store.query_filtered_with_row_filter(entity, &count_filter, rf),
                 None => store.query_filtered(entity, &count_filter),
             };
-            rows_res
-                .ok()
-                .map(|rows| rows.iter().filter(|row| row_visible(row)).count())
+            match rows_res {
+                Ok(rows) => match readable_rows(ctx, entity, rows) {
+                    Ok(rows) => Some(rows.len()),
+                    Err(failed) => return failed,
+                },
+                Err(_) => None,
+            }
         }
     } else {
         None
@@ -2249,23 +2331,32 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
                 }
                 match run_query(&retry) {
                     Ok(r) => r,
-                    Err(e) => return (400, json_error(&e.code, &e.message)),
+                    Err(e) => {
+                        return (
+                            query_failure_status(&e.code),
+                            json_error(&e.code, &e.message),
+                        )
+                    }
                 }
-            } else if e.code == "SEARCH_INDEX_BUILDING" {
-                return (503, json_error(&e.code, &e.message));
             } else {
-                return (400, json_error(&e.code, &e.message));
+                return (
+                    query_failure_status(&e.code),
+                    json_error(&e.code, &e.message),
+                );
             }
         }
     };
 
     let manifest = store.manifest();
     let auth_user = &manifest.auth.user;
+    // Per-row read-policy fence FIRST — drop rows the caller can't read
+    // before any projection.
+    let rows = match readable_rows(ctx, entity, rows) {
+        Ok(rows) => rows,
+        Err(failed) => return failed,
+    };
     let rows: Vec<serde_json::Value> = rows
         .into_iter()
-        // Per-row read-policy fence FIRST — drop rows the caller can't read
-        // before any projection.
-        .filter(|r| row_visible(r))
         .map(|r| maybe_project_user_row(entity, r, auth_user))
         // Every other entity goes through the generic serverOnly
         // strip — closes the "stripeCustomerId on Org leaked via
@@ -2378,12 +2469,20 @@ pub(crate) fn handle_get(store: &dyn DataStore, entity: &str, id: &str) -> (u16,
                 serde_json::to_string(&projected).unwrap_or_else(|_| "{}".into()),
             )
         }
-        Ok(None) => (
-            404,
-            json_error("NOT_FOUND", &format!("{entity} with id \"{id}\" not found")),
+        Ok(None) => row_not_found(entity, id),
+        Err(e) => (
+            query_failure_status(&e.code),
+            json_error(&e.code, &e.message),
         ),
-        Err(e) => (400, json_error(&e.code, &e.message)),
     }
+}
+
+/// The answer for a row that does not exist or that the caller may not read.
+pub(crate) fn row_not_found(entity: &str, id: &str) -> (u16, String) {
+    (
+        404,
+        json_error("NOT_FOUND", &format!("{entity} with id \"{id}\" not found")),
+    )
 }
 
 pub(crate) fn handle_insert(ctx: &RouterContext, entity: &str, body: &str) -> (u16, String) {
@@ -2498,13 +2597,13 @@ pub(crate) fn handle_delete(ctx: &RouterContext, entity: &str, id: &str) -> (u16
 /// (routes/auth.rs). The auth routes are not built for wasm32, where there
 /// is no IdP and nothing to revoke.
 #[cfg(not(target_arch = "wasm32"))]
-fn revoke_oidc_grants_for_user(user_id: &str) -> usize {
-    routes::auth::revoke_oidc_grants_for_user(user_id)
+fn revoke_oidc_grants_for_user(user_id: &str) -> Result<usize, String> {
+    routes::auth::try_revoke_oidc_grants_for_user(user_id)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn revoke_oidc_grants_for_user(_user_id: &str) -> usize {
-    0
+fn revoke_oidc_grants_for_user(_user_id: &str) -> Result<usize, String> {
+    Ok(0)
 }
 
 /// Delete the third-party accounts `user_id` connected
@@ -2549,6 +2648,42 @@ pub(crate) fn delete_user_connections(
 /// whole delete. The User row is already gone by this point;
 /// rolling back here doesn't make sense.
 fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> CleanedAuthRows {
+    UserAuthStores {
+        store: ctx.store,
+        sessions: ctx.session_store,
+        #[cfg(not(target_arch = "wasm32"))]
+        api_keys: ctx.api_keys,
+        #[cfg(not(target_arch = "wasm32"))]
+        passkeys: ctx.passkeys,
+        verification: ctx.verification,
+        accounts: ctx.account_store,
+        trusted_devices: ctx.trusted_devices,
+    }
+    .remove_deleted_user(user_id)
+}
+
+/// The stores that hold what a user can sign in with.
+pub struct UserAuthStores<'a> {
+    pub store: &'a dyn DataStore,
+    pub sessions: &'a SessionStore,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub api_keys: &'a pylon_auth::api_key::ApiKeyStore,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub passkeys: &'a pylon_auth::webauthn::PasskeyStore,
+    pub verification: &'a pylon_auth::verification::VerificationStore,
+    pub accounts: &'a pylon_auth::AccountStore,
+    pub trusted_devices: &'a dyn pylon_auth::trusted_device::TrustedDeviceStore,
+}
+
+impl UserAuthStores<'_> {
+    /// Remove everything a user whose row is gone could still sign in with.
+    /// Calling it again removes what is left.
+    pub fn remove_deleted_user(&self, user_id: &str) -> CleanedAuthRows {
+        clean_user_auth_stores(self, user_id)
+    }
+}
+
+fn clean_user_auth_stores(ctx: &UserAuthStores, user_id: &str) -> CleanedAuthRows {
     let mut errors = Vec::new();
     let mut logged = |store: &str, result: Result<usize, String>| {
         result.unwrap_or_else(|e| {
@@ -2557,7 +2692,20 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> Cleaned
             0
         })
     };
-    let revoked_sessions = ctx.session_store.revoke_all_for_user(user_id);
+    let revoked_sessions = logged(
+        "sessions",
+        ctx.sessions
+            .try_revoke_all_for_user(user_id)
+            // Those that this server has in memory end anyway.
+            .inspect_err(|_| {
+                ctx.sessions.revoke_all_for_user(user_id);
+            }),
+    );
+    // An admin of the app can have made sessions for other users.
+    logged(
+        "issued sessions",
+        ctx.sessions.try_revoke_issued_by(user_id),
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let revoked_keys = logged("api keys", ctx.api_keys.delete_for_user(user_id));
     #[cfg(target_arch = "wasm32")]
@@ -2572,12 +2720,12 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> Cleaned
         "connections",
         delete_user_connections(ctx.store, user_id).map_err(|e| e.message),
     );
-    let revoked_accounts = logged("accounts", ctx.account_store.delete_for_user(user_id));
+    let revoked_accounts = logged("accounts", ctx.accounts.delete_for_user(user_id));
     let revoked_trust = logged(
         "trusted devices",
         ctx.trusted_devices.revoke_all_for_user(user_id),
     );
-    let revoked_oidc = revoke_oidc_grants_for_user(user_id);
+    let revoked_oidc = logged("OIDC grants", revoke_oidc_grants_for_user(user_id));
     tracing::info!(
         "[auth] cascade-cleaned auth stores for deleted user \"{}\": sessions={}, api_keys={}, accounts={}, trusted_devices={}, oidc_grants={}",
         user_id,
@@ -2595,12 +2743,19 @@ fn cascade_clean_user_auth_stores(ctx: &RouterContext, user_id: &str) -> Cleaned
     }
 }
 
-/// What [`cascade_clean_user_auth_stores`] removed.
-struct CleanedAuthRows {
+/// What [`UserAuthStores::remove_deleted_user`] removed.
+pub struct CleanedAuthRows {
     sessions: usize,
     api_keys: usize,
     oidc_grants: usize,
     errors: Vec<String>,
+}
+
+impl CleanedAuthRows {
+    /// What could not be removed. Empty when nothing is left.
+    pub fn failures(&self) -> &[String] {
+        &self.errors
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2717,7 +2872,7 @@ pub fn broadcast_crdt_frame(
     if matches!(kind, ChangeKind::Delete)
         || !supports_crdt_replication(manifest, &manifest.auth.user, entity)
         || !notifier.wants_crdt_frame(entity, row_id)
-        || store.has_private_crdt_history(entity)
+        || store.has_private_crdt_history(entity).unwrap_or(true)
     {
         return;
     }
@@ -2763,7 +2918,7 @@ pub fn broadcast_crdt_frame(
 
     if let Some(payload) = frame_payload {
         // Another instance can restrict the entity while the bytes load.
-        if store.has_private_crdt_history(entity) {
+        if store.has_private_crdt_history(entity).unwrap_or(true) {
             return;
         }
         // Read after the bytes, so the row is at least as new as they are. A
@@ -2834,23 +2989,23 @@ pub fn json_error(code: &str, message: &str) -> String {
     serde_json::json!({"error": {"code": code, "message": message}}).to_string()
 }
 
-/// Conventional field names that link a row to a user. Used by the GDPR
-/// export/purge endpoints to discover referencing rows without requiring
-/// app authors to annotate their schema. Apps that store user references
-/// under non-conventional names must supply their own purge hook — the
-/// default won't find them, and GDPR-compliant deletes require a full
-/// sweep. We log a warning on export when entities appear to reference
-/// users through custom names not in this list.
-const USER_REF_FIELDS: &[&str] = &[
-    "userId",
-    "user_id",
-    "authorId",
-    "author_id",
-    "ownerId",
-    "owner_id",
-    "createdBy",
-    "created_by",
-];
+/// The answer to a request that names another user than the caller. A client
+/// sends `expected_user` with work it stored earlier: the browser can hold a
+/// newer sign-in by then. `expected` is `None` when the request does not say.
+pub fn session_changed(
+    expected: Option<Option<&str>>,
+    auth: &pylon_auth::AuthContext,
+) -> Option<(u16, String)> {
+    (expected? != auth.user_id.as_deref()).then(|| {
+        (
+            409,
+            json_error(
+                "SESSION_CHANGED",
+                "Another user is signed in now. The server changed nothing.",
+            ),
+        )
+    })
+}
 
 /// Build a data-subject export for `user_id`. Returns a JSON envelope with
 /// every row referencing the user across every manifest entity, plus the
@@ -2864,48 +3019,108 @@ const USER_REF_FIELDS: &[&str] = &[
 pub(crate) fn gdpr_export(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     let manifest = ctx.store.manifest();
     let user_entity = &manifest.auth.user.entity;
-    let mut entities = serde_json::Map::new();
-    let mut omitted_fields = serde_json::Map::new();
-    let mut add = |entity: &str, rows: Vec<serde_json::Value>| {
-        let (rows, omitted) = export_rows(manifest, entity, rows);
-        entities.insert(entity.to_string(), serde_json::Value::Array(rows));
-        if !omitted.is_empty() {
-            omitted_fields.insert(entity.to_string(), serde_json::json!(omitted));
-        }
-    };
+    // Written as the rows are read: together they can be larger than the
+    // memory of the server.
+    let mut entities = ExportEntities::default();
+    let mut errors: Vec<String> = Vec::new();
 
     // The User row itself (if the schema has a User entity).
-    if let Ok(Some(user_row)) = ctx.store.get_by_id(user_entity, user_id) {
-        add(user_entity, vec![user_row]);
-    }
-
-    // Every entity that has a user-ref field: list all rows matching.
-    for ent in &manifest.entities {
-        if &ent.name == user_entity {
-            continue; // Already captured above.
-        }
-        let user_field = ent
-            .fields
-            .iter()
-            .find(|f| USER_REF_FIELDS.contains(&f.name.as_str()));
-        let Some(field) = user_field else { continue };
-        let filter = serde_json::json!({ &field.name: user_id });
-        match ctx.store.query_filtered(&ent.name, &filter) {
-            Ok(rows) if !rows.is_empty() => add(&ent.name, rows),
-            Ok(_) => {}
+    if manifest.entities.iter().any(|ent| &ent.name == user_entity) {
+        match ctx.store.get_by_id(user_entity, user_id) {
+            Ok(row) => entities.add(manifest, user_entity, row),
             Err(e) => {
-                tracing::warn!("[gdpr] export: query {} failed: {}", ent.name, e.message);
+                tracing::warn!("[gdpr] export: read {user_entity} failed: {}", e.message);
+                errors.push(format!("read {user_entity}/{user_id}: {}", e.message));
             }
         }
     }
 
-    let envelope = serde_json::json!({
+    for ent in &manifest.entities {
+        if &ent.name == user_entity {
+            continue; // Already captured above.
+        }
+        // A row can name the user in two fields.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let read = user_rows::for_each_page(ctx.store, ent, user_id, |page| {
+            let new = page
+                .into_iter()
+                .filter(|row| row["id"].as_str().is_some_and(|id| seen.insert(id.into())));
+            entities.add(manifest, &ent.name, new);
+        });
+        match read {
+            Ok(true) => {}
+            Ok(false) => errors.push(format!(
+                "{}: rows of the user were added during the export. Run the export again",
+                ent.name
+            )),
+            Err(e) => {
+                tracing::warn!("[gdpr] export: query {} failed: {}", ent.name, e.message);
+                errors.push(format!("query {}: {}", ent.name, e.message));
+            }
+        }
+    }
+
+    let (entities, omitted_fields) = entities.finish();
+    let about = serde_json::json!({
         "user_id": user_id,
         "exported_at": pylon_kernel::util::now_iso(),
-        "entities": entities,
         "omitted_fields": omitted_fields,
-    });
-    (200, envelope.to_string())
+        "errors": errors,
+    })
+    .to_string();
+    (200, format!("{{\"entities\":{entities},{}", &about[1..]))
+}
+
+/// The `entities` object of an export: entity name to rows, as JSON text.
+#[derive(Default)]
+struct ExportEntities {
+    json: String,
+    /// The entity whose list is open.
+    open: Option<String>,
+    omitted: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl ExportEntities {
+    /// Append rows of `entity`. The rows of one entity come one call after
+    /// the other.
+    fn add(
+        &mut self,
+        manifest: &pylon_kernel::AppManifest,
+        entity: &str,
+        rows: impl IntoIterator<Item = serde_json::Value>,
+    ) {
+        for row in rows {
+            let (row, omitted) = export_row(manifest, entity, row);
+            if self.open.as_deref() == Some(entity) {
+                self.json.push(',');
+            } else {
+                self.json
+                    .push_str(if self.open.is_some() { "]," } else { "{" });
+                self.json.push_str(&serde_json::json!(entity).to_string());
+                self.json.push_str(":[");
+                self.open = Some(entity.to_string());
+            }
+            self.json.push_str(&row.to_string());
+            if !omitted.is_empty() {
+                self.omitted
+                    .entry(entity.to_string())
+                    .or_default()
+                    .extend(omitted);
+            }
+        }
+    }
+
+    /// The JSON object, and the names of the fields left out per entity.
+    fn finish(
+        mut self,
+    ) -> (
+        String,
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) {
+        self.json
+            .push_str(if self.open.is_some() { "]}" } else { "{}" });
+        (self.json, self.omitted)
+    }
 }
 
 /// The framework entity that holds third-party tokens and keys.
@@ -2934,31 +3149,27 @@ pub(crate) fn connection_without_secrets(row: serde_json::Value) -> serde_json::
     }
 }
 
-/// `rows` as an export may show them, and the names of the fields left out.
-fn export_rows(
+/// `row` as an export may show it, and the names of the fields left out.
+fn export_row(
     manifest: &pylon_kernel::AppManifest,
     entity: &str,
-    rows: Vec<serde_json::Value>,
-) -> (Vec<serde_json::Value>, std::collections::BTreeSet<String>) {
-    let mut omitted = std::collections::BTreeSet::new();
-    let rows = rows
-        .into_iter()
-        .map(|row| {
-            let names: Vec<String> = row
-                .as_object()
-                .map(|obj| obj.keys().cloned().collect())
-                .unwrap_or_default();
-            let shown = if entity == CONNECTION_ENTITY {
-                connection_without_secrets(row)
-            } else {
-                project_row_for_wire(manifest, &manifest.auth.user, entity, row)
-            };
-            omitted.extend(names.into_iter().filter(|name| shown.get(name).is_none()));
-            shown
-        })
-        .collect();
-    (rows, omitted)
+    row: serde_json::Value,
+) -> (serde_json::Value, Vec<String>) {
+    let mut names: Vec<String> = row
+        .as_object()
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    let shown = if entity == CONNECTION_ENTITY {
+        connection_without_secrets(row)
+    } else {
+        project_row_for_wire(manifest, &manifest.auth.user, entity, row)
+    };
+    names.retain(|name| shown.get(name).is_none());
+    (shown, names)
 }
+
+/// How often a purge reads one entity for rows that were added during it.
+const PURGE_PASSES: u32 = 5;
 
 /// Hard-delete every row tied to `user_id`, and everything they can sign in
 /// with.
@@ -2970,83 +3181,131 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     let mut deleted: u64 = 0;
     let mut errors: Vec<String> = Vec::new();
 
+    // Before the row goes: the server also ends the credentials of a user
+    // whose row is deleted, and then there would be nothing left to count.
+    let before = cascade_clean_user_auth_stores(ctx, user_id);
+
     // Delete the User row itself first.
     //
     // Documented exception to the "all writes go through `apply_mutation`"
     // invariant: GDPR purge is admin-only and intentionally bypasses
     // entity policies + plugin hooks (purging shouldn't be blocked by
     // tenant-scope rules, and audit-log hooks would record the purge
-    // they're being purged for — circular). The delete events ship
-    // with `data: None` because the snapshot has already been
-    // captured for the export side of the GDPR contract; row-scoped
-    // read policies on subscribers degrade to entity-level only,
-    // which is acceptable for purge — clients see "this user is
-    // gone," not the row payload.
-    match purge_row(ctx, user_entity, user_id) {
+    // they're being purged for — circular).
+    match purge_write(ctx, |tx| tx.delete(user_entity, user_id)) {
         Ok(true) => deleted += 1,
         Ok(false) => {}
         Err(e) => errors.push(format!("delete {user_entity}/{user_id}: {}", e.message)),
     }
 
-    // Referencing rows.
+    // Referencing rows. The ones that are not the user's alone stay.
+    let mut kept = std::collections::BTreeMap::new();
     for ent in &manifest.entities {
         if &ent.name == user_entity {
             continue;
         }
-        let Some(field) = ent
-            .fields
-            .iter()
-            .find(|f| USER_REF_FIELDS.contains(&f.name.as_str()))
-        else {
-            continue;
-        };
-        let filter = serde_json::json!({ &field.name: user_id });
-        let rows = match ctx.store.query_filtered(&ent.name, &filter) {
-            Ok(r) => r,
-            Err(e) => {
-                errors.push(format!("query {}: {}", ent.name, e.message));
-                continue;
+        // Until a pass finds nothing it can delete: a row can be added
+        // during one.
+        for pass in 1.. {
+            let mut failed = Vec::new();
+            let mut deleted_now = 0u64;
+            let read = user_rows::for_each_page(ctx.store, ent, user_id, |rows| {
+                for row in &rows {
+                    let Some(id) = row.get("id").and_then(|id| id.as_str()) else {
+                        continue;
+                    };
+                    // Same documented bypass-policy rationale as the User
+                    // delete above.
+                    let purged = purge_write(ctx, |tx| {
+                        user_rows::purge_locked(tx, manifest, &ent.name, id, user_id)
+                    });
+                    kept.remove(&(ent.name.clone(), id.to_string()));
+                    match purged {
+                        Ok(user_rows::Purged::Deleted) => deleted_now += 1,
+                        Ok(user_rows::Purged::NotTheirs) => {}
+                        Ok(user_rows::Purged::Kept(reason)) => {
+                            kept.insert((ent.name.clone(), id.to_string()), reason);
+                        }
+                        Err(e) => failed.push(format!("delete {}/{id}: {}", ent.name, e.message)),
+                    }
+                }
+            });
+            deleted += deleted_now;
+            let complete = read.unwrap_or_else(|e| {
+                failed.push(format!("query {}: {}", ent.name, e.message));
+                true
+            });
+            if deleted_now == 0 && complete {
+                errors.extend(failed);
+                break;
             }
-        };
-        for row in rows {
-            let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            // Same documented bypass-policy rationale as the User delete
-            // above.
-            match purge_row(ctx, &ent.name, id) {
-                Ok(true) => deleted += 1,
-                Ok(false) => {}
-                Err(e) => errors.push(format!("delete {}/{}: {}", ent.name, id, e.message)),
+            if pass == PURGE_PASSES {
+                errors.extend(failed);
+                errors.push(format!(
+                    "{}: new rows name the user after {PURGE_PASSES} passes. Stop what writes them, then run the purge again",
+                    ent.name
+                ));
+                break;
             }
         }
     }
 
     // A session, API key, passkey, linked account or OIDC grant would let a
-    // purged user keep acting.
+    // purged user keep acting. This also ends what was made since `before`.
     let auth = cascade_clean_user_auth_stores(ctx, user_id);
     errors.extend(auth.errors);
+
+    // Last: the log then holds the delete of every row, and those events
+    // carry the rows too.
+    let redaction = pylon_sync::LogRedaction {
+        user_entity,
+        user_id,
+        fields: user_rows::USER_REF_FIELDS,
+    };
+    let redacted = match ctx.change_log.redact(&redaction) {
+        Ok(redacted) => {
+            ctx.notifier.notify_log_redacted();
+            errors.extend(redacted.errors);
+            redacted.events
+        }
+        Err(e) => {
+            errors.push(format!(
+                "change log: {}. Run the purge again to remove the old values of the rows",
+                e.code()
+            ));
+            0
+        }
+    };
 
     let resp = serde_json::json!({
         "user_id": user_id,
         "rows_deleted": deleted,
-        "sessions_revoked": auth.sessions,
-        "api_keys_revoked": auth.api_keys,
-        "oidc_grants_revoked": auth.oidc_grants,
+        "rows_kept": kept
+            .iter()
+            .map(|((entity, id), reason)| {
+                serde_json::json!({ "entity": entity, "id": id, "reason": reason })
+            })
+            .collect::<Vec<_>>(),
+        "sessions_revoked": before.sessions + auth.sessions,
+        "api_keys_revoked": before.api_keys + auth.api_keys,
+        "oidc_grants_revoked": before.oidc_grants + auth.oidc_grants,
+        "log_events_redacted": redacted,
         "errors": errors,
         "purged_at": pylon_kernel::util::now_iso(),
     });
     (200, resp.to_string())
 }
 
-/// Delete one row for a GDPR purge, with no policy or plugin hooks, and
-/// log a Delete that carries the pre-delete row: row-scoped read rules on
-/// subscribers need it to decide delivery. `Ok(false)` when the row is
-/// already gone.
-fn purge_row(ctx: &RouterContext, entity: &str, id: &str) -> Result<bool, DataError> {
-    let (deleted, events) = write_logged(ctx.store, ctx.change_log, |tx| tx.delete(entity, id))?;
+/// Run a write of a GDPR purge in one transaction, with no policy or plugin
+/// hooks, and log a Delete that carries the pre-delete row: row-scoped read
+/// rules on subscribers need it to decide delivery.
+fn purge_write<T>(
+    ctx: &RouterContext,
+    write: impl FnMut(&dyn DataStore) -> Result<T, DataError>,
+) -> Result<T, DataError> {
+    let (done, events) = write_logged(ctx.store, ctx.change_log, write)?;
     broadcast_events(ctx.notifier, ctx.store, &events);
-    Ok(deleted)
+    Ok(done)
 }
 
 /// Project a User-entity row down to the safe-for-client field set,
@@ -3683,6 +3942,8 @@ fn is_privileged_user_field(
                 | "disabledAt"
                 | "bannedAt"
                 | "lockedAt"
+                // The customer that `/api/billing/checkout` bills.
+                | "stripeCustomerId"
         )
         // Phone sign-in needs `phoneVerified`. Without it, `phone` is contact
         // data.
@@ -3803,7 +4064,7 @@ fn value_fits_type(value: &serde_json::Value, field: &pylon_kernel::ManifestFiel
         "bool" => value.is_boolean(),
         "int" => is_whole_number(value),
         "float" => value.is_number(),
-        "string" | "richtext" => value.is_string(),
+        "string" | "richtext" | "datetime" => value.is_string(),
         t if t.starts_with("id(") => value.is_string(),
         _ => true,
     }
@@ -3848,17 +4109,36 @@ pub(crate) fn store_failure_status(code: &str) -> u16 {
         "ENTITY_NOT_FOUND" | "ROW_NOT_FOUND" | "NOT_FOUND" | "RELATION_NOT_FOUND" => 404,
         "FIELD_TOO_LONG" | "UNKNOWN_FIELD" | "UNKNOWN_COLUMN" | "VECTOR_INVALID"
         | "READONLY_FIELD" | "FORBIDDEN_FIELD" => 400,
+        "ACCOUNT_DEACTIVATED" => 403,
+        "ACCOUNT_CHANGED" => 409,
+        "GRAPH_TOO_LARGE" => 413,
         code if code.starts_with("INVALID_") || code.starts_with("PG_INVALID_") => 400,
         // PG_TX_QUERY_FAILED: a lost connection, deadlock, lock timeout or
         // overload (`pylon_storage::pg_tx_store::classify_pg_error`).
         "SQLITE_BUSY"
+        | "SQLITE_IOERR"
         | "MUTATION_BUSY"
+        | "QUERY_TIMEOUT"
         | "PG_TX_QUERY_FAILED"
         | "PG_POOL_TIMEOUT"
         | "PG_CONNECT_FAILED"
+        | "PG_BEGIN_FAILED"
+        | "SEARCH_INDEX_BUILDING"
         | "CHANGE_LOG_CLOSED"
+        | mutate::POLICY_CHECK_FAILED
+        | pylon_auth::CREDENTIAL_CHECK_FAILED
         | "SYNC_LOG_UNAVAILABLE" => 503,
         _ => 500,
+    }
+}
+
+/// The HTTP status of a failed client read: 413 for a result that is too
+/// large, 503 when the read can pass if tried again, and 400 for a query the
+/// store refused.
+pub(crate) fn query_failure_status(code: &str) -> u16 {
+    match store_failure_status(code) {
+        status @ (413 | 503) => status,
+        _ => 400,
     }
 }
 
@@ -4567,6 +4847,10 @@ mod auth_gate_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            // Every org has a row.
+            if entity == self.manifest.auth.org.entity {
+                return Ok(Some(serde_json::json!({ "id": id, "name": "Org" })));
+            }
             if id == "stub-id" {
                 self.insert_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5834,7 +6118,7 @@ mod auth_gate_tests {
                 );
                 assert_eq!(status, 401, "{url}: {body}");
             }
-            assert!(ctx.api_keys.list_for_user("u1").is_empty());
+            assert!(ctx.api_keys.list_for_user("u1").unwrap().is_empty());
         });
     }
 
@@ -5849,7 +6133,8 @@ mod auth_gate_tests {
             // requirement is what must still stop us.
             let state = ctx
                 .oauth_state
-                .create("google", "https://app/cb", "https://app/cb");
+                .create("google", "https://app/cb", "https://app/cb")
+                .unwrap();
             let body = format!(r#"{{"state":"{state}","email":"victim@example.com"}}"#);
             let (status, resp, _ct) = route(
                 ctx,
@@ -5890,6 +6175,38 @@ mod auth_gate_tests {
             // Per-op envelope present and empty.
             assert!(body.contains("\"results\":[]"));
         });
+    }
+
+    #[test]
+    fn sync_push_for_another_user_changes_nothing() {
+        let alice = AuthContext::authenticated("alice".into());
+        let anon = AuthContext::anonymous();
+        let push = |auth: &AuthContext, expected: serde_json::Value| {
+            let mut answer = (0, String::new());
+            with_ctx(false, auth, |ctx| {
+                let body = serde_json::json!({ "changes": [], "expected_user": expected });
+                let (status, body, _) = route(
+                    ctx,
+                    HttpMethod::Post,
+                    "/api/sync/push",
+                    &body.to_string(),
+                    None,
+                );
+                answer = (status, body);
+            });
+            answer
+        };
+        for (auth, expected) in [
+            (&alice, serde_json::json!("bob")),
+            (&alice, serde_json::Value::Null),
+            (&anon, serde_json::json!("alice")),
+        ] {
+            let (status, body) = push(auth, expected);
+            assert_eq!(status, 409, "{body}");
+            assert!(body.contains("SESSION_CHANGED"), "{body}");
+        }
+        assert_eq!(push(&alice, serde_json::json!("alice")).0, 200);
+        assert_eq!(push(&anon, serde_json::Value::Null).0, 200);
     }
 
     /// Prior vuln: /api/transact had no auth check.
@@ -6378,7 +6695,28 @@ mod auth_gate_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
-            if let Some(row) = self.row_override.lock().unwrap().as_ref() {
+            // Every org has a row.
+            if entity == self.manifest.auth.org.entity {
+                return Ok(Some(serde_json::json!({ "id": id, "name": "Org" })));
+            }
+            if let Some(row) = self.row_override.lock().unwrap().as_mut() {
+                // `changesAfter: { reads, patch }`: somebody else changes the
+                // row once it was read that often.
+                let reads = row["changesAfter"]["reads"].as_u64();
+                if reads == Some(0) {
+                    let patch = row["changesAfter"]["patch"].clone();
+                    for (name, value) in patch.as_object().unwrap() {
+                        row[name] = value.clone();
+                    }
+                }
+                if let Some(reads) = reads {
+                    row["changesAfter"] = match reads.checked_sub(1) {
+                        Some(left) => {
+                            serde_json::json!({ "reads": left, "patch": row["changesAfter"]["patch"] })
+                        }
+                        None => serde_json::Value::Null,
+                    };
+                }
                 return Ok(Some(row.clone()));
             }
             if entity == "User" && id == "u-1" {
@@ -6500,13 +6838,22 @@ mod auth_gate_tests {
     /// SES adapter; tests just want to read what got "sent".
     struct CaptureEmail {
         sent: std::sync::Mutex<Vec<pylon_kernel::EmailMessage>>,
+        /// The provider refuses every mail.
+        down: std::sync::atomic::AtomicBool,
     }
     impl EmailSender for CaptureEmail {
         fn send(&self, msg: &pylon_kernel::EmailMessage) -> Result<(), String> {
+            if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("provider down".into());
+            }
             self.sent.lock().unwrap().push(msg.clone());
             Ok(())
         }
     }
+
+    mod checkout;
+    mod mailed_links;
+    mod sign_in_races;
 
     fn with_user_ctx<F>(is_dev: bool, auth: &AuthContext, f: F)
     where
@@ -6542,23 +6889,36 @@ mod auth_gate_tests {
             .to_be_bytes();
         let peer_ip = format!("10.77.{hi}.{lo}");
         let mut manifest = empty_manifest();
+        let email_verified = ManifestField {
+            name: "emailVerified".into(),
+            field_type: options.verified_type.into(),
+            optional: true,
+            unique: false,
+            crdt: None,
+            server_only: false,
+            readonly: false,
+            default: options.verified_default,
+            enum_values: None,
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+            unsearchable: false,
+        };
+        let phone_verified = ManifestField {
+            name: "phoneVerified".into(),
+            field_type: "datetime".into(),
+            default: None,
+            ..email_verified.clone()
+        };
+        let stripe_customer = ManifestField {
+            name: "stripeCustomerId".into(),
+            field_type: "string".into(),
+            default: None,
+            ..email_verified.clone()
+        };
         manifest.entities.push(ManifestEntity {
             name: "User".into(),
-            fields: vec![ManifestField {
-                name: "emailVerified".into(),
-                field_type: options.verified_type.into(),
-                optional: true,
-                unique: false,
-                crdt: None,
-                server_only: false,
-                readonly: false,
-                default: options.verified_default,
-                enum_values: None,
-                encrypted: false,
-                sync_omit: false,
-                max_length: None,
-                unsearchable: false,
-            }],
+            fields: vec![email_verified, phone_verified, stripe_customer],
             ..Default::default()
         });
         let store = UserStubStore {
@@ -6598,6 +6958,7 @@ mod auth_gate_tests {
         let openapi = StubOpenApi;
         let email = CaptureEmail {
             sent: std::sync::Mutex::new(vec![]),
+            down: std::sync::atomic::AtomicBool::new(false),
         };
         let hooks = NoopPluginHooks;
         let cookie_config = CookieConfig::from_env(&CookieConfig::default_name_for("test"));
@@ -7106,8 +7467,17 @@ mod auth_gate_tests {
                 fill_limit();
                 self.0.consume(email, code)
             }
-            fn bump_attempts(&self, email: &str) {
-                self.0.bump_attempts(email)
+            fn take_attempt(
+                &self,
+                email: &str,
+                code: &str,
+                max: u32,
+                now: u64,
+            ) -> Result<bool, String> {
+                self.0.take_attempt(email, code, max, now)
+            }
+            fn purge_expired(&self, now: u64) -> Result<u64, String> {
+                self.0.purge_expired(now)
             }
             fn load_all(&self) -> Vec<MagicCode> {
                 self.0.load_all()
@@ -7249,7 +7619,7 @@ mod auth_gate_tests {
             assert_eq!(status, 401, "{body}");
             assert!(email.sent.lock().unwrap().is_empty());
             let later = tokens.later.lock().unwrap().clone().unwrap();
-            assert_eq!(verification.check(&later, TokenKind::EmailChange), Ok(()));
+            assert!(verification.check(&later, TokenKind::EmailChange).is_ok());
         });
     }
 
@@ -7331,17 +7701,17 @@ mod auth_gate_tests {
             ) -> Result<bool, String> {
                 Ok(true)
             }
-            fn get(&self, _: &str) -> Option<pylon_auth::api_key::ApiKey> {
-                None
+            fn get(&self, _: &str) -> Result<Option<pylon_auth::api_key::ApiKey>, String> {
+                Ok(None)
             }
-            fn delete(&self, _: &str) -> bool {
-                false
+            fn delete_owned(&self, _: &str, _: &str) -> Result<bool, String> {
+                Ok(false)
             }
             fn delete_for_user(&self, _: &str) -> Result<usize, String> {
                 Err("connection closed".into())
             }
-            fn list_for_user(&self, _: &str) -> Vec<pylon_auth::api_key::ApiKey> {
-                vec![]
+            fn list_for_user(&self, _: &str) -> Result<Vec<pylon_auth::api_key::ApiKey>, String> {
+                Ok(vec![])
             }
             fn touch(&self, _: &str, _: u64) {}
         }
@@ -7509,7 +7879,8 @@ mod auth_gate_tests {
                 };
                 let row = serde_json::json!({ "id": "u-1", "email": "alice@example.com" });
                 let claim = routes::auth::claim_account_by_email_proof(&ctx, &row);
-                let stamped = store.last_update.lock().unwrap().is_some();
+                let update = store.last_update.lock().unwrap().clone();
+                let stamped = update.is_some_and(|(_, _, row)| !row["emailVerified"].is_null());
                 assert_eq!(claim.is_ok(), broken.is_empty(), "{broken}");
                 assert_eq!(stamped, broken.is_empty(), "{broken}");
             });
@@ -9279,6 +9650,29 @@ mod auth_gate_tests {
     }
 
     #[test]
+    fn a_crdt_push_for_another_user_is_refused() {
+        let alice = AuthContext::authenticated("alice".into());
+        with_ctx(false, &alice, |ctx| {
+            for (expected, refused) in [
+                (serde_json::json!("bob"), true),
+                (serde_json::Value::Null, true),
+                (serde_json::json!("alice"), false),
+            ] {
+                let body = serde_json::json!({ "update": "00", "expected_user": expected });
+                let (status, answer, _) = route(
+                    ctx,
+                    HttpMethod::Post,
+                    "/api/crdt/Doc/some-row",
+                    &body.to_string(),
+                    None,
+                );
+                assert_eq!(answer.contains("SESSION_CHANGED"), refused, "{answer}");
+                assert_eq!(status == 409, refused, "{answer}");
+            }
+        });
+    }
+
+    #[test]
     fn matrix_filtered_query_respects_read_policy() {
         matrix_check_with_deny_policy(
             "Secret",
@@ -9309,7 +9703,7 @@ mod auth_gate_tests {
     // returned EVERY row whenever the (data-less) edge check passed, leaking
     // other owners'/tenants' rows. Here a per-row policy
     // (`auth.userId == data.ownerId`) + a store holding two owners' rows must
-    // yield ONLY the caller's row. Reverting the `.filter(row_visible)` in
+    // yield ONLY the caller's row. Reverting the `readable_rows` call in
     // handle_list makes this return BOTH rows → the test fails (non-vacuous).
     #[test]
     fn list_rejects_page_offset_overflow() {
@@ -9567,13 +9961,13 @@ mod auth_gate_tests {
                 &self,
                 entity: &str,
                 conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 assert_eq!(entity, "Membership");
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                !self.revoked.load(Ordering::SeqCst)
+                Ok(!self.revoked.load(Ordering::SeqCst)
                     && conditions.iter().any(|(path, op, value)| {
                         *op == pylon_policy::ExistsOp::Eq && path == &["ownerId"] && value == "u-1"
-                    })
+                    }))
             }
         }
         let resolver = std::sync::Arc::new(MembershipResolver {
@@ -9704,14 +10098,14 @@ mod auth_gate_tests {
                 &self,
                 entity: &str,
                 conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 assert_eq!(entity, "OrgMember");
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions.iter().any(|(path, op, value)| {
+                Ok(conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
                 }) && conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["userId"] && value == "u-1"
-                })
+                }))
             }
         }
 
@@ -9772,7 +10166,7 @@ mod auth_gate_tests {
     }
 
     // #354: an ADMIN with an active tenant must be SCOPED to that tenant on the
-    // list route — same as the /cursor + /query paths. handle_list's row_visible
+    // list route — same as the /cursor + /query paths. handle_list's readable_rows
     // used `is_admin || check_entity_read(...)`, which short-circuited on
     // is_admin and skipped the per-row tenant scoping the policy engine applies
     // to admin-with-tenant, leaking every tenant's rows. Reverting the fix
@@ -12101,6 +12495,7 @@ mod privileged_user_write_tests {
             "disabledAt",
             "bannedAt",
             "lockedAt",
+            "stripeCustomerId",
         ] {
             assert!(privileged(name), "{name}");
         }
@@ -12117,14 +12512,38 @@ mod privileged_user_write_tests {
         manifest: AppManifest,
         rows: Mutex<HashMap<(String, String), serde_json::Value>>,
         crdt_error: Option<(&'static str, &'static str)>,
+        fault: Fault,
     }
 
+    /// Gives the error code of a store call that is to fail, from the name of
+    /// the call, the entity and the row id ("" for a call without one).
+    type Fault = Box<dyn Fn(&str, &str, &str) -> Option<&'static str> + Send + Sync>;
+
     impl MemRowStore {
+        fn with_fault(
+            mut self,
+            fault: impl Fn(&str, &str, &str) -> Option<&'static str> + Send + Sync + 'static,
+        ) -> Self {
+            self.fault = Box::new(fault);
+            self
+        }
+
+        fn fail(&self, call: &str, entity: &str, id: &str) -> Result<(), pylon_http::DataError> {
+            match (self.fault)(call, entity, id) {
+                Some(code) => Err(pylon_http::DataError {
+                    code: code.into(),
+                    message: "the store failed".into(),
+                }),
+                None => Ok(()),
+            }
+        }
+
         pub(crate) fn new(manifest: AppManifest) -> Self {
             Self {
                 manifest,
                 rows: Mutex::new(HashMap::new()),
                 crdt_error: None,
+                fault: Box::new(|_, _, _| None),
             }
         }
 
@@ -12144,6 +12563,11 @@ mod privileged_user_write_tests {
     impl pylon_http::DataStore for MemRowStore {
         fn manifest(&self) -> &AppManifest {
             &self.manifest
+        }
+
+        fn has_private_crdt_history(&self, entity: &str) -> Result<bool, pylon_http::DataError> {
+            self.fail("private", entity, "")?;
+            Ok(false)
         }
 
         fn insert(
@@ -12172,6 +12596,7 @@ mod privileged_user_write_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            self.fail("get", entity, id)?;
             Ok(self
                 .rows
                 .lock()
@@ -12181,6 +12606,7 @@ mod privileged_user_write_tests {
         }
 
         fn list(&self, entity: &str) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+            self.fail("list", entity, "")?;
             Ok(self
                 .rows
                 .lock()
@@ -12206,6 +12632,7 @@ mod privileged_user_write_tests {
             id: &str,
             data: &serde_json::Value,
         ) -> Result<bool, pylon_http::DataError> {
+            self.fail("update", entity, id)?;
             let mut rows = self.rows.lock().unwrap();
             let Some(existing) = rows.get_mut(&(entity.to_string(), id.to_string())) else {
                 return Ok(false);
@@ -12233,6 +12660,7 @@ mod privileged_user_write_tests {
             field: &str,
             value: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            self.fail("lookup", entity, "")?;
             Ok(self
                 .rows
                 .lock()
@@ -12268,6 +12696,12 @@ mod privileged_user_write_tests {
             entity: &str,
             _filter: &serde_json::Value,
         ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+            if entity == "Unreachable" {
+                return Err(pylon_http::DataError {
+                    code: "PG_CONNECT_FAILED".into(),
+                    message: "the connection closed".into(),
+                });
+            }
             self.list(entity)
         }
 
@@ -12275,6 +12709,7 @@ mod privileged_user_write_tests {
             &self,
             _query: &serde_json::Value,
         ) -> Result<serde_json::Value, pylon_http::DataError> {
+            self.fail("query_graph", "", "")?;
             Ok(serde_json::json!({}))
         }
 
@@ -12300,6 +12735,15 @@ mod privileged_user_write_tests {
                 });
             }
             Ok((vec![1, 2, 3], Vec::new()))
+        }
+
+        fn aggregate(
+            &self,
+            entity: &str,
+            _spec: &serde_json::Value,
+        ) -> Result<serde_json::Value, pylon_http::DataError> {
+            self.fail("aggregate", entity, "")?;
+            Ok(serde_json::json!({ "rows": [] }))
         }
     }
 
@@ -12657,6 +13101,10 @@ mod privileged_user_write_tests {
         assert!(fits(json("1.5"), "float"));
         assert!(fits(json("{}"), "json"));
         assert!(!fits(json("{}"), "richtext"));
+        assert!(fits(json("\"2026-01-01\""), "datetime"));
+        for bad in ["{}", "[]", "1767225600000", "true"] {
+            assert!(!fits(json(bad), "datetime"), "{bad}");
+        }
         let doc = serde_json::json!({ "type": "doc", "content": [] });
         let prose = field("richtext", Some(pylon_kernel::CrdtAnnotation::ProseMirror));
         assert!(value_fits_type(&doc, &prose));
@@ -13719,7 +14167,8 @@ mod privileged_user_write_tests {
                 .as_u64()
                 .unwrap();
 
-            // Alice probes bob_n1 with stale base_seq -> MUST get POLICY_DENIED,
+            // Alice probes bob_n1, which she may not read, with a stale
+            // base_seq -> MUST get NOT_FOUND, as for a missing row,
             // never CONFLICT / server_seq / server_row.
             let probe = serde_json::json!({
                 "changes": [{
@@ -13734,7 +14183,7 @@ mod privileged_user_write_tests {
             .to_string();
             let (_, resp, _) = route(&alice_ctx, HttpMethod::Post, "/api/sync/push", &probe, None);
             let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
-            assert_eq!(v["results"][0]["error"]["code"], "POLICY_DENIED", "{resp}");
+            assert_eq!(v["results"][0]["error"]["code"], "NOT_FOUND", "{resp}");
             assert!(v["results"][0].get("server_seq").is_none(), "{resp}");
             assert!(v["results"][0].get("server_row").is_none(), "{resp}");
 
@@ -13804,11 +14253,110 @@ mod privileged_user_write_tests {
         });
     }
 
+    /// A row the caller may not read gets the answer of a missing row, on
+    /// every route that names one row.
+    #[test]
+    fn a_hidden_row_looks_like_a_missing_one() {
+        struct Broken;
+        impl pylon_policy::PolicyDataResolver for Broken {
+            fn entity_exists(
+                &self,
+                _: &str,
+                _: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
+            ) -> Result<bool, pylon_policy::LookupError> {
+                Err("the connection closed".into())
+            }
+        }
+        let own = "auth.userId == data.userId";
+        let manifest = |write: &str| AppManifest {
+            entities: vec![ManifestEntity {
+                name: "Note".into(),
+                fields: vec![field("userId", "string"), field("title", "string")],
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "SECRET_RULE".into(),
+                entity: Some("Note".into()),
+                allow: "false".into(),
+                allow_read: Some(own.into()),
+                allow_update: Some(write.into()),
+                allow_delete: Some(write.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let alice = AuthContext::authenticated("alice".into());
+        let answers = |write: &str, id: &str| {
+            let manifest = manifest(write);
+            let store = MemRowStore::new(manifest.clone());
+            store.seed(
+                "Note",
+                "bobs",
+                serde_json::json!({ "id": "bobs", "userId": "bob", "title": "t" }),
+            );
+            let policy = PolicyEngine::from_manifest(&manifest);
+            policy.set_resolver(std::sync::Arc::new(Broken));
+            let mut out = Vec::new();
+            with_ctx(false, &alice, |base| {
+                let ctx = RouterContext {
+                    store: &store,
+                    policy_engine: &policy,
+                    response_headers: RefCell::new(Vec::new()),
+                    ..*base
+                };
+                let rest = format!("/api/entities/Note/{id}");
+                let push = |kind: &str| {
+                    let op = |n: u8| {
+                        serde_json::json!({ "op_id": format!("{kind}-{n}-{id}"),
+                            "entity": "Note", "row_id": id, "kind": kind,
+                            "data": { "title": "x" } })
+                    };
+                    serde_json::json!({ "changes": [op(1), op(2)] }).to_string()
+                };
+                let link = serde_json::json!({ "entity": "Note", "id": id,
+                    "relation": "r", "target_id": "t" })
+                .to_string();
+                for (method, url, body) in [
+                    (HttpMethod::Get, rest.as_str(), String::new()),
+                    (HttpMethod::Patch, &rest, r#"{"title":"x"}"#.into()),
+                    (HttpMethod::Delete, &rest, String::new()),
+                    (HttpMethod::Post, "/api/sync/push", push("update")),
+                    (HttpMethod::Post, "/api/sync/push", push("delete")),
+                    (HttpMethod::Post, "/api/link", link),
+                ] {
+                    let (status, body, _) = route(&ctx, method, url, &body, None);
+                    assert!(!body.contains("SECRET_RULE"), "{url}: {body}");
+                    out.push((status, body.replace(id, "ID")));
+                }
+            });
+            out
+        };
+        for rule in [own, "auth.userId != null", "auth.userId == null", "true"] {
+            // Rules that let the caller write the hidden row are its own say.
+            if rule == "true" || rule == "auth.userId != null" {
+                assert_eq!(answers(rule, "bobs")[0], answers(rule, "none")[0], "{rule}");
+                continue;
+            }
+            assert_eq!(answers(rule, "bobs"), answers(rule, "none"), "{rule}");
+        }
+        // A rule that could not be checked is not an answer about the row: the
+        // write can be tried again.
+        let failed = answers("!exists(Unreachable where userId == auth.userId)", "bobs");
+        assert_eq!(failed[1].0, 503, "{failed:?}");
+        assert_eq!(
+            failed[3].1.matches("\"status\":\"pending\"").count(),
+            2,
+            "{failed:?}"
+        );
+    }
+
     /// A durable log that counts its reads.
     #[derive(Debug, Default)]
     struct CountedLog {
         events: Mutex<Vec<pylon_sync::ChangeEvent>>,
         reads: std::sync::atomic::AtomicUsize,
+        down: std::sync::atomic::AtomicBool,
     }
 
     impl pylon_sync::ChangeLogStore for CountedLog {
@@ -13821,6 +14369,9 @@ mod privileged_user_write_tests {
             limit: usize,
         ) -> Result<Vec<pylon_sync::ChangeEvent>, pylon_sync::StoreReadError> {
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(pylon_sync::StoreReadError::Unavailable);
+            }
             Ok(self
                 .events
                 .lock()
@@ -13891,6 +14442,7 @@ mod privileged_user_write_tests {
         }
         let policy = PolicyEngine::from_manifest(&manifest);
         let (log, reads) = log_with_history();
+        let durable = reads.clone();
         let reads = || reads.reads.load(std::sync::atomic::Ordering::SeqCst);
 
         with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
@@ -13917,6 +14469,15 @@ mod privileged_user_write_tests {
                 );
             }
             assert_eq!(reads(), 1);
+
+            // While the log cannot be read, every op for the row waits.
+            durable
+                .down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let waiting = push_updates(&ctx, "Note", &["n1", "n1"]);
+            for result in waiting["results"].as_array().unwrap() {
+                assert_eq!(result["status"], "pending", "{result}");
+            }
         });
     }
 
@@ -13962,6 +14523,290 @@ mod privileged_user_write_tests {
             let second = push(&changes[10_000..]);
             assert_eq!(second["applied"], 3);
         });
+    }
+
+    /// Pushes `(op id, base, value)` updates of Note/n1, and returns the
+    /// results and the errors.
+    fn push_n1(ctx: &RouterContext, ops: &[(&str, u64, &str)]) -> (Vec<serde_json::Value>, usize) {
+        let changes: Vec<_> = ops
+            .iter()
+            .map(|(op, base, name)| {
+                serde_json::json!({
+                    "op_id": op, "entity": "Note", "row_id": "n1", "kind": "update",
+                    "data": { "name": name }, "base_seq": base,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "changes": changes }).to_string();
+        let (status, resp, _) = route(ctx, HttpMethod::Post, "/api/sync/push", &body, None);
+        assert_eq!(status, 200, "{resp}");
+        let resp: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        (
+            resp["results"].as_array().unwrap().clone(),
+            resp["errors"].as_array().unwrap().len(),
+        )
+    }
+
+    /// Runs `check` with a store whose updates of Note/n1 fail with the code
+    /// in the given cell, after as many updates as the number next to it.
+    fn with_failing_updates(
+        check: impl Fn(&RouterContext, &dyn Fn(usize, Option<&'static str>), u64),
+    ) {
+        let manifest = user_and_note_manifest();
+        let failing: std::sync::Arc<Mutex<(usize, Option<&'static str>)>> = Default::default();
+        let state = failing.clone();
+        let store = MemRowStore::new(manifest.clone()).with_fault(move |call, entity, id| {
+            if (call, entity, id) != ("update", "Note", "n1") {
+                return None;
+            }
+            let mut state = state.lock().unwrap();
+            if state.0 == 0 {
+                return state.1;
+            }
+            state.0 -= 1;
+            None
+        });
+        let policy = PolicyEngine::from_manifest(&manifest);
+        with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let seed = r#"{"changes":[{"op_id":"seed","entity":"Note","row_id":"n1",
+                "kind":"insert","data":{"id":"n1","name":"v1"}}]}"#;
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", seed, None);
+            let resp: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let seq = resp["results"][0]["seq"].as_u64().unwrap();
+            check(
+                &ctx,
+                &|after, code| *failing.lock().unwrap() = (after, code),
+                seq,
+            );
+        });
+    }
+
+    #[test]
+    fn a_push_op_that_meets_a_temporary_failure_stays_pending() {
+        with_failing_updates(|ctx, fail, seq| {
+            for code in [
+                "PG_POOL_TIMEOUT",
+                "PG_CONNECT_FAILED",
+                "PG_BEGIN_FAILED",
+                "PG_TX_QUERY_FAILED",
+                "SQLITE_BUSY",
+                "SQLITE_IOERR",
+            ] {
+                fail(0, Some(code));
+                let (results, errors) = push_n1(ctx, &[("op", seq, "v2"), ("next", seq, "v3")]);
+                assert_eq!(errors, 0, "{code}");
+                for result in results {
+                    assert_eq!(result["status"], "pending", "{code}: {result}");
+                    assert_eq!(result["retry_after_ms"], 1000, "{code}: {result}");
+                    assert!(result.get("error").is_none(), "{result}");
+                }
+            }
+            // The write is perhaps stored, or can never pass.
+            for code in ["PG_COMMIT_FAILED", "PG_REJECTED", "UNIQUE_VIOLATION"] {
+                fail(0, Some(code));
+                let (results, errors) = push_n1(ctx, &[("op", seq, "v2")]);
+                assert_eq!((results[0]["status"].as_str(), errors), (Some("error"), 1));
+                assert_eq!(results[0]["error"]["code"], code);
+            }
+            // The first request with the op still runs.
+            fail(0, None);
+            assert!(matches!(
+                ctx.change_log.claim_op_id("op"),
+                pylon_sync::OpClaim::Proceed
+            ));
+            let (results, _) = push_n1(ctx, &[("op", seq, "v2")]);
+            assert_eq!(results[0]["status"], "pending");
+            assert!(results[0].get("retry_after_ms").is_none(), "{results:?}");
+            ctx.change_log.forget_op_id("op");
+            let (results, _) = push_n1(ctx, &[("op", seq, "v2"), ("next", seq, "v3")]);
+            assert!(
+                results.iter().all(|r| r["status"] == "applied"),
+                "{results:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_op_put_off_after_an_earlier_one_of_its_row_does_not_conflict_with_it() {
+        // Once with the `base_seq` the client had, which 0.22 clients send
+        // again, and once with the one in the pending result.
+        for takes_base in [false, true] {
+            with_failing_updates(|ctx, fail, seq| {
+                fail(1, Some("PG_POOL_TIMEOUT"));
+                let (results, _) = push_n1(ctx, &[("a", seq, "v2"), ("b", seq, "v3")]);
+                assert_eq!(results[0]["status"], "applied", "{results:?}");
+                assert_eq!(results[1]["status"], "pending", "{results:?}");
+                assert_eq!(results[1]["base_seq"], results[0]["seq"]);
+                let base = if takes_base {
+                    results[1]["base_seq"].as_u64().unwrap()
+                } else {
+                    seq
+                };
+                // It fails again on its own, and is still remembered.
+                let (results, _) = push_n1(ctx, &[("b", base, "v3")]);
+                assert_eq!(results[0]["status"], "pending", "{results:?}");
+                fail(0, None);
+                // Another op with that base is still in conflict, and so is
+                // one with the same id and another base.
+                let (results, _) = push_n1(ctx, &[("c", seq, "x")]);
+                assert_eq!(results[0]["error"]["code"], "CONFLICT", "{results:?}");
+                let (results, _) = push_n1(ctx, &[("b", base, "v3")]);
+                assert_eq!(results[0]["status"], "applied", "{results:?}");
+            });
+        }
+    }
+
+    /// An insert and an update of one row, made offline by a client that was
+    /// at another change.
+    #[test]
+    fn an_update_put_off_after_the_insert_of_its_row_does_not_conflict_with_it() {
+        with_failing_updates(|ctx, fail, base| {
+            let op = |id: &str, kind: &str, name: &str| {
+                serde_json::json!({
+                    "op_id": id, "entity": "Note", "row_id": "n1", "kind": kind,
+                    "data": { "id": "n1", "name": name }, "base_seq": base,
+                })
+            };
+            let push = |changes: serde_json::Value| -> serde_json::Value {
+                let body = serde_json::json!({ "changes": changes }).to_string();
+                let (_, resp, _) = route(ctx, HttpMethod::Post, "/api/sync/push", &body, None);
+                serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"].clone()
+            };
+            // The test's row store inserts over a row that exists.
+            fail(0, Some("PG_POOL_TIMEOUT"));
+            let results = push(serde_json::json!([
+                op("i", "insert", "a"),
+                op("u", "update", "b")
+            ]));
+            assert_eq!(results[0]["status"], "applied", "{results}");
+            assert_eq!(results[1]["status"], "pending", "{results}");
+            assert_eq!(results[1]["base_seq"], results[0]["seq"], "{results}");
+            fail(0, None);
+            let results = push(serde_json::json!([op("u", "update", "b")]));
+            assert_eq!(results[0]["status"], "applied", "{results}");
+        });
+    }
+
+    #[test]
+    fn an_op_put_off_conflicts_with_an_edit_made_after_it() {
+        with_failing_updates(|ctx, fail, seq| {
+            fail(1, Some("PG_POOL_TIMEOUT"));
+            let (results, _) = push_n1(ctx, &[("a", seq, "v2"), ("b", seq, "v3")]);
+            let base = results[1]["base_seq"].as_u64().unwrap();
+            fail(0, None);
+            let (results, _) = push_n1(ctx, &[("other", base, "theirs")]);
+            assert_eq!(results[0]["status"], "applied", "{results:?}");
+            for base in [seq, base] {
+                let (results, _) = push_n1(ctx, &[("b", base, "v3")]);
+                assert_eq!(results[0]["error"]["code"], "CONFLICT", "{results:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_read_is_temporary_or_a_refused_query() {
+        for (code, status) in [
+            ("PG_POOL_TIMEOUT", 503),
+            ("PG_TX_QUERY_FAILED", 503),
+            ("QUERY_TIMEOUT", 503),
+            ("SQLITE_BUSY", 503),
+            ("INVALID_FILTER", 400),
+            ("PG_QUERY_FAILED", 400),
+        ] {
+            let manifest = user_and_note_manifest();
+            let store = MemRowStore::new(manifest.clone()).with_fault(move |_, _, _| Some(code));
+            let policy = PolicyEngine::from_manifest(&manifest);
+            with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+                let ctx = RouterContext {
+                    store: &store,
+                    policy_engine: &policy,
+                    response_headers: RefCell::new(Vec::new()),
+                    ..*base
+                };
+                let ask = |method, path: &str, body: &str, wanted: u16| {
+                    let (status, resp, _) = route(&ctx, method, path, body, None);
+                    assert_eq!(status, wanted, "{path} with {code}: {resp}");
+                };
+                ask(HttpMethod::Get, "/api/entities/Note", "", status);
+                ask(HttpMethod::Get, "/api/entities/Note/cursor", "", status);
+                ask(
+                    HttpMethod::Get,
+                    "/api/entities/Note/cursor?sync=1",
+                    "",
+                    status,
+                );
+                ask(HttpMethod::Post, "/api/query/Note", "{}", status);
+                ask(HttpMethod::Post, "/api/query", r#"{"Note":{}}"#, status);
+                ask(HttpMethod::Get, "/api/lookup/Note/name/v1", "", status);
+                let count = r#"{"count":"*"}"#;
+                ask(HttpMethod::Post, "/api/aggregate/Note", count, status);
+                // A row that cannot be read is not a missing one.
+                if status == 503 {
+                    ask(HttpMethod::Get, "/api/entities/Note/n1", "", 503);
+                    let update = r#"{"name":"v2"}"#;
+                    ask(HttpMethod::Patch, "/api/entities/Note/n1", update, 503);
+                    // The rule of this one depends on the row.
+                    ask(HttpMethod::Patch, "/api/entities/User/u1", update, 503);
+                    ask(HttpMethod::Delete, "/api/entities/Note/n1", "", 503);
+                    let update = r#"{"update":"00"}"#;
+                    ask(HttpMethod::Post, "/api/crdt/Note/n1", update, 503);
+                }
+            });
+        }
+    }
+
+    /// Only a client that may never send its edits gets the 403: it stops.
+    #[test]
+    fn a_failed_check_of_the_document_history_is_temporary() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone())
+            .with_fault(|call, _, _| (call == "private").then_some("PG_POOL_TIMEOUT"));
+        store.seed("Org", "n1", serde_json::json!({ "id": "n1" }));
+        store.seed("Note", "n1", serde_json::json!({ "id": "n1" }));
+        let policy = PolicyEngine::from_manifest(&manifest);
+        with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            for (path, wanted) in [("/api/crdt/Org/n1", 503), ("/api/crdt/Note/n1", 403)] {
+                let body = r#"{"update":"00"}"#;
+                let (status, resp, _) = route(&ctx, HttpMethod::Post, path, body, None);
+                assert_eq!(status, wanted, "{path}: {resp}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_document_merge_keeps_the_status_of_its_cause() {
+        for (code, status) in [("PG_POOL_TIMEOUT", 503), ("PG_COMMIT_FAILED", 500)] {
+            let manifest = user_and_note_manifest();
+            let store = MemRowStore::new(manifest.clone()).with_crdt_error(code, "failed");
+            store.seed("Org", "n1", serde_json::json!({ "id": "n1" }));
+            let policy = PolicyEngine::from_manifest(&manifest);
+            with_ctx(false, &AuthContext::authenticated("u1".into()), |base| {
+                let ctx = RouterContext {
+                    store: &store,
+                    policy_engine: &policy,
+                    response_headers: RefCell::new(Vec::new()),
+                    ..*base
+                };
+                let post = |path| {
+                    let body = r#"{"update":"00"}"#;
+                    route(&ctx, HttpMethod::Post, path, body, None).0
+                };
+                assert_eq!(post("/api/crdt/Org/n1"), status);
+                assert_eq!(post("/api/crdt/Org/missing"), 404);
+            });
+        }
     }
 
     #[test]

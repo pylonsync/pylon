@@ -8,6 +8,7 @@
 // react-dom dependency requirement, no startup cost.
 
 import { withMetaSlot } from "./ssr-page-tree";
+import { errorDigest, hasPublicMessage, hiddenErrorText } from "./error-text";
 import { moduleKey, serverBundle } from "./server-bundle";
 import {
   modulepreloadFiles,
@@ -1529,7 +1530,9 @@ function absolutizeUrl(
   // Already absolute — an explicit CDN or a fully-qualified URL.
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return value;
   try {
-    const base = requestPath ? new URL(requestPath, origin).href : origin;
+    // Set as the path: a request path that starts with "//" is not a host.
+    const base = new URL(origin);
+    if (requestPath) base.pathname = requestPath;
     return new URL(value, base).href;
   } catch {
     return value;
@@ -2648,18 +2651,18 @@ function resolveLayoutChain(componentRelPath: string, cwd: string): string[] {
 }
 
 /**
- * A short, non-reversible correlation id for an error — surfaced to the
- * client error boundary as `error.digest` (matching server logs) WITHOUT
- * carrying any stack content. FNV-1a over message+stack, 8 hex chars.
+ * Log a failed render and return what the visitor may read about it: the
+ * message of an error that is meant for the caller (see error-text.ts), else a
+ * fixed text with the digest. Dev mode shows every message.
  */
-export function errorDigest(err: any): string {
-  const s = `${err?.message ?? ""}\n${err?.stack ?? ""}`;
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, "0");
+function reportRenderError(what: string, err: any): { message: string; digest: string } {
+  const digest = errorDigest(err);
+  console.error(`[ssr] ${what} failed (reference ${digest}):`, err);
+  const message =
+    isDevMode() || hasPublicMessage(err)
+      ? String(err?.message ?? err ?? "Error")
+      : hiddenErrorText(err, digest);
+  return { message, digest };
 }
 
 /**
@@ -2805,18 +2808,13 @@ async function tryRenderBoundary(
     // the boundary's dir) — NOT the failing page's chain — so the server tree
     // matches the client entry the bundler baked for this boundary (#279).
     const boundaryLayouts = resolveLayoutChain(rel, cwd);
-    // For an error boundary, project the thrown Error to the SAFE client shape
-    // ({message, digest}) and give BOTH server + client the SAME value (zero
-    // hydration mismatch) + a no-op reset() server-side. The raw Error/stack
-    // never reaches the client (the dev overlay owns dev stacks; #270).
+    // An error boundary gets { message, digest }, the same value on the server
+    // and in the browser, and a reset() that does nothing on the server. The
+    // log has the error under its digest.
     let errorForClient: { message: string; digest?: string } | undefined;
     let compProps = props;
     if (fileName === "error") {
-      const rawErr = props.error;
-      errorForClient = {
-        message: rawErr?.message ?? String(rawErr ?? "Error"),
-        digest: errorDigest(rawErr),
-      };
+      errorForClient = reportRenderError(componentPath, props.error);
       compProps = { ...props, error: errorForClient, reset: () => {} };
     }
     // A boundary's own `metadata` / `generateMetadata`, same as a page's,
@@ -3472,7 +3470,7 @@ export async function handleDataRoute(
     emit(
       500,
       "text/plain; charset=utf-8",
-      `pylon: failed to generate ${kind} (${msg.component}): ${e?.message ?? String(e)}\n`,
+      `pylon: failed to generate ${kind}: ${reportRenderError(msg.component, e).message}\n`,
     );
   }
 }
@@ -3572,7 +3570,7 @@ export async function handleOgImageRoute(
   } catch (e: any) {
     emitError(
       500,
-      `pylon: failed to render opengraph-image (${msg.component}): ${e?.message ?? String(e)}\n`,
+      `pylon: failed to render opengraph-image: ${reportRenderError(msg.component, e).message}\n`,
     );
   }
 }
@@ -4222,7 +4220,9 @@ export async function handleRenderRoute(
         preloadManifestErr = `manifest has no entry for "${msg.component}"`;
       }
     } catch (e: any) {
-      preloadManifestErr = e?.message || String(e);
+      preloadManifestErr = isDevMode()
+        ? e?.message || String(e)
+        : "the build manifest could not be read";
     }
 
     // Build the head-injection blob — stylesheet first, then

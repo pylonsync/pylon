@@ -369,7 +369,7 @@ fn oidc_full_route_surface() {
     // validation with no session 302s to the login page, not to
     // redirect_uri with error=invalid_scope.
     let authorize_url = format!(
-        "{base}/oidc/authorize?response_type=code&client_id=docs-portal&redirect_uri={}&scope=openid+email+profile&state=s2b&code_challenge=c&code_challenge_method=S256",
+        "{base}/oidc/authorize?response_type=code&client_id=docs-portal&redirect_uri={}&scope=openid+email+profile&state=s2b&code_challenge=LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE&code_challenge_method=S256",
         url_encode("https://docs.example.com/cb"),
     );
     let (status, headers, _) = http_request("GET", &authorize_url, None, &[]);
@@ -380,12 +380,40 @@ fn oidc_full_route_surface() {
         "plus-separated scopes must be accepted: {loc}"
     );
 
+    // ----- /oidc/authorize: stored values have a limit → error redirect -----
+    let challenge = "LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE";
+    let long = "n".repeat(513);
+    for (query, error) in [
+        (
+            format!("scope=openid&code_challenge={}", "c".repeat(64)),
+            "invalid_request",
+        ),
+        (
+            format!("scope=openid&code_challenge={challenge}&nonce={long}"),
+            "invalid_request",
+        ),
+        (
+            format!("scope=openid+{long}&code_challenge={challenge}"),
+            "invalid_request",
+        ),
+    ] {
+        let authorize_url = format!(
+            "{base}/oidc/authorize?response_type=code&client_id=docs-portal&redirect_uri={}&state=s2c&code_challenge_method=S256&{query}",
+            url_encode("https://docs.example.com/cb"),
+        );
+        let (status, headers, _) = http_request("GET", &authorize_url, None, &[]);
+        assert_eq!(status, 302);
+        let loc = headers.get("location").unwrap();
+        assert!(loc.contains(&format!("error={error}")), "got {loc}");
+        assert!(loc.contains("state=s2c"), "got {loc}");
+    }
+
     // ----- /oidc/authorize: unauthenticated → redirect to login -----
     // All the above are pre-auth validation. A properly-formed
     // authorize URL with NO session cookie should 302 to the
     // PYLON_LOGIN_URL with the original URL as ?next=.
     let authorize_url = format!(
-        "{base}/oidc/authorize?response_type=code&client_id=docs-portal&redirect_uri={}&scope=openid&state=s3&code_challenge=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc&code_challenge_method=S256",
+        "{base}/oidc/authorize?response_type=code&client_id=docs-portal&redirect_uri={}&scope=openid&state=s3&code_challenge=LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE&code_challenge_method=S256",
         url_encode("https://docs.example.com/cb"),
     );
     let (status, headers, _) = http_request("GET", &authorize_url, None, &[]);

@@ -800,11 +800,15 @@ jobs:
           cargo test -p pylon-runtime --test filtered_count -- --test-threads=1
           cargo test -p pylon-runtime --test postgres_change_log --test change_log_prune --test db_copy --test encryption_e2e --test captured_writes --test service_row_delete -- --test-threads=1
           cargo test -p pylon-runtime --test sync_scope_scan --test sync_scope_filter_parity -- --test-threads=1
+          cargo test -p pylon-runtime --test add_field_default --test after_edit_outbox --test agent_generation_entity --test field_max_length -- --test-threads=1
+          cargo test -p pylon-runtime --test org_sso_rejoin --test query_limits --test scim_provisioning --test update_policy_scope --test user_purge -- --test-threads=1
+          cargo test -p pylon-runtime --lib -- audit_backend crdt_privacy datastore leader passkey_backend pg_boot_guard pg_bus pg_job_store retention siwe_backend sso_domain_claims workflows --test-threads=1
           cargo test -p pylon-runtime --test totp_atomic -- --include-ignored --test-threads=1
           cargo test -p pylon-runtime --lib pg_workflow_store -- --test-threads=1
           cargo test -p pylon-runtime --lib search_reconcile::tests::pg -- --test-threads=1
           cargo test -p pylon-runtime --lib live_dispatch::tests::postgres -- --test-threads=1
           cargo test -p pylon-storage --features postgres-live --test postgres_performance --test postgres_live --test change_log_pg -- --test-threads=1
+          cargo test -p pylon-storage --features postgres-live --lib pg_datastore -- --test-threads=1
           cargo test -p pylon-runtime --lib shard_cluster
           cargo test -p pylon-runtime --lib shard_wasm::lease_tests
           cargo test -p pylon-runtime --lib shard_wasm::transfer::tests

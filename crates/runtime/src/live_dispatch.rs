@@ -25,7 +25,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use pylon_sync::{ChangeEvent, ChangeLog, Fill};
+use pylon_sync::{ChangeEvent, ChangeKind, ChangeLog, Fill};
 
 use crate::sse::SseHub;
 use crate::ws::WsHub;
@@ -72,7 +72,7 @@ impl LiveTarget for Hubs {
         tracing::warn!(
             ws,
             sse,
-            "[live] change events are missing from the log; closed live connections so they resync"
+            "[live] change events or their rows are missing from the log; closed live connections so they resync"
         );
     }
 }
@@ -298,7 +298,14 @@ impl Run {
             if event.seq <= self.through {
                 continue;
             }
-            self.target.deliver(event);
+            // The log lost this row to a redaction before it was delivered.
+            // The clients reconnect and pull the row as it is now.
+            if event.kind != ChangeKind::Delete && event.data.is_none() && event.prev_data.is_none()
+            {
+                self.target.invalidate_all();
+            } else {
+                self.target.deliver(event);
+            }
             self.through = event.seq;
         }
     }
@@ -307,7 +314,7 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pylon_sync::{ChangeKind, ChangeLogStore, StoreReadError};
+    use pylon_sync::{ChangeLogStore, StoreReadError};
     use std::sync::Mutex;
 
     fn event(seq: u64) -> ChangeEvent {
@@ -367,6 +374,24 @@ mod tests {
         fn invalidate_all(&self) {
             self.seen.lock().unwrap().push(Seen::Invalidated);
         }
+    }
+
+    /// The row of an undelivered insert was redacted: the clients pull it.
+    #[test]
+    fn an_event_without_a_row_closes_the_connections_and_a_delete_goes_out() {
+        let log = Arc::new(ChangeLog::new());
+        let target = Arc::new(Recorder::default());
+        let _dispatcher =
+            LiveDispatcher::start(&log, Arc::clone(&target) as Arc<dyn LiveTarget>).unwrap();
+        let mut events: Vec<_> = (1..=3).map(event).collect();
+        for e in &mut events[..2] {
+            e.data = None;
+        }
+        events[1].kind = ChangeKind::Delete;
+        log.append_committed(events);
+        target.wait_for(|seen| {
+            seen == [Seen::Invalidated, Seen::Event(2), Seen::Event(3)].as_slice()
+        });
     }
 
     /// A durable log with a read count, whose reads can fail.

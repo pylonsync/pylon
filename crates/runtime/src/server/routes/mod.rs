@@ -111,7 +111,6 @@ fn build_request_meta(
     let cors_allowlist = &ctx.cors_allowlist;
     let admin_token = &ctx.admin_token;
     let is_dev = ctx.is_dev;
-    let trust_proxy_hops = ctx.trust_proxy_hops;
 
     // Compute the per-request CORS origin to echo back. Match the
     // request's Origin header against the allowlist; loopback is
@@ -186,7 +185,7 @@ fn build_request_meta(
     // multi-origin setups (CSRF rejections, rate-limit hits) —
     // resolve_client_ip already honors PYLON_TRUST_PROXY_HOPS so
     // this matches what the rest of the server sees.
-    let request_peer_ip = resolve_client_ip(&request, trust_proxy_hops);
+    let request_peer_ip = &dispatch_peer_ip_str;
     let request_started_at = std::time::Instant::now();
     let is_noisy = url == "/health"
         || url == "/health/deep"
@@ -247,7 +246,6 @@ fn run_middleware_and_auth(
     let csrf = &ctx.csrf;
     let frontend_config = &ctx.frontend_config;
     let is_dev = ctx.is_dev;
-    let trust_proxy_hops = ctx.trust_proxy_hops;
     let method = meta.method.clone();
     let url = &meta.url;
     let cors_origin = &meta.cors_origin;
@@ -257,7 +255,10 @@ fn run_middleware_and_auth(
     // load balancer (Fly, nginx, CloudFront) gets per-client
     // limiting instead of putting every request through one
     // bucket keyed by the proxy's IP.
-    let peer_ip = resolve_client_ip(&request, trust_proxy_hops);
+    //
+    // For a request that another machine forwarded, the client is the one
+    // the forward signature covers, not that machine.
+    let peer_ip = meta.dispatch_peer_ip_str.clone();
 
     // OPTIONS preflights are browser infrastructure, not user intent.
     // Rate-limiting them makes a normal page effectively halve its
@@ -274,7 +275,7 @@ fn run_middleware_and_auth(
         && frontend_config.is_active()
         && crate::frontend::is_static_asset_request(&frontend_config, &url);
     if !is_preflight && !is_static_asset {
-        if let Err(retry_after) = rate_limiter.check(&peer_ip) {
+        if let Err(retry_after) = rate_limiter.check(&pylon_auth::rate_limit::ip_key(&peer_ip)) {
             // Browser navigation (Accept: text/html) → friendly HTML page,
             // not the raw API JSON envelope. API/fetch callers still get
             // JSON. The HTML is the framework default; an app can ship
@@ -485,6 +486,17 @@ fn run_middleware_and_auth(
                 "JWT_MISCONFIGURED",
                 "JWT auth requires both PYLON_JWT_SECRET and PYLON_JWT_ISSUER",
             );
+            let response = with_security_headers(
+                Response::from_string(&body)
+                    .with_status_code(503u16)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+            let _ = request.respond(response);
+            mt.record_request(method.as_str(), 503);
+            return None;
+        }
+        Err(reason @ pylon_auth::CREDENTIAL_CHECK_FAILED) => {
+            let body = json_error(reason, "The token could not be checked. Try again.");
             let response = with_security_headers(
                 Response::from_string(&body)
                     .with_status_code(503u16)

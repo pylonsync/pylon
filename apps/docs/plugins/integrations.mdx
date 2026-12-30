@@ -80,6 +80,17 @@ const stored = await fetch("/api/files/confirm", {
 
 The shape is identical for every backend. Clients do not special-case Stack0 vs local. Persist both `stored.url` (display) and `stored.id` (so you can `DELETE /api/files/<id>` later).
 
+Rules for uploads:
+
+- Always confirm. On local disk, an upload closes 24 hours after `init`: the server removes one that got no bytes, and a file that got its bytes stays and no longer changes.
+- `expected_user` in the body of `init` and `confirm` names the user the upload is for. When another user is signed in, the answer is `409 SESSION_CHANGED`. `expected_tenant` does the same for the active organization: its id, or `null` for no organization. On local disk, `uploadUrl` then has the same checks.
+- Finish an upload in the organization that started it. When the same user has another active organization, the PUT on local disk and `confirm` get `409 SESSION_CHANGED`.
+- On local disk, start the PUT within 1 hour of `init` (`410 UPLOAD_EXPIRED` after that). An upload that has started can take longer.
+- A confirmed file does not change. On local disk, a second PUT gets `409 ALREADY_STORED`. Start a new upload to replace a file.
+- One user can start 2,000 uploads an hour, and on local disk have 1,000 that are open (`429`).
+- On local disk, the server keeps a tenth of the volume free for the database, between 256 MB and 1 GB. An upload that does not fit gets `507 STORAGE_FULL`. `PYLON_FILES_MIN_FREE_BYTES` changes the reserve.
+- `PYLON_FILES_MAX_BYTES_PER_USER` limits the bytes of all files of one user (`413 USER_STORAGE_FULL`). There is no limit by default. It works with local disk only.
+
 - `GET /api/files/<id>` serves the bytes. On Stack0 and S3, pylon 302-redirects to the CDN URL or a presigned URL; on local disk it streams the file.
 - `DELETE /api/files/<id>` removes the asset. Only the user who uploaded the file can delete it, in the org they uploaded it from, or an admin with no active org. A file that Pylon has no owner for answers `404`, except to that admin.
 

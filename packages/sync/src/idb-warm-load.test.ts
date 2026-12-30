@@ -173,6 +173,7 @@ async function seedIDB(
     }
   }
   if (cursor) await p.saveCursor(cursor);
+  await p.saveIdentity(null);
 }
 
 // ---------------------------------------------------------------------------

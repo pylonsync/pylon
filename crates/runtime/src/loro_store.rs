@@ -109,6 +109,54 @@ pub(crate) const MAX_LOG_UPDATES: i64 = 100;
 /// snapshot's own size, and at least this much.
 pub(crate) const MIN_LOG_BYTES: i64 = 64 * 1024;
 
+const MAX_DOC_BYTES_ENV: &str = "PYLON_CRDT_MAX_DOC_BYTES";
+
+/// The most bytes of a document's snapshot (with its edit history) that
+/// client edits can reach. Server writes have no limit.
+fn max_doc_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var(MAX_DOC_BYTES_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(16 * 1024 * 1024)
+    })
+}
+
+/// Refuse a client's edits that `doc` now holds when they make it larger than
+/// `limit`. An edit only adds to a document's history, so a document over the
+/// limit takes none.
+fn check_doc_size(
+    stored: Option<&StoredHead>,
+    update_len: usize,
+    limit: usize,
+    entity: &str,
+    row_id: &str,
+    doc: &LoroDoc,
+) -> Result<(), LoroStoreError> {
+    let (snapshot, log) = stored.map_or((0, 0), |h| {
+        (h.snapshot_len.max(0) as usize, h.log_bytes.max(0) as usize)
+    });
+    let before = snapshot + log;
+    let after = before + update_len;
+    if before <= limit / 2 && after > limit / 2 {
+        tracing::warn!(
+            entity,
+            row_id,
+            bytes = after,
+            limit,
+            "[crdt] the document is over half of its size limit ({MAX_DOC_BYTES_ENV})"
+        );
+    }
+    // The sum is an upper bound: a snapshot packs the log. Encode one only
+    // when the bound does not settle it.
+    if after <= limit || (snapshot <= limit && encode_snapshot(doc).len() <= limit) {
+        return Ok(());
+    }
+    Err(LoroStoreError::TooLarge(limit))
+}
+
 /// What the sidecar holds for a row beside its snapshot and log bytes.
 #[derive(Debug, Clone)]
 pub(crate) struct StoredHead {
@@ -352,21 +400,37 @@ pub enum LoroStoreError {
     Apply(String),
     /// Storage layer error — sidecar create / read / write failed.
     Storage(String),
+    /// A failed database call that has its own code, such as one that can
+    /// pass if tried again.
+    Database { code: String, message: String },
     /// Loro decode error — corrupted snapshot in the sidecar, or a peer
     /// sent an invalid binary update. The owning code should surface this
     /// to the client (for remote updates) or fail loud (for stored snapshots).
     Decode(String),
     /// A peer's update builds on edits the stored doc does not hold.
     MissingEdits,
+    /// A client's edits would grow the document past the limit, in bytes.
+    TooLarge(usize),
 }
 
 impl LoroStoreError {
     /// The error code of a refused or failed client push.
-    pub fn push_code(&self) -> &'static str {
+    pub fn push_code(&self) -> &str {
         match self {
             Self::Decode(_) => "CRDT_DECODE_FAILED",
             Self::MissingEdits => "CRDT_MISSING_EDITS",
+            Self::TooLarge(_) => "CRDT_DOC_TOO_LARGE",
             Self::Apply(_) | Self::Storage(_) => "CRDT_APPLY_FAILED",
+            Self::Database { code, .. } => code,
+        }
+    }
+
+    /// The error code of a failed read or write of a row's document: the
+    /// database's own, else `default`.
+    pub(crate) fn code_or(&self, default: &str) -> String {
+        match self {
+            Self::Database { code, .. } => code.clone(),
+            _ => default.into(),
         }
     }
 }
@@ -385,22 +449,42 @@ impl std::fmt::Display for LoroStoreError {
         match self {
             Self::Apply(m) => write!(f, "apply: {m}"),
             Self::Storage(m) => write!(f, "storage: {m}"),
+            Self::Database { message, .. } => write!(f, "storage: {message}"),
             Self::Decode(m) => write!(f, "decode: {m}"),
             Self::MissingEdits => pylon_crdt::UpdateError::MissingEdits.fmt(f),
+            Self::TooLarge(limit) => write!(
+                f,
+                "The document with its edit history is at the limit of {limit} bytes ({MAX_DOC_BYTES_ENV}), so it takes no more edits."
+            ),
         }
     }
 }
 
 impl std::error::Error for LoroStoreError {}
 
-/// Lift a `DataError` into a `LoroStoreError::Storage` so closures
+/// Lift a `DataError` into a `LoroStoreError` so closures
 /// passed to `PostgresDataStore::with_client` can return
 /// `LoroStoreError` directly. The `with_client` bound requires
 /// `E: From<DataError>` so the lock-poisoning case can fan out into
 /// the caller's error type.
 impl From<pylon_http::DataError> for LoroStoreError {
     fn from(e: pylon_http::DataError) -> Self {
-        LoroStoreError::Storage(format!("[{}] {}", e.code, e.message))
+        LoroStoreError::Database {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
+
+/// The error of a failed SQLite statement on the documents.
+fn sql_err(what: impl std::fmt::Display, e: rusqlite::Error) -> LoroStoreError {
+    let message = format!("{what}: {e}");
+    match crate::sqlite_write_code(&e, "") {
+        "" => LoroStoreError::Storage(message),
+        code => LoroStoreError::Database {
+            code: code.into(),
+            message,
+        },
     }
 }
 
@@ -673,10 +757,13 @@ pub(crate) fn seed_doc(
 ///
 /// An update that adds no ops (a push sent again) changes nothing. Returns
 /// the projection before the import and the fields the update changed
-/// (deletes included), none when it added no ops.
+/// (deletes included), none when it added no ops. `stored` is what the
+/// store holds for the row.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_client_update(
     side: &mut dyn SideRecords,
     doc: &LoroDoc,
+    stored: Option<&StoredHead>,
     peers: &Peers,
     entity: &str,
     row_id: &str,
@@ -691,6 +778,7 @@ pub(crate) fn merge_client_update(
     if doc.oplog_vv() == held_before {
         return Ok((before, None));
     }
+    check_doc_size(stored, update.len(), max_doc_bytes(), entity, row_id, doc)?;
     let imported = pylon_crdt::merge::read_import(doc, fields, &held_before);
     let projected = project_doc_to_json(doc, fields);
     let map = pylon_crdt::root_map(doc);
@@ -758,8 +846,7 @@ impl SideRecords for SqliteSide<'_> {
         entity: &str,
         row_id: &str,
     ) -> Result<std::collections::HashSet<u64>, LoroStoreError> {
-        let err =
-            |e: rusqlite::Error| LoroStoreError::Storage(format!("read synthetic peers: {e}"));
+        let err = |e: rusqlite::Error| sql_err("read synthetic peers", e);
         let mut stmt = self
             .0
             .prepare_cached(
@@ -787,7 +874,7 @@ impl SideRecords for SqliteSide<'_> {
             )
             .and_then(|mut stmt| stmt.execute(params![entity, row_id, peer as i64]))
             .map(|_| ())
-            .map_err(|e| LoroStoreError::Storage(format!("record a synthetic peer: {e}")))
+            .map_err(|e| sql_err("record a synthetic peer", e))
     }
 
     fn read_json(
@@ -797,7 +884,7 @@ impl SideRecords for SqliteSide<'_> {
         row_id: &str,
     ) -> Result<Vec<(String, String)>, LoroStoreError> {
         let (name, key, value) = table.columns();
-        let err = |e: rusqlite::Error| LoroStoreError::Storage(format!("read {name}: {e}"));
+        let err = |e: rusqlite::Error| sql_err(format_args!("read {name}"), e);
         let mut stmt = self
             .0
             .prepare_cached(&format!(
@@ -830,7 +917,7 @@ impl SideRecords for SqliteSide<'_> {
             ))
             .and_then(|mut stmt| stmt.execute(params![entity, row_id, key, json]))
             .map(|_| ())
-            .map_err(|e| LoroStoreError::Storage(format!("write {name}: {e}")))
+            .map_err(|e| sql_err(format_args!("write {name}"), e))
     }
 
     fn delete_json(
@@ -847,7 +934,7 @@ impl SideRecords for SqliteSide<'_> {
             ))
             .and_then(|mut stmt| stmt.execute(params![entity, row_id, key]))
             .map(|_| ())
-            .map_err(|e| LoroStoreError::Storage(format!("delete from {name}: {e}")))
+            .map_err(|e| sql_err(format_args!("delete from {name}"), e))
     }
 }
 
@@ -857,7 +944,7 @@ pub(crate) fn read_stored_sqlite(
     entity: &str,
     row_id: &str,
 ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>), LoroStoreError> {
-    let err = |e: rusqlite::Error| LoroStoreError::Storage(format!("read stored doc: {e}"));
+    let err = |e: rusqlite::Error| sql_err("read stored doc", e);
     let snapshot: Option<Vec<u8>> = conn
         .prepare_cached(
             "SELECT snapshot FROM _pylon_crdt_snapshots WHERE entity = ?1 AND row_id = ?2",
@@ -938,7 +1025,7 @@ pub(crate) fn persist_sqlite(
     doc: &LoroDoc,
 ) -> Result<(), LoroStoreError> {
     let head = read_head_sqlite(conn, entity, row_id)?;
-    let err = |what: &str, e: rusqlite::Error| LoroStoreError::Storage(format!("{what}: {e}"));
+    let err = |what: &str, e: rusqlite::Error| sql_err(what, e);
     let now = chrono_now_iso();
     let vv = doc.oplog_vv().encode();
     match plan_persist(head.as_ref(), doc) {
@@ -1168,9 +1255,11 @@ impl LoroStore {
         let handle = self.get_or_hydrate(conn, entity, row_id)?;
         let doc = handle.lock().unwrap();
         note_changed(entity, row_id);
+        let stored = read_head_sqlite(conn, entity, row_id)?;
         let merged = merge_client_update(
             &mut SqliteSide(conn),
             &doc,
+            stored.as_ref(),
             &self.peers,
             entity,
             row_id,
@@ -1622,6 +1711,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title_in(&conn), "next");
+    }
+
+    #[test]
+    fn a_document_at_its_limit_takes_no_client_edits() {
+        let doc = LoroDoc::new();
+        // Not repetitive, so that the snapshot does not compress it away.
+        let body: String = (0..4000u32)
+            .map(|i| char::from_u32(0x4e00 + i.wrapping_mul(7919) % 20_000).unwrap())
+            .collect();
+        pylon_crdt::root_map(&doc).insert("title", body).unwrap();
+        doc.commit();
+        let size = encode_snapshot(&doc).len();
+        let stored = |snapshot_len: usize, log_bytes: usize| {
+            StoredHead::from_columns(snapshot_len as i64, 1, log_bytes as i64, None)
+        };
+        let check = |head: Option<&StoredHead>, update_len: usize, limit: usize| {
+            check_doc_size(head, update_len, limit, "Doc", "row", &doc)
+        };
+        // A log that a snapshot packs does not count in full.
+        assert!(check(Some(&stored(size / 2, size)), 10, size).is_ok());
+        assert!(check(None, size, size).is_ok());
+        for head in [stored(size / 2, size), stored(size, 0)] {
+            let refused = check(Some(&head), 10, size - 1).unwrap_err();
+            assert_eq!(refused.push_code(), "CRDT_DOC_TOO_LARGE");
+            assert!(refused.to_string().contains(MAX_DOC_BYTES_ENV));
+        }
     }
 
     #[test]

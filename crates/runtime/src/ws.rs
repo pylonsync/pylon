@@ -16,10 +16,13 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::Role;
 use tungstenite::{accept_hdr_with_config, protocol::WebSocketConfig, Message, WebSocket};
 
-use crate::ip_limit::IpConnCounter;
+use crate::change_audience::{change_frame, reads_any, ChangeFrame};
+use crate::ip_limit::ConnSlot;
+use crate::ws_admission::{Admission, Refused};
 use crate::ws_limits::{
-    outbound_queue, ControlRates, OutboundReceiver, OutboundSender, RelayRate,
-    MAX_CRDT_ROWS_PER_CLIENT, SNAPSHOT_QUEUE_BYTES, SNAPSHOT_QUEUE_WAIT, WAIT_KEEPALIVE,
+    outbound_queue, ControlRates, InboundRate, OutboundReceiver, OutboundSender, QueueBudget,
+    RelayRate, Silence, MAX_CONTROL_NAME_BYTES, MAX_CRDT_ROWS_PER_CLIENT, MAX_QUEUED_BYTES,
+    MAX_QUEUED_BYTES_ANONYMOUS, MAX_ROOM_NAME_BYTES, SNAPSHOT_QUEUE_WAIT, WAIT_KEEPALIVE,
 };
 
 /// Marker trait that lets the WS hub hold sockets from multiple
@@ -391,6 +394,14 @@ fn relayed_peer_frame(kind: &str, frame: &serde_json::Value, from: &str) -> serd
     serde_json::Value::Object(relayed)
 }
 
+/// The `from` of a relayed `presence`/`topic` frame. An anonymous connection
+/// has no sender name and relays nothing.
+fn relay_sender(auth: &pylon_auth::AuthContext) -> Option<&str> {
+    auth.user_id
+        .as_deref()
+        .or_else(|| auth.is_admin.then_some("admin"))
+}
+
 /// Routing decision for a `presence`/`topic` frame. Secure by default:
 /// a frame with a `room` relays ONLY if the sender is a member; a roomless
 /// frame is dropped unless the operator opted into the global firehose. This
@@ -478,6 +489,17 @@ impl OutboundMessage {
         }
     }
 
+    /// How many receivers share the payload's allocation, about.
+    pub(crate) fn shared_by(&self) -> usize {
+        let references = match self {
+            Self::Text(text) => Arc::strong_count(text),
+            Self::Binary(bytes) => Arc::strong_count(bytes),
+            Self::Control(_) => 1,
+        };
+        // The sender holds one while it fans out.
+        references.saturating_sub(1).max(1)
+    }
+
     fn into_message(self) -> Message {
         match self {
             Self::Text(text) => Message::Text(text.to_string()),
@@ -545,6 +567,16 @@ impl EndReason {
         code: RESYNC_REQUIRED_CLOSE,
         reason: "resync required",
     };
+    /// The client answers no ping.
+    const SILENT: Self = Self {
+        code: 1001,
+        reason: "no answer to a ping",
+    };
+    /// The client sent a message over the limit.
+    const MESSAGE_TOO_BIG: Self = Self {
+        code: 1009,
+        reason: "the message is larger than PYLON_WS_MAX_MESSAGE",
+    };
 
     fn close_message(self) -> Message {
         Message::Close(Some(tungstenite::protocol::CloseFrame {
@@ -578,6 +610,19 @@ impl WsClient {
                 .try_send_close(OutboundMessage::Control(reason.close_message()));
         }
     }
+}
+
+/// End a client for which a read rule of `entity` could not be answered. To
+/// skip the change would leave a wrong row in its replica; it connects again
+/// and pulls.
+fn end_unchecked(id: u64, client: &ClientSocket, entity: &str, unanswered: &PolicyResult) {
+    tracing::warn!(
+        client_id = id,
+        entity,
+        error = ?unanswered,
+        "[ws] a policy could not be checked; closed the client with 4410"
+    );
+    client.end(EndReason::RESYNC_REQUIRED);
 }
 
 /// Send one queued frame. Returns false when the connection is finished:
@@ -667,12 +712,20 @@ type ClientSocket = Arc<WsClient>;
 /// enumerating client handles — never across I/O.
 struct Shard {
     clients: Mutex<HashMap<u64, ClientSocket>>,
+    /// The queued bytes of all clients of the hub.
+    budget: Arc<QueueBudget>,
 }
 
 impl Shard {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_budget(QueueBudget::new().0)
+    }
+
+    fn with_budget(budget: Arc<QueueBudget>) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            budget,
         }
     }
 
@@ -685,7 +738,16 @@ impl Shard {
         base_roles: Vec<String>,
     ) -> ClientSocket {
         // One slot more than the change budget, for the ready frame.
-        let (outbound_tx, outbound_rx) = outbound_queue(PER_CLIENT_OUTBOUND_DEPTH + 1);
+        let max_bytes = if auth.user_id.is_some() || auth.is_admin {
+            MAX_QUEUED_BYTES
+        } else {
+            MAX_QUEUED_BYTES_ANONYMOUS
+        };
+        let (outbound_tx, outbound_rx) = outbound_queue(
+            PER_CLIENT_OUTBOUND_DEPTH + 1,
+            max_bytes,
+            Arc::clone(&self.budget),
+        );
         // First frame, queued before the client joins the fan-out map, so
         // it precedes every change this socket gets. A client starts its
         // catch-up pull when it arrives: an event committed before then
@@ -818,82 +880,27 @@ impl Shard {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let read_allowed = |row: Option<&serde_json::Value>| -> bool {
-                auth.is_unscoped_admin()
-                    || matches!(
-                        policy.check_entity_read(&event.entity, &auth, row),
-                        PolicyResult::Allowed
-                    )
-            };
-            let row_visible = |row: Option<&serde_json::Value>| -> bool {
-                read_allowed(row)
-                    && matches!(
-                        policy.check_sync_scope(&event.entity, &auth, row),
-                        PolicyResult::Allowed
-                    )
-            };
-            let payload: &Arc<str> = if matches!(event.kind, ChangeKind::Delete) {
-                if !read_allowed(event.data.as_ref()) {
-                    denied += 1;
-                    continue;
-                }
-                if matches!(
-                    policy.check_sync_scope(&event.entity, &auth, event.data.as_ref()),
-                    PolicyResult::Allowed
-                ) {
-                    json
-                } else if policy.sync_scope_is_dynamic(&event.entity) {
-                    // DB- or clock-dependent syncScope (e.g. `exists(...)`
-                    // or `ago(...)`) can evaluate false *after* deletion even
-                    // though the row was in-scope while alive. Deliver a safe
-                    // ID-only delete tombstone so the replica drops any cached
-                    // row without leaking row fields.
-                    if let Some(id_only) = id_only_delete_json {
-                        tombstoned += 1;
-                        id_only
-                    } else {
-                        denied += 1;
-                        continue;
-                    }
-                } else {
-                    denied += 1;
-                    continue;
-                }
-            } else if row_visible(event.data.as_ref()) {
-                json
-            } else if matches!(event.kind, ChangeKind::Update) {
-                // Two-stage: check if PRE was visible (both read policy and
-                // syncScope). If so this subscriber HAD the row before the
-                // update — send the tombstone so their local replica drops it.
-                // When syncScope is dynamic (`exists(...)` / `ago(...)`),
-                // checking `prev_data` against post-update DB/clock state can
-                // also fail even though the subscriber previously held the
-                // row; emit an ID-only tombstone for read-authorized clients
-                // so stale rows are evicted without leaking row fields.
-                if let Some(synth) =
-                    synth_delete_json.filter(|_| row_visible(event.prev_data.as_ref()))
-                {
+            let frame = change_frame(policy, event, &auth);
+            drop(auth);
+            let payload = match frame {
+                Ok(Some(ChangeFrame::Full)) => Some(json),
+                Ok(Some(frame)) => {
                     tombstoned += 1;
-                    synth
-                } else if (policy.sync_scope_is_dynamic(&event.entity) || event.prev_data.is_none())
-                    && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
-                {
-                    if let Some(id_only) = id_only_delete_json {
-                        tombstoned += 1;
-                        id_only
-                    } else {
-                        denied += 1;
-                        continue;
-                    }
-                } else {
-                    denied += 1;
+                    synth_delete_json
+                        .filter(|_| frame == ChangeFrame::SynthDelete)
+                        .or(id_only_delete_json)
+                }
+                Ok(None) => None,
+                Err(unanswered) => {
+                    end_unchecked(id, &handle, &event.entity, &unanswered);
+                    dead.push(id);
                     continue;
                 }
-            } else {
+            };
+            let Some(payload) = payload else {
                 denied += 1;
                 continue;
             };
-            drop(auth);
             // Push to the per-client outbound channel rather than
             // grabbing the socket mutex. The reader thread drains the
             // channel under its own lock between reads — broadcasters
@@ -953,7 +960,8 @@ impl Shard {
     /// Admins bypass the gate (matches `broadcast_change`). Clients
     /// whose handles have already been swept (Disconnected from the
     /// shard map) are silently dropped from both lists — they're
-    /// dead, not denied.
+    /// dead, not denied. A client whose rule could not be answered is ended
+    /// with 4410 and is in the third list.
     ///
     /// Used by `broadcast_binary_to_authed` (codex P1 — CRDT
     /// subscriptions leaked frames after permission revocation).
@@ -963,7 +971,7 @@ impl Shard {
         entity: &str,
         row: &serde_json::Value,
         policy: &PolicyEngine,
-    ) -> (Vec<u64>, Vec<u64>) {
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
         let handles: Vec<(u64, ClientSocket)> = {
             let clients = self.clients.lock().unwrap();
@@ -973,6 +981,7 @@ impl Shard {
         };
         let mut allowed: Vec<u64> = Vec::with_capacity(handles.len());
         let mut denied: Vec<u64> = Vec::new();
+        let mut ended: Vec<u64> = Vec::new();
         for (id, handle) in handles {
             let auth = match handle.auth.read() {
                 Ok(g) => g,
@@ -984,12 +993,19 @@ impl Shard {
                 allowed.push(id);
                 continue;
             }
-            match policy.check_entity_read(entity, &auth, Some(row)) {
-                PolicyResult::Allowed => allowed.push(id),
-                PolicyResult::Denied { .. } => denied.push(id),
+            match policy.check_entity_read(entity, &auth, Some(row)).decided() {
+                Ok(true) => allowed.push(id),
+                Ok(false) => denied.push(id),
+                Err(unanswered) => {
+                    end_unchecked(id, &handle, entity, &unanswered);
+                    ended.push(id);
+                }
             }
         }
-        (allowed, denied)
+        for id in &ended {
+            self.remove(*id);
+        }
+        (allowed, denied, ended)
     }
 
     fn send_binary_to(&self, ids: &[u64], msg: &Arc<[u8]>) -> Vec<u64> {
@@ -1032,30 +1048,40 @@ impl Shard {
     /// Send a single text frame to one client by id. Reactive query
     /// push path: re-runner calls this with the new JSON result
     /// envelope. No-op if the id has already been swept out (dead
-    /// connection) — caller doesn't need to know about delivery.
+    /// connection). A client whose queue is full is ended with 4410.
+    fn client(&self, client_id: u64) -> Option<ClientSocket> {
+        self.clients.lock().unwrap().get(&client_id).map(Arc::clone)
+    }
+
+    /// Queue a frame that nothing sends again. A client with no room for it
+    /// is ended; it connects again and subscribes again.
     fn send_text_to_one(&self, client_id: u64, text: &Arc<str>) {
-        let handle = {
-            let clients = self.clients.lock().unwrap();
-            clients.get(&client_id).map(Arc::clone)
-        };
-        let Some(handle) = handle else {
+        if self.offer_text_to_one(client_id, text) {
             return;
+        }
+        tracing::warn!(
+            client_id,
+            "[ws] client outbound queue full; closed it with 4410"
+        );
+        if let Some(client) = self.client(client_id) {
+            client.end(EndReason::RESYNC_REQUIRED);
+        }
+        self.clients.lock().unwrap().remove(&client_id);
+    }
+
+    /// Queue a frame. False when the client has no room for it now.
+    fn offer_text_to_one(&self, client_id: u64, text: &Arc<str>) -> bool {
+        let Some(client) = self.client(client_id) else {
+            return true;
         };
-        match handle
-            .outbound_tx
-            .try_send(OutboundMessage::Text(Arc::clone(text)))
-        {
-            Ok(()) => {}
+        let msg = OutboundMessage::Text(Arc::clone(text));
+        match client.outbound_tx.try_send(msg) {
+            Ok(()) => true,
             Err(mpsc::TrySendError::Disconnected(_)) => {
-                let mut clients = self.clients.lock().unwrap();
-                clients.remove(&client_id);
+                self.clients.lock().unwrap().remove(&client_id);
+                true
             }
-            Err(mpsc::TrySendError::Full(_)) => {
-                tracing::error!(
-                    client_id,
-                    "[ws] per-client outbound full — dropping targeted text frame (reactive result)"
-                );
-            }
+            Err(mpsc::TrySendError::Full(_)) => false,
         }
     }
 
@@ -1137,15 +1163,18 @@ impl Shard {
     /// each engine refreshes without app-level notifySessionChanged
     /// calls. Admin-token connections (no user_id) are skipped.
     fn send_text_to_user(&self, user_id: &str, msg: &Arc<str>) {
-        self.send_text_to_user_if(user_id, msg, |_| true);
+        self.send_text_to_user_if(user_id, msg, "", |_| Ok(true));
     }
 
-    /// [`Self::send_text_to_user`] to the clients whose auth passes `allow`.
+    /// [`Self::send_text_to_user`] to the clients whose auth passes `allow`,
+    /// a check on `entity`. A client whose check could not be answered is
+    /// ended with 4410.
     fn send_text_to_user_if(
         &self,
         user_id: &str,
         msg: &Arc<str>,
-        allow: impl Fn(&AuthContext) -> bool,
+        entity: &str,
+        allow: impl Fn(&AuthContext) -> Result<bool, PolicyResult>,
     ) {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
         let handles: Vec<(u64, ClientSocket)> = {
@@ -1173,8 +1202,14 @@ impl Shard {
                 };
                 allow(&auth)
             };
-            if !allowed {
-                continue;
+            match allowed {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(unanswered) => {
+                    end_unchecked(id, &handle, entity, &unanswered);
+                    dead.push(id);
+                    continue;
+                }
             }
             match handle
                 .outbound_tx
@@ -1358,6 +1393,35 @@ pub struct WsHub {
     room_subscriptions: Arc<RoomSubscriptions>,
     /// How fast one identity may subscribe and relay.
     control_rates: ControlRates,
+    /// How many connections the server accepts, on both ports.
+    admission: Admission,
+}
+
+/// How often the hub looks for silent clients.
+const KEEPER_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A client that sent nothing for this long gets a ping, and is gone when it
+/// does not answer for this long.
+const CLIENT_QUIET: Duration = Duration::from_secs(45);
+
+/// Ping silent clients, end those that do not answer, and end the clients
+/// with the most queued bytes when `woken` tells that the budget is
+/// exceeded. Ends with the hub.
+fn keep_clients(hub: std::sync::Weak<WsHub>, budget: Arc<QueueBudget>, woken: mpsc::Receiver<()>) {
+    let mut next_check = std::time::Instant::now() + KEEPER_INTERVAL;
+    loop {
+        let now = std::time::Instant::now();
+        let _ = woken.recv_timeout(next_check.saturating_duration_since(now));
+        let Some(hub) = hub.upgrade() else { return };
+        if budget.exceeded() {
+            hub.end_largest_queues(&budget);
+        }
+        let now = std::time::Instant::now();
+        if now >= next_check {
+            hub.end_silent_clients(now);
+            next_check = now + KEEPER_INTERVAL;
+        }
+    }
 }
 
 impl WsHub {
@@ -1368,9 +1432,10 @@ impl WsHub {
     ) -> Arc<Self> {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         let mut broadcast_txs = Vec::with_capacity(NUM_SHARDS);
+        let (budget, woken) = QueueBudget::new();
 
         for i in 0..NUM_SHARDS {
-            let shard = Arc::new(Shard::new());
+            let shard = Arc::new(Shard::with_budget(Arc::clone(&budget)));
             let (tx, rx) = mpsc::sync_channel::<BroadcastJob>(BROADCAST_QUEUE_DEPTH);
 
             let shard_clone = Arc::clone(&shard);
@@ -1406,19 +1471,12 @@ impl WsHub {
                                 source,
                                 rows,
                             } => {
-                                shard_clone.send_text_to_user_if(&user_id, &frame, |auth| {
-                                    auth.is_unscoped_admin()
-                                        || rows.iter().any(|row| {
-                                            matches!(
-                                                policy_clone.check_entity_read(
-                                                    &source,
-                                                    auth,
-                                                    Some(row)
-                                                ),
-                                                PolicyResult::Allowed
-                                            )
-                                        })
-                                });
+                                shard_clone.send_text_to_user_if(
+                                    &user_id,
+                                    &frame,
+                                    &source,
+                                    |auth| reads_any(&policy_clone, &source, auth, &rows),
+                                );
                             }
                         }
                     }
@@ -1430,7 +1488,7 @@ impl WsHub {
         }
 
         let sync_dependencies = pylon_policy::sync_dependencies(&manifest);
-        Arc::new(Self {
+        let hub = Arc::new(Self {
             shards,
             next_id: Mutex::new(0),
             broadcast_txs,
@@ -1447,7 +1505,53 @@ impl WsHub {
             subscriptions: CrdtSubscriptions::new(),
             room_subscriptions: RoomSubscriptions::new(),
             control_rates: ControlRates::default(),
-        })
+            admission: Admission::from_env(),
+        });
+        let weak = Arc::downgrade(&hub);
+        thread::Builder::new()
+            .name("ws-keeper".into())
+            .spawn(move || keep_clients(weak, budget, woken))
+            .expect("Failed to spawn the WebSocket keeper");
+        hub
+    }
+
+    pub(crate) fn admission(&self) -> &Admission {
+        &self.admission
+    }
+
+    fn end_silent_clients(&self, now: std::time::Instant) {
+        for shard in &self.shards {
+            for (id, client) in shard.all_clients() {
+                if client.outbound_tx.check_silence(now, CLIENT_QUIET) == Silence::Gone {
+                    client.end(EndReason::SILENT);
+                    shard.remove(id);
+                }
+            }
+        }
+    }
+
+    /// End the clients that hold the most queued bytes until all queues fit
+    /// in the budget. They reconnect and pull.
+    fn end_largest_queues(&self, budget: &QueueBudget) {
+        let mut queues: Vec<(usize, u64, ClientSocket)> = self
+            .shards
+            .iter()
+            .flat_map(|shard| shard.all_clients())
+            .map(|(id, client)| (client.outbound_tx.charged_bytes(), id, client))
+            .collect();
+        queues.sort_unstable_by_key(|(bytes, id, _)| (std::cmp::Reverse(*bytes), *id));
+        for (bytes, id, client) in queues {
+            if !budget.exceeded() || bytes == 0 {
+                return;
+            }
+            tracing::warn!(
+                client_id = id,
+                "[ws] the queued messages of all clients are over the limit; closed a slow client"
+            );
+            client.outbound_tx.discard();
+            client.end(EndReason::RESYNC_REQUIRED);
+            self.shards[(id as usize) % NUM_SHARDS].remove(id);
+        }
     }
 
     /// Access the per-client room subscription registry. The notifier /
@@ -1984,8 +2088,11 @@ impl WsHub {
             // Partition into allowed/denied by per-client policy
             // check. Hold the per-client auth read-lock only across
             // the policy call, then drop before the broadcast send.
-            let (allowed, denied) =
+            let (allowed, denied, ended) =
                 self.shards[idx].filter_binary_recipients(ids, entity, row, policy);
+            for id in ended {
+                self.subscriptions.unsubscribe_all(id);
+            }
             for revoked_id in denied {
                 // Drop the subscription entry so subsequent broadcasts
                 // don't pay this filter cost for the same revoked
@@ -2011,9 +2118,13 @@ impl WsHub {
     /// The identity the connection has now, or `None` when the client is
     /// gone.
     pub(crate) fn identity_of(&self, client_id: u64) -> Option<AuthContext> {
+        self.client(client_id).map(|c| c.current_auth())
+    }
+
+    fn client(&self, client_id: u64) -> Option<ClientSocket> {
         let shard = &self.shards[(client_id as usize) % NUM_SHARDS];
-        let client = shard.clients.lock().unwrap().get(&client_id).cloned();
-        client.map(|c| c.current_auth())
+        let clients = shard.clients.lock().unwrap();
+        clients.get(&client_id).cloned()
     }
 
     /// A client whose frames nobody reads.
@@ -2263,6 +2374,22 @@ impl WsHub {
         self.shards[shard_idx].send_text_to_one(client_id, &Arc::from(text));
     }
 
+    /// Queue a frame for a client. False when the client has no room for it
+    /// now; [`Self::when_room`] tells when it has.
+    pub(crate) fn offer_text_to(&self, client_id: u64, text: &str) -> bool {
+        let shard_idx = (client_id as usize) % NUM_SHARDS;
+        self.shards[shard_idx].offer_text_to_one(client_id, &Arc::from(text))
+    }
+
+    /// Call `run` once when the client's queue has room for a frame of any
+    /// size. A client that is gone gets no call.
+    pub(crate) fn when_room(&self, client_id: u64, run: impl FnOnce() + Send + 'static) {
+        let shard_idx = (client_id as usize) % NUM_SHARDS;
+        if let Some(client) = self.shards[shard_idx].client(client_id) {
+            client.outbound_tx.when_room(run);
+        }
+    }
+
     /// Assign a client to a shard via round-robin and register it.
     /// Returns `(id, socket_handle)` — the caller keeps the handle and uses
     /// it for reads; the shard also keeps an Arc clone for broadcasts.
@@ -2287,7 +2414,7 @@ impl WsHub {
         (id, handle)
     }
 
-    fn remove_client(&self, id: u64) {
+    pub(crate) fn remove_client(&self, id: u64) {
         let shard_idx = (id as usize) % NUM_SHARDS;
         self.shards[shard_idx].remove(id);
         self.room_access_cache
@@ -2327,7 +2454,12 @@ pub const ROOM_ACCESS_TTL: Duration = Duration::from_secs(5);
 pub type RoomAccessFn = Arc<dyn Fn(&pylon_auth::AuthContext, &str) -> bool + Send + Sync>;
 
 pub type SnapshotFetcher =
-    Arc<dyn Fn(&pylon_auth::AuthContext, &str, &str) -> Option<Vec<u8>> + Send + Sync>;
+    Arc<dyn Fn(&pylon_auth::AuthContext, &str, &str) -> SnapshotAnswer + Send + Sync>;
+
+/// The first document frame of a subscription, `None` when the row does not
+/// exist or the caller may not read it, or the error of a read rule that
+/// could not be answered.
+pub type SnapshotAnswer = Result<Option<Vec<u8>>, PolicyResult>;
 
 /// Bridge between the WS reader and the RoomManager.
 ///
@@ -2403,8 +2535,6 @@ pub fn start_ws_server(
         "[ws] WebSocket server listening on ws://localhost:{port} (sharded, {NUM_SHARDS} shards)"
     );
 
-    let ip_counter = Arc::new(IpConnCounter::default());
-
     loop {
         // Panic-proof accept. libstd's accept/peer_addr `sockaddr` conversion
         // ASSERTS (panics, not errors) when the kernel returns a short
@@ -2419,21 +2549,11 @@ pub fn start_ws_server(
             }
         };
 
-        // Per-IP connection cap: reject BEFORE the handshake so a cheap
-        // connect storm doesn't force us through tungstenite's HTTP parse
-        // and the session-resolve round trip. The guard is dropped when
-        // the reader thread exits (or fails to start), freeing the slot. An
-        // unparseable peer (the truncation case) buckets under the
-        // unspecified address so the cap still bounds it.
+        // Bound the handshakes that are not finished. The handshake itself
+        // counts the client's connections, by the address its headers give.
         let ip = peer_ip.unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
-        let guard = match ip_counter.acquire(ip) {
-            Some(g) => g,
-            None => {
-                // Ignore: let the client re-try after an existing connection
-                // closes. Previously an IP could open unbounded connections
-                // and each one spawned a thread + held a per-client mutex.
-                continue;
-            }
+        let Some(pending) = hub.admission().begin(ip) else {
+            continue;
         };
 
         let hub = Arc::clone(&hub);
@@ -2445,11 +2565,11 @@ pub fn start_ws_server(
             .name("ws-client".into())
             .stack_size(CONNECTION_STACK_BYTES)
             .spawn(move || {
-                let _conn_slot = guard;
                 handle_ws_connection(
                     hub,
                     auth,
                     stream,
+                    pending,
                     peer_ip.map(|ip| ip.to_string()).unwrap_or_default(),
                     fetcher,
                     reactive_cl,
@@ -2474,6 +2594,8 @@ fn handle_ws_connection(
     hub: Arc<WsHub>,
     auth: Arc<AuthResolver>,
     stream: TcpStream,
+    // The place among the handshakes that are not finished.
+    pending: ConnSlot,
     // The socket peer's address; empty when it could not be read.
     socket_ip: String,
     snapshot_fetcher: Option<SnapshotFetcher>,
@@ -2519,23 +2641,10 @@ fn handle_ws_connection(
     // proxy hops, client-IP headers), from the handshake headers.
     let ip_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(socket_ip.clone()));
     let ip_for_cb = Arc::clone(&ip_slot);
-    // Cap WebSocket frame size to bound memory per connection. The
-    // tungstenite default (64 MiB) is too generous — a single client
-    // can shovel huge frames and starve other connections. The cap
-    // applies BIDIRECTIONALLY (server-sent CRDT snapshots are
-    // checked against it too), so the default must accommodate the
-    // largest legitimate snapshot — 16 MiB covers Loro docs with
-    // long histories. Operators tune via PYLON_WS_MAX_FRAME (bytes)
-    // when they have unusually large or unusually small docs.
-    let max_frame: usize = std::env::var("PYLON_WS_MAX_FRAME")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16 * 1024 * 1024);
-    let ws_config = WebSocketConfig {
-        max_message_size: Some(max_frame),
-        max_frame_size: Some(max_frame),
-        ..Default::default()
-    };
+    // The place in the connection caps, held until the session ends.
+    let slot: Arc<Mutex<Option<ConnSlot>>> = Arc::new(Mutex::new(None));
+    let slot_in_cb = Arc::clone(&slot);
+    let hub_for_cb = Arc::clone(&hub);
     // Box the TcpStream as a `WsStream` so the hub can hold native and
     // HTTP-upgraded clients behind the same handle. Tungstenite owns
     // the boxed stream after the handshake; the dyn dispatch overhead
@@ -2559,18 +2668,29 @@ fn handle_ws_connection(
                 }
             }
             *slot_for_cb.lock().unwrap() = creds;
-            *ip_for_cb.lock().unwrap() = handshake_client_ip(
+            let client_ip = handshake_client_ip(
                 req,
                 socket_ip.clone(),
                 crate::server::client_ip_headers(),
                 crate::server::trust_proxy_hops_from_env(),
             );
+            *slot_in_cb.lock().unwrap() = Some(
+                hub_for_cb
+                    .admission()
+                    .admit(&client_ip)
+                    .map_err(refused_handshake)?,
+            );
+            *ip_for_cb.lock().unwrap() = client_ip;
             Ok(resp)
         },
-        Some(ws_config),
+        Some(inbound_config()),
     ) {
         Ok(ws) => ws,
         Err(_) => return,
+    };
+    drop(pending);
+    let Some(slot) = slot.lock().unwrap().take() else {
+        return;
     };
 
     // Reject unauthenticated or invalid-token handshakes AFTER accept —
@@ -2603,7 +2723,30 @@ fn handle_ws_connection(
         reactive,
         rooms,
         write_stream,
+        slot,
     );
+}
+
+/// The limits of what a client may send. The parser refuses a larger
+/// message before it holds it.
+fn inbound_config() -> WebSocketConfig {
+    let max = crate::ws_limits::max_inbound_message();
+    WebSocketConfig {
+        max_message_size: Some(max),
+        max_frame_size: Some(max),
+        ..Default::default()
+    }
+}
+
+/// The handshake answer for a connection over a cap.
+fn refused_handshake(refused: Refused) -> ErrorResponse {
+    let mut response = ErrorResponse::new(Some(refused.message));
+    *response.status_mut() = tungstenite::http::StatusCode::from_u16(refused.status)
+        .unwrap_or(tungstenite::http::StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert("Retry-After", refused.retry_after.into());
+    response
 }
 
 /// The client IP of a WebSocket handshake on the dedicated listener,
@@ -2660,7 +2803,10 @@ fn run_authenticated_session(
     // When `None`, the reader drains outbound between reads
     // (single-thread fallback; no remaining production caller).
     dual_write_stream: Option<Box<dyn WsStream>>,
+    // The connection's place in the caps. The reader and the writer hold it.
+    slot: ConnSlot,
 ) {
+    let slot = Arc::new(slot);
     let Identity {
         ctx: mut auth_ctx,
         token,
@@ -2669,9 +2815,15 @@ fn run_authenticated_session(
         Ok(identity) => identity,
         Err(reason) => {
             let mut ws = ws;
+            use tungstenite::protocol::frame::coding::CloseCode;
+            let (code, reason) = if reason == pylon_auth::CREDENTIAL_CHECK_FAILED {
+                (CloseCode::Again, reason.to_string())
+            } else {
+                (CloseCode::Policy, format!("unauthorized: {reason}"))
+            };
             let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Policy,
-                reason: format!("unauthorized: {reason}").into(),
+                code,
+                reason: reason.into(),
             }));
             return;
         }
@@ -2730,10 +2882,12 @@ fn run_authenticated_session(
         // No client reference: dropping the client closes the queue and
         // ends this thread, after the queued frames and the close.
         let writer_ended = Arc::clone(&socket_handle.ended);
+        let writer_slot = Arc::clone(&slot);
         let _ = std::thread::Builder::new()
             .name(format!("ws-writer-{client_id}"))
             .stack_size(64 * 1024)
             .spawn(move || {
+                let _slot = writer_slot;
                 // Block on the channel. Wakes instantly the moment a
                 // broadcaster pushes via `try_send`. No mutex
                 // contention; no ping-bounded latency; no polling.
@@ -2756,6 +2910,7 @@ fn run_authenticated_session(
     };
 
     let mut relay_rate = RelayRate::new(std::time::Instant::now());
+    let mut inbound_rate = InboundRate::new(std::time::Instant::now());
     // When a wait last told the client that the connection is alive.
     let mut keepalive_at = std::time::Instant::now();
     loop {
@@ -2767,7 +2922,13 @@ fn run_authenticated_session(
             // and CRDT registry; release its rooms (leaving only those no
             // other connection holds), its reactive subscriptions, and
             // announce the disconnect, as every other exit does.
-            end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
+            end_session(
+                &hub,
+                client_id,
+                &socket_handle,
+                reactive.as_ref(),
+                rooms.as_ref(),
+            );
             if let Some(ref outbound_rx) = outbound_rx_for_reader {
                 // Single-thread mode: this thread owns the send side.
                 let mut guard = match socket_handle.socket.lock() {
@@ -2792,7 +2953,13 @@ fn run_authenticated_session(
                 // client and exit the session; frames still queued are
                 // discarded with the channel.
                 drop(guard);
-                end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
+                end_session(
+                    &hub,
+                    client_id,
+                    &socket_handle,
+                    reactive.as_ref(),
+                    rooms.as_ref(),
+                );
                 return;
             }
         }
@@ -2808,6 +2975,16 @@ fn run_authenticated_session(
             };
             guard.read()
         };
+
+        if let Ok(message) = &msg {
+            socket_handle.outbound_tx.heard();
+            let wait = inbound_rate.take(message.len(), std::time::Instant::now());
+            if !wait.is_zero() {
+                // Read no more until the rate allows it: the client's own
+                // sends wait for this connection.
+                thread::sleep(wait);
+            }
+        }
 
         match msg {
             Ok(Message::Text(text)) => {
@@ -2838,6 +3015,7 @@ fn run_authenticated_session(
                 // Rate-limit key: the user, else the address.
                 let rate_identity = reactive_rate_identity(
                     auth_ctx.user_id.as_deref(),
+                    auth_ctx.is_guest,
                     client_ip.as_deref(),
                     client_id,
                 );
@@ -2868,7 +3046,9 @@ fn run_authenticated_session(
                             .try_send(OutboundMessage::Text(Arc::from(r#"{"type":"pong"}"#)));
                     }
                     "presence" | "topic" => {
-                        let from = auth_ctx.user_id.as_deref().unwrap_or("admin");
+                        let Some(from) = relay_sender(&auth_ctx) else {
+                            continue;
+                        };
                         let text = relayed_peer_frame(kind, &parsed, from).to_string();
                         let now = std::time::Instant::now();
                         let refused = if text.len() > pylon_router::MAX_ROOM_MESSAGE_BYTES {
@@ -2927,10 +3107,11 @@ fn run_authenticated_session(
                             }
                             None => false,
                         };
-                        let allow_unscoped = std::env::var("PYLON_WS_UNSCOPED_PRESENCE")
-                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                            .unwrap_or(false);
-                        match presence_target(room.is_some(), is_member, allow_unscoped) {
+                        match presence_target(
+                            room.is_some(),
+                            is_member,
+                            crate::datastore::unscoped_presence_enabled(),
+                        ) {
                             PresenceTarget::Room => {
                                 if let Some(room) = room {
                                     hub.push_to_room_subscribers(room, &text);
@@ -2970,11 +3151,15 @@ fn run_authenticated_session(
                             std::time::Instant::now(),
                         );
                     }
+                    "reactive-subscribe" | "reactive-unsubscribe"
+                        if control_name_too_long(&parsed) =>
+                    {
+                        hub.send_text_to(client_id, REACTIVE_NAME_TOO_LONG_FRAME);
+                    }
                     "reactive-subscribe" | "reactive-unsubscribe" => {
                         if let Some(reg) = reactive.as_ref() {
                             handle_reactive_control(
                                 reg,
-                                &hub,
                                 client_id,
                                 &auth_ctx,
                                 &rate_identity,
@@ -3017,7 +3202,13 @@ fn run_authenticated_session(
                     .try_send(OutboundMessage::Control(Message::Pong(data)));
             }
             Ok(Message::Close(_)) => {
-                end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
+                end_session(
+                    &hub,
+                    client_id,
+                    &socket_handle,
+                    reactive.as_ref(),
+                    rooms.as_ref(),
+                );
                 break;
             }
             Err(tungstenite::Error::Io(io_err))
@@ -3035,8 +3226,25 @@ fn run_authenticated_session(
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
+            Err(tungstenite::Error::Capacity(_)) => {
+                socket_handle.end(EndReason::MESSAGE_TOO_BIG);
+                end_session(
+                    &hub,
+                    client_id,
+                    &socket_handle,
+                    reactive.as_ref(),
+                    rooms.as_ref(),
+                );
+                break;
+            }
             Err(_) => {
-                end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
+                end_session(
+                    &hub,
+                    client_id,
+                    &socket_handle,
+                    reactive.as_ref(),
+                    rooms.as_ref(),
+                );
                 break;
             }
             _ => {}
@@ -3074,6 +3282,7 @@ fn wait_for_subscribe_turn(
         if client.is_ended() {
             return false;
         }
+        client.outbound_tx.heard();
         let now = std::time::Instant::now();
         if now >= turn {
             break;
@@ -3082,10 +3291,12 @@ fn wait_for_subscribe_turn(
         thread::sleep((turn - now).min(Duration::from_millis(100)));
     }
     let deadline = std::time::Instant::now() + SNAPSHOT_QUEUE_WAIT;
-    while writer_runs && client.outbound_tx.queued_bytes() > SNAPSHOT_QUEUE_BYTES {
+    let threshold = client.outbound_tx.snapshot_threshold();
+    while writer_runs && client.outbound_tx.queued_bytes() > threshold {
         if client.is_ended() {
             return false;
         }
+        client.outbound_tx.heard();
         if std::time::Instant::now() >= deadline {
             client.end(EndReason::RESYNC_REQUIRED);
             return false;
@@ -3105,22 +3316,27 @@ fn wait_for_subscribe_turn(
 fn end_session(
     hub: &Arc<WsHub>,
     client_id: u64,
+    client: &WsClient,
     reactive: Option<&Arc<crate::reactive::ReactiveRegistry>>,
     rooms: Option<&Arc<dyn RoomBridge>>,
 ) {
     hub.subscriptions.unsubscribe_all(client_id);
     let released = hub.room_subscriptions.release_client(client_id);
+    leave_released_rooms(&released, rooms);
+    hub.remove_client(client_id);
     if let Some(reg) = reactive {
         reg.disconnect_client(client_id);
     }
-    leave_released_rooms(&released, rooms);
-    hub.remove_client(client_id);
-    let disconnect = serde_json::json!({
-        "type": "presence",
-        "event": "disconnect",
-        "clientId": client_id,
-    });
-    hub.broadcast_presence(&disconnect.to_string());
+    // Rooms announce who left. The message to every client belongs to
+    // presence without a room.
+    if client.current_auth().user_id.is_some() && crate::datastore::unscoped_presence_enabled() {
+        let disconnect = serde_json::json!({
+            "type": "presence",
+            "event": "disconnect",
+            "clientId": client_id,
+        });
+        hub.broadcast_presence(&disconnect.to_string());
+    }
 }
 
 /// Apply a parsed `crdt-subscribe` / `crdt-unsubscribe` control
@@ -3160,7 +3376,7 @@ fn handle_crdt_control(
         .or_else(|| parsed.get("row_id"))
         .and_then(|v| v.as_str())
     {
-        Some(r) if !r.is_empty() => r,
+        Some(r) if !r.is_empty() && r.len() <= MAX_ROOM_NAME_BYTES => r,
         _ => return 0,
     };
 
@@ -3197,8 +3413,19 @@ fn handle_crdt_control(
             // update lands in between, the broadcast includes us, and
             // sending the post-subscribe snapshot afterwards gives the
             // client a consistent post-update view.
-            let allow_subscribe = match snapshot_fetcher {
-                Some(f) => f(auth_ctx, entity, row_id).is_some(),
+            // A client that is not subscribed because its rule could not be
+            // answered would show an old document. End it; it connects
+            // again and subscribes.
+            let end = |unanswered: PolicyResult| {
+                if let Some(client) = hub.client(client_id) {
+                    end_unchecked(client_id, &client, entity, &unanswered);
+                    hub.close_client(client_id, &client, EndReason::RESYNC_REQUIRED);
+                }
+                0
+            };
+            let allow_subscribe = match snapshot_fetcher.map(|f| f(auth_ctx, entity, row_id)) {
+                Some(Ok(frame)) => frame.is_some(),
+                Some(Err(unanswered)) => return end(unanswered),
                 None => true,
             };
             if allow_subscribe {
@@ -3221,7 +3448,11 @@ fn handle_crdt_control(
                 // (because it ran after subscribe) or via the snapshot
                 // (because it ran before this refetch). Both cases
                 // converge — no update is silently lost.
-                let snapshot = snapshot_fetcher.and_then(|f| f(auth_ctx, entity, row_id));
+                let snapshot = match snapshot_fetcher.map(|f| f(auth_ctx, entity, row_id)) {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(unanswered)) => return end(unanswered),
+                    None => None,
+                };
                 if !hub.supports_crdt_replication(entity) {
                     hub.subscriptions.unsubscribe(client_id, entity, row_id);
                     return 0;
@@ -3287,6 +3518,10 @@ fn handle_room_control(
     rooms: Option<&Arc<dyn RoomBridge>>,
 ) -> usize {
     let room = match parsed.get("room").and_then(|v| v.as_str()) {
+        Some(r) if r.len() > MAX_ROOM_NAME_BYTES => {
+            hub.send_text_to(client_id, ROOM_NAME_TOO_LONG_FRAME);
+            return 0;
+        }
         Some(r) if !r.is_empty() => r,
         _ => return 0,
     };
@@ -3383,20 +3618,36 @@ fn leave_released_rooms(released: &ReleasedRooms, rooms: Option<&Arc<dyn RoomBri
     }
 }
 
-/// The rate-limit key for a connection's reactive subscriptions: the
-/// user, else the client IP, else this connection alone. A shared
-/// fallback key would let one client with no known address use up the
-/// allowance of every other such client.
+/// The rate-limit key for a connection's reactive subscriptions:
+/// [`pylon_router::rate_identity`], or this connection alone when neither a
+/// user nor an address is known. A shared fallback key would let one such
+/// client use up the allowance of every other.
 fn reactive_rate_identity(
     user_id: Option<&str>,
+    is_guest: bool,
     client_ip: Option<&str>,
     client_id: u64,
 ) -> String {
-    match (user_id, client_ip) {
-        (Some(user), _) => user.to_string(),
-        (None, Some(ip)) => ip.to_string(),
-        (None, None) => format!("ws-client:{client_id}"),
+    if user_id.is_none() && client_ip.is_none() {
+        return format!("ws-client:{client_id}");
     }
+    pylon_router::rate_identity(user_id, is_guest, client_ip.unwrap_or_default())
+}
+
+/// The answers to a control message with a name over the limit. They do not
+/// repeat the name.
+const ROOM_NAME_TOO_LONG_FRAME: &str = r#"{"type":"error","code":"ROOM_NAME_TOO_LONG","message":"The room name is longer than 512 bytes."}"#;
+const REACTIVE_NAME_TOO_LONG_FRAME: &str = r#"{"type":"error","code":"NAME_TOO_LONG","message":"The subscription id or the function name is longer than 256 bytes."}"#;
+
+/// Whether a reactive control message has an id or a function name over
+/// [`MAX_CONTROL_NAME_BYTES`].
+fn control_name_too_long(parsed: &serde_json::Value) -> bool {
+    ["sub_id", "fn_name", "fnName"].iter().any(|key| {
+        parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|name| name.len() > MAX_CONTROL_NAME_BYTES)
+    })
 }
 
 /// Apply a parsed `reactive-subscribe` / `reactive-unsubscribe`
@@ -3433,7 +3684,6 @@ fn reactive_rate_identity(
 /// the failure instead of waiting indefinitely for a `reactive-result`.
 fn handle_reactive_control(
     reg: &Arc<crate::reactive::ReactiveRegistry>,
-    hub: &Arc<WsHub>,
     client_id: u64,
     auth_ctx: &pylon_auth::AuthContext,
     rate_identity: &str,
@@ -3453,28 +3703,15 @@ fn handle_reactive_control(
                 .unwrap_or("")
                 .to_string();
             if fn_name.is_empty() {
-                let frame = serde_json::json!({
-                    "type": "reactive-error",
-                    "sub_id": sub_id,
-                    "code": "MISSING_FN_NAME",
-                    "message": "reactive-subscribe requires fn_name",
-                })
-                .to_string();
-                hub.send_text_to(client_id, &frame);
+                let message = "reactive-subscribe requires fn_name";
+                reg.push_error(&sub_id, client_id, "MISSING_FN_NAME", message);
                 return;
             }
             let args = parsed.get("args").cloned().unwrap_or(serde_json::json!({}));
             if let Err((code, message)) =
                 reg.check_subscribe(&fn_name, auth_ctx, rate_identity, client_id, &sub_id, &args)
             {
-                let frame = serde_json::json!({
-                    "type": "reactive-error",
-                    "sub_id": sub_id,
-                    "code": code,
-                    "message": message,
-                })
-                .to_string();
-                hub.send_text_to(client_id, &frame);
+                reg.push_error(&sub_id, client_id, &code, &message);
                 return;
             }
             // Map AuthContext → AuthInfo. Carries the FULL identity
@@ -3485,16 +3722,16 @@ fn handle_reactive_control(
             // the WS reader thread MUST NOT block on fn_ops.call.
             // The re-runner picks it up, runs the handler, captures
             // deps, and pushes the result via reactive-result.
-            let outcome = reg.register_pending(sub_id.clone(), fn_name, args, auth_info, client_id);
-            if outcome == crate::reactive::RegisterOutcome::OverLimit {
-                let frame = serde_json::json!({
-                    "type": "reactive-error",
-                    "sub_id": sub_id,
-                    "code": "REACTIVE_LIMIT",
-                    "message": "per-client reactive subscription limit reached",
-                })
-                .to_string();
-                hub.send_text_to(client_id, &frame);
+            let outcome = reg.register(
+                rate_identity,
+                sub_id.clone(),
+                fn_name,
+                args,
+                auth_info,
+                client_id,
+            );
+            if let crate::reactive::RegisterOutcome::OverLimit(message) = outcome {
+                reg.push_error(&sub_id, client_id, "REACTIVE_LIMIT", &message);
             }
         }
         "reactive-unsubscribe" => {
@@ -3621,18 +3858,18 @@ pub fn inspect_ws_upgrade(
     })
 }
 
-/// Hijack a tiny_http request as a WebSocket. Writes the 101
-/// response, takes ownership of the raw stream, wraps in tungstenite
-/// without re-handshaking, and runs the standard per-client loop.
-/// Spawn this on its own thread — the loop blocks on `socket.read()`.
-#[allow(clippy::too_many_arguments)]
 /// Stack of a thread that serves one WebSocket connection. The thread parses
 /// client JSON of up to 128 levels, and runs auth, policy checks and database
 /// reads. The size is reserved address space; pages are committed only as
 /// used.
 pub(crate) const CONNECTION_STACK_BYTES: usize = 512 * 1024;
 
-pub fn handle_http_upgrade(
+/// Hijack a tiny_http request as a WebSocket. Writes the 101
+/// response, takes ownership of the raw stream, wraps in tungstenite
+/// without re-handshaking, and runs the standard per-client loop.
+/// Spawn this on its own thread — the loop blocks on `socket.read()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_http_upgrade(
     request: crate::http_transport::Request,
     upgrade: WsUpgradeRequest,
     identity: Result<Identity, &'static str>,
@@ -3641,6 +3878,8 @@ pub fn handle_http_upgrade(
     snapshot_fetcher: Option<SnapshotFetcher>,
     reactive: Option<Arc<crate::reactive::ReactiveRegistry>>,
     rooms: Option<Arc<dyn RoomBridge>>,
+    // The connection's place in the caps (see [`Admission::admit`]).
+    slot: ConnSlot,
 ) {
     let accept = ws_accept_value(&upgrade.sec_key);
     let mut response = crate::http_transport::Response::empty(101)
@@ -3676,16 +3915,7 @@ pub fn handle_http_upgrade(
         }
     };
     let stream: Box<dyn WsStream> = Box::new(ReadHalfStream(reader));
-    let max_frame: usize = std::env::var("PYLON_WS_MAX_FRAME")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16 * 1024 * 1024);
-    let ws_config = WebSocketConfig {
-        max_message_size: Some(max_frame),
-        max_frame_size: Some(max_frame),
-        ..Default::default()
-    };
-    let ws = WebSocket::from_raw_socket(stream, Role::Server, Some(ws_config));
+    let ws = WebSocket::from_raw_socket(stream, Role::Server, Some(inbound_config()));
     // Dual-thread delivery, same as the standalone listener: the
     // vendored tiny_http exposes the connection's WRITE half
     // separately (`upgrade_split`), so the per-client writer thread
@@ -3704,6 +3934,7 @@ pub fn handle_http_upgrade(
         reactive,
         rooms,
         Some(Box::new(WriteHalfStream(writer))),
+        slot,
     );
 }
 
@@ -4023,10 +4254,10 @@ mod tests {
                 &self,
                 _: &str,
                 _: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 self.entered.store(true, Ordering::SeqCst);
                 drop(self.open.lock().unwrap());
-                true
+                Ok(true)
             }
         }
         let manifest = Arc::new(pylon_kernel::AppManifest {
@@ -4144,7 +4375,7 @@ mod tests {
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 restricted.store(true, Ordering::SeqCst);
             }
-            Some(b"private-history".to_vec())
+            Ok(Some(b"private-history".to_vec()))
         });
         handle_crdt_control(
             &hub,
@@ -4573,6 +4804,28 @@ mod tests {
     }
 
     #[test]
+    fn a_client_with_no_room_for_a_result_is_ended() {
+        let shard = Shard::new();
+        let client = queued_client(&shard, 1);
+        let result: Arc<str> = Arc::from("x".repeat(MAX_QUEUED_BYTES / 2 + 1));
+        shard.send_text_to_one(1, &result);
+        assert_eq!(shard.clients.lock().unwrap().len(), 1);
+        shard.send_text_to_one(1, &result);
+        assert!(shard.clients.lock().unwrap().is_empty());
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        assert!(matches!(
+            rx.recv().unwrap().into_message(),
+            Message::Text(_)
+        ));
+        match rx.recv().unwrap().into_message() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), RESYNC_REQUIRED_CLOSE);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn queued_data_and_control_frames_keep_order_and_contents() {
         let shard = Shard::new();
         let client = queued_client(&shard, 1);
@@ -4607,6 +4860,19 @@ mod tests {
     fn shard_count_starts_at_zero() {
         let shard = Shard::new();
         assert_eq!(shard.count(), 0);
+    }
+
+    #[test]
+    fn only_an_admin_relays_as_admin() {
+        let anonymous = pylon_auth::AuthContext::anonymous();
+        assert_eq!(relay_sender(&anonymous), None);
+        assert_eq!(
+            relay_sender(&pylon_auth::AuthContext::authenticated("u1".into())),
+            Some("u1")
+        );
+        let mut admin = pylon_auth::AuthContext::admin();
+        admin.user_id = None;
+        assert_eq!(relay_sender(&admin), Some("admin"));
     }
 
     #[test]
@@ -5449,12 +5715,27 @@ mod tests {
             "198.51.100.4"
         );
 
-        assert_eq!(reactive_rate_identity(Some("u1"), Some("1.2.3.4"), 7), "u1");
-        assert_eq!(reactive_rate_identity(None, Some("1.2.3.4"), 7), "1.2.3.4");
-        assert_eq!(reactive_rate_identity(None, None, 7), "ws-client:7");
+        assert_eq!(
+            reactive_rate_identity(Some("u1"), false, Some("1.2.3.4"), 7),
+            "u1"
+        );
+        assert_eq!(
+            reactive_rate_identity(Some("guest_1"), true, Some("1.2.3.4"), 7),
+            "ip:1.2.3.4"
+        );
+        assert_eq!(
+            reactive_rate_identity(None, false, Some("1.2.3.4"), 7),
+            "ip:1.2.3.4"
+        );
+        assert_eq!(
+            reactive_rate_identity(None, false, Some("2001:db8::1"), 7),
+            reactive_rate_identity(None, false, Some("2001:db8::2"), 7),
+            "one IPv6 /64 is one client"
+        );
+        assert_eq!(reactive_rate_identity(None, false, None, 7), "ws-client:7");
         assert_ne!(
-            reactive_rate_identity(None, None, 7),
-            reactive_rate_identity(None, None, 8)
+            reactive_rate_identity(None, false, None, 7),
+            reactive_rate_identity(None, false, None, 8)
         );
     }
 
@@ -5467,7 +5748,6 @@ mod tests {
         for name in ["deleteAll", "missing"] {
             handle_reactive_control(
                 &reg,
-                &hub,
                 7,
                 &anon,
                 "127.0.0.1",
@@ -5478,7 +5758,6 @@ mod tests {
         assert_eq!(reg.len(), 0, "refused subscriptions must not register");
         handle_reactive_control(
             &reg,
-            &hub,
             7,
             &anon,
             "127.0.0.1",
@@ -5688,13 +5967,25 @@ mod tests {
         subscribe_as(&hub, &bridge, 1, &alice, "channel:tab-1");
         subscribe_as(&hub, &bridge, 2, &alice, "channel:shared");
 
-        end_session(&hub, 1, None, Some(&bridge));
+        end_session(
+            &hub,
+            1,
+            &queued_client(&Shard::new(), 1),
+            None,
+            Some(&bridge),
+        );
         assert_eq!(
             *bridge_struct.leave_log.lock().unwrap(),
             vec![("channel:tab-1".to_string(), "alice".to_string())]
         );
 
-        end_session(&hub, 2, None, Some(&bridge));
+        end_session(
+            &hub,
+            2,
+            &queued_client(&Shard::new(), 2),
+            None,
+            Some(&bridge),
+        );
         assert_eq!(
             bridge_struct.leave_log.lock().unwrap().last(),
             Some(&("channel:shared".to_string(), "alice".to_string()))
@@ -5719,7 +6010,13 @@ mod tests {
         };
         subscribe_as(&hub, &bridge, 1, &admin, "channel:a");
         assert_eq!(hub.room_subscriptions().subscribers("channel:a"), vec![1]);
-        end_session(&hub, 1, None, Some(&bridge));
+        end_session(
+            &hub,
+            1,
+            &queued_client(&Shard::new(), 1),
+            None,
+            Some(&bridge),
+        );
         assert!(bridge_struct.leave_log.lock().unwrap().is_empty());
         assert!(hub.room_subscriptions().subscribers("channel:a").is_empty());
     }
@@ -5735,7 +6032,13 @@ mod tests {
             leave_log: Mutex::new(Vec::new()),
         });
         let bridge: Arc<dyn RoomBridge> = bridge_struct.clone();
-        end_session(&hub, 7, None, Some(&bridge));
+        end_session(
+            &hub,
+            7,
+            &queued_client(&Shard::new(), 7),
+            None,
+            Some(&bridge),
+        );
         assert!(bridge_struct.leave_log.lock().unwrap().is_empty());
     }
 
@@ -5792,6 +6095,7 @@ mod tests {
             Role::Server,
             None,
         );
+        let slot = hub.admission().admit("127.0.0.1").ok().unwrap();
         let handle = std::thread::spawn(move || {
             run_authenticated_session(
                 server_ws,
@@ -5803,6 +6107,7 @@ mod tests {
                 None,
                 None,
                 Some(Box::new(server_write) as Box<dyn WsStream>),
+                slot,
             );
         });
 
@@ -5836,14 +6141,14 @@ mod tests {
                 &self,
                 entity: &str,
                 conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
-            ) -> bool {
+            ) -> Result<bool, pylon_policy::LookupError> {
                 assert_eq!(entity, "Subscription");
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions.iter().any(|(path, op, value)| {
+                Ok(conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
                 }) && conditions.iter().any(|(path, op, value)| {
                     *op == pylon_policy::ExistsOp::Eq && path == &["status"] && value == "active"
-                })
+                }))
             }
         }
 
@@ -5901,15 +6206,88 @@ mod tests {
             "identical exists(...) check across 5 WS clients should resolve once"
         );
 
-        let (allowed, denied) =
+        let (allowed, denied, ended) =
             shard.filter_binary_recipients(&[1, 2, 3, 4, 5], "Doc", &row, &policy);
         assert_eq!(allowed, vec![1, 2, 3, 4, 5]);
-        assert!(denied.is_empty());
+        assert!(denied.is_empty() && ended.is_empty());
         assert_eq!(
             resolver.calls.load(Ordering::SeqCst),
             2,
             "filter_binary_recipients should also resolve identical exists(...) once across 5 clients"
         );
+    }
+
+    /// A client whose rule cannot be answered is not told nothing, and not
+    /// told that the row is gone: it is ended with 4410, connects again and
+    /// pulls.
+    #[test]
+    fn a_failed_policy_lookup_ends_the_client() {
+        let policy = Arc::new(crate::change_audience::tests::unanswered_policy());
+        let row = serde_json::json!({ "id": "d1" });
+        let payload: Arc<str> = Arc::from("change");
+        let delete: Arc<str> = Arc::from("delete");
+        for event in crate::change_audience::tests::doc_events(&row) {
+            let shard = Shard::new();
+            let member = queued_client_as(&shard, 1, AuthContext::user("u-1".into()));
+            let admin = queued_client(&shard, 2);
+            let rx = |client: &ClientSocket| client.outbound_rx.lock().unwrap().take().unwrap();
+            let (member_rx, admin_rx) = (rx(&member), rx(&admin));
+            shard.broadcast_change(&event, &payload, Some(&delete), Some(&delete), &policy);
+            assert!(member.is_ended() && !admin.is_ended(), "{event:?}");
+            assert_eq!(shard.all_clients().len(), 1);
+            assert!(matches!(
+                member_rx.try_recv(),
+                Ok(OutboundMessage::Control(Message::Close(Some(close))))
+                    if u16::from(close.code) == RESYNC_REQUIRED_CLOSE
+            ));
+            assert!(matches!(admin_rx.try_recv(), Ok(OutboundMessage::Text(_))));
+        }
+
+        let shard = Shard::new();
+        let hinted = queued_client_as(&shard, 1, AuthContext::user("u-1".into()));
+        shard.send_text_to_user_if("u-1", &payload, "Doc", |auth| {
+            reads_any(&policy, "Doc", auth, std::slice::from_ref(&row))
+        });
+        assert!(hinted.is_ended() && shard.all_clients().is_empty());
+
+        let manifest = Arc::new(pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                crdt: true,
+                sync: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let hub = WsHub::new(
+            Arc::clone(&policy),
+            Arc::clone(&manifest),
+            manifest.auth.user.clone(),
+        );
+        let editor = hub.add_test_client(1, AuthContext::user("u-1".into()));
+        let rx = editor.outbound_rx.lock().unwrap().take().unwrap();
+        assert!(hub.subscriptions.subscribe(1, "Doc", "d1"));
+        hub.broadcast_binary_to_authed(&[1], vec![1], "Doc", "d1", &row, 1, &policy);
+        assert!(editor.is_ended() && hub.client(1).is_none());
+        assert!(hub.subscriptions.subscribers("Doc", "d1").is_empty());
+        while let Ok(frame) = rx.try_recv() {
+            assert!(!matches!(frame, OutboundMessage::Text(text) if text.contains("row-revoked")));
+        }
+
+        // A subscription that could not be checked.
+        let editor = hub.add_test_client(2, AuthContext::user("u-1".into()));
+        let fetcher: SnapshotFetcher = Arc::new(move |auth, _, _| {
+            Err(policy.check_entity_read("Doc", auth, Some(&serde_json::json!({ "id": "d1" }))))
+        });
+        handle_crdt_control(
+            &hub,
+            2,
+            &AuthContext::user("u-1".into()),
+            "crdt-subscribe",
+            &serde_json::json!({ "entity": "Doc", "rowId": "d1" }),
+            Some(&fetcher),
+        );
+        assert!(editor.is_ended() && hub.client(2).is_none());
     }
 
     #[test]
@@ -6075,5 +6453,33 @@ mod tests {
                 "expected ID-only delete tombstone on update without prev_data, got {other:?}"
             ),
         }
+
+        // 7. A Delete whose row was redacted reaches a subscriber whose rule
+        //    needs the row, and not one the rule refuses for every row.
+        let redacted = ChangeEvent {
+            data: None,
+            ..delete_ev
+        };
+        let rule = |allow_read: &str| {
+            PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+                entities: vec![pylon_kernel::ManifestEntity {
+                    name: "Task".into(),
+                    sync: true,
+                    ..Default::default()
+                }],
+                policies: vec![pylon_kernel::ManifestPolicy {
+                    name: "task-read".into(),
+                    entity: Some("Task".into()),
+                    allow_read: Some(allow_read.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let by_row = rule("auth.userId == data.owner");
+        shard.broadcast_change(&redacted, &payload, None, None, &by_row);
+        assert!(matches!(rx.try_recv(), Ok(OutboundMessage::Text(_))));
+        shard.broadcast_change(&redacted, &payload, None, None, &rule("false"));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -9,9 +9,9 @@
 //! packages/functions/src/ssr-runtime.ts, `ssr_cache_host_bucket` in the
 //! runtime's frontend).
 //!
-//! A request host is trusted when it is loopback, the host of
-//! `PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS`
-//! entry, or a platform (tenant) domain of the app.
+//! A request host is trusted when it is the host of `PYLON_PUBLIC_URL`,
+//! `PYLON_CANONICAL_HOST`, a `PYLON_TRUSTED_HOSTS` entry, or a platform
+//! (tenant) domain of the app. In dev mode a loopback host is trusted too.
 
 /// Operator configuration that decides which request hosts are trusted and
 /// what the canonical origin is. Read from the environment with
@@ -57,10 +57,29 @@ impl PublicOriginConfig {
             .any(|h| h == host)
     }
 
-    /// True when `host` is loopback, in the operator allowlist, or accepted by
-    /// `tenant_host` (the app's platform domains).
-    pub fn trusts_host(&self, host: &str, tenant_host: impl Fn(&str) -> bool) -> bool {
-        !host.is_empty() && (is_loopback_host(host) || self.allows_host(host) || tenant_host(host))
+    /// True when `host` is in the operator allowlist, accepted by
+    /// `tenant_host` (the app's platform domains), or loopback in dev mode.
+    pub fn trusts_host(
+        &self,
+        host: &str,
+        is_dev: bool,
+        tenant_host: impl Fn(&str) -> bool,
+    ) -> bool {
+        !host.is_empty()
+            && ((is_dev && is_loopback_host(host)) || self.allows_host(host) || tenant_host(host))
+    }
+
+    /// A warning for a server that knows none of its own hosts.
+    pub fn missing_origin_warning(&self) -> Option<&'static str> {
+        let known = self.canonical_origin().is_some()
+            || self
+                .trusted_hosts
+                .iter()
+                .any(|h| !configured_host(h).is_empty());
+        (!known).then_some(
+            "PYLON_PUBLIC_URL is not set, so ctx.request.url holds only the path of a request. \
+             Set it to the public address of this app, for example https://app.example.com",
+        )
     }
 
     /// The canonical origin (`scheme://authority`): the origin of
@@ -236,10 +255,9 @@ fn is_port(s: &str) -> bool {
 /// 2. The `Host` header, when trusted.
 /// 3. The canonical origin ([`PublicOriginConfig::canonical_origin`]). Its
 ///    scheme is used as is, and `X-Forwarded-Proto` is ignored.
-/// 4. When no canonical origin is configured, the untrusted
+/// 4. In dev mode, when no canonical origin is configured, the untrusted
 ///    `X-Forwarded-Host` or `Host` value. This covers local development
-///    behind a tunnel. Set `PYLON_PUBLIC_URL` or `PYLON_TRUSTED_HOSTS` in
-///    production.
+///    behind a tunnel.
 ///
 /// Scheme for cases 1, 2, and 4: the first `X-Forwarded-Proto` entry when it
 /// is `http` or `https`, else `http` for a loopback host and `https` for any
@@ -248,12 +266,14 @@ fn is_port(s: &str) -> bool {
 /// a signature check fail.
 ///
 /// `headers` are (name, value) pairs; names match case-insensitively.
-/// `path_and_query` is the request target as received. With no usable host
-/// at all, the return value is `path_and_query` alone.
+/// `path_and_query` is the request target as received. With no host from this
+/// list, the return value is `path_and_query` alone: a host that nobody
+/// vouched for is not put into a URL.
 pub fn request_public_url(
     headers: &[(String, String)],
     path_and_query: &str,
     cfg: &PublicOriginConfig,
+    is_dev: bool,
     tenant_host: impl Fn(&str) -> bool,
 ) -> String {
     let header = |name: &str| {
@@ -285,13 +305,16 @@ pub fn request_public_url(
         })
     };
 
-    if let Some(h) = candidates.iter().find(|h| cfg.trusts_host(h, &tenant_host)) {
+    if let Some(h) = candidates
+        .iter()
+        .find(|h| cfg.trusts_host(h, is_dev, &tenant_host))
+    {
         return format!("{}://{h}{path_and_query}", scheme_for(h));
     }
     if let Some(origin) = cfg.canonical_origin() {
         return format!("{origin}{path_and_query}");
     }
-    if let Some(h) = candidates.first() {
+    if let Some(h) = candidates.first().filter(|_| is_dev) {
         return format!("{}://{h}{path_and_query}", scheme_for(h));
     }
     path_and_query.to_string()
@@ -379,6 +402,7 @@ mod tests {
                 ]),
                 "/hook",
                 &cfg,
+                false,
                 |_| false
             ),
             "http://hooks.example.com:80/hook"
@@ -397,6 +421,7 @@ mod tests {
                 &hdrs(&[("host", "docs.example.com:443")]),
                 "/hook",
                 &cfg,
+                false,
                 |_| false
             ),
             "https://docs.example.com:443/hook"
@@ -427,7 +452,13 @@ mod tests {
     #[test]
     fn trusted_host_uses_forwarded_proto_and_keeps_query() {
         let h = hdrs(&[("Host", "app.example.com"), ("X-Forwarded-Proto", "https")]);
-        let url = request_public_url(&h, PATH, &cfg("https://app.example.com", &[]), no_tenants);
+        let url = request_public_url(
+            &h,
+            PATH,
+            &cfg("https://app.example.com", &[]),
+            false,
+            no_tenants,
+        );
         assert_eq!(url, "https://app.example.com/api/webhooks/sms?x=1&y=%2B1");
     }
 
@@ -440,7 +471,7 @@ mod tests {
             ("x-forwarded-host", "app.example.com"),
             ("x-forwarded-proto", "https"),
         ]);
-        let url = request_public_url(&h, PATH, &cfg("", &["app.example.com"]), no_tenants);
+        let url = request_public_url(&h, PATH, &cfg("", &["app.example.com"]), false, no_tenants);
         assert_eq!(url, "https://app.example.com/api/webhooks/sms?x=1&y=%2B1");
     }
 
@@ -450,7 +481,13 @@ mod tests {
             ("host", "app.example.com"),
             ("x-forwarded-host", "evil.example.net"),
         ]);
-        let url = request_public_url(&h, PATH, &cfg("https://app.example.com", &[]), no_tenants);
+        let url = request_public_url(
+            &h,
+            PATH,
+            &cfg("https://app.example.com", &[]),
+            false,
+            no_tenants,
+        );
         assert_eq!(url, "https://app.example.com/api/webhooks/sms?x=1&y=%2B1");
     }
 
@@ -465,6 +502,7 @@ mod tests {
             &h,
             PATH,
             &cfg("https://App.Example.com:8443/base/", &[]),
+            false,
             no_tenants,
         );
         assert_eq!(
@@ -480,38 +518,74 @@ mod tests {
             canonical_host: "www.example.com".into(),
             ..Default::default()
         };
-        let url = request_public_url(&h, "/p", &c, no_tenants);
+        let url = request_public_url(&h, "/p", &c, false, no_tenants);
         assert_eq!(url, "https://www.example.com/p");
     }
 
     #[test]
-    fn unconfigured_server_uses_request_host() {
+    fn only_a_dev_server_uses_a_host_that_nobody_configured() {
         // Local development behind a tunnel: nothing configured, so the
         // tunnel host is the only information there is.
         let h = hdrs(&[("host", "abc123.ngrok.app"), ("x-forwarded-proto", "https")]);
-        let url = request_public_url(&h, "/p?q=1", &cfg("", &[]), no_tenants);
+        let url = request_public_url(&h, "/p?q=1", &cfg("", &[]), true, no_tenants);
         assert_eq!(url, "https://abc123.ngrok.app/p?q=1");
+        let url = request_public_url(&h, "/p?q=1", &cfg("", &[]), false, no_tenants);
+        assert_eq!(url, "/p?q=1");
     }
 
     #[test]
     fn loopback_defaults_to_http_and_honors_forwarded_https() {
         let h = hdrs(&[("host", "localhost:4321")]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("https://app.example.com", &[]), no_tenants),
+            request_public_url(
+                &h,
+                "/p",
+                &cfg("https://app.example.com", &[]),
+                true,
+                no_tenants
+            ),
             "http://localhost:4321/p"
         );
         let h = hdrs(&[("host", "127.0.0.1:4321"), ("x-forwarded-proto", "https")]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("", &[]), no_tenants),
+            request_public_url(&h, "/p", &cfg("", &[]), true, no_tenants),
             "https://127.0.0.1:4321/p"
         );
+        // In production the address of the machine is not the address of the
+        // app, unless it is configured.
+        let c = cfg("https://app.example.com", &[]);
+        assert_eq!(
+            request_public_url(&h, "/p", &c, false, no_tenants),
+            "https://app.example.com/p"
+        );
+        assert_eq!(
+            request_public_url(&h, "/p", &cfg("", &[]), false, no_tenants),
+            "/p"
+        );
+        let c = cfg("http://127.0.0.1:4321", &[]);
+        assert_eq!(
+            request_public_url(&h, "/p", &c, false, no_tenants),
+            "https://127.0.0.1:4321/p"
+        );
+    }
+
+    #[test]
+    fn a_server_without_an_origin_is_warned_about() {
+        assert!(cfg("", &[]).missing_origin_warning().is_some());
+        assert!(cfg("", &[""]).missing_origin_warning().is_some());
+        assert!(cfg("https://app.example.com", &[])
+            .missing_origin_warning()
+            .is_none());
+        assert!(cfg("", &["app.example.com"])
+            .missing_origin_warning()
+            .is_none());
     }
 
     #[test]
     fn non_loopback_trusted_host_defaults_to_https() {
         let h = hdrs(&[("host", "app.example.com")]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("", &["app.example.com"]), no_tenants),
+            request_public_url(&h, "/p", &cfg("", &["app.example.com"]), false, no_tenants),
             "https://app.example.com/p"
         );
     }
@@ -523,7 +597,7 @@ mod tests {
             ("x-forwarded-proto", "javascript"),
         ]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("", &["app.example.com"]), no_tenants),
+            request_public_url(&h, "/p", &cfg("", &["app.example.com"]), false, no_tenants),
             "https://app.example.com/p"
         );
     }
@@ -534,7 +608,7 @@ mod tests {
             ("host", "shop.customer.com"),
             ("x-forwarded-proto", "https"),
         ]);
-        let url = request_public_url(&h, "/p", &cfg("https://app.example.com", &[]), |h| {
+        let url = request_public_url(&h, "/p", &cfg("https://app.example.com", &[]), false, |h| {
             h == "shop.customer.com"
         });
         assert_eq!(url, "https://shop.customer.com/p");
@@ -545,11 +619,17 @@ mod tests {
         // A Host carrying URL syntax must not rewrite the URL's shape.
         let h = hdrs(&[("host", "evil.com/@app.example.com")]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("https://app.example.com", &[]), no_tenants),
+            request_public_url(
+                &h,
+                "/p",
+                &cfg("https://app.example.com", &[]),
+                false,
+                no_tenants
+            ),
             "https://app.example.com/p"
         );
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("", &[]), no_tenants),
+            request_public_url(&h, "/p", &cfg("", &[]), false, no_tenants),
             "/p"
         );
     }
@@ -595,7 +675,13 @@ mod tests {
             ("x-forwarded-proto", "https"),
         ]);
         assert_eq!(
-            request_public_url(&h, "/p", &cfg("https://app.example.com", &[]), no_tenants),
+            request_public_url(
+                &h,
+                "/p",
+                &cfg("https://app.example.com", &[]),
+                false,
+                no_tenants
+            ),
             "https://app.example.com/p"
         );
     }

@@ -136,7 +136,10 @@ test("cold OFFLINE start hydrates the store from a custom adapter", async () => 
 
 test("applied changes persist through the adapter", async () => {
   const mem = new MemoryPersistence();
-  globalThis.fetch = offlineFetch();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (!String(input).includes("/api/auth/me")) throw new TypeError("network down");
+    return new Response(JSON.stringify({ user_id: "user-1" }), { status: 200 });
+  }) as typeof fetch;
   engine = makeEngine(mem);
   await engine.start();
 
@@ -853,12 +856,15 @@ test("a follower's write forwarded during a wipe after a failed read is confirme
       await inner.saveAll(rows);
     },
     loadAll: async () => {
-      throw new Error("read failed");
+      if (failing) throw new Error("read failed");
+      return inner.loadAll();
     },
   });
+  let failing = true;
   globalThis.fetch = offlineFetch();
   engine = makeEngine(mem);
   await engine.start();
+  failing = false;
   const tab = tabInternals(engine);
   let open!: () => void;
   saveGate = new Promise<void>((r) => (open = r));

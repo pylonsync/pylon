@@ -528,10 +528,13 @@ fn postgres_owners_who_remove_each_other_on_two_servers_leave_one() {
     let first = org_store(&servers[0].rt, "OrgMember");
     for round in 0..10 {
         let org = first.create(&format!("Acme {round}"), "u-alice").unwrap();
-        first.add_member(&org.id, "u-olive", OrgRole::Owner);
+        first
+            .add_member(&org.id, "u-olive", OrgRole::Owner)
+            .unwrap();
         for owner in ["u-alice", "u-olive"] {
+            let invited = format!("friend-of-{owner}@example.com");
             first
-                .create_invite(&org.id, "new@example.com", OrgRole::Owner, owner)
+                .create_invite(&org.id, &invited, OrgRole::Owner, owner)
                 .unwrap();
         }
         let barrier = std::sync::Barrier::new(2);
@@ -548,11 +551,11 @@ fn postgres_owners_who_remove_each_other_on_two_servers_leave_one() {
                 });
             }
         });
-        let members = first.list_members(&org.id);
+        let members = first.list_members(&org.id).unwrap();
         assert_eq!(members.len(), 1, "round {round}: {members:?}");
         assert_eq!(members[0].role, OrgRole::Owner);
         // Only the invite of the owner who stayed is left.
-        let invites = first.pending_invites(&org.id);
+        let invites = first.pending_invites(&org.id).unwrap();
         assert_eq!(invites.len(), 1, "round {round}: {invites:?}");
         assert_eq!(invites[0].invited_by, members[0].user_id);
     }
