@@ -153,6 +153,7 @@ fn volume_space(path: &Path) -> Option<(u64, u64)> {
     ))
 }
 
+/// Unknown here, so an upload is not refused for want of space.
 #[cfg(not(unix))]
 fn volume_space(_: &Path) -> Option<(u64, u64)> {
     None
@@ -680,6 +681,7 @@ mod tests {
         assert!(full.message.contains(MIN_FREE_ENV));
         assert!(check_space(Some((300 * MIB, gib)), 10 * MIB).is_ok());
         assert!(check_space(None, u64::MAX).is_ok());
+        #[cfg(unix)]
         assert!(volume_space(Path::new("/")).is_some_and(|(free, total)| free < total));
     }
 

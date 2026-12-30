@@ -88,7 +88,7 @@ Rules for uploads:
 - On local disk, start the PUT within 1 hour of `init` (`410 UPLOAD_EXPIRED` after that). An upload that has started can take longer.
 - A confirmed file does not change. On local disk, a second PUT gets `409 ALREADY_STORED`. Start a new upload to replace a file.
 - One user can start 2,000 uploads an hour, and on local disk have 1,000 that are open (`429`).
-- On local disk, the server keeps a tenth of the volume free for the database, between 256 MB and 1 GB. An upload that does not fit gets `507 STORAGE_FULL`. `PYLON_FILES_MIN_FREE_BYTES` changes the reserve.
+- On local disk, the server keeps a tenth of the volume free for the database, between 256 MB and 1 GB. An upload that does not fit gets `507 STORAGE_FULL`. `PYLON_FILES_MIN_FREE_BYTES` changes the reserve. A server on Windows does not check the free space.
 - `PYLON_FILES_MAX_BYTES_PER_USER` limits the bytes of all files of one user (`413 USER_STORAGE_FULL`). There is no limit by default. It works with local disk only.
 
 - `GET /api/files/<id>` serves the bytes. On Stack0 and S3, pylon 302-redirects to the CDN URL or a presigned URL; on local disk it streams the file.

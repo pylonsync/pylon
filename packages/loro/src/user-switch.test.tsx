@@ -4,8 +4,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 
-import { detachLoro, globalRegistry, useCollabText } from "../../loro/src/index";
-import { db, init, setSessionToken, useInfiniteQuery } from "./index";
+import { db, init, setSessionToken, useInfiniteQuery } from "@pylonsync/react";
+
+import { detachLoro, globalRegistry, useCollabText } from "./index";
 
 type Me = { user_id: string | null; merged_guest_id?: string | null };
 type Edit = { token: string | null; expected: string | null | undefined };

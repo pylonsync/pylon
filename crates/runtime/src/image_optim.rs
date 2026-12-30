@@ -602,7 +602,11 @@ fn find_local(src: &str, dir: &Path) -> Result<ImageSource, String> {
     let relative = file
         .strip_prefix(&dir)
         .map_err(|_| format!("path escapes the frontend dir: {src}"))?;
-    let path = format!("/{}", relative.to_string_lossy());
+    let mut path = String::new();
+    for part in relative {
+        path.push('/');
+        path.push_str(&part.to_string_lossy());
+    }
     Ok(ImageSource::Local { file, path })
 }
 

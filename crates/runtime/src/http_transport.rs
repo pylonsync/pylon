@@ -2447,6 +2447,9 @@ mod tests {
         assert_eq!(conn.active(), 0);
     }
 
+    /// Not on Windows: a loopback socket there takes the whole body at once, so
+    /// no response stays unsent.
+    #[cfg(not(windows))]
     #[test]
     fn a_connection_with_an_unread_response_does_not_lose_its_place() {
         let (server, addr) = serve_with(ConnLimits {

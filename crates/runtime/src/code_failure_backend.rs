@@ -315,11 +315,13 @@ mod pg {
             }
         }
         fn forget(&self, key: &str, at: u64) {
+            // Two servers that forget at the same time each take a row.
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
                     &format!(
                         "DELETE FROM {TABLE} WHERE ctid =
-                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1)"
+                             (SELECT ctid FROM {TABLE} WHERE key = $1 AND at = $2 LIMIT 1
+                              FOR UPDATE SKIP LOCKED)"
                     ),
                     &[&key, &(at as i64)],
                 )

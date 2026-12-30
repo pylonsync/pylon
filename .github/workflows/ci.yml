@@ -383,13 +383,15 @@ jobs:
         run: bun test packages/functions/src/ai-studio-template-security.test.ts packages/functions/src/member.test.ts packages/functions/src/ssr-og-image.test.ts
       # The TS package tests ran nowhere until now — `check` is typecheck only,
       # so packages/sync's 200 sync tests and packages/react's mounted hook
-      # tests were local-only and could rot unnoticed. Scoped to the two
+      # tests were local-only and could rot unnoticed. Scoped to the
       # packages that have suites rather than a repo-wide `bun test`, which
       # would sweep in templates' node_modules and examples.
       - run: bun test
         working-directory: packages/sync
       - run: bun test
         working-directory: packages/react
+      - run: bun test
+        working-directory: packages/loro
       # The replication decoder against frames the Rust encoder wrote.
       - run: bun test
         working-directory: packages/realtime
