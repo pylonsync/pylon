@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::schema::CipherValue;
-use libxml::parser::Parser as XmlParser;
 use libxml::parser::XmlParseError;
 use libxml::tree::NodeType;
 use openssl::error::ErrorStack;
@@ -33,6 +32,12 @@ pub enum XmlSecProviderError {
 
     #[error("The given XML declares a DTD; SAML documents must not")]
     XmlDtdForbidden,
+
+    #[error("The given XML is malformed")]
+    XmlMalformed,
+
+    #[error("libxml2 read on after the parser was stopped")]
+    XmlParserDidNotStop,
 
     #[error("xml sec Error: {}", error)]
     XmlParseError {
@@ -98,41 +103,139 @@ impl From<XmlParseError> for CryptoError {
     }
 }
 
+/// Owns a libxml2 parser context and frees it on every return path.
+struct ParserContext(NonNull<libxml::bindings::_xmlParserCtxt>);
+
+impl Drop for ParserContext {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `xmlNewParserCtxt` and is freed once.
+        unsafe { libxml::bindings::xmlFreeParserCtxt(self.0.as_ptr()) }
+    }
+}
+
+/// Why `parse_untrusted_xml` stopped the parser.
+#[derive(Clone, Copy)]
+enum ParserStop {
+    Dtd,
+    Malformed,
+}
+
+/// What the callbacks below record. The context's `_private` points to it.
+#[derive(Default)]
+struct ParserStops {
+    first: Option<ParserStop>,
+    count: u32,
+}
+
+/// Record why the parser must stop, and stop it.
+///
+/// # Safety
+/// `ctxt` must be a context that `parse_untrusted_xml` is parsing with.
+unsafe fn stop_parser(ctxt: libxml::bindings::xmlParserCtxtPtr, reason: ParserStop) {
+    // SAFETY: `_private` points to a `ParserStops` that lives until the parse
+    // returns, and nothing else uses it during the parse.
+    unsafe {
+        let stops = &mut *((*ctxt)._private as *mut ParserStops);
+        stops.first.get_or_insert(reason);
+        stops.count += 1;
+        libxml::bindings::xmlStopParser(ctxt);
+    }
+}
+
+/// libxml2 calls this after it reads `<!DOCTYPE name`, before it reads the
+/// declarations between `[` and `]`.
+unsafe extern "C" fn stop_at_dtd(
+    ctx: *mut std::os::raw::c_void,
+    _name: *const libxml::bindings::xmlChar,
+    _external_id: *const libxml::bindings::xmlChar,
+    _system_id: *const libxml::bindings::xmlChar,
+) {
+    // SAFETY: libxml2 passes the context it is parsing with.
+    unsafe { stop_parser(ctx.cast(), ParserStop::Dtd) }
+}
+
+/// libxml2 calls this for each error. After a fatal error it stops making
+/// other callbacks, `stop_at_dtd` too, but it reads on: a DTD after the error
+/// would be parsed. The document is refused in any case.
+unsafe extern "C" fn stop_at_fatal_error(
+    ctx: *mut std::os::raw::c_void,
+    error: *mut libxml::bindings::_xmlError,
+) {
+    // SAFETY: libxml2 passes the context it is parsing with, and an error that
+    // is valid during the call.
+    unsafe {
+        if (*error).level == libxml::bindings::xmlErrorLevel_XML_ERR_FATAL {
+            stop_parser(ctx.cast(), ParserStop::Malformed)
+        }
+    }
+}
+
 /// Parse XML that arrived from the network (a SAML response, assertion,
 /// or metadata document) with the parser locked down:
 ///
-/// - `no_net`: libxml2 never fetches an external entity or DTD over the
+/// - `NONET`: libxml2 never fetches an external entity or DTD over the
 ///   network, so a crafted document cannot make the server issue requests.
-/// - Entity substitution and external DTD loading are never enabled
-///   (`XML_PARSE_NOENT` / `XML_PARSE_DTDLOAD` are not in `ParserOptions`),
-///   so an entity reference stays an unexpanded node.
-/// - `recover` is off: a malformed document is an error, not a best-effort
+/// - Entity substitution and external DTD loading (`XML_PARSE_NOENT`,
+///   `XML_PARSE_DTDLOAD`) are off, so an entity reference stays an
+///   unexpanded node.
+/// - Recovery is off: a malformed document is an error, not a best-effort
 ///   tree the signature check then runs over.
-/// - Any DTD (internal or external subset) is rejected after the parse.
-///   SAML never carries one, and refusing it up front removes the whole
-///   entity-expansion class (billion laughs, XXE) instead of relying on
-///   libxml2's default limits.
+/// - The parser stops at a DTD and at the first fatal error, so libxml2 never
+///   reads the declarations of a DTD. SAML never carries one. This removes
+///   entity expansion, external entities, and flaws in libxml2's DTD code.
+///   libxml2 itself finds the DTD, so the encoding of the document cannot
+///   hide it.
 pub fn parse_untrusted_xml<Bytes: AsRef<[u8]>>(
     xml: Bytes,
 ) -> Result<libxml::tree::Document, CryptoError> {
-    let options = libxml::parser::ParserOptions {
-        recover: false,
-        no_net: true,
-        no_error: true,
-        no_warning: true,
-        ..Default::default()
+    use libxml::bindings::{
+        xmlCtxtReadMemory, xmlInitParser, xmlNewParserCtxt, xmlParserOption_XML_PARSE_NONET,
     };
-    let document = XmlParser::default().parse_string_with_options(xml, options)?;
-    // SAFETY: `doc_ptr` is a live libxml2 document owned by `document`;
-    // reading its subset pointers is a field read on a valid struct.
-    let has_dtd = unsafe {
-        let raw = document.doc_ptr();
-        !(*raw).intSubset.is_null() || !(*raw).extSubset.is_null()
+
+    let bytes = xml.as_ref();
+    let len = i32::try_from(bytes.len()).map_err(|_| XmlParseError::DocumentTooLarge)?;
+    let mut stops = ParserStops::default();
+
+    // SAFETY: the context is valid and owned by `ctxt` until this block ends,
+    // `sax` is the handler table that libxml2 allocated for this context
+    // alone, `bytes` and `stops` outlive the parse, and the document that it
+    // returns belongs to the caller.
+    let document = unsafe {
+        xmlInitParser();
+        let ctxt = ParserContext(
+            NonNull::new(xmlNewParserCtxt()).ok_or(XmlParseError::GotNullPointer)?,
+        );
+        let raw = ctxt.0.as_ptr();
+        if (*raw).sax.is_null() {
+            return Err(XmlParseError::GotNullPointer.into());
+        }
+        (*raw)._private = std::ptr::from_mut(&mut stops).cast();
+        (*(*raw).sax).internalSubset = Some(stop_at_dtd);
+        // The `libxml` crate declares this field without `extern "C"`. libxml2
+        // is the only caller and uses the C convention, which the function has.
+        (*(*raw).sax).serror = Some(std::mem::transmute::<
+            unsafe extern "C" fn(*mut std::os::raw::c_void, *mut libxml::bindings::_xmlError),
+            unsafe fn(*mut std::os::raw::c_void, *mut libxml::bindings::_xmlError),
+        >(stop_at_fatal_error));
+        let doc = xmlCtxtReadMemory(
+            raw,
+            bytes.as_ptr().cast(),
+            len,
+            std::ptr::null(),
+            std::ptr::null(),
+            xmlParserOption_XML_PARSE_NONET as i32,
+        );
+        NonNull::new(doc).map(|doc| libxml::tree::Document::new_ptr(doc.as_ptr()))
     };
-    if has_dtd {
-        return Err(XmlSecProviderError::XmlDtdForbidden.into());
+
+    if stops.count > 1 {
+        return Err(XmlSecProviderError::XmlParserDidNotStop.into());
     }
-    Ok(document)
+    match stops.first {
+        Some(ParserStop::Dtd) => Err(XmlSecProviderError::XmlDtdForbidden.into()),
+        Some(ParserStop::Malformed) => Err(XmlSecProviderError::XmlMalformed.into()),
+        None => Ok(document.ok_or(XmlParseError::GotNullPointer)?),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

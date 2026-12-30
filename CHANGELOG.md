@@ -30,6 +30,7 @@ Before you update:
 * Key files (file URLs, OIDC) are created with their final permissions, and a failure is reported.
 * Outgoing requests to all reserved address ranges are refused.
 * Sync relay: signing out, a password change or a SCIM deactivation closes the relay sockets of the user, and a relay token does not outlive its session.
+* SSO: a SAML response with a DTD is refused before its declarations are read.
 * SSO: a config that was not stored is reported, and two orgs cannot claim one domain at the same time.
 * Orgs: deleting an org removes its members, invites and SSO config, and reports a failure.
 * SSO: a config can list 20 domains, and the DNS check ends after 10 seconds.
