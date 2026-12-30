@@ -704,6 +704,25 @@ mod tests {
         assert!(parse_untrusted_xml("<a><b></a>").is_err(), "no recovery");
     }
 
+    /// The parser stops at the DTD, before it reads the declarations. The ones
+    /// here are not valid, so a parser that read them would report a malformed
+    /// document instead.
+    #[test]
+    fn untrusted_xml_parser_does_not_read_the_declarations_of_a_dtd() {
+        use samael::crypto::parse_untrusted_xml;
+        let xml = "<!-- c --><!DOCTYPE a [ <!ENTITY <!ATTLIST %% ]><a/>";
+        let utf16: Vec<u8> = std::iter::once(0xfeff_u16)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [xml.as_bytes(), utf16.as_slice()] {
+            let err = parse_untrusted_xml(bytes).err().expect("DTD");
+            assert!(format!("{err:?}").contains("XmlDtdForbidden"), "{err:?}");
+        }
+        // The text of a DTD inside the document is only text.
+        assert!(parse_untrusted_xml("<a><![CDATA[<!DOCTYPE a []>]]></a>").is_ok());
+    }
+
     #[test]
     fn verify_rejects_garbage_base64() {
         let cfg = cfg("acme", vec![]);

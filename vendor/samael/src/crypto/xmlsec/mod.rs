@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::schema::CipherValue;
-use libxml::parser::Parser as XmlParser;
 use libxml::parser::XmlParseError;
 use libxml::tree::NodeType;
 use openssl::error::ErrorStack;
@@ -98,41 +97,92 @@ impl From<XmlParseError> for CryptoError {
     }
 }
 
+/// Owns a libxml2 parser context and frees it on every return path.
+struct ParserContext(NonNull<libxml::bindings::_xmlParserCtxt>);
+
+impl Drop for ParserContext {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `xmlNewParserCtxt` and is freed once.
+        unsafe { libxml::bindings::xmlFreeParserCtxt(self.0.as_ptr()) }
+    }
+}
+
+/// libxml2 calls this after it reads `<!DOCTYPE name`, before it reads the
+/// declarations between `[` and `]`. It records the DTD and stops the parser.
+unsafe extern "C" fn refuse_dtd(
+    ctx: *mut std::os::raw::c_void,
+    _name: *const libxml::bindings::xmlChar,
+    _external_id: *const libxml::bindings::xmlChar,
+    _system_id: *const libxml::bindings::xmlChar,
+) {
+    let ctxt = ctx as libxml::bindings::xmlParserCtxtPtr;
+    // SAFETY: libxml2 passes the context that `parse_untrusted_xml` made,
+    // whose `_private` points to a `bool` that lives until the parse returns.
+    unsafe {
+        *((*ctxt)._private as *mut bool) = true;
+        libxml::bindings::xmlStopParser(ctxt);
+    }
+}
+
 /// Parse XML that arrived from the network (a SAML response, assertion,
 /// or metadata document) with the parser locked down:
 ///
-/// - `no_net`: libxml2 never fetches an external entity or DTD over the
+/// - `NONET`: libxml2 never fetches an external entity or DTD over the
 ///   network, so a crafted document cannot make the server issue requests.
-/// - Entity substitution and external DTD loading are never enabled
-///   (`XML_PARSE_NOENT` / `XML_PARSE_DTDLOAD` are not in `ParserOptions`),
-///   so an entity reference stays an unexpanded node.
-/// - `recover` is off: a malformed document is an error, not a best-effort
+/// - Entity substitution and external DTD loading (`XML_PARSE_NOENT`,
+///   `XML_PARSE_DTDLOAD`) are off, so an entity reference stays an
+///   unexpanded node.
+/// - Recovery is off: a malformed document is an error, not a best-effort
 ///   tree the signature check then runs over.
-/// - Any DTD (internal or external subset) is rejected after the parse.
-///   SAML never carries one, and refusing it up front removes the whole
-///   entity-expansion class (billion laughs, XXE) instead of relying on
-///   libxml2's default limits.
+/// - The parser stops at a DTD (`refuse_dtd`), so libxml2 never reads its
+///   declarations. SAML never carries one. This removes entity expansion,
+///   external entities, and flaws in libxml2's DTD code. libxml2 itself
+///   finds the DTD, so the encoding of the document cannot hide it.
 pub fn parse_untrusted_xml<Bytes: AsRef<[u8]>>(
     xml: Bytes,
 ) -> Result<libxml::tree::Document, CryptoError> {
-    let options = libxml::parser::ParserOptions {
-        recover: false,
-        no_net: true,
-        no_error: true,
-        no_warning: true,
-        ..Default::default()
+    use libxml::bindings::{
+        xmlCtxtReadMemory, xmlInitParser, xmlNewParserCtxt, xmlParserOption_XML_PARSE_NOERROR,
+        xmlParserOption_XML_PARSE_NONET, xmlParserOption_XML_PARSE_NOWARNING,
     };
-    let document = XmlParser::default().parse_string_with_options(xml, options)?;
-    // SAFETY: `doc_ptr` is a live libxml2 document owned by `document`;
-    // reading its subset pointers is a field read on a valid struct.
-    let has_dtd = unsafe {
-        let raw = document.doc_ptr();
-        !(*raw).intSubset.is_null() || !(*raw).extSubset.is_null()
+
+    let bytes = xml.as_ref();
+    let len = i32::try_from(bytes.len()).map_err(|_| XmlParseError::DocumentTooLarge)?;
+    let options = xmlParserOption_XML_PARSE_NONET
+        | xmlParserOption_XML_PARSE_NOERROR
+        | xmlParserOption_XML_PARSE_NOWARNING;
+    let mut has_dtd = false;
+
+    // SAFETY: the context is valid and owned by `ctxt` until this function
+    // returns, `sax` is the handler table that libxml2 allocated for this
+    // context alone, `bytes` and `has_dtd` outlive the parse, and the document
+    // that it returns belongs to the caller.
+    let document = unsafe {
+        xmlInitParser();
+        let ctxt = ParserContext(
+            NonNull::new(xmlNewParserCtxt()).ok_or(XmlParseError::GotNullPointer)?,
+        );
+        let raw = ctxt.0.as_ptr();
+        if (*raw).sax.is_null() {
+            return Err(XmlParseError::GotNullPointer.into());
+        }
+        (*raw)._private = std::ptr::from_mut(&mut has_dtd).cast();
+        (*(*raw).sax).internalSubset = Some(refuse_dtd);
+        let doc = xmlCtxtReadMemory(
+            raw,
+            bytes.as_ptr().cast(),
+            len,
+            std::ptr::null(),
+            std::ptr::null(),
+            options as i32,
+        );
+        NonNull::new(doc).map(|doc| libxml::tree::Document::new_ptr(doc.as_ptr()))
     };
+
     if has_dtd {
         return Err(XmlSecProviderError::XmlDtdForbidden.into());
     }
-    Ok(document)
+    Ok(document.ok_or(XmlParseError::GotNullPointer)?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
