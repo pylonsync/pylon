@@ -69,7 +69,7 @@ PORT_I=4931
 # WebTransport (UDP) ports of machines h and i.
 WT_H=4925
 WT_I=4935
-PG_PROXY_PORT=55432
+PG_PROXY_PORT=4941
 TMP="$(mktemp -d -t pylon-shard-cluster.XXXXXX)"
 PIDS=()
 DB_NAME="pylon_shard_cluster_smoke"

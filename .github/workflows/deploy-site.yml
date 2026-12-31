@@ -50,6 +50,10 @@ jobs:
           bun-version: "1.4.4"
       - name: Install deps
         run: bun install --frozen-lockfile
+      # The site can resolve @pylonsync/* to this repo's packages, and their
+      # types are build output.
+      - name: Build the Pylon packages the site uses
+        run: bunx turbo build --filter='@pylon-site/www^...' --filter='@pylon-site/ui^...'
       - name: Typecheck shared UI package
         working-directory: packages/site-ui
         run: bun run check
