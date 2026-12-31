@@ -8,7 +8,7 @@ import { action } from "@pylonsync/functions";
  * Revtrail's script), and that script derives its beacon endpoint as
  * `new URL(script.src).origin + "/api/fn/ingestEvent"` — i.e. right here.
  * Because both the script and the beacon are same-origin, host-based
- * blocklists (uBlock/EasyPrivacy) never see `revtrail.pyln.dev` and can't
+ * blocklists (uBlock/EasyPrivacy) never see Revtrail's host and can't
  * drop the pageviews/conversions. This handler forwards the beacon to
  * Revtrail server-side.
  *
@@ -23,14 +23,11 @@ import { action } from "@pylonsync/functions";
  * than declaring `args`, so any future field the snippet adds passes through
  * untouched.
  *
- * Geo/UA: Revtrail can't see the real visitor once we relay — the TCP peer is
- * our Fly machine. We forward the visitor's `user-agent` and `x-forwarded-for`
- * (its first entry is the visitor IP; Cloudflare appends, never replaces, so
- * Revtrail can IP-geolocate) plus `cf-ipcountry`. pylonsync.com sits behind
- * Cloudflare, so `cf-ipcountry` is already populated on the inbound request —
- * the direct analog of the Vercel `x-vercel-ip-country` shim. (Revtrail's own
- * Cloudflare may overwrite `cf-ipcountry` on ingress from us, which is exactly
- * why `x-forwarded-for` is the dependable channel.)
+ * Geo/UA: Revtrail sees this server as the client, so the visitor's
+ * `user-agent`, address and country go along as headers. Revtrail reads the
+ * address from `cf-connecting-ip` before Fly's own header. The default URL is
+ * Revtrail's Fly address, because Cloudflare in front of its other hosts
+ * replaces `cf-connecting-ip` and `cf-ipcountry` with those of this server.
  *
  * SECURITY: `site` is a PUBLIC key and cannot authenticate money — this relay
  * only forwards what the browser sends (event pings), never revenueCents /
@@ -51,7 +48,7 @@ export default action({
 			throw ctx.error("BAD_INVOCATION", "ingestEvent requires HTTP context");
 		}
 
-		const base = (ctx.env.REVTRAIL_BASE_URL ?? "https://revtrail.pyln.dev").replace(
+		const base = (ctx.env.REVTRAIL_BASE_URL ?? "https://pylon-revtrail.fly.dev").replace(
 			/\/$/,
 			"",
 		);
@@ -62,6 +59,8 @@ export default action({
 		};
 		if (h["user-agent"]) forwarded["user-agent"] = h["user-agent"];
 		if (h["x-forwarded-for"]) forwarded["x-forwarded-for"] = h["x-forwarded-for"];
+		const visitorIp = h["cf-connecting-ip"] ?? h["fly-client-ip"];
+		if (visitorIp) forwarded["cf-connecting-ip"] = visitorIp;
 		if (h["cf-ipcountry"]) forwarded["cf-ipcountry"] = h["cf-ipcountry"];
 
 		let res: Response;

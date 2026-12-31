@@ -53,10 +53,10 @@ export default function RootLayout({ children, url }: LayoutProps) {
 				<link rel="icon" href="/brand/pylon-icon.svg" type="image/svg+xml" />
 				{/*
 				  Revtrail analytics, served FIRST-PARTY for ad-blocker resistance:
-				  `/rt/track.js` is a vendored, byte-identical copy of
-				  https://revtrail.pyln.dev/track.js (refresh with
-				  `curl -fsS https://revtrail.pyln.dev/track.js -o
-				  apps/pylonsync-site/public/rt/track.js`). The script derives its
+				  `/rt/track.js` is a vendored copy of
+				  https://analytics.stack0.dev/track.js (refresh with
+				  `curl -fsS https://analytics.stack0.dev/track.js -o
+				  apps/site/public/rt/track.js`). The script derives its
 				  beacon endpoint from its own origin, so it POSTs to this app's own
 				  /api/fn/ingestEvent, which relays server-side to Revtrail. Same
 				  site id as before the split, so the history stays continuous.
