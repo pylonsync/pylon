@@ -17,9 +17,9 @@
 	"//pylonsync": "Keep the Pylon packages and the Docker runtime image on the same released version.",
 	"dependencies": {
 		"@pylon-site/ui": "workspace:*",
-		"@pylonsync/functions": "0.7.0",
-		"@pylonsync/react": "0.7.0",
-		"@pylonsync/sdk": "0.7.0",
+		"@pylonsync/functions": "0.22.112",
+		"@pylonsync/react": "0.22.112",
+		"@pylonsync/sdk": "0.22.112",
 		"@ui-sdk/core": "0.1.0-beta.25",
 		"@ui-sdk/react": "0.1.0-beta.25",
 		"class-variance-authority": "^0.7.1",
@@ -31,7 +31,7 @@
 		"tw-animate-css": "^1.2.0"
 	},
 	"devDependencies": {
-		"@pylonsync/cli": "0.7.0",
+		"@pylonsync/cli": "0.22.112",
 		"@tailwindcss/cli": "^4.1.0",
 		"@types/bun": "^1.2.0",
 		"@types/node": "^22.0.0",

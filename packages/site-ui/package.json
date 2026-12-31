@@ -21,16 +21,16 @@
     "tailwind-merge": "^3.3.0"
   },
   "peerDependencies": {
-    "@pylonsync/functions": "^0.7.0",
-    "@pylonsync/react": "^0.7.0",
-    "@pylonsync/sdk": "^0.7.0",
+    "@pylonsync/functions": "^0.22.112",
+    "@pylonsync/react": "^0.22.112",
+    "@pylonsync/sdk": "^0.22.112",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "@pylonsync/functions": "^0.7.0",
-    "@pylonsync/react": "^0.7.0",
-    "@pylonsync/sdk": "^0.7.0",
+    "@pylonsync/functions": "^0.22.112",
+    "@pylonsync/react": "^0.22.112",
+    "@pylonsync/sdk": "^0.22.112",
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.0",
     "react": "^19.2.0",

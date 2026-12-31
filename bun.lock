@@ -16,9 +16,9 @@
       "version": "0.1.0",
       "dependencies": {
         "@pylon-site/ui": "workspace:*",
-        "@pylonsync/functions": "0.7.0",
-        "@pylonsync/react": "0.7.0",
-        "@pylonsync/sdk": "0.7.0",
+        "@pylonsync/functions": "0.22.112",
+        "@pylonsync/react": "0.22.112",
+        "@pylonsync/sdk": "0.22.112",
         "@ui-sdk/core": "0.1.0-beta.25",
         "@ui-sdk/react": "0.1.0-beta.25",
         "class-variance-authority": "^0.7.1",
@@ -30,7 +30,7 @@
         "tw-animate-css": "^1.2.0",
       },
       "devDependencies": {
-        "@pylonsync/cli": "0.7.0",
+        "@pylonsync/cli": "0.22.112",
         "@tailwindcss/cli": "^4.1.0",
         "@types/bun": "^1.2.0",
         "@types/node": "^22.0.0",
@@ -704,9 +704,9 @@
         "tailwind-merge": "^3.3.0",
       },
       "devDependencies": {
-        "@pylonsync/functions": "^0.7.0",
-        "@pylonsync/react": "^0.7.0",
-        "@pylonsync/sdk": "^0.7.0",
+        "@pylonsync/functions": "^0.22.112",
+        "@pylonsync/react": "^0.22.112",
+        "@pylonsync/sdk": "^0.22.112",
         "@types/react": "^19.2.10",
         "@types/react-dom": "^19.2.0",
         "react": "^19.2.0",
@@ -714,9 +714,9 @@
         "typescript": "^5.9.3",
       },
       "peerDependencies": {
-        "@pylonsync/functions": "^0.7.0",
-        "@pylonsync/react": "^0.7.0",
-        "@pylonsync/sdk": "^0.7.0",
+        "@pylonsync/functions": "^0.22.112",
+        "@pylonsync/react": "^0.22.112",
+        "@pylonsync/sdk": "^0.22.112",
         "react": "^19.2.0",
         "react-dom": "^19.2.0",
       },
@@ -1754,20 +1754,6 @@
 
     "@babel/helper-compilation-targets/semver": ["semver@6.3.2", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ=="],
 
-    "@pylon-site/ui/@pylonsync/functions": ["@pylonsync/functions@0.7.0", "", { "dependencies": { "@resvg/resvg-wasm": "^2.6.2", "satori": "^0.26.0" }, "peerDependencies": { "bun-types": "*" }, "optionalPeers": ["bun-types"], "bin": { "pylon-functions-runtime": "src/runtime.ts" } }, "sha512-5ifIZWHZj9kXnBC6ZET1Hp/A3H4i7qT7nlXVlK+lNZMenwkUwBbvRnvfgRgpHoeSFPvJr+Gb7HALwznFISGoFg=="],
-
-    "@pylon-site/ui/@pylonsync/react": ["@pylonsync/react@0.7.0", "", { "dependencies": { "@pylonsync/sdk": "0.7.0", "@pylonsync/sync": "0.7.0" }, "peerDependencies": { "react": ">=19.0.0" } }, "sha512-AG0yX4HfEGeGLn8c7zjVwK9dI13Gy7SG3hvNDsUcn7v/tR9eY//kvUtaEHl2QKpDczMk0RcBuAcjQGsNNHufqQ=="],
-
-    "@pylon-site/ui/@pylonsync/sdk": ["@pylonsync/sdk@0.7.0", "", {}, "sha512-MB1C09/f4pCdMASE4QR5l2CGnAtwDx/AWgZISJo99RyjiZuIY2bP/lFr2O2rwpmyGYPmcu4MUsbEbnxLRJs0AA=="],
-
-    "@pylon-site/www/@pylonsync/cli": ["@pylonsync/cli@0.7.0", "", { "optionalDependencies": { "@pylonsync/cli-darwin-arm64": "0.7.0", "@pylonsync/cli-linux-x64": "0.7.0" }, "bin": { "pylon": "bin/pylon.js" } }, "sha512-RZaA3dEN1dUXSKlmj3Sty59mn4mCwcQ2FB4BluNiyWhhEHcqIrfYPaiBQ9ICw3ZLVN3fmLJmFD7Cbcf06T6QgQ=="],
-
-    "@pylon-site/www/@pylonsync/functions": ["@pylonsync/functions@0.7.0", "", { "dependencies": { "@resvg/resvg-wasm": "^2.6.2", "satori": "^0.26.0" }, "peerDependencies": { "bun-types": "*" }, "optionalPeers": ["bun-types"], "bin": { "pylon-functions-runtime": "src/runtime.ts" } }, "sha512-5ifIZWHZj9kXnBC6ZET1Hp/A3H4i7qT7nlXVlK+lNZMenwkUwBbvRnvfgRgpHoeSFPvJr+Gb7HALwznFISGoFg=="],
-
-    "@pylon-site/www/@pylonsync/react": ["@pylonsync/react@0.7.0", "", { "dependencies": { "@pylonsync/sdk": "0.7.0", "@pylonsync/sync": "0.7.0" }, "peerDependencies": { "react": ">=19.0.0" } }, "sha512-AG0yX4HfEGeGLn8c7zjVwK9dI13Gy7SG3hvNDsUcn7v/tR9eY//kvUtaEHl2QKpDczMk0RcBuAcjQGsNNHufqQ=="],
-
-    "@pylon-site/www/@pylonsync/sdk": ["@pylonsync/sdk@0.7.0", "", {}, "sha512-MB1C09/f4pCdMASE4QR5l2CGnAtwDx/AWgZISJo99RyjiZuIY2bP/lFr2O2rwpmyGYPmcu4MUsbEbnxLRJs0AA=="],
-
     "@pylonsync/create-pylon/tailwind-merge": ["tailwind-merge@2.6.2", "", {}, "sha512-o2TX9QB8K2cfaJYgMwv96uAUQK5SqpRJHD2vGDK5nyF/tk9PQTZFpwgsDsySQjlIbYdZ6ZDkk5W+bSuWSe92AA=="],
 
     "@react-native/dev-middleware/ws": ["ws@7.5.16", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": "^5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-8CbXTtQSYrAg8TnuSFQ6ZDRN/hNd5hgzFIaB5M+qintUkMQdDJZ0tfKFUP7J4ZMpv4QKhSohzr+DJvxOJx75PQ=="],
@@ -1827,14 +1813,6 @@
     "terser/commander": ["commander@2.20.3", "", {}, "sha512-GpVkmM8vF2vQUkj2LvZmD35JxeJOLCwJ9cUkugyk2nuhbv3+mJvpLYYt+0+USMxE+oj+ey/lJEnhZw75x/OMcQ=="],
 
     "wrap-ansi/ansi-styles": ["ansi-styles@4.3.0", "", { "dependencies": { "color-convert": "^2.0.1" } }, "sha512-zbB9rCJAT1rbjiVDb2hqKFHNYLxgtk8NURxZ3IZwD3F6NtxbXZQCnnSi1Lkx+IDohdPlFp222wVALIheZJQSEg=="],
-
-    "@pylon-site/ui/@pylonsync/react/@pylonsync/sync": ["@pylonsync/sync@0.7.0", "", {}, "sha512-o+bcyH5V1/mGRS7jjTdfpO0WrBvz3l6/sxAx8z1ycLl5GeBClXEhbfICLz+3eouuZb85b8jMm+EwagqFcj+HIw=="],
-
-    "@pylon-site/www/@pylonsync/cli/@pylonsync/cli-darwin-arm64": ["@pylonsync/cli-darwin-arm64@0.7.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-SPBebGxrQ5xHDtGik0TH03Q7eqUmh2HRbqb1U4M0YB5O3BjBdEXNtjxXDHYeN++pZHLb1MVvuiZ2+QZNEEg1Iw=="],
-
-    "@pylon-site/www/@pylonsync/cli/@pylonsync/cli-linux-x64": ["@pylonsync/cli-linux-x64@0.7.0", "", { "os": "linux", "cpu": "x64" }, "sha512-IgmhadkP7/Kx31WSf0DbDaJiCPyCzH2W7EKMPhVgGmz/n9QT8MQLW1da8JJpJeAQAUGD3uZt7G5Sf4e3I+7+pA=="],
-
-    "@pylon-site/www/@pylonsync/react/@pylonsync/sync": ["@pylonsync/sync@0.7.0", "", {}, "sha512-o+bcyH5V1/mGRS7jjTdfpO0WrBvz3l6/sxAx8z1ycLl5GeBClXEhbfICLz+3eouuZb85b8jMm+EwagqFcj+HIw=="],
 
     "@tailwindcss/oxide-wasm32-wasi/@napi-rs/wasm-runtime/@tybys/wasm-util": ["@tybys/wasm-util@0.11.3", "", {}, "sha512-XH2aTATkLWMdOSvCl33Ntplqo75WQThGtsY1Qo7Fw7tMVh4HimC06fVYlZnErRZbBUNvmK5caxo3CZJxyHTsiQ=="],
 
