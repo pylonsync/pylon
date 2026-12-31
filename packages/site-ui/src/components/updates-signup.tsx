@@ -8,7 +8,8 @@ import { callFn } from "@pylonsync/react";
 // submits and shows the result.
 export function UpdatesSignup() {
 	const [email, setEmail] = useState("");
-	const [state, setState] = useState<"idle" | "busy" | "done" | "error">("idle");
+	const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+	const [error, setError] = useState<string | null>(null);
 
 	async function submit(e: React.FormEvent) {
 		e.preventDefault();
@@ -16,11 +17,14 @@ export function UpdatesSignup() {
 		const value = email.trim();
 		if (!value) return;
 		setState("busy");
+		setError(null);
 		try {
 			await callFn("joinUpdates", { email: value, source: "footer" });
 			setState("done");
-		} catch {
-			setState("error");
+		} catch (err) {
+			setState("idle");
+			const { code, message } = err as Error & { code?: string };
+			setError(code === "INVALID_EMAIL" ? message : "The signup failed. Try again later.");
 		}
 	}
 
@@ -42,7 +46,7 @@ export function UpdatesSignup() {
 					value={email}
 					onChange={(e) => {
 						setEmail(e.target.value);
-						if (state === "error") setState("idle");
+						setError(null);
 					}}
 					placeholder="you@company.com"
 				/>
@@ -50,9 +54,9 @@ export function UpdatesSignup() {
 					{state === "busy" ? "…" : "join"}
 				</button>
 			</div>
-			{state === "error" ? (
-				<p className="mt-2 text-[var(--color-err)]">
-					The request failed. Check the address and try again.
+			{error ? (
+				<p role="alert" className="mt-2 text-[var(--color-err)]">
+					{error}
 				</p>
 			) : null}
 		</form>

@@ -1,4 +1,4 @@
-import { mutation, v } from "@pylonsync/functions";
+import { action, v } from "@pylonsync/functions";
 
 /**
  * Footer "get updates" capture — POST /api/fn/joinUpdates.
@@ -25,16 +25,16 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MAX_SOURCE_LEN = 64;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
-export default mutation<
+export default action<
   { email: string; source?: string },
-  { ok: boolean; existing?: boolean }
+  { ok: boolean }
 >({
   args: { email: v.string(), source: v.optional(v.string()) },
   auth: "public",
   async handler(ctx, { email, source }) {
     const normalized = email.trim().toLowerCase();
     if (normalized.length > 254 || !EMAIL_RE.test(normalized)) {
-      throw new Error("That doesn't look like an email address.");
+      throw ctx.error("INVALID_EMAIL", "The email address is not valid. Correct it and try again.");
     }
     const src = (source ?? "footer").slice(0, MAX_SOURCE_LEN);
 
@@ -57,16 +57,12 @@ export default mutation<
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
     } catch {
-      throw new Error("That didn't go through — please try again.");
+      throw ctx.error("SIGNUP_FAILED", "The signup failed. Try again later.");
     }
 
     if (!res.ok) {
-      throw new Error("That didn't go through — please try again.");
+      throw ctx.error("SIGNUP_FAILED", "The signup failed. Try again later.");
     }
-    const body = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      existing?: boolean;
-    };
-    return { ok: body.ok ?? true, existing: body.existing };
+    return { ok: true };
   },
 });

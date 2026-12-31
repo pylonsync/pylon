@@ -29,7 +29,7 @@
 #                            signup — the control plane stays the single owner
 #                            of EmailSignup + the Slack notifier
 #                            (default https://cloud.stack0.dev)
-#   REVTRAIL_BASE_URL        analytics upstream (default https://revtrail.pyln.dev)
+#   REVTRAIL_BASE_URL        analytics upstream (default https://pylon-revtrail.fly.dev)
 
 app = "pylonsync-site"
 primary_region = "iad"
