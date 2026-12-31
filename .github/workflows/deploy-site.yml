@@ -137,14 +137,14 @@ jobs:
             bytes=$(wc -c < /tmp/body)
             echo "$path -> HTTP $code, $bytes bytes"
             [ "$code" = "200" ] || { echo "::error::$path returned $code"; exit 1; }
-            # A 500 page or a stripped render is small; every real page here is
-            # well over 20KB. This is what catches "deployed but empty".
-            [ "$bytes" -gt 20000 ] || { echo "::error::$path returned only $bytes bytes"; exit 1; }
+            # A stripped render is small. The smallest page here (/skill) is
+            # about 11.8 KB. This is what catches "deployed but empty".
+            [ "$bytes" -gt 11000 ] || { echo "::error::$path returned only $bytes bytes"; exit 1; }
           done
           read -r pricing_code pricing_location <<< "$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 30 "$base/pricing")"
           echo "/pricing -> HTTP $pricing_code, Location: $pricing_location"
           [ "$pricing_code" = "301" ] || { echo "::error::/pricing returned $pricing_code"; exit 1; }
-          [ "$pricing_location" = "https://www.stack0.dev/pricing" ] || { echo "::error::/pricing redirected to $pricing_location"; exit 1; }
+          [ "$pricing_location" = "https://www.stack0.dev/docs/pricing" ] || { echo "::error::/pricing redirected to $pricing_location"; exit 1; }
           # The stylesheet is injected by the runtime, not present in the route
           # source — if Tailwind failed to scan packages/site-ui the page still
           # renders, just unstyled, and only this assertion would catch it.

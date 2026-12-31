@@ -20,8 +20,8 @@
 # expected JSON.
 #
 # First deploy (context is the REPO ROOT):
-#   fly deploy --config apps/pylonsync-site/fly.toml \
-#              --dockerfile apps/pylonsync-site/Dockerfile
+#   fly deploy --config apps/site/fly.toml \
+#              --dockerfile apps/site/Dockerfile
 #
 # NO SECRETS REQUIRED. The app declares zero entities, so there is no
 # DATABASE_URL, no SECRETS_MASTER_KEY, and no volume. Two optional overrides:
@@ -59,6 +59,9 @@ primary_region = "iad"
   # here — so name exactly the one sibling property we redirect to, and
   # nothing wildcard.
   PYLON_TRUSTED_HOSTS = "www.stack0.dev,cloud.stack0.dev"
+  # Per-client limits key on the visitor's address. Cloudflare sends it in the
+  # first header; the second covers a request to the .fly.dev name.
+  PYLON_CLIENT_IP_HEADER = "CF-Connecting-IP,Fly-Client-IP"
 
 [http_service]
   internal_port = 4321
