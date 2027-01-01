@@ -1475,19 +1475,23 @@ impl Request {
             .as_slice()
     }
 
-    /// The headers that [`Request::headers`] leaves out because their value is
-    /// not ASCII, when the value is UTF-8. A value in another encoding is in
-    /// neither list.
-    pub fn text_headers(&self) -> Vec<(String, String)> {
-        self.0
-            .raw_headers
-            .iter()
-            .filter(|(_, value)| value.to_str().is_err())
-            .filter_map(|(name, value)| {
-                let value = std::str::from_utf8(value.as_bytes()).ok()?;
-                Some((name.as_str().to_string(), value.to_string()))
-            })
-            .collect()
+    /// All headers whose value is UTF-8, in the order received, when a value
+    /// is not ASCII. `None` when all are ASCII: [`Request::headers`] then has
+    /// the same headers.
+    pub fn utf8_headers(&self) -> Option<Vec<(String, String)>> {
+        let headers = &self.0.raw_headers;
+        if headers.values().all(|value| value.to_str().is_ok()) {
+            return None;
+        }
+        Some(
+            headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    let value = std::str::from_utf8(value.as_bytes()).ok()?;
+                    Some((name.as_str().to_string(), value.to_string()))
+                })
+                .collect(),
+        )
     }
 
     /// Case-insensitive O(1) lookup for the first header matching `name`.
@@ -2726,24 +2730,23 @@ mod tests {
     }
 
     #[test]
-    fn text_headers_are_the_utf8_values_that_headers_leaves_out() {
-        let mut test = TestRequest::new().with_header(Header::from_bytes("X-Ascii", "a").unwrap());
-        for (name, value) in [
-            ("cf-ipcity", "Łódź".as_bytes()),
-            ("x-latin1", b"Montr\xe9al"),
-        ] {
+    fn utf8_headers_keep_the_order_and_leave_out_other_encodings() {
+        let ascii = || TestRequest::new().with_header(Header::from_bytes("x-tag", "a").unwrap());
+        assert_eq!(Request::from(ascii()).utf8_headers(), None);
+
+        let mut test = ascii();
+        for value in ["Łódź".as_bytes(), b"Montr\xe9al", b"London"] {
             test.headers.append(
-                HeaderName::from_static(name),
+                HeaderName::from_static("x-tag"),
                 HttpHeaderValue::from_bytes(value).unwrap(),
             );
         }
         let req = Request::from(test);
-        let ascii: Vec<&str> = req.headers().iter().map(|h| h.field.as_str()).collect();
-        assert_eq!(ascii, ["x-ascii"]);
-        assert_eq!(
-            req.text_headers(),
-            [("cf-ipcity".to_string(), "Łódź".to_string())]
-        );
+        let ascii: Vec<&str> = req.headers().iter().map(|h| h.value.as_str()).collect();
+        assert_eq!(ascii, ["a", "London"]);
+        let all = req.utf8_headers().unwrap();
+        let all: Vec<&str> = all.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(all, ["a", "Łódź", "London"]);
     }
 
     #[test]

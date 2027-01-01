@@ -163,6 +163,6 @@ fn actions_see_the_resolved_client_ip() {
     let (_, configured) = where_from(port, &[("True-Client-IP", "203.0.113.5")]);
     assert_eq!(configured["clientIp"], "203.0.113.5", "{configured}");
 
-    let (_, city) = where_from(port, &[("CF-IPCity", "Łódź")]);
-    assert_eq!(city["city"], "Łódź", "{city}");
+    let (_, city) = where_from(port, &[("CF-IPCity", "Łódź"), ("CF-IPCity", "London")]);
+    assert_eq!(city["city"], "Łódź, London", "{city}");
 }
