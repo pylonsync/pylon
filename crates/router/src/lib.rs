@@ -932,6 +932,10 @@ pub struct RouterContext<'a> {
     /// to TypeScript actions. Empty slice on platforms that don't forward
     /// headers (e.g. internal calls).
     pub request_headers: &'a [(String, String)],
+    /// Request headers whose value is UTF-8 text outside ASCII, such as a
+    /// city name in `cf-ipcity`. Only `ctx.request` of an action has them:
+    /// the router itself reads `request_headers`.
+    pub request_text_headers: &'a [(String, String)],
     /// Client IP as the runtime resolved it: configured client-IP headers,
     /// trusted X-Forwarded-For hops, then the socket address. Actions see it
     /// as `ctx.request.clientIp`. Used as the rate-limit bucket key for
@@ -5639,6 +5643,7 @@ mod auth_gate_tests {
             auth_ctx: auth,
             is_dev,
             request_headers: &[],
+            request_text_headers: &[],
             peer_ip,
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),
@@ -6321,6 +6326,7 @@ mod auth_gate_tests {
                 auth_ctx: base.auth_ctx,
                 is_dev: base.is_dev,
                 request_headers: base.request_headers,
+                request_text_headers: base.request_text_headers,
                 peer_ip: base.peer_ip,
                 cookie_config: base.cookie_config,
             };
@@ -7001,6 +7007,7 @@ mod auth_gate_tests {
             auth_ctx: auth,
             is_dev,
             request_headers: &[],
+            request_text_headers: &[],
             peer_ip: &peer_ip,
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),
@@ -7874,6 +7881,7 @@ mod auth_gate_tests {
                     auth_ctx: base.auth_ctx,
                     is_dev: base.is_dev,
                     request_headers: base.request_headers,
+                    request_text_headers: base.request_text_headers,
                     peer_ip: base.peer_ip,
                     cookie_config: base.cookie_config,
                 };
@@ -9416,6 +9424,7 @@ mod auth_gate_tests {
                 auth_ctx: auth,
                 is_dev: false,
                 request_headers: &[],
+                request_text_headers: &[],
                 peer_ip: "127.0.0.1",
                 cookie_config: &cookie_config,
                 response_headers: RefCell::new(Vec::new()),
@@ -9923,6 +9932,7 @@ mod auth_gate_tests {
             auth_ctx: &user,
             is_dev: false,
             request_headers: &[],
+            request_text_headers: &[],
             peer_ip: "127.0.0.1",
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),
@@ -10375,6 +10385,7 @@ mod auth_gate_tests {
             auth_ctx: &admin_t1,
             is_dev: false,
             request_headers: &[],
+            request_text_headers: &[],
             peer_ip: "127.0.0.1",
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),
@@ -10692,6 +10703,7 @@ mod auth_gate_tests {
             auth_ctx: auth,
             is_dev: false,
             request_headers: &[],
+            request_text_headers: &[],
             peer_ip: "127.0.0.1",
             cookie_config: &cookie_config,
             response_headers: RefCell::new(Vec::new()),

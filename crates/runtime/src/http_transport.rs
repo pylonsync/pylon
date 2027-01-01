@@ -1475,6 +1475,21 @@ impl Request {
             .as_slice()
     }
 
+    /// The headers that [`Request::headers`] leaves out because their value is
+    /// not ASCII, when the value is UTF-8. A value in another encoding is in
+    /// neither list.
+    pub fn text_headers(&self) -> Vec<(String, String)> {
+        self.0
+            .raw_headers
+            .iter()
+            .filter(|(_, value)| value.to_str().is_err())
+            .filter_map(|(name, value)| {
+                let value = std::str::from_utf8(value.as_bytes()).ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
     /// Case-insensitive O(1) lookup for the first header matching `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.0.raw_headers.get(name).and_then(|v| v.to_str().ok())
@@ -2708,6 +2723,27 @@ mod tests {
     #[should_panic(expected = "invalid HTTP extension method")]
     fn test_request_rejects_non_ascii_extension_method() {
         let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
+    }
+
+    #[test]
+    fn text_headers_are_the_utf8_values_that_headers_leaves_out() {
+        let mut test = TestRequest::new().with_header(Header::from_bytes("X-Ascii", "a").unwrap());
+        for (name, value) in [
+            ("cf-ipcity", "Łódź".as_bytes()),
+            ("x-latin1", b"Montr\xe9al"),
+        ] {
+            test.headers.append(
+                HeaderName::from_static(name),
+                HttpHeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        let req = Request::from(test);
+        let ascii: Vec<&str> = req.headers().iter().map(|h| h.field.as_str()).collect();
+        assert_eq!(ascii, ["x-ascii"]);
+        assert_eq!(
+            req.text_headers(),
+            [("cf-ipcity".to_string(), "Łódź".to_string())]
+        );
     }
 
     #[test]

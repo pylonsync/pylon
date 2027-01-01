@@ -185,10 +185,11 @@ fn add_analytics(args: &[String], json_mode: bool) -> ExitCode {
         println!("functions/ingestEvent.ts is an old relay. It does not send the address and");
         println!("the location of the visitor in the headers that Analytics reads.");
         println!("To update it:");
-        println!("  1. If you changed the file, copy your changes.");
-        println!("  2. Delete functions/ingestEvent.ts.");
-        println!("  3. Run: pylon add analytics --site-key {site_key}");
-        println!("  4. Deploy the app.");
+        println!("  1. Make sure that the app uses Pylon 0.22.4 or later.");
+        println!("  2. If you changed the file, copy your changes.");
+        println!("  3. Delete functions/ingestEvent.ts.");
+        println!("  4. Run: pylon add analytics --site-key {site_key}");
+        println!("  5. Deploy the app.");
     }
     println!();
     println!("The relay is named ingestEvent, so track.js finds it without data-endpoint.");
@@ -200,8 +201,9 @@ fn add_analytics(args: &[String], json_mode: bool) -> ExitCode {
 
 /// True when `relay` sends visits to Analytics without [`VISITOR_IP_HEADER`].
 fn is_outdated_relay(relay: &Path) -> bool {
-    std::fs::read_to_string(relay)
-        .is_ok_and(|src| src.contains(ANALYTICS_ORIGIN) && !src.contains(VISITOR_IP_HEADER))
+    std::fs::read_to_string(relay).is_ok_and(|src| {
+        src.contains(ANALYTICS_ORIGIN) && !src.to_ascii_lowercase().contains(VISITOR_IP_HEADER)
+    })
 }
 
 /// Put the tag before `</body>` in the layout.

@@ -65,14 +65,16 @@ fn an_old_relay_is_kept_and_the_update_steps_are_printed() {
 }
 
 #[test]
-fn a_relay_of_your_own_to_another_address_is_not_called_old() {
+fn a_relay_of_your_own_is_not_called_old() {
     let dir = app("own");
-    std::fs::write(
-        dir.join(RELAY),
-        "const UPSTREAM = process.env.MY_COLLECTOR;\n",
-    )
-    .unwrap();
-    let json: serde_json::Value = serde_json::from_str(&add(&dir, &["--json"])).unwrap();
-    assert_eq!(json["relayOutdated"], false, "{json}");
+    for relay in [
+        "const UPSTREAM = process.env.MY_COLLECTOR;\n".to_string(),
+        // Header names have no case.
+        format!("{OLD_RELAY}headers[\"X-Stack0-Visitor-IP\"] = ip;\n"),
+    ] {
+        std::fs::write(dir.join(RELAY), relay).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&add(&dir, &["--json"])).unwrap();
+        assert_eq!(json["relayOutdated"], false, "{json}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

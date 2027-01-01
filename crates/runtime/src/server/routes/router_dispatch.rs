@@ -852,6 +852,7 @@ pub(super) fn handle_studio_and_router(
                 .iter()
                 .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
                 .collect();
+            let request_text_headers = request.text_headers();
             let router_ctx = pylon_router::RouterContext {
                 store: rt.as_ref(),
                 session_store: &ss,
@@ -890,6 +891,7 @@ pub(super) fn handle_studio_and_router(
                 trusted_origins: &trusted_origins_ref,
                 is_dev: dev_shortcuts,
                 request_headers: &request_headers,
+                request_text_headers: &request_text_headers,
                 peer_ip: peer_ip.as_str(),
                 cookie_config: cookie_config.as_ref(),
                 response_headers: std::cell::RefCell::new(Vec::new()),

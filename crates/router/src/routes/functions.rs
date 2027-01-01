@@ -297,7 +297,7 @@ fn request_info(
     body: &str,
 ) -> pylon_functions::protocol::RequestInfo {
     let mut headers = std::collections::HashMap::new();
-    for (name, value) in ctx.request_headers {
+    for (name, value) in ctx.request_headers.iter().chain(ctx.request_text_headers) {
         headers
             .entry(name.to_ascii_lowercase())
             .and_modify(|existing: &mut String| {

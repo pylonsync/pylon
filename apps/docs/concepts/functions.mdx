@@ -410,7 +410,7 @@ For work that can outlast an HTTP request, return early and continue in
 | `method` | HTTP method. |
 | `path` | Path and query string, as received. |
 | `url` | Full URL the client requested (scheme, host, path, query). See below. |
-| `headers` | Header names lowercased; repeated headers joined with `, `. |
+| `headers` | Header names lowercased; repeated headers joined with `, `. A value that is not UTF-8 is left out. |
 | `rawBody` | The exact body bytes, for signature checks. |
 | `clientIp` | The client IP Pylon uses for rate limits and the audit log, or `null`. See below. |
 

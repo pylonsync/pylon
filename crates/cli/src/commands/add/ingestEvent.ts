@@ -8,8 +8,9 @@
 // `rawBody`, because a visit has fields that `args` does not declare.
 //
 // The visitor's address is `ctx.request.clientIp`. Stack0 Cloud and Fly need
-// no setup. If you host the app behind a different proxy, or behind Cloudflare
-// on your own Fly app, set PYLON_CLIENT_IP_HEADER or PYLON_TRUST_PROXY_HOPS.
+// no setup. On Fly with Cloudflare in front, set
+// PYLON_CLIENT_IP_HEADER=CF-Connecting-IP,Fly-Client-IP. Behind another proxy,
+// set PYLON_TRUST_PROXY_HOPS to the number of proxies.
 // See https://docs.pylonsync.com/concepts/functions
 import { action } from "@pylonsync/functions";
 
