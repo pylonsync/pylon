@@ -35,7 +35,7 @@ ARG RUST_VERSION=1.98
 # of the cargo build, so changes to Rust code don't redo the bun build
 # and vice versa.
 # Base images are pinned by digest; Renovate opens the PRs that move them.
-FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS bun
 
 FROM bun AS studio-builder
 WORKDIR /studio
@@ -91,7 +91,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # runtime-base holds everything from Debian, Bun and npm; the stage after it
 # adds Pylon. CI builds and scans this stage alone (`--target runtime-base`)
 # without the Rust build.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime-base
 
 # apt-get upgrade installs the security fixes published after the pinned
 # base image was built.
