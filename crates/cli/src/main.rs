@@ -427,7 +427,8 @@ fn print_command_help(cmd: &str) -> bool {
             println!();
             println!("analytics writes the beacon relay (functions/ingestEvent.ts) and the");
             println!("first-party tracker route (app/rt/track.js/route.ts), then adds the tag");
-            println!("to app/layout.tsx. Existing files are kept, never overwritten.");
+            println!("to app/layout.tsx. Existing files are kept, never overwritten. If the");
+            println!("relay is an old one, the command tells you how to update it.");
             println!();
             println!("feedback prints the one script tag it needs — there is nothing to generate.");
             println!();

@@ -1475,6 +1475,25 @@ impl Request {
             .as_slice()
     }
 
+    /// All headers whose value is UTF-8, in the order received, when a value
+    /// is not ASCII. `None` when all are ASCII: [`Request::headers`] then has
+    /// the same headers.
+    pub fn utf8_headers(&self) -> Option<Vec<(String, String)>> {
+        let headers = &self.0.raw_headers;
+        if headers.values().all(|value| value.to_str().is_ok()) {
+            return None;
+        }
+        Some(
+            headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    let value = std::str::from_utf8(value.as_bytes()).ok()?;
+                    Some((name.as_str().to_string(), value.to_string()))
+                })
+                .collect(),
+        )
+    }
+
     /// Case-insensitive O(1) lookup for the first header matching `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.0.raw_headers.get(name).and_then(|v| v.to_str().ok())
@@ -2708,6 +2727,26 @@ mod tests {
     #[should_panic(expected = "invalid HTTP extension method")]
     fn test_request_rejects_non_ascii_extension_method() {
         let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
+    }
+
+    #[test]
+    fn utf8_headers_keep_the_order_and_leave_out_other_encodings() {
+        let ascii = || TestRequest::new().with_header(Header::from_bytes("x-tag", "a").unwrap());
+        assert_eq!(Request::from(ascii()).utf8_headers(), None);
+
+        let mut test = ascii();
+        for value in ["Łódź".as_bytes(), b"Montr\xe9al", b"London"] {
+            test.headers.append(
+                HeaderName::from_static("x-tag"),
+                HttpHeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        let req = Request::from(test);
+        let ascii: Vec<&str> = req.headers().iter().map(|h| h.value.as_str()).collect();
+        assert_eq!(ascii, ["a", "London"]);
+        let all = req.utf8_headers().unwrap();
+        let all: Vec<&str> = all.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(all, ["a", "Łódź", "London"]);
     }
 
     #[test]

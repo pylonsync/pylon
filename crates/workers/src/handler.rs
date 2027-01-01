@@ -342,6 +342,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> WResult<Response> {
         auth_ctx: &auth_ctx,
         is_dev: false,
         request_headers: &request_headers,
+        action_headers: &request_headers,
         peer_ip: &peer_ip,
         cookie_config: &cookie_config,
         response_headers: std::cell::RefCell::new(Vec::new()),

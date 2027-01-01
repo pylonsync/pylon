@@ -3,6 +3,7 @@
 //!
 //! - A plain loopback call sees the socket address.
 //! - A configured client-IP header (here `True-Client-IP`) is used.
+//! - A header value in UTF-8, such as a city name, reaches the action.
 //! - `CF-Connecting-IP` from a peer that is not a Cloudflare edge is
 //!   ignored, so a caller cannot choose its own IP.
 //!
@@ -57,7 +58,10 @@ fn functions_dir() -> PathBuf {
             r#"import {{ action }} from "{define}";
 export default action({{
   auth: "public",
-  handler: async (ctx) => ({{ clientIp: ctx.request?.clientIp ?? "missing" }}),
+  handler: async (ctx) => ({{
+    clientIp: ctx.request?.clientIp ?? "missing",
+    city: ctx.request?.headers["cf-ipcity"] ?? "missing",
+  }}),
 }});
 "#
         ),
@@ -158,4 +162,7 @@ fn actions_see_the_resolved_client_ip() {
 
     let (_, configured) = where_from(port, &[("True-Client-IP", "203.0.113.5")]);
     assert_eq!(configured["clientIp"], "203.0.113.5", "{configured}");
+
+    let (_, city) = where_from(port, &[("CF-IPCity", "Łódź"), ("CF-IPCity", "London")]);
+    assert_eq!(city["city"], "Łódź, London", "{city}");
 }
