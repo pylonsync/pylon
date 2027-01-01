@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Stack0 Analytics relay
+
+The relay that `pylon add analytics` writes now sends the address and the location of each visitor in the `x-stack0-visitor-*` headers. Cloudflare, in front of Analytics, replaces the headers that the old relay sent, so the visits had the country of the server of the app.
+
+If your app has an older `functions/ingestEvent.ts` from this command, update it:
+
+1. If you changed the file, copy your changes.
+2. Delete `functions/ingestEvent.ts`.
+3. Run `pylon add analytics --site-key <KEY>`. The command does not change a relay that exists, but it tells you when the relay is an old one.
+4. Deploy the app.
+
+The new relay needs Pylon 0.22.4 or later in the app. If you host the app yourself behind a proxy, set `PYLON_CLIENT_IP_HEADER` or `PYLON_TRUST_PROXY_HOPS`, so that Pylon knows the address of the visitor.
+
 ### Security and limits
 
 Before you update:
